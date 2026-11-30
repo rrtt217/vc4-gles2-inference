@@ -64,15 +64,32 @@ For MiniMind3, which multiplies about 6 times 10^7 weights per token:
 
 | Budget | Formula | Re-derived | Today (measured) |
 |---|---|---|---|
-| QPU issue | weights / 16 x instructions per weight / 0.9 G per s | 1.25 instructions: 5 ms; 2.2 instructions: 9 ms (*estimate*) | about 126 ms on the QPU |
+| QPU issue | weights / 16 x instructions per weight / 0.9 G per s | 1.25 instructions: 5 ms; 2.2 instructions: 9 ms (*estimate*) | about 126 ms on the QPU; 9.6 instructions per weight per lane on the fused gate |
 | Job turnaround | jobs x 0.42 to 0.65 ms | 5 per layer, 41 per token: 17 to 27 ms (*estimate*) | 135 dependent draws, 65 to 75 ms |
-| Weight bytes | weight bytes / streaming bandwidth | q8 about 59 MB, q4 about 30 MB; bandwidth *unmeasured* | no data |
+| Weight bytes | weight bytes / measured streaming rate | q8 about 59 MB, q4 about 30 MB, at 0.5 to 1.8 GB/s | 33 to 74 ms of the 190 |
 
-What separates the two columns is not argued here; the first calibration exists
-to turn "instructions per weight" from an estimate into a measurement. If it
-does approach the floor, QPU issue drops to third place, job turnaround and
-weight bytes lead, and the stack's centre of gravity moves from kernel
-micro-optimisation to job planning, bit width and batching.
+The two numbers the design was missing were measured on the board on
+2026-11-30 (both probes are in `engine/probes/`, both tables in
+[benchmarks.md](benchmarks.md)):
+
+- **A one-row target wastes a third of the issue, and the lane fix only pays
+  when the rows are interleaved.** The same matvec over the same fragments
+  executes 33% more instruction cycles when the rows live in a target one pixel
+  tall (1.131 against 0.753 ms per ten draws), and an interleaved two-row
+  target is 1.35x faster at the qkv shape with byte-identical results. The
+  strided two-row layout that a naive change produces is 31% *slower*, because
+  a 2x2 quad then touches matrix rows r, r+1, r+W and r+W+1.
+- **The weight stream is 1.0 GB/s at four fetches in flight, 0.48 at one,
+  1.79 at sixteen.** Footprint does not matter between 4 and 32 MB, so this is
+  the board's rate. 59 MB of q8 weights is 57 ms at the engine's two-to-four
+  fetches an iteration.
+
+The consequence for this design: the instruction count is still the first
+lever, but 33% of it is the target geometry rather than the decode, and a
+fifth of it (the fetch stream) can be pushed by more requests in flight. The
+order that follows is different from the one this page first proposed --
+the interleaved row geometry is a small change with a measured 1.35x, and it
+comes before a new kernel family.
 
 ## The stack
 
@@ -208,13 +225,17 @@ Every kernel passes four steps on the board before it is trusted:
 
 ## Calibrate first
 
-1. The exec cycles of three micro-kernels: a pure FMA chain, unpack plus FMA,
-   fetch plus FMA. They give the measured lane instructions per weight.
-2. The streaming read bandwidth for weights, in GB/s. It decides whether bit
-   width is the main lever.
-3. The job turnaround floor under the new plan (5 jobs per layer).
-4. The difference in sampling speed between linear RGBA32R and LT or T.
-5. The ARMv6 submission cost per job, which has to stay below the GPU's job
+1. **Done.** The lane cost per fragment: `probes/lanefill_probe`, 33% of the
+   instruction cycles in a one-row target, 1.35x for an interleaved two-row one.
+2. **Done.** The streaming rate for weights: `probes/wband_probe`, 0.48 to
+   1.79 GB/s by fetches in flight, footprint-independent.
+3. What the interleaved geometry is worth *in the engine*: the probe's body is
+   the engine's loop shape, but the engine's targets, residuals and every
+   consumer's coordinate mapping change with it, so only an A/B on a container
+   can price it.
+4. The job turnaround floor under the new plan (5 jobs per layer).
+5. The difference in sampling speed between linear RGBA32R and LT or T.
+6. The ARMv6 submission cost per job, which has to stay below the GPU's job
    time.
 
 The risks:
@@ -259,10 +280,12 @@ was checked against the source.
   1.25.
 - **Every viewport is one pixel tall** (`glViewport(x0, 0, w, 1)` at
   `gpu_matvec.cpp:76` and `gpu_matvec.cpp:289`; the targets are
-  `make_target(w, 1)`). By the guide's 2 by 2 quads, a group of 16 lanes
-  then has 8 covered pixels, so half of each instruction is masked. *This is
-  a prediction of the lane model, not a measurement*: the first calibration
-  below confirms or kills it.
+  `make_target(w, 1)`). Measured since (2026-11-30): the executed instruction
+  cycles are 33% higher than a two-row target's for the same arithmetic, and an
+  interleaved two-row target is 1.35x faster at the qkv shape. The fix is not
+  "make the target two rows tall" -- the strided layout loses to TMU stalls --
+  it is the interleaved row index, which keeps a quad on four adjacent matrix
+  rows.
 - **The default activation codec is the expensive one.** `act_fmt_` and
   `ffn_fmt_` default to I16_2 and the residual to I16_1
   (`gpu_state.cpp:67-69`), which is why a decode sits in every loop.
@@ -316,22 +339,27 @@ have to earn again.
 
 A bounded rebuild is worth it, in this order:
 
-1. **Two measurements that bound the gain, before any code.** A probe that
-   maps a matvec's rows onto a two-pixel-tall target: the same arithmetic with
-   16 covered lanes should nearly halve `exec`. If it does not, the lane
-   model behind the QPU estimate is wrong and step 3 is worth half as much.
-   And the streaming bandwidth for weights.
-2. **A new kernel family behind the existing seams**, for MiniMind3 first and
+1. **Two measurements that bound the gain -- done.** An interleaved two-row
+   target executes 33% fewer instruction cycles and is 1.35x faster at the qkv
+   shape; the weight stream is 0.5 to 1.8 GB/s by fetches in flight. Both
+   landed as probes and both are read in
+   [benchmarks.md](benchmarks.md).
+2. **The row geometry in the engine.** The cheapest measured lever: the matvec
+   targets become two rows tall with `r = 2x + y`, which changes every
+   consumer's coordinate mapping but no arithmetic, so it is an A/B on a
+   container and a gate run, not a new kernel family. It is worth doing before
+   anything that assumes the current layout.
+3. **A new kernel family behind the existing seams**, for MiniMind3 first and
    with the old kernels kept for every other family: u8 activations whose
    scales are folded into the weights, straight-line bodies with literal
    coordinates, four rows a fragment with u8 outputs.
-3. **The dense layer down to five jobs**, which touches the layer loop in
+4. **The dense layer down to five jobs**, which touches the layer loop in
    `engine/src/session.cpp`, `engine/src/gpu_attn.cpp` and the rmsnorm
    path, and nothing above them.
 
 | | Today (measured) | After (estimate) | Why |
 |---|---|---|---|
-| QPU time | about 126 ms | 15 to 25 ms | 9.6 instructions per weight at 8 live lanes become 2.2 at 16 |
+| QPU time | about 126 ms | 60 to 85 ms | 33% from the row geometry (measured); the rest from removing the decode |
 | Job turnaround | 65 to 75 ms, 135 draws | 20 to 27 ms, 41 jobs | 16 draws a layer become 5 |
-| Weight bytes | not measured | 59 MB (q8) or 30 MB (q4) over the bandwidth | may be the floor |
-| A token | about 190 ms | 40 to 60 ms if the bandwidth allows | |
+| Weight bytes | 57 ms at 1 GB/s (measured) | 33 ms at 1.8 GB/s | more fetches in flight |
+| A token | about 190 ms | 70 to 110 ms | once the arithmetic is fixed, the weight stream is the floor |

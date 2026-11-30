@@ -274,6 +274,65 @@ instructions a MAC gives a 0.41 GMAC/s ceiling, and the measured 0.377 is 92% of
 it.  That is why the levers aimed at bytes and draws all measured as nothing --
 they do not change the instruction count.
 
+### The fragment's lanes
+
+**The instruction stream has two measured gaps, and neither is the decode.**
+
+Two probes added on 2026-11-30 price the two terms the 2.2-instructions-a-MAC
+model hides.  Board, Mesa 26.2.2, 300 MHz; both use the engine's matvec body
+shape and check their arms against each other (every arm computes the same set
+of rows, so the sorted outputs must match).
+
+`probes/lanefill_probe` moves the rows of the same 1024-fragment matvec into
+targets one, two and four pixels tall.  A 2x2 quad in a one-row target holds two
+live pixels; in a two-row target it holds four.
+
+| arm | target | 1024x512, ms/draw | 1536x768, ms/draw | vs A | exec ms/10 draws |
+|---|---|---:|---:|---:|---:|
+| A one row, r = x | 1024x1 | **1.646** | **3.66** | 1.00x | 1.131 |
+| D two rows interleaved, r = 2x + y | 512x2 | 1.355 | **2.70** | **1.35x** | 0.753 |
+| E four rows interleaved, r = 4x + y | 256x4 | 1.320 | 2.98 | 1.23x | 0.741 |
+| B two rows strided, r = x + y*W | 512x2 | 2.348 | 5.37 | 0.69x | 0.766 |
+| C four rows strided | 256x4 | 2.731 | 6.28 | 0.58x | 0.753 |
+| F one row, rows scattered by 257 | 1024x1 | 7.709 | 17.30 | 0.21x | 1.080 |
+
+The reading: a one-row target executes **33% more instruction cycles**
+(1.131 against 0.753 ms) for the same arithmetic, so it does waste lanes -- but
+putting rows two deep in a *strided* layout costs more than it saves, because a
+2x2 quad then touches matrix rows r, r+1, r+W and r+W+1: waiting-TMU goes from
+0.332 to 1.430 ms (1024x512, PERFCNT).  Interleaved rows (D) keep the quads on
+four adjacent matrix rows and turn the lane saving into 1.35x at the qkv shape.
+Scattering the rows (F) costs 4.7x and is the control that says the weight row a
+quad covers, not the viewport, is what the TMU is sensitive to.
+
+### The weight stream
+
+`probes/wband_probe` removes everything but the fetch: one texel a fetch, K
+fetches an iteration into K independent accumulators, 4 to 32 MB of texture.
+
+| loop body | GB/s |
+|---|---:|
+| 1 fetch, 1 dependent add | 0.48 |
+| K=2 | 0.78 |
+| K=4 | 1.04 |
+| K=8 | 1.66 |
+| K=16 | 1.79 |
+| K=4, 32 MB footprint | 1.03 |
+
+Reproduce: `make -C engine -B probes/lanefill_probe_pi probes/wband_probe_pi
+CROSS_SYSROOT=...`, then on the board under the usual lock,
+`flock -w 300 /tmp/vc4-pi.lock env PERFCNT=1 ./lanefill_probe_pi 1536 768 5` and
+`flock -w 300 /tmp/vc4-pi.lock env PERFCNT=1 ./wband_probe_pi 1024 1024 3`.
+
+The rate does not depend on the footprint (32 MB reads at the K=4 rate, 4 MB
+too), so this is the board's streaming rate and not a cache effect.  The
+engine's inner loops carry 2 to 4 fetches an iteration, so their fetch stream
+sits at 0.8-1.0 GB/s: the q8 container's 59 MB a token is **57 to 76 ms** of
+the 190, and the q4 container's 30 MB is 29 to 39.  That is why q4 is only 2.9%
+faster than q8 despite half the bytes -- the bytes are not the only term, but
+they are no longer negligible either, which is what the 2026-11-21 note said
+from the other direction.
+
 **Bypassing GL does not raise the ceiling.**  The other way to program these
 QPUs is a hand-written kernel writing through VPM and DMA, with no render
 pipeline in the path -- [V3DLib](https://github.com/axizo-pi/V3DLib).  Its own
