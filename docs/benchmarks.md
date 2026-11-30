@@ -399,6 +399,35 @@ together are 0.17 ms a layer, 1.3 ms a token, against a 190 ms token: fusing
 them would recover a couple of round trips at most, so this is the last thing
 to optimise, not the first.
 
+### The interleaved target is 1.53x on the qkv pass and unmeasurable on the token
+
+`ROW2` (default off) puts the qkv projection's output in a two-row target with
+`t = 2x + y` and teaches the attention readers the mapping.  Board, MiniMind3
+q8, `GPU_LAYER=1 KV_PACK=16 SEQ=768`, one session, `flock`, each arm one
+discarded warm-up then three timed runs:
+
+| arm | decode ms/token (three runs) | median | PPL |
+|---|---|---:|---:|
+| HEAD | 245.5, 231.8, 217.6 | 231.8 | 271.4925 |
+| ROW2=0 (same binary, switch off) | 203.0, 207.2, 222.1 | 207.2 | 271.4925 |
+| ROW2=1 | 223.3, 209.3, 218.6 | 218.6 | 271.4925 |
+
+Correctness is clean: PPL identical to four decimals, `QKV_DUMP=1` 320 lines
+identical across the three arms, greedy identical, no dropped draw.
+
+The qkv pass itself does move: `LAYER_PROFILE` reads 3.709 -> 2.423 ms a
+layer (1.53x), with the two control arms within 0.4% of each other, so that
+number is real and larger than the probe's 1.31x.  It does not reach the
+token: the attention block stays at 14.0-14.9 ms a layer, so the saved
+1.27 ms is absorbed by the dependency chain rather than removed from it.
+
+And the token comparison cannot settle it: ROW2=0 runs a code path that is
+byte-identical to HEAD and reads 10.6% faster, so this session's noise floor
+is above the 5% bar the lever would have to clear.  The remaining experiment
+is a paired one (alternate on/off inside one session, take the median of the
+per-pair differences); until then ROW2 stays off and the pass-level number is
+the only claim.
+
 ### The strip does not transfer from the probe to the engine
 
 `MV_LOOP_STRIP` merges K column iterations into K accumulator chains, in all
