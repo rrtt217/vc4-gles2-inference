@@ -354,6 +354,21 @@ same q16 pairs either way.
 1.31x at the qkv shape on the shipped text, three runs to 0.4%, which is
 lanefill's 1.35x on a body that only resembled the kernel -- confirmed here.
 
+`probes/strip_probe` merges K column iterations into K independent
+accumulator chains (the engine's decode, the same q16 output, the same pairs):
+
+| strip | ms/draw | ns/row | vs shipped |
+|---|---:|---:|---:|
+| 1 (shipped loop) | 2.87 | 1875 | 1.00x |
+| 2 | 2.31 | 1520 | 1.24x |
+| 4 | **1.95** | **1275** | **1.47x** |
+
+Three runs each, spreads under 1%.  This is the fetch-latency half of the
+budget: `wband_probe` showed the stream rising 0.48 -> 1.79 GB/s from 1 to 16
+requests in flight, and four columns merged is where the QPU's own body
+starts to see it.  The arms are byte-identical in their pairs, so this is a
+loop shape and not a numeric change.
+
 One limit the probe hit and the design must respect: the probe stores one
 matrix row a texel, so a 2432-row matrix needs a 2432-texel texture and VC4's
 limit is 2048 -- the check fails there and the numbers are worthless. The
