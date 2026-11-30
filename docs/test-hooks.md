@@ -126,6 +126,7 @@ same table with what *this* environment resolved to).
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
 | `GPU_FFN` | value | force the FFN onto the GPU |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
+| `MV_LOOP_STRIP` | `1..4` | column iterations merged per loop step in the generated matvec (1 = the shipped text) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
 
 ### Cost attribution

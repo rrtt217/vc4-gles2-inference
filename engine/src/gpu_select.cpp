@@ -8,6 +8,7 @@
 #include "gpu.h"
 #include "gpu_internal.h"
 #include "glsl_io.h"
+#include "kernel_gen.h"
 #include "shaders.h"
 #include "xformat.h"
 
@@ -456,6 +457,27 @@ GLuint GPU::x_top2(int rows, int chunk){
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
+        // The generated body, when the switch asks for a strip.  With K = 1 the
+        // shipped builder keeps the text byte-identical (test_kernel_gen pins
+        // that), so the default path and every shader digest are untouched.
+        static const int strip = [] {
+            const int v = env_int("MV_LOOP_STRIP", 1);
+            return v < 1 ? 1 : (v > 4 ? 4 : v);
+        }();
+        if (strip > 1 && act_fmt_ == XFormat::I16_2) {
+            KMatvec s;
+            s.rows = rows;
+            s.cols = cols;
+            s.act = act_fmt_;
+            s.strip = strip;
+            s.wrow = wrow;
+            const string text = kg_matvec_pair(s);
+            if (!text.empty())
+                return x_prog("xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                              x_format_name(act_fmt_) + "_k" + to_string(strip) +
+                              (wrow ? "_wr" : ""),
+                              text);
+        }
         return x_prog("xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
                       (wrow ? "_wr" : ""),
                       matvec_q8_pair_logits(rows, cols, act_fmt_, wrow));

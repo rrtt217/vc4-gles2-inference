@@ -128,6 +128,8 @@ static const SwitchDef kSwitches[] = {
      "clear the target before every draw (a correctness oracle, not a setting)"},
     {"MATVEC_STRIP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Place,
      "override the fragment budget of the matvec draws"},
+    {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
+     "column iterations merged per loop step in the generated matvec (1 = shipped)"},
 
     // ---- Act: the activation streams' precision ----------------------------
     // The GPU streams (the uploaded h, the attention output, xb, xbf) are one
