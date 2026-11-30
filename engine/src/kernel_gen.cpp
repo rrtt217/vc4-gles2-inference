@@ -2,9 +2,14 @@
 
 #include "shaders_internal.h"
 
+#include <cctype>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 using std::string;
+using std::to_string;
+using std::vector;
 using std::to_string;
 
 namespace {
@@ -79,6 +84,95 @@ string kg_matvec_pair(const KMatvec& s) {
     body += "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");";
     body += "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
     return head + body;
+}
+
+
+// A strip transform for any builder that follows the engine convention:
+//
+//   float s0=0.0,s1=0.0; for(int q=0;q<N;q++){ ...body... }
+//
+// with the accumulators declared before the loop and `q` the only loop
+// variable.  K copies of the body, the loop variable renamed to q*K+k and the
+// accumulators renamed sN_k, turn one chain into K independent ones; the sums
+// are folded back after the loop.  K=1 returns the text untouched, so a
+// builder that does not follow the convention keeps its shipped text (the
+// transform refuses rather than guessing).
+static string rename_word(const string& s, const string& from, const string& to) {
+    string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    auto is_id = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    while (i < s.size()) {
+        const size_t at = s.find(from, i);
+        if (at == string::npos) { out.append(s, i, string::npos); break; }
+        const bool left_ok = at == 0 || !is_id(s[at - 1]);
+        const bool right_ok = at + from.size() >= s.size() || !is_id(s[at + from.size()]);
+        out.append(s, i, at - i);
+        if (left_ok && right_ok) out += to;
+        else out.append(s, at, from.size());
+        i = at + from.size();
+    }
+    return out;
+}
+
+string kg_strip_loop(const string& text, int K) {
+    if (K <= 1) return text;
+    const string anchor = "for(int q=0;q<";
+    const size_t ls = text.find(anchor);
+    if (ls == string::npos) return string();
+    const size_t bound_at = ls + anchor.size();
+    const size_t semi = text.find(';', bound_at);
+    if (semi == string::npos) return string();
+    const int n = atoi(text.substr(bound_at, semi - bound_at).c_str());
+    if (n <= 0 || n % K) return string();
+    const size_t brace = text.find('{', semi);
+    if (brace == string::npos) return string();
+    int depth = 0;
+    size_t end = brace;
+    for (; end < text.size(); ++end) {
+        if (text[end] == '{') ++depth;
+        else if (text[end] == '}') { if (--depth == 0) break; }
+    }
+    if (end >= text.size()) return string();
+    const string head = text.substr(0, ls);
+    const string body = text.substr(brace + 1, end - brace - 1);
+    const string tail = text.substr(end + 1);
+
+    // The accumulators: every "float sN=" in the head.
+    vector<string> accs;
+    for (size_t at = head.find("float s"); at != string::npos; at = head.find("float s", at + 6)) {
+        const size_t eq = at + 6;
+        if (eq >= head.size() || !isdigit((unsigned char)head[eq])) continue;
+        string name = "s";
+        size_t j = eq;
+        while (j < head.size() && isdigit((unsigned char)head[j])) name += head[j++];
+        if (head.compare(j, 2, "=") == 0) accs.push_back(name);
+    }
+    if (accs.empty()) return string();
+
+    string out = head;
+    for (const string& a : accs)
+        for (int k = 0; k < K; ++k) out += "float " + a + "_" + to_string(k) + "=0.0;";
+    out += "for(int q=0;q<" + to_string(n / K) + ";q++){";
+    for (int k = 0; k < K; ++k) {
+        string b = rename_word(body, "q", "(q*" + to_string(K) + "+" + to_string(k) + ")");
+        for (const string& a : accs) b = rename_word(b, a, a + "_" + to_string(k));
+        out += b;
+    }
+    out += "}";
+    for (const string& a : accs) {
+        out += "float " + a + "=";
+        for (int k = 0; k < K; ++k) out += (k ? "+" : "") + a + "_" + to_string(k);
+        out += ";";
+    }
+    out += tail;
+    return out;
+}
+
+string kg_strip(const string& text, int K) {
+    if (K <= 1) return text;
+    const string out = kg_strip_loop(text, K);
+    return out.empty() ? text : out;
 }
 
 int kg_matvec_budget(const KMatvec& s) {

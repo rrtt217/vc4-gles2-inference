@@ -9,6 +9,17 @@
 #include "gpu_internal.h"
 #include "glsl_io.h"
 #include "kernel_gen.h"
+
+// MV_LOOP_STRIP for the builders the generator does not emit itself: the gate,
+// the residual add and the single-row form.  Cached once, and the text is what
+// the program cache keys on, so a run never mixes the two.
+static std::string mv_strip(const std::string& text) {
+    static const int strip = [] {
+        const int v = env_int("MV_LOOP_STRIP", 1);
+        return v < 1 ? 1 : (v > 4 ? 4 : v);
+    }();
+    return kg_strip(text, strip);
+}
 #include "shaders.h"
 #include "xformat.h"
 
@@ -20,7 +31,7 @@ using std::to_string;
 GLuint GPU::x_q8(int rows, int cols, bool wrow){
         return x_prog("xq8_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
                       "_" + x_format_name(proj_fmt_) + (wrow ? "_wr" : ""),
-                      matvec_q8(rows, cols, act_fmt_, proj_fmt_, wrow));
+                      mv_strip(matvec_q8(rows, cols, act_fmt_, proj_fmt_, wrow)));
     }
 
 GLuint GPU::x_t3(const Mat& m, bool wrow){
@@ -77,7 +88,7 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         return x_prog("xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
                       x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
                       (hs ? "_h" + to_string(hs) : ""),
-                      matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs));
+                      mv_strip(matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
@@ -231,7 +242,7 @@ GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         // `rf` is the base's format; the store is always the residual's.
         return x_prog("xq8a_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(xf) + "_" +
                       x_format_name(rf) + "_" + x_format_name(res_fmt_) + (wrow ? "_wr" : ""),
-                      matvec_q8_add(rows, cols, xf, rf, res_fmt_, wrow));
+                      mv_strip(matvec_q8_add(rows, cols, xf, rf, res_fmt_, wrow)));
     }
 
 GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){

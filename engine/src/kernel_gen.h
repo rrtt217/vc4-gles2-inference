@@ -32,6 +32,13 @@ struct KMatvec {
 // it never substitutes another kernel.
 std::string kg_matvec_pair(const KMatvec& s);
 
+// The strip transform for a builder this file does not emit itself: K copies of
+// the loop body, the loop variable renamed q*K+k, the accumulators split into K
+// chains and folded back after the loop.  Returns the text unchanged when K is
+// 1 or the builder does not follow the convention, so a caller can wrap any
+// shipped builder without a case analysis.
+std::string kg_strip(const std::string& text, int K);
+
 // The emitted body's instruction count per strip step, the number the audit
 // prints next to the measured exec cycles.  A planning aid, not a measurement.
 int kg_matvec_budget(const KMatvec& s);
