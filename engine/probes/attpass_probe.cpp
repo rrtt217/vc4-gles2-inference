@@ -74,8 +74,11 @@ int main(int argc, char** argv) {
     int iters = 20;
     if (argc > 1) iters = atoi(argv[1]);
 
-    EglSurfaceless e = egl_surfaceless_init(2);
-    if (!e.ok()) return 1;
+    // The attention text is ESSL 3.00 (the engine's own wrapper), so the context
+    // must be one: VC4 grants it when asked, and an ES2 context rejects the
+    // shader outright.
+    EglSurfaceless e = egl_surfaceless_init(3);
+    if (!e.ok()) { printf("no EGL ES3 context; the attention text needs one\n"); return 1; }
     printf("== attpass_probe ==\nrenderer %s\n", (const char*)glGetString(GL_RENDERER));
     mb_quad();
 
