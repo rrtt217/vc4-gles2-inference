@@ -423,10 +423,14 @@ token: the attention block stays at 14.0-14.9 ms a layer, so the saved
 
 And the token comparison cannot settle it: ROW2=0 runs a code path that is
 byte-identical to HEAD and reads 10.6% faster, so this session's noise floor
-is above the 5% bar the lever would have to clear.  The remaining experiment
-is a paired one (alternate on/off inside one session, take the median of the
-per-pair differences); until then ROW2 stays off and the pass-level number is
-the only claim.
+is above the 5% bar the lever would have to clear.
+
+The paired experiment settles it: six alternating on/off pairs in one session,
+the per-pair difference in ms (+22.9, +41.2, -4.9, -33.3, -0.5, +31.5), median
+**+11.2 ms (+5.5%, no gain and possibly a loss)**, PPL unchanged at 271.4925.
+The spread is about +-20% a pair with the board's other work running, so the
+token-level effect of this lever is below this machine's noise floor.  `ROW2`
+stays off; the pass-level 1.53x is the claim that survives.
 
 ### The strip does not transfer from the probe to the engine
 
