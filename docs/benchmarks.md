@@ -463,6 +463,35 @@ The spread is about +-20% a pair with the board's other work running, so the
 token-level effect of this lever is below this machine's noise floor.  `ROW2`
 stays off; the pass-level 1.53x is the claim that survives.
 
+### The fused jobs are worth 3-5%, and that is below this board's threshold
+
+`ATTN_FUSE` (attention 7 draws -> 6) and `FFN_MERGE` (two fused FFN kernels,
+16 draws a layer -> 14) remove 24 of a token's 131 round trips, 18%.  Ten
+alternating pairs on one binary, `IGNORE_EOS=1 --gen 256`, differences
+on minus off in ms:
+
+| pair | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| diff | +6.9 | -5.8 | -7.8 | -16.4 | +10.7 | -15.3 | +36.0 | -23.5 | -9.8 | -4.5 |
+
+Paired median **-6.8 ms (-3.3%)**, 7 of 10 negative, minimum 195.3 (on)
+against 205.0 (off): **-9.8 ms, -4.8%**.  The on arm's standard deviation is
+15.0 against the off arm's 5.0, with three positive outliers (224.7, 221.3,
+241.1) that look like the board's other work.
+
+The pre-registered bar was a median of -8 ms with at least 8 of 10 the same
+sign, so the direction does not clear it: it is recorded as consistent in
+sign and unproven in size, not as a win.  No further stage is added to this
+line on the strength of it.
+
+The number that matters for the model is the size: removing 18% of the round
+trips bought about 3-5%, not the 8-10 ms (4-5%) the 0.42-0.65 ms a round
+trip would predict, and far less than the 65 ms the chain term implies.  That
+0.42-0.65 ms was measured on an isolated serialised chain (596c239), and in
+the real token the driver overlaps more than that probe assumed.  The
+round-trip term is therefore smaller than 65 ms and the QPU term larger;
+every projection that treated 131 round trips as ~65 ms has to be read down.
+
 ### The strip does not transfer from the probe to the engine
 
 `MV_LOOP_STRIP` merges K column iterations into K accumulator chains, in all
