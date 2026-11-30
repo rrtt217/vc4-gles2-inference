@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-170 switches: 30 permanent, 126 probe, 14 retired; 16 legacy spellings are translated.
+171 switches: 30 permanent, 127 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -129,6 +129,7 @@ same table with what *this* environment resolved to).
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec (1 = shipped) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
+| `RMS_CONSUME` | `=1` | dense decode: drop the rmsnormalise pass and let the qkv / FFN gate matvec apply inv(ss) and the norm weight (16 -> 14 draws a layer); changes the rounding, off is the shipped two-draw norm |
 | `ROW2` | `=1` | put the q8 paired qkv target two rows deep with an interleaved pair index (t = 2x+y); off is the shipped one-row target, text byte for byte |
 
 ### Cost attribution

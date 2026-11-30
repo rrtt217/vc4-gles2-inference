@@ -50,6 +50,11 @@ static std::string rms_store_glsl() {
 static string encs_glsl() { return x_codec_glsl(rms_store_fmt()) + rms_store_glsl(); }
 }  // namespace
 
+// For a consumer outside this TU (the q8 matvec that folds the rms coefficient
+// into its activation decode): the same aliases, so the partial plane has one
+// decoder in the tree.
+string rms_store_alias_glsl() { return rms_store_glsl(); }
+
 XFormat rms_store_format() { return rms_store_fmt(); }
 
 void set_rms_store_f32(bool on) { g_rms_f32_container = on; }

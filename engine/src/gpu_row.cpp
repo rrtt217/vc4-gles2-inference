@@ -309,8 +309,9 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
         return out.tex;
 }
 
-GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_texels(att_dim_, act_fmt_);
-        if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
+GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out, bool consume){
+        const int aw = x_texels(att_dim_, act_fmt_);
+        if (!consume && (out.tex == 0 || out.w != aw)) out = make_target(aw, 1);
         if (rms_stats_.tex == 0) rms_stats_ = make_target(1, 1);
         if (rms_partial_.tex == 0 || rms_partial_.w != RMS_PARTIALS)
             rms_partial_ = make_target(RMS_PARTIALS, 1);
@@ -322,6 +323,14 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_te
         set_sampler(ps, "X", 0);
         setup_attrib(ps);
         glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        if (consume) {
+            // RMS_CONSUME: the partial sums ARE the normalisation.  The row
+            // stays raw and the consumer scales it; the weight rides in
+            // rms_w_pending_ so the layer loop needs no extra argument.
+            rms_w_pending_ = w;
+            return x;
+        }
+        rms_w_pending_ = 0;   // the normalise below writes a materialised row
         // RMS_FUSED folds the 32-way reduce into every normalising fragment:
         // same summation order, so bit-identical, one draw less per rmsnorm.
         // VC4 defaults to the fused reduce (one draw less per rmsnorm, same

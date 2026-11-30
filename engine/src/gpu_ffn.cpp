@@ -194,7 +194,16 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         const int aw = x_texels(rows, ffn_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
-        GLuint p = x_q8_pair_swiglu(rows, w1.cols, wr, hs);
+        // RMS_CONSUME: the rms_ffn normalise was skipped, so this kernel scales
+        // the raw residual itself (inv(ss) from the partials + the norm weight).
+        const bool consume = rms_w_pending_ != 0;
+        if (consume && !(w1.type == WeightType::INT8 && ffn_fmt_ == XFormat::I16_2)) {
+            cerr << "RMS_CONSUME: the FFN gate kernel has no consume form for this "
+                    "weight/hidden format\n";
+            exit(2);
+        }
+        GLuint p = consume ? x_q8_pair_swiglu_consume(rows, w1.cols, wr, hs)
+                           : x_q8_pair_swiglu(rows, w1.cols, wr, hs);
         bind_fbo(out.fbo);
         glViewport(0, 0, aw, 1);
         use_program(p);
@@ -206,6 +215,14 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         if (wr) {
             bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
             bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
+        }
+        if (consume) {
+            bind_tex(5, rms_partial_.tex); set_sampler(p, "RS", 5);
+            bind_tex(6, rms_w_pending_); set_sampler(p, "RW", 6);
+            glUniform1f(uloc(p, "eps"), rms_eps_);
+            // No clear: the chunked FFN consumes the same raw row twice (chunk
+            // a and b) and both must take the consume form.  The next rmsnorm
+            // call is what retires this weight (materialise sets it back to 0).
         }
         setup_attrib(p);
         glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;

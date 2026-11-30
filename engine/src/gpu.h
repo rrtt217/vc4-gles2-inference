@@ -330,7 +330,10 @@ public:
     // Second hidden upload slot, so two positions can be in flight at once.
     GLuint upload_hidden_b(const vector<float>& x);
 
-    GLuint rmsnorm(GLuint x, GLuint w, Target& out);
+    // `consume`: RMS_CONSUME's form -- only the 32 partial sums are drawn and
+    // the consumer matvec applies inv(ss) and the per-dim weight to its own
+    // activation decode (see rms_w_pending_).
+    GLuint rmsnorm(GLuint x, GLuint w, Target& out, bool consume = false);
 
     void matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf);
     // `rf` is the format of the *base* being added into.  It is res_fmt_ in
@@ -496,6 +499,9 @@ private:
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
+    // RMS_CONSUME's form: the raw residual scaled by inv(ss) and the norm
+    // weight inside the kernel (the rms_ffn normalise pass is not drawn).
+    GLuint x_q8_pair_swiglu_consume(int rows, int cols, bool wrow = false, int hs = 0);
     GLuint x_q8_ffn_mulgate(int rows, int cols, bool wrow = false);
     GLuint x_q8_gate2(int rows, int cols);
     GLuint x_q8_p2(int rows, int cols, bool wrow = false);
@@ -714,6 +720,10 @@ private:  // matvec input (qkv/wo/gate/logits)
     // the only place those facts live.
     KvLayout kv_;
     int rms_eps_ = 1e-5f;
+    // RMS_CONSUME: the norm weight of the row whose normalise pass was skipped;
+    // the next consumer matvec (qkv / FFN gate) applies it and clears this.
+    GLuint rms_w_pending_ = 0;
+    bool rms_consume_ = false;
     // A container that states an epsilon makes the shader read a uniform; one
     // that does not keeps the literal 1e-5, because turning a constant into a
     // uniform is *not* a no-op on this driver (measured: PPL 270.3170 ->

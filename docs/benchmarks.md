@@ -150,6 +150,21 @@ and `norm32` is 87%.  A pass whose wall is mostly not fragment work is exactly
 the "the overhead is the FINISH, not the normalize" claim, and it is the reason
 folding normalize into the consumer matvec saved ~0.4%.
 
+**The normalise pass leaves the dense decode (`RMS_CONSUME`, 2026-11-30).**  The
+rmsnorm is two draws: the 32-partial sum, then a normalise that applies
+inv(ss) and the per-dim weight.  The design's J1 leaves that coefficient to the
+matvec that reads the row, so both normalise draws a layer fold into the qkv and
+FFN-gate activation decode and the dense decode goes **16 draws a layer to 14**
+(135 to 119 a token; the final norm is still two, it is not a per-layer pass).
+The fold skips the normalised row's q16 store, so it is a rounding change and
+not a text-neutral refactor: MiniMind3 q8 at SEQ=768, Iris Xe 270.3170 ->
+270.2736 (nll 5.5996 -> 5.5994) and VC4 271.4925 -> 271.8546 (nll 5.6039 ->
+5.6053).  The default path is unchanged; the switch is a probe.  What it costs
+in the other direction: the consumer fetches the per-dim weight inside its hot
+loop (one texel pair per activation texel), and `LAYER_PROFILE` put the FFN gate
+pass at 2.5 -> 3.9 ms on Xe in one run -- the saved turn and the added fetch are
+the same order, so only the cumulative A/B can price the exchange.
+
 Two limits belong with these numbers: the counters are whole-GPU totals (a
 region must not overlap another client's draws), and `PERFCNT` is off by
 default, so an existing probe run reproduces its old output byte for byte.

@@ -1742,16 +1742,25 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
         mark("embed", -1);
         for (int l = 0; l < m_.layers; ++l) {
             if (g_stop) return h;
-            GLuint xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_);
-            if (pass_dup("rms_att")) replay("rms_att", l, [&]{ xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_); });
+            // RMS_CONSUME: the normalise pass folds into the matvec that reads
+            // the row (qkv / FFN gate), so only the partial sums are drawn.  The
+            // gate is per format: the consume kernels are the q8 pair ones, and a
+            // conv/MoE/BiCross layer's consumer is not that kernel.
+            static const bool rms_consume_on = env_flag("RMS_CONSUME");
+            const bool rc_q = rms_consume_on && gpu_.act_fmt_ == XFormat::I16_2 &&
+                              !m_.is_conv(l) && m_.qkv[l].type == WeightType::INT8;
+            GLuint xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_, rc_q);
+            if (pass_dup("rms_att")) replay("rms_att", l, [&]{ xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_, rc_q); });
             mark("rms_att", l);
             // Dump as floats with the CPU path's printer, so GPU_LAYER=0 and
             // GPU_LAYER=1 dumps are diffable even though the GPU keeps its own
             // residual format (the byte dump of a target is layout-specific).
-            if (getenv("STAGE_DUMP")) {
+            if (getenv("STAGE_DUMP") && !rc_q) {
                 vector<uint8_t> db = gpu_.read_bytes(gpu_.xb_, gpu_.xb_.w, 1);
                 gpu_.dump_cpu_row(decode_act_row(db, gpu_.xb_.w, gpu_.act_fmt_), gpu_.act_fmt_, "xb", 4096);
             }
+            // (RMS_CONSUME has no normalised "xb" plane to dump: the consumer
+            // reads the raw residual, and the dump would label a stale target.)
             if (m_.is_conv(l) && getenv("CONV_SKIP")) {
                 gpu_.conv_copy(h, gpu_.hidden_b_);   // probe: conv layer = identity
             } else if (m_.is_conv(l)) {
@@ -1775,12 +1784,15 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                 mark("wo", l);
             }
             GLuint x1 = gpu_.hidden_b_.tex;
-            GLuint xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_);
-            if (getenv("STAGE_DUMP")) {
+            const bool rc_f = rms_consume_on && gpu_.ffn_fmt_ == XFormat::I16_2 &&
+                              m_.ffn_chunked && !m_.is_conv(l) && !m_.is_moe() &&
+                              !m_.is_bicross() && m_.w1[l].type == WeightType::INT8;
+            GLuint xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_, rc_f);
+            if (getenv("STAGE_DUMP") && !rc_f) {
                 vector<uint8_t> db = gpu_.read_bytes(gpu_.xbf_, gpu_.xbf_.w, 1);
                 gpu_.dump_cpu_row(decode_act_row(db, gpu_.xbf_.w, gpu_.act_fmt_), gpu_.act_fmt_, "xbf", 4096);
             }
-            if (pass_dup("rms_ffn")) replay("rms_ffn", l, [&]{ xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_); });
+            if (pass_dup("rms_ffn")) replay("rms_ffn", l, [&]{ xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_, rc_f); });
             mark("rms_ffn", l);
             int expert = -1;
             if (m_.is_moe() && getenv("MOE_FIXED")) {

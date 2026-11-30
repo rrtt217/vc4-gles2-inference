@@ -40,6 +40,9 @@ constexpr XFormat kLnPairFmt = XFormat::I16_2;
 void set_rms_store_f32(bool on);
 bool rms_store_f32_from_container();
 XFormat rms_store_format();
+// The S_ST/S_LD aliases for the rms partial-sum plane: a consumer that folds the
+// normalisation into its own kernel reads the same 32 partials (shaders_block.cpp).
+std::string rms_store_alias_glsl();
 
 // The KV cache's layout, built once from the `KV` value.  A codec is an
 // encoding *and* the number of values a texel holds: i24 and f32 one, q16 and
@@ -222,7 +225,8 @@ std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3
 // (row r, batch b) is matvec_q8's result for row r of input b.
 std::string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wrow = false);
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, bool wrow = false, int hs = 0);
+std::string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, bool wrow = false, int hs = 0,
+                                  bool consume = false);
 // BiCrossGate: up(x) with the gate's projection store folded in, so the block's
 // `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
 // falls back to the two-pass path otherwise.
@@ -244,7 +248,7 @@ std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
 std::string matvec_q8_pair_fused(int rows, int cols, XFormat xf, bool wrow = false);
 std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false,
-                                  bool row2 = false);
+                                  bool row2 = false, bool consume = false);
 std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow = false);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,

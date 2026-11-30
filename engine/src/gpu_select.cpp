@@ -127,6 +127,18 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
                                   matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
     }
 
+GLuint GPU::x_q8_pair_swiglu_consume(int rows, int cols, bool wrow, int hs){
+        // RMS_CONSUME: the hand-emitted consume text, so no kernel_gen variant
+        // (the generator has no consume form and is not touched by this work).
+        const char* v = getenv("FFN_SW_INLINE");
+        const bool inl = !(v && strcmp(v, "0") == 0);
+        std::string key = "xq8psc_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (hs ? "_h" + to_string(hs) : "");
+        return x_prog(key, matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs,
+                                                 /*consume=*/true));
+    }
+
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
         // The two formats are in the key for the same reason every other getter
         // carries them: the text embeds both decoders, so a key that named only
