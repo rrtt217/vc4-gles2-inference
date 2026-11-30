@@ -341,6 +341,19 @@ feed 16 multiply-adds, the `-128` leaves the loop and is corrected once with
 `sum(x)`. The gap between R4 and R4B (1.10x to 1.33x) is the per-weight
 `c*255-128` that the fold removes.
 
+`probes/row2_real_probe` repeats the geometry question on the engine's own
+kernel: `matvec_q8_pair_logits` verbatim except the row index (shipped
+`t = x` into `rows/2 x 1`, interleaved `t = 2x + y` into `rows/4 x 2`), the
+same q16 pairs either way.
+
+| arm | target | ms/draw | ns/row | vs shipped |
+|---|---|---:|---:|---:|
+| shipped | 768x1 | 2.903 | 1890 | 1.00x |
+| interleaved | 384x2 | **2.208** | **1437** | **1.31x** |
+
+1.31x at the qkv shape on the shipped text, three runs to 0.4%, which is
+lanefill's 1.35x on a body that only resembled the kernel -- confirmed here.
+
 One limit the probe hit and the design must respect: the probe stores one
 matrix row a texel, so a 2432-row matrix needs a 2432-texel texture and VC4's
 limit is 2048 -- the check fails there and the numbers are worthless. The
