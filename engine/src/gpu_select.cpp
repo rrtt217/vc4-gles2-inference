@@ -32,6 +32,15 @@ static std::string mv_gen(const KMatvec& s, std::string& key, const std::string&
     key += "_k" + std::to_string(s.strip);
     return gen;
 }
+
+// The q4 builders read Q4_NOMIN/Q4_HFAST/Q4_NOUNPACK/Q4_BFAST themselves
+// (shaders_q4.cpp); the emitter only knows the shipped decode, so a set probe
+// keeps the shipped builder instead of generating text that would disagree.
+static bool mv_q4_probe_free() {
+    static const bool v = !getenv("Q4_NOMIN") && !getenv("Q4_HFAST") &&
+                          !getenv("Q4_NOUNPACK") && !getenv("Q4_BFAST");
+    return v;
+}
 #include "shaders.h"
 #include "xformat.h"
 
@@ -61,10 +70,13 @@ GLuint GPU::x_t3(const Mat& m, bool wrow){
         if (getenv("T3_GEOM"))
                 fprintf(stderr, "T3GEOM mv rows=%d cols=%d tile_h=%d th=%d tiles=%d\n",
                         m.rows, m.cols, m.t3_tile_h, th, tiles);
-        return x_prog("xt3_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
-                      to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles));
+        KMatvec s = kg_t3_row(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles);
+        s.strip = mv_strip_k();
+        std::string key = "xt3_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
+                          to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_t3(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles)));
     }
 
 GLuint GPU::x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow){
@@ -76,10 +88,13 @@ GLuint GPU::x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         // always taken xf for this reason; the t3 ones hardcoded act_fmt_ and
         // only worked while the two formats coincided (found 2026-11-21 with
         // ACT=i8 on the t3 body: layer 0's FFN was decoded as I8_4).
-        return x_prog("xt3a_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                      x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles));
+        KMatvec s = kg_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
+        s.strip = mv_strip_k();
+        std::string key = "xt3a_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles)));
     }
 
 GLuint GPU::x_q6(int rows, int cols, bool wrow){
@@ -273,14 +288,10 @@ GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
     }
 
 GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
-        // The batch-row add is not a family the emitter knows: the spec is
-        // refused (empty) and the shipped builder runs, which is the same text
-        // the default path always had.
-        KMatvec s = kg_add(rows, cols, wrow);
+        KMatvec s = kg_add_xrow(rows, cols, wrow);
         s.act = xf;
         s.res = res_fmt_;
         s.out = res_fmt_;
-        s.xrow = "xr";
         s.strip = mv_strip_k();
         std::string key = "xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
@@ -348,30 +359,49 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
     }
 
 GLuint GPU::x_i16(int rows, int cols){
-        return x_prog("xi16_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
-                      "_" + x_format_name(proj_fmt_),
-                      matvec_i16(rows, cols, act_fmt_, proj_fmt_));
+        KMatvec s = kg_i16_row(rows, cols, act_fmt_, proj_fmt_);
+        s.strip = mv_strip_k();
+        std::string key = "xi16_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_);
+        return x_prog(key, mv_gen(s, key, matvec_i16(rows, cols, act_fmt_, proj_fmt_)));
     }
 
 GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
-        return x_prog("xi16a_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(xf) + "_" +
-                      x_format_name(rf) + "_" + x_format_name(res_fmt_),
-                      matvec_i16_add(rows, cols, xf, rf, res_fmt_));
+        KMatvec s = kg_i16_add(rows, cols, xf, rf, res_fmt_);
+        s.strip = mv_strip_k();
+        std::string key = "xi16a_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_);
+        return x_prog(key, mv_gen(s, key, matvec_i16_add(rows, cols, xf, rf, res_fmt_)));
     }
 
 GLuint GPU::x_i4(int rows, int cols, bool fmt4){
         const bool inl = q4_inline("qkv");
-        return x_prog(string(fmt4 ? "xi44_" : "xi4_") + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + (inl ? "" : "_gen"),
-                      fmt4 ? matvec_i4_4x4(rows, cols, act_fmt_, proj_fmt_, inl)
-                           : matvec_i4(rows, cols, act_fmt_, proj_fmt_, inl));
+        std::string key = string(fmt4 ? "xi44_" : "xi4_") + to_string(rows) + "_" +
+                           to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                           x_format_name(proj_fmt_) + (inl ? "" : "_gen");
+        if (fmt4)
+                return x_prog(key, matvec_i4_4x4(rows, cols, act_fmt_, proj_fmt_, inl));
+        const string shipped = matvec_i4(rows, cols, act_fmt_, proj_fmt_, inl);
+        if (!mv_q4_probe_free())
+                return x_prog(key, shipped);
+        KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, gpu_q4_shift());
+        s.strip = mv_strip_k();
+        return x_prog(key, mv_gen(s, key, shipped));
     }
 
 GLuint GPU::x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
-        return x_prog(string(fmt4 ? "xi4a4_" : "xi4a_") + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(rf) + "_" + x_format_name(res_fmt_),
-                      fmt4 ? matvec_i4_add_4x4(rows, cols, xf, rf, res_fmt_)
-                           : matvec_i4_add(rows, cols, xf, rf, res_fmt_));
+        std::string key = string(fmt4 ? "xi4a4_" : "xi4a_") + to_string(rows) + "_" +
+                           to_string(cols) + "_" + x_format_name(xf) + "_" +
+                           x_format_name(rf) + "_" + x_format_name(res_fmt_);
+        if (fmt4)
+                return x_prog(key, matvec_i4_add_4x4(rows, cols, xf, rf, res_fmt_));
+        const string shipped = matvec_i4_add(rows, cols, xf, rf, res_fmt_);
+        if (!mv_q4_probe_free())
+                return x_prog(key, shipped);
+        KMatvec s = kg_q4_add(rows, cols, xf, rf, res_fmt_, gpu_q4_shift());
+        s.strip = mv_strip_k();
+        return x_prog(key, mv_gen(s, key, shipped));
     }
 
 GLuint GPU::x_swiglu_pair(int hidden, int hs){
