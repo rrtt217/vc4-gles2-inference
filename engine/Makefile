@@ -304,6 +304,20 @@ probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PR
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Does a one-row-tall target half-fill the QPU?  The same matvec body, the same
+# fragment count, only the row placement changes (rows x 1, rows/2 x 2, rows/4 x 4).
+probes/lanefill_probe: probes/lanefill_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/lanefill_probe_pi: probes/lanefill_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# The streaming rate for weight bytes: fetch-only, no decode, footprint far past
+# the caches.  The decode budget's missing number.
+probes/wband_probe: probes/wband_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/wband_probe_pi: probes/wband_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 # What each XFormat's encode and decode cost per value, from the engine's own
 # emitted codecs, with an exact round-trip check.  ES3 for the bit-cast arms.
 probes/codec_probe: probes/codec_probe.cpp probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
