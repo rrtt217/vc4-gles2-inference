@@ -426,7 +426,7 @@ check: test warncheck
 # The compiled tests, built and run without warncheck's forced engine rebuild:
 # `make test` is the fast loop (a few seconds), and `check` runs it first so a
 # broken unit fails before the minute-long build.
-test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format
+test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen
 	./test_lineedit
 	./test_tokenizer
 	./test_xformat
@@ -470,6 +470,14 @@ test_tokenizer: tests/test_tokenizer.cpp tests/checks.h $(SRC)/tokenizer.cpp \
 # The CPU half of the X formats: x_pack's bytes are what the GLSL decoders undo,
 # so a change to one without the other is a numerics bug the shader digest cannot
 # see.  No GPU, no model.
+# The generator golden: with the shipped axes its text must equal the hand
+# written builder byte for byte (kernel_gen.h).
+test_kernel_gen: tests/test_kernel_gen.cpp tests/checks.h $(SRC)/kernel_gen.cpp \
+                $(SRC)/kernel_gen.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp \
+                $(SRC)/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_kernel_gen.cpp $(SRC)/kernel_gen.cpp \
+	  $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+
 test_xformat: tests/test_xformat.cpp tests/checks.h $(SRC)/xformat.cpp \
               $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_xformat.cpp $(SRC)/xformat.cpp \
@@ -518,7 +526,7 @@ test_weight_format: tests/test_weight_format.cpp tests/checks.h $(SRC)/weight_fo
 
 clean:
 	rm -rf build
-	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format
+	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen
 	rm -f probes/vc4_probe probes/vc4_ffn_probe probes/vc4_topk_probe probes/load_probe_pi
 	rm -f probes/matvec_probe probes/texsize_probe probes/q4fmt_probe_pi probes/glsl_probe_pi probes/q4mv_probe_pi probes/draw_probe_pi probes/packunpack_probe probes/packunpack_probe_pi probes/logits_grid_probe probes/wrow_probe probes/wrow_probe_pi probes/conv_probe probes/conv_probe_pi probes/t3mv_probe probes/t3mv_probe_pi probes/t3dec_probe probes/t3dec_probe_pi probes/t3lut_probe probes/t3lut_probe_pi probes/t3act_probe probes/t3act_probe_pi probes/rmsfuse_probe probes/rmsfuse_probe_pi probes/att_batch_probe probes/att_batch_probe_pi probes/att_out_probe probes/att_out_probe_pi \
 	rm -f probes/sumorder_probe probes/sumorder_probe_pi probes/q4mv_probe probes/progbinary_probe_pi probes/ffn2_probe_pi probes/rgba4444_probe probes/rgba4444_probe_pi
