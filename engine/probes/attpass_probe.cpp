@@ -77,6 +77,11 @@ int main(int argc, char** argv) {
     // The attention text is ESSL 3.00 (the engine's own wrapper), so the context
     // must be one: VC4 grants it when asked, and an ES2 context rejects the
     // shader outright.
+    // The engine turns ES3 on the same way (gpu_gl.cpp:165): Mesa's overrides
+    // before EGL exists.  Without them the board reports ES 2.0 and refuses the
+    // context no matter which renderable bit is asked for.
+    setenv("MESA_GLES_VERSION_OVERRIDE", "3.0", 0);
+    setenv("MESA_GLSL_VERSION_OVERRIDE", "300", 0);
     EglSurfaceless e = egl_surfaceless_init(3);
     if (!e.ok()) { printf("no EGL ES3 context; the attention text needs one\n"); return 1; }
     printf("== attpass_probe ==\nrenderer %s\n", (const char*)glGetString(GL_RENDERER));
