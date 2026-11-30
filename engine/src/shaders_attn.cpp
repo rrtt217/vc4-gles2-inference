@@ -17,6 +17,12 @@ namespace {
 // QKV holds the q/k/v matvec output.  When the qkv matvec pairs two output
 // rows into one texel the reads become a half-width fetch plus a component
 // select; otherwise the original 24-bit fetch is emitted verbatim.
+//
+// ROW2 (c.qkv_row2): that pair plane is two rows deep and the pair index is
+// interleaved, so pair p lives at texel (p/2, p&1) instead of (p, 0).  The
+// arithmetic, the q16 decode and the component select are unchanged -- only
+// the address is re-derived, which is the whole consumer-side change the
+// layout needs.  False emits the shipped text byte for byte.
 string qkv_read(const AttnConfig& c, const char* tex, const char* macro,
                 const char* row = "0.5") {
     const string t(tex), m(macro), y(row);
@@ -24,6 +30,17 @@ string qkv_read(const AttnConfig& c, const char* tex, const char* macro,
         return "\n#define " + m + "(I) dec24q(texture2D(" + t +
                ",vec2((float(I)+0.5)/float(QKVDIM)," + y + ")))\n";
     const string fn = string("qkvr_") + t;
+    if (c.qkv_row2) {
+        // The target's texel width is ceil(pairs/2), pairs = ceil(QKVDIM/2).
+        const int pairs = (c.dim + 2 * c.kv_dim + 1) / 2;
+        const string w = to_string((pairs + 1) / 2);
+        return "\nfloat " + fn + "(int i){int t=i/2;int tx=t/2;int ty=t-tx*2;"
+               "vec4 c=texture2D(" + t + ",vec2((float(tx)+0.5)/float(" + w +
+               "),(float(ty)+0.5)/2.0));"
+               "vec2 p=(((i-t*2)==0)?c.rg:c.ba);"
+               "return x_q16dec_at(p,256.0);}\n"
+               "#define " + m + "(I) " + fn + "(I)\n";
+    }
     return "\nfloat " + fn + "(int i){int t=i/2;vec4 c=texture2D(" + t +
            ",vec2((float(t)+0.5)/float(QKVTW)," + y + "));"
            "vec2 p=(((i-t*2)==0)?c.rg:c.ba);"
@@ -465,6 +482,13 @@ string att_score(const AttnConfig& c) {
     // cross, where the two agree).  Only the v5 form changes the text.
     const string qden = c.q_from_qkv ? ("float(" + std::to_string(c.q_width) + ")")
                                      : string("float(DIM/2)");
+    // ROW2: when this pass reads Q straight out of the two-row projection
+    // target (v5's q_direct), the Q pair p = (h*HEADDIM+i)/2 sits at
+    // (p/2, p&1).  Every other Q descent is one row and keeps `qrow`.
+    const string q_texel = (c.qkv_row2 && c.q_from_qkv)
+        ? ("(float((h*HEADDIM+i)/4)+0.5)/" + qden +
+           ",(float(((h*HEADDIM+i)/2)-((h*HEADDIM+i)/4)*2)+0.5)/2.0")
+        : ("(float((h*HEADDIM+i)/2)+0.5)/" + qden + "," + qrow);
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "KV") + "uniform sampler2D Q;"
                     : string("uniform sampler2D Q,KV;")) +
@@ -480,7 +504,7 @@ string att_score(const AttnConfig& c) {
         
         "if(!e0&&!e1){gl_FragColor=vec4(0.0,0.0,0.0,0.0);return;}"
         "for(int i=0;i<HEADDIM;i++){"
-        "vec4 qp=texture2D(Q,vec2((float((h*HEADDIM+i)/2)+0.5)/" + qden + "," + qrow + "));"
+        "vec4 qp=texture2D(Q,vec2(" + q_texel + "));"
         "float q=(((h*HEADDIM+i)-(h*HEADDIM+i)/2*2)==0)?dec16(qp.rg):dec16(qp.ba);"
         "int ki=kvh*HEADDIM+i;int tx=ki/KVVPT;int odd=ki-tx*KVVPT;"
         "if(e0)s0+=q*decKV(texture2D(" + kv0.sampler + ",vec2((float(tx)+0.5)/float(KVWIDTH)," + kv0.y + ")),odd);"

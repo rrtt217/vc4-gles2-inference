@@ -10,15 +10,27 @@
 #include "glsl_io.h"
 #include "kernel_gen.h"
 
-// MV_LOOP_STRIP for the builders the generator does not emit itself: the gate,
-// the residual add and the single-row form.  Cached once, and the text is what
-// the program cache keys on, so a run never mixes the two.
-static std::string mv_strip(const std::string& text) {
-    static const int strip = [] {
+// MV_LOOP_STRIP is read here, once: kernel_gen is a text emitter and owns no
+// environment.  The program cache keys on the text as well as the key, so a run
+// cannot mix two strip values; the key still carries K when the emitter
+// actually replaced the text, and below K=1 the shipped builder is called, so
+// the default path and every shader digest stay byte-identical.
+static int mv_strip_k() {
+    static const int k = [] {
         const int v = env_int("MV_LOOP_STRIP", 1);
         return v < 1 ? 1 : (v > 4 ? 4 : v);
     }();
-    return kg_strip(text, strip);
+    return k;
+}
+
+// The generated body, or the shipped one when the emitter does not know the
+// spec.  It never substitutes another kernel: an empty result is a fallback.
+static std::string mv_gen(const KMatvec& s, std::string& key, const std::string& shipped) {
+    if (s.strip <= 1) return shipped;
+    const std::string gen = kg_matvec(s);
+    if (gen.empty()) return shipped;
+    key += "_k" + std::to_string(s.strip);
+    return gen;
 }
 #include "shaders.h"
 #include "xformat.h"
@@ -29,9 +41,13 @@ using std::string;
 using std::to_string;
 
 GLuint GPU::x_q8(int rows, int cols, bool wrow){
-        return x_prog("xq8_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
-                      "_" + x_format_name(proj_fmt_) + (wrow ? "_wr" : ""),
-                      mv_strip(matvec_q8(rows, cols, act_fmt_, proj_fmt_, wrow)));
+        KMatvec s = kg_single_row(rows, cols, proj_fmt_, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        std::string key = "xq8_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key, matvec_q8(rows, cols, act_fmt_, proj_fmt_, wrow)));
     }
 
 GLuint GPU::x_t3(const Mat& m, bool wrow){
@@ -85,10 +101,15 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         // interleaved on one binary.
         const char* v = getenv("FFN_SW_INLINE");
         const bool inl = !(v && strcmp(v, "0") == 0);
-        return x_prog("xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                      x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
-                      (hs ? "_h" + to_string(hs) : ""),
-                      mv_strip(matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
+        KMatvec s = kg_pair_swiglu(rows, cols, wrow, hs);
+        s.act = act_fmt_;
+        s.inline_decode = inl;
+        s.strip = mv_strip_k();
+        std::string key = "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
+                          (hs ? "_h" + to_string(hs) : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
@@ -240,24 +261,46 @@ GLuint GPU::x_t3_p2_add_p2(const Mat& m, bool wrow){
 
 GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         // `rf` is the base's format; the store is always the residual's.
-        return x_prog("xq8a_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(xf) + "_" +
-                      x_format_name(rf) + "_" + x_format_name(res_fmt_) + (wrow ? "_wr" : ""),
-                      mv_strip(matvec_q8_add(rows, cols, xf, rf, res_fmt_, wrow)));
+        KMatvec s = kg_add(rows, cols, wrow);
+        s.act = xf;
+        s.res = rf;
+        s.out = res_fmt_;
+        s.strip = mv_strip_k();
+        std::string key = "xq8a_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key, matvec_q8_add(rows, cols, xf, rf, res_fmt_, wrow)));
     }
 
 GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
-        return x_prog("xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
+        // The batch-row add is not a family the emitter knows: the spec is
+        // refused (empty) and the shipped builder runs, which is the same text
+        // the default path always had.
+        KMatvec s = kg_add(rows, cols, wrow);
+        s.act = xf;
+        s.res = res_fmt_;
+        s.out = res_fmt_;
+        s.xrow = "xr";
+        s.strip = mv_strip_k();
+        std::string key = "xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
-                          (wrow ? "_wr" : ""),
-                      mv_strip(matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
 }
 
 GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
-        return x_prog("xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
+        KMatvec s = kg_add_pair(rows, cols, wrow, /*bias=*/false, "xr");
+        s.act = xf;
+        s.res = res_fmt_;
+        s.out = res_fmt_;
+        s.strip = mv_strip_k();
+        std::string key = "xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
-                          (wrow ? "_wr" : ""),
-                      mv_strip(matvec_q8_add_pair(rows, cols, xf, res_fmt_, res_fmt_,
-                                                  /*inl=*/true, wrow, /*bias=*/false, "xr")));
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_add_pair(rows, cols, xf, res_fmt_, res_fmt_,
+                                                     /*inl=*/true, wrow, /*bias=*/false, "xr")));
 }
 
 GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias){
@@ -268,11 +311,20 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
         const bool inl = !(v && strcmp(v, "0") == 0);
         // rf is the base's format and res_fmt_ the store's; both belong in the
         // key, and the fast path only applies when all three coincide.
-        return x_prog("xq8ap_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                      x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
-                      (wrow ? "_wr" : "") + (bias ? "_b" : "") +
-                      (res_fmt_ == XFormat::I16_2 ? std::string() : std::string("_") + x_format_name(res_fmt_)),
-                      mv_strip(matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias)));
+        KMatvec s = kg_add_pair(rows, cols, wrow, bias);
+        s.act = xf;
+        s.res = rf;
+        s.out = res_fmt_;
+        s.inline_decode = inl;
+        s.strip = mv_strip_k();
+        std::string key = "xq8ap_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
+                          (wrow ? "_wr" : "") + (bias ? "_b" : "") +
+                          (res_fmt_ == XFormat::I16_2
+                               ? std::string()
+                               : std::string("_") + x_format_name(res_fmt_));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias)));
     }
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
@@ -374,22 +426,49 @@ GLuint GPU::x_v_fold(int n, bool accumulate){
                       att_v_fold_shader(att_cfg(), act_fmt_, n, accumulate));
     }
 
-GLuint GPU::x_kv_rope(int segk){ return x_prog("xkv" + seg_suffix(segk), att_kv_rope(att_cfg(segk))); }
+// ROW2 (init_attention): the qkv plane is two rows deep, pair p at (p/2, p&1).
+// The target's height is the layout's single source of truth -- every program
+// that samples it needs the other address, and the program key carries "_r2"
+// because the text differs.  Every other construction (the prefill batch
+// plane, the v5 bias front, the unpaired store) leaves the height at 1 and
+// keeps the shipped text.
+static bool qkv_row2(const Target& t) { return t.h == 2; }
 
-GLuint GPU::x_vscale(){ return x_prog("xvscale", ::att_vscale(att_cfg())); }
+GLuint GPU::x_kv_rope(int segk){
+        AttnConfig c = att_cfg(segk);
+        c.qkv_row2 = qkv_row2(qkv_target_);
+        return x_prog("xkv" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""), att_kv_rope(c));
+    }
 
-GLuint GPU::x_qnorm(){ return x_prog("xqn", att_qnorm_scale(att_cfg())); }
+GLuint GPU::x_vscale(){
+        AttnConfig c = att_cfg();
+        c.qkv_row2 = qkv_row2(qkv_target_);
+        return x_prog(std::string("xvscale") + (c.qkv_row2 ? "_r2" : ""), ::att_vscale(c));
+    }
 
-GLuint GPU::x_qrot(int segk){ return x_prog("xqr" + seg_suffix(segk), att_qrot(att_cfg(segk))); }
+GLuint GPU::x_qnorm(){
+        AttnConfig c = att_cfg();
+        c.qkv_row2 = qkv_row2(qkv_target_);
+        return x_prog(std::string("xqn") + (c.qkv_row2 ? "_r2" : ""), att_qnorm_scale(c));
+    }
+
+GLuint GPU::x_qrot(int segk){
+        AttnConfig c = att_cfg(segk);
+        c.qkv_row2 = qkv_row2(qkv_target_);
+        return x_prog("xqr" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""), att_qrot(c));
+    }
 
 GLuint GPU::x_score(int segk, bool q_from_qkv){
         AttnConfig c = att_cfg(segk);
         c.q_from_qkv = q_from_qkv;
         // The Q values live at the head of the projection's own target, whose
-        // width is the qkv pair count (1536 rows -> 768), not dim/2.
+        // width is the qkv pair count (1536 rows -> 768), not dim/2.  Under
+        // ROW2 that width is rows/4, which for kv_dim == dim/2 equals dim/2 --
+        // so the height, not the width, says whether this target is the Q plane.
         c.q_width = q_from_qkv ? qkv_target_.w : c.dim / 2;
-        return x_prog("xsc" + seg_suffix(segk) + (q_from_qkv ? "_qkvq" : ""),
-                      att_score(c));
+        c.qkv_row2 = q_from_qkv && qkv_row2(qkv_target_);
+        return x_prog("xsc" + seg_suffix(segk) + (q_from_qkv ? "_qkvq" : "") +
+                          (c.qkv_row2 ? "_r2" : ""), att_score(c));
     }
 
 GLuint GPU::x_stats(int segk){ return x_prog("xst" + seg_suffix(segk), ::att_stats(att_cfg(segk))); }
@@ -468,30 +547,13 @@ GLuint GPU::x_top2(int rows, int chunk){
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
-        // The generated body, when the switch asks for a strip.  With K = 1 the
-        // shipped builder keeps the text byte-identical (test_kernel_gen pins
-        // that), so the default path and every shader digest are untouched.
-        static const int strip = [] {
-            const int v = env_int("MV_LOOP_STRIP", 1);
-            return v < 1 ? 1 : (v > 4 ? 4 : v);
-        }();
-        if (strip > 1 && act_fmt_ == XFormat::I16_2) {
-            KMatvec s;
-            s.rows = rows;
-            s.cols = cols;
-            s.act = act_fmt_;
-            s.strip = strip;
-            s.wrow = wrow;
-            const string text = kg_matvec_pair(s);
-            if (!text.empty())
-                return x_prog("xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                              x_format_name(act_fmt_) + "_k" + to_string(strip) +
-                              (wrow ? "_wr" : ""),
-                              text);
-        }
-        return x_prog("xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
-                      (wrow ? "_wr" : ""),
-                      matvec_q8_pair_logits(rows, cols, act_fmt_, wrow));
+        KMatvec s = kg_pair_logits(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        std::string key = "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_logits(rows, cols, act_fmt_, wrow)));
     }
 
 GLuint GPU::x_top2_fast_packed(int rows, int chunk){

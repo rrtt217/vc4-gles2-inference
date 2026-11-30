@@ -435,6 +435,7 @@ test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gb
 	./test_gbnf_full
 	./test_constraint
 	./test_weight_format
+	./test_kernel_gen
 
 # Warnings from src/ are a defect: -Wall -Wextra is on by default and this makes a
 # clean build an assertion rather than a hope.  Warnings from third_party/ are

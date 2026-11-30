@@ -175,7 +175,7 @@ string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow) {
 // exactly the order matvec_q8 uses, and x_st2q applies the same q16 rounding and
 // clamp as x_i24encq, so the packed pair holds the same two integers that the
 // unpacked pass writes.
-string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow) {
+string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow, bool row2) {
     need_shape("matvec_q8_pair_logits", rows, cols, 4);
     const int axw = x_texels(cols, xf);
     const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
@@ -186,6 +186,13 @@ string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow) {
     // sampler are what VC4 gets wrong (probes/wrow_probe).
     const string SC0 = wrow ? "s.x" : "ws", SC1 = wrow ? "s.y" : "ws";
     const string SP = wrow ? "vec2 s=wsr2(r0);" : "";
+    // ROW2: the interleaved pair index, t = 2x + y, for a target that is two
+    // rows deep (the qkv chain only).  A 2x2 fragment quad then keeps two live
+    // pixels and touches four adjacent weight rows, which is where the 1.31x at
+    // the qkv shape comes from (probes/row2_real_probe).  This line is the only
+    // text the layout changes, and `row2 == false` emits it byte for byte.
+    const string ROWT = row2 ? "int t=2*int(gl_FragCoord.x)+int(gl_FragCoord.y);"
+                             : "int t=int(gl_FragCoord.x);";
     // Inline I16_2 decode.  The generic X4Q helper takes two texel fetches as
     // arguments and VC4 compiles that loop much slower (matvec_probe measured
     // 177 vs 283 MMAC/s at 1536x768).  Decode, arithmetic and the q16 rounding
@@ -194,7 +201,7 @@ string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow) {
         return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD
                + kDec16A + kDec16B
                + kEnc16Mul +
-               "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" + SP +
+               "void main(){" + ROWT + "int r0=2*t;int r1=r0+1;" + SP +
         "float s0=0.0,s1=0.0;"
                "for(int q=0;q<" + COLS4 + ";q++){"
                "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
@@ -209,7 +216,7 @@ string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow) {
     }
     return head(xf) +
         "uniform sampler2D W,X;uniform float ws;" + WD +
-        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" + SP +
+        "void main(){" + ROWT + "int r0=2*t;int r1=r0+1;" + SP +
         "float s0=0.0,s1=0.0;"
         "for(int q=0;q<" + COLS4 + ";q++){"
         "vec4 x=X4Q(X,q*4," + AXW + ".0);"

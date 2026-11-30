@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-168 switches: 30 permanent, 124 probe, 14 retired; 16 legacy spellings are translated.
+169 switches: 30 permanent, 125 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -128,6 +128,7 @@ same table with what *this* environment resolved to).
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec (1 = shipped) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
+| `ROW2` | `=1` | put the q8 paired qkv target two rows deep with an interleaved pair index (t = 2x+y); off is the shipped one-row target, text byte for byte |
 
 ### Cost attribution
 

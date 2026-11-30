@@ -130,6 +130,8 @@ static const SwitchDef kSwitches[] = {
      "override the fragment budget of the matvec draws"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
      "column iterations merged per loop step in the generated matvec (1 = shipped)"},
+    {"ROW2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "put the q8 paired qkv target two rows deep with an interleaved pair index (t = 2x+y); off is the shipped one-row target, text byte for byte"},
 
     // ---- Act: the activation streams' precision ----------------------------
     // The GPU streams (the uploaded h, the attention output, xb, xbf) are one
