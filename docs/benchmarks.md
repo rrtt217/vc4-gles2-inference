@@ -305,6 +305,48 @@ four adjacent matrix rows and turn the lane saving into 1.35x at the qkv shape.
 Scattering the rows (F) costs 4.7x and is the control that says the weight row a
 quad covers, not the viewport, is what the TMU is sensitive to.
 
+
+### The activation codec and the output packing, on the real kernel
+
+Two probes added 2026-11-30, both on the board (Mesa 26.2.2, 300 MHz, one
+client under the lock, median of three runs), both checked against a CPU dot
+on the same bytes.
+
+`probes/u8act_probe`, 1536x768 (the qkv projection), the engine's own pair
+kernel for the first two arms:
+
+| activation stream | ms/draw | ns/MAC | vs q16 | check |
+|---|---:|---:|---:|---:|
+| I16_2 (shipped) | 2.97 | 2.52 | 1.00x | 2.6e-2 |
+| I8_4 (ACT8) | 3.22 | 2.73 | 0.92x | 1.9e-2 |
+| u8, scale folded into the weights | **2.13** | **1.81** | **1.39x** | 6.5e-3 |
+
+The u8-folded stream -- `texture2D()` is n/255, the per-channel scale lives in
+the weight matrix, so the loop has no decode -- is 1.39x the shipped q16 pair.
+I8_4, the engine's existing 8-bit stream, is *slower* than q16: its decode is a
+bit-cast and a dynamic index, which is what the 2026-11-25 codec work already
+said from the other side.
+
+`probes/rows4_probe`, four output rows a fragment with a u8 output (a texel
+then holds four rows), priced per output row:
+
+| arm | 1536x768 | 2048x768 |
+|---|---:|---:|
+| R2 two rows, q16 out (shipped shape) | 2.17 ms, 1.00x | 2.84 ms, 1.00x |
+| R4 four rows, u8 out | 1.96 ms, 1.10x | 2.52 ms, 1.13x |
+| R4B four rows, u8 out, -128 folded out | **1.62 ms, 1.33x** | **1.97 ms, 1.44x** |
+
+R4B is the design's kernel shape: one activation fetch and four weight fetches
+feed 16 multiply-adds, the `-128` leaves the loop and is corrected once with
+`sum(x)`. The gap between R4 and R4B (1.10x to 1.33x) is the per-weight
+`c*255-128` that the fold removes.
+
+One limit the probe hit and the design must respect: the probe stores one
+matrix row a texel, so a 2432-row matrix needs a 2432-texel texture and VC4's
+limit is 2048 -- the check fails there and the numbers are worthless. The
+engine stores two rows a texel (rows/2 tall), which is why it runs the 2432-row
+gate. Quote these numbers at 1536 and 2048 only.
+
 ### The weight stream
 
 `probes/wband_probe` removes everything but the fetch: one texel a fetch, K
