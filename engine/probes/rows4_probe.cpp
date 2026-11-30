@@ -120,6 +120,17 @@ int main(int argc, char** argv) {
         glUniform1i(glGetUniformLocation(prog, "W"), 0);
         glUniform1i(glGetUniformLocation(prog, "X"), 1);
         const double ms = mb_time(prog, {wt, xt}, out, out.w, 1, iters);
+        if (getenv("R4_DBG")) {
+            vector<unsigned char> q = mb_read(out);
+            double cpu = 0;
+            for (int j = 0; j < cols; ++j)
+                cpu += ((int)wb[j] - 128) * ((double)ba[(size_t)j] / 255.0);
+            double gpu;
+            if (arms[i].u8out) gpu = ((double)q[0] / 255.0 - 0.5) * 2.0 / ws;
+            else gpu = mb_q16(q.data(), ws);
+            printf("dbg %s px0=%d,%d,%d,%d cpu=%.2f gpu=%.2f sumx=%.2f\n", arms[i].name,
+                   q[0], q[1], q[2], q[3], cpu, gpu, sumx);
+        }
         vector<unsigned char> px = mb_read(out);
         double err = 0;
         for (int r = 0; r < 8; ++r) {
