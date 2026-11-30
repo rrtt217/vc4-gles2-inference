@@ -1,0 +1,234 @@
+# The inference stack, re-derived from the hardware
+
+A design record from 2026-11-30, written on branch `stack-redesign` before
+any of it existed in code. It starts from what the hardware and the unmodified
+driver are, not from the engine. The milliseconds are arithmetic on the
+architecture guide and are marked *estimate*; only the "today" column was
+measured on the board.
+
+## The shape it proposes
+
+An inference stack for this GPU is a **weight-streaming decoder scheduled by
+jobs**. VC4 spends a token in three places — how many useful multiply-adds each
+16-lane instruction performs, how many dependent round trips (jobs) the token
+needs, and how many weight bytes it reads — and the design is five decisions
+derived from them, each on a path the unmodified Mesa 26.2.2 can reach:
+
+1. **Numbers pass only through the free conversions**: the TMU's u8 to n/255,
+   RGBA4444's n/15, the unpack and pack modifiers on an operand, bit operations.
+2. **Kernels are straight-line code**: the inner loop is unrolled, a fetched
+   weight's unpack rides on the multiply that consumes it, and no loop does
+   any decoding.
+3. **Jobs are the currency**: five jobs per layer; normalization, rope and the
+   activation function are never a pass of their own.
+4. **The container is a mirror of video memory**: texture blocks are laid out
+   at pack time, and loading is a memcpy plus a dmabuf import.
+5. **The gate runs at start-up**: the stock driver drops a draw silently and
+   aborts on an unsupported operation at draw time, so every kernel is checked
+   on the board before it is trusted.
+
+## Where it was derived from
+
+- The hardware as this tree describes it: [vc4-glsl-costs.md](vc4-glsl-costs.md),
+  [benchmarks.md](benchmarks.md), [vc4-1536-repro.md](vc4-1536-repro.md) and
+  the probe table in `engine/probes/README.md`.
+- The counters as they were read, before the pages were compressed: commits
+  `8a154a4`, `cc50f1d`, `596c239` and `3139f05` carry the per-pass
+  `gpu`/`exec`/`quads` values and the four-arm draw cost.
+- Broadcom's *VideoCore IV 3D Architecture Reference Guide*, chapters 3 to 7
+  (QPU, TMU, tile buffer, FEP, VPM).
+- Mesa 26.2.2, the version the board runs: `src/gallium/drivers/vc4`, read for
+  what the unmodified driver emits. Raspbian's packaging adds one vc4 patch, a
+  clear-save fix unrelated to rendering. File and line references below are
+  into that source tree.
+
+## Hardware facts and the axioms they impose
+
+| Hardware fact | Source | Axiom |
+|---|---|---|
+| One instruction is an add slot plus a multiply slot, 16 lanes, 4 clocks; 12 QPUs give about 0.9 G instructions/s | guide, chapter 3 | cost is counted in instructions per 16 weights; the FMA chain is the only free load |
+| An operand may carry an unpack (u8 to n/255 or to integer, i16 sign-extended) and a write may carry a pack (float to u8, saturating and rounded), neither costing an instruction; one instruction carries at most one unpack | guide, chapter 3; `vc4_qpu_emit.c:308-317`; `vc4_opt_copy_propagation.c:101-138` | floor, fract, sign and the ternary decode cost 5 to 6 instructions each and are banned from the per-weight path |
+| The TMU does random 32-bit reads with about 100 cycles of latency and four (s, t) requests in flight per QPU, halved for a threaded shader | guide, chapter 4 | about 25 independent instructions between two fetches; one fetch per four weights |
+| The compiler inserts a thread switch after every texture fetch of a threaded shader | `vc4_program.c:80-94` | latency is hidden by the other thread's stretch of code |
+| A fragment writes one 32-bit colour per draw; the writable formats are RGBA8888 and RGB565 | guide, chapter 5; `vc4_formats.c:73-107` | four output bytes are the ceiling: four u8, two q16 or one raw f32 |
+| A job is one bin and render pass; a job that reads a texture an unsubmitted job has written forces that job to be submitted first, at about 0.42 to 0.65 ms that no counter sees | [benchmarks.md](benchmarks.md); `vc4_job.c:196-257` | the job count is a first-class cost; draws inside one job are cheap |
+| A loop the compiler does not unroll runs under the execution mask, every store in it costs one more SF, and it loses conditional index updates | `vc4_program.c:238-251`; [vc4-glsl-costs.md](vc4-glsl-costs.md) | inner loops are literal-bound and at most 32 iterations; longer ones are strip-mined by hand |
+| 32+32 vector registers, halved for two threads, no spilling; a variant that fails to allocate drops the draw silently, and an unsupported operation aborts at draw time | `vc4_program.c:1291-1294`; `vc4_draw.c:361-364` | a start-up self-test of every kernel is part of the stack |
+| Limits: 2048 by 2048 textures, 8 varyings, 16 samplers; a job referencing more than 128 MB of buffers is flushed; more than 5 jobs in flight throttles the CPU | `vc4_screen.c:146-199`; `vc4_draw.c:521-526`; `vc4_job.c:533-540` | tiling and each job's working set are fixed in the container |
+| fp16, the 8-bit vector instructions and multiple render targets are unreachable on the stock driver | `vc4_qir.h:739-745` (the fp16 unpack has no caller); `vc4_nir_lower_blend.c:222-244`; [benchmarks.md](benchmarks.md) | these routes are not in the design |
+
+## The three budgets
+
+For MiniMind3, which multiplies about 6 times 10^7 weights per token:
+
+| Budget | Formula | Re-derived | Today (measured) |
+|---|---|---|---|
+| QPU issue | weights / 16 x instructions per weight / 0.9 G per s | 1.25 instructions: 5 ms; 2.2 instructions: 9 ms (*estimate*) | about 126 ms on the QPU |
+| Job turnaround | jobs x 0.42 to 0.65 ms | 5 per layer, 41 per token: 17 to 27 ms (*estimate*) | 135 dependent draws, 65 to 75 ms |
+| Weight bytes | weight bytes / streaming bandwidth | q8 about 59 MB, q4 about 30 MB; bandwidth *unmeasured* | no data |
+
+What separates the two columns is not argued here; the first calibration exists
+to turn "instructions per weight" from an estimate into a measurement. If it
+does approach the floor, QPU issue drops to third place, job turnaround and
+weight bytes lead, and the stack's centre of gravity moves from kernel
+micro-optimisation to job planning, bit width and batching.
+
+## The stack
+
+    container        a mirror of video memory (texture blocks laid out as T, LT or linear)
+                     + the job plan + self-test vectors
+    plan and submit  model graph -> job graph (nodes are jobs, edges are texture
+                     dependencies); submitted by dependency, read back only to sample
+    kernel library   fetch plan x accumulators x codec table -> generated GLSL; every
+                     kernel carries an instruction budget
+    numerics         u8 / u4 / i16 / raw f32, each with its price on the hardware
+    gate and metres  the start-up self-test; PERFCNT exec cycles against the budget
+
+### Numerics
+
+| Format | Stored as | Hardware path | Read cost | Write cost |
+|---|---|---|---|---|
+| u8 | RGBA8888 | TMU fetch gives n/255, `vc4_program.c:569-573` | 0 | 1 instruction (a multiply with pack, saturating and rounded, `vc4_program.c:822-878`) |
+| u4 | RGBA4444 | TMU fetch gives n/15, `vc4_formats.c:94` | 0 | not writable; a sampler format only |
+| i16 | two half-words of RGBA8888 | `bitfieldExtract` sign-extends, `vc4_program.c:880-895` | 0 (integer domain) plus 1 ITOF | bytes assembled by hand |
+| raw f32 | a UBO | TMU direct 32-bit read, no format conversion, `vc4_program.c:119-142` | 0 | split into four bytes, 4 instructions |
+| q16 | two bytes | byte arithmetic | about 5 | -- |
+
+The rules this table fixes:
+
+- **Weights are u4 by default**: the same instructions as u8 for half the
+  bytes; sensitive matrices take u8.
+- **Matvec inputs are u8 and their scales are folded into the weights at pack
+  time**, per channel. Nothing is decoded at run time and no integer is
+  reconstructed.
+- **Small vectors that need precision** (q, k, v, the rope table, the
+  normalization coefficient) are raw f32 read through a UBO: cheaper than q16
+  and lossless.
+- **The residual stream keeps a wide copy.** The narrow copy that the next
+  matvec reads comes from one of three ways, none of which adds a job: another
+  group of fragments in the same job recomputes the projection (about 30% more
+  QPU time), the consumer decodes per value (about 2 instructions per value),
+  or, for a per-token dynamic scale, one more job. Calibration picks.
+
+### Kernels
+
+The rules, each aimed at a specific behaviour of the compiler:
+
+1. The inner loop has a literal bound of at most 32 iterations so that NIR
+   unrolls it (`vc4_program.c:2153`); longer loops are strip-mined by hand.
+2. Write as few loop-carried variables as possible inside a loop.
+3. One instruction carries one unpack: activations are materialized into
+   registers first, and a weight's unpack rides on the multiply.
+4. Samplers are REPEAT with NEAREST, and coordinates go through `texture()`.
+   CLAMP adds a saturate, and a fetch with an explicit LOD adds a B write and a
+   uniform (`vc4_program.c:474-510`).
+5. No floor, fract, sign, sin, pow, mod or 32-bit integer multiply; `1/x` is
+   4 instructions.
+6. The generator inlines everything and never passes a sampler to a function
+   (the known failure in [vc4-glsl-costs.md](vc4-glsl-costs.md)).
+7. No draw is wider than 1024 fragments ([vc4-1536-repro.md](vc4-1536-repro.md)).
+
+The instruction budget of a linear layer with four rows a fragment and u8
+weights against u8 activations, per 16 weights:
+
+| Step | Instructions |
+|---|---:|
+| 4 weight fetches, each writing T and S | 8 |
+| 4 row-coordinate steps | 4 |
+| 1 activation fetch | 3 |
+| 4 activations materialized | 4 |
+| 16 FMAs, the weight's unpack on the multiply | 16 |
+| Total (the floor is 1.25 per weight) | about 35, about 2.2 per weight (*estimate, to be checked against a `VC4_DEBUG=qpu` listing*) |
+
+Attention is one program: a lane is a (head, slice) pair, scores and the
+softmax never reach memory, and appending K and V is another draw in the same
+job. The slice count trades redundant score computation for parallelism and is
+left to the cost model. Its register pressure makes the driver fall back to
+one thread silently, so it must pass the self-test.
+
+### Jobs
+
+RMSNorm is a linear scale, `W.(s.x) = s.(W.x)`, so a matvec may skip the
+normalization and leave the coefficient to its consumer.
+
+| Job | Contents | Note |
+|---|---|---|
+| J1 | the sum of squares (one small draw) and the qkv matvec | layer 0 reads the embedding table directly |
+| J2 | the attention program and the K/V append | the coefficient and rope are applied here |
+| J3 | the o projection and the residual | also produces the narrow copy of the residual |
+| J4 | gate and up, fused | the activation function stays in registers |
+| J5 | down and the residual | as J3 |
+
+Five jobs per layer, 41 per MiniMind3 token, plus the logits and one read-back
+to sample.
+
+- Draws on the same FBO belong to one job, so the intermediates live in one
+  workspace atlas. The draws of one job are kept together: the kernel renders
+  every tile in the job's bounding box.
+- The submitter flushes by dependency, keeps 1 to 5 jobs in flight, and reads
+  back only to sample.
+- The position count is a parameter of the plan: prefill and speculative
+  decoding reuse the plan, and the job count does not grow with the tokens.
+
+### Container and loading
+
+- Matrices are stored in a layout the TMU reads as is: linear RGBA8888
+  (RGBA32R) or T-format, both importable unmodified
+  (`vc4_resource.c:703-761`, which also holds the stride and 4K alignment
+  rules). A T-format import takes one buffer object per texture; a linear
+  import may carry an offset.
+- Loading is mmap, memcpy into the buffer object and an EGL import, with no
+  CPU re-tiling. The ARM-side ceiling is *unmeasured*.
+- The container also records the job plan and the format chosen per tensor.
+
+### The gate
+
+Every kernel passes four steps on the board before it is trusted:
+
+1. a `VC4_DEBUG=qpu` listing, its instruction count against the budget; the
+   switch is part of the stock driver (`vc4_screen.c:47-75`);
+2. a landing check into a pre-filled target, against the silent dropped draw;
+3. a numeric check against a reference vector;
+4. the golden strings and the perplexity.
+
+## What the stock driver can reach
+
+| Design element | Evidence that it needs no patch |
+|---|---|
+| u8 with no decode | `unpackUnorm4x8` is implemented, `vc4_program.c:1084-1098`, and an unpack is folded into its consumer |
+| u4 weights | B4G4R4A4 is a sampler format |
+| saturating rounded output | `packUnorm4x8` folds into the multiply |
+| raw f32 for small tensors | a UBO read is a direct TMU lookup; only binding 1 takes that path |
+| merging draws into a job | draws on one FBO share a job; only a texture dependency flushes |
+| the instruction audit | `VC4_DEBUG=qpu`, `qir` and `shaderdb` are stock |
+| the container as a mirror of video memory | dmabuf import by modifier; `engine/probes/egl_image_probe.cpp` has already walked the path on the board |
+| fp16 | unreachable; dropped |
+| more than four output bytes | unreachable; dropped |
+
+## Calibrate first
+
+1. The exec cycles of three micro-kernels: a pure FMA chain, unpack plus FMA,
+   fetch plus FMA. They give the measured lane instructions per weight.
+2. The streaming read bandwidth for weights, in GB/s. It decides whether bit
+   width is the main lever.
+3. The job turnaround floor under the new plan (5 jobs per layer).
+4. The difference in sampling speed between linear RGBA32R and LT or T.
+5. The ARMv6 submission cost per job, which has to stay below the GPU's job
+   time.
+
+The risks:
+
+- The source shape does not guarantee the compiled result, so the budget audit
+  and the landing check must be part of the process.
+- The quality of u8 activations on small models. Outlier channels in the
+  residual need per-channel scales, and only perplexity and the evaluations
+  can answer; the retreat is q16 per tensor, at a listed price.
+- If the bandwidth is about 1 GB/s, 59 MB of q8 weights set a floor of tens of
+  milliseconds per token, and the main lever is bit width, not instructions.
+
+## Routes that are not in the design
+
+fp16, the 8-bit vector instructions, blending as an accumulator, VPM and
+V3DLib, lookup tables in textures, ternary weights. The first four are
+unreachable on the stock driver; the last two were measured as a loss in
+[benchmarks.md](benchmarks.md) and [future-optimization.md](future-optimization.md).
