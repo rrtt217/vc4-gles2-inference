@@ -375,6 +375,30 @@ limit is 2048 -- the check fails there and the numbers are worthless. The
 engine stores two rows a texel (rows/2 tall), which is why it runs the 2432-row
 gate. Quote these numbers at 1536 and 2048 only.
 
+### What the per-position attention passes cost
+
+`probes/attpass_probe` runs the engine's own `att_qnorm_scale`, `att_qrot`
+and `att_stats` text at the MiniMind3 shape (dim 768, 12 heads, head_dim 64,
+seq 768, KV=q16) against a null draw measured the same way.  Board, 300 MHz,
+three runs:
+
+| pass | grid | wall ms/draw | counter ms/draw |
+|---|---|---:|---:|
+| null | 12x1 | 0.027 | 0.000 |
+| qk-norm | 12x1 | 0.048 | 0.061 |
+| qrot | 384x1 | 0.075 | 0.140 |
+| stats | 12x1 | 0.044 | 0.044 |
+
+Three things to read carefully.  The counter column exceeds the wall column
+for two of them, so the 12-QPU divisor in `perfcnt.h` over-counts draws this
+small -- the wall column is the one to use.  These are *pipelined* draws (the
+same draw twenty times running), which is the floor; the engine's dependent
+FBO-to-texture chain pays the 0.42-0.65 ms of [What a draw's time is made
+of](#what-a-draws-time-is-made-of-vc4-counters), not this.  And all three
+together are 0.17 ms a layer, 1.3 ms a token, against a 190 ms token: fusing
+them would recover a couple of round trips at most, so this is the last thing
+to optimise, not the first.
+
 ### The weight stream
 
 `probes/wband_probe` removes everything but the fetch: one texel a fetch, K
