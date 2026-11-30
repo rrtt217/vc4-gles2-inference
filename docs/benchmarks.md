@@ -399,6 +399,26 @@ together are 0.17 ms a layer, 1.3 ms a token, against a 190 ms token: fusing
 them would recover a couple of round trips at most, so this is the last thing
 to optimise, not the first.
 
+### The strip does not transfer from the probe to the engine
+
+`MV_LOOP_STRIP` merges K column iterations into K accumulator chains, in all
+four q8 matvec families, through `kernel_gen`'s strip transform.  Probe:
+1.47x at K=4 on an isolated body.  Engine, MiniMind3 q8 on the board,
+`GPU_LAYER=1 KV_PACK=16 SEQ=768`, three runs each:
+
+| arm | decode ms/token (three runs) | median | PPL |
+|---|---|---:|---:|
+| K=1 (shipped) | 203.2, 240.8, 205.8 | 205.8 | 271.4925 |
+| K=4 | 253.2, 245.1, 222.4 | 245.1 | 271.5002 |
+
+The PPL agrees to 0.003%, so the transform emits a correct kernel; the wall
+time is 19% worse.  The probe's 1.47x came from hiding fetch latency, and the
+engine already hides it: its fragment shaders run threaded on the QPU and 135
+draws are in flight, so the extra chains only cost registers and instruction
+cache.  The switch defaults to 1, and this is why -- a probe that isolates one
+term can price it, but only the engine can say whether that term is still on
+the critical path.
+
 ### The weight stream
 
 `probes/wband_probe` removes everything but the fetch: one texel a fetch, K
