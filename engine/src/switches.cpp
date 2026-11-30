@@ -130,6 +130,8 @@ static const SwitchDef kSwitches[] = {
      "override the fragment budget of the matvec draws"},
     {"ATTN_FUSE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Att,
      "dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6); off is the shipped two-draw block"},
+    {"FFN_MERGE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the kernels keep the chunked path's rounding, off is the shipped chunked FFN"},
     {"RMS_CONSUME", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
      "dense decode: drop the rmsnormalise pass and let the qkv / FFN gate matvec apply inv(ss) and the norm weight (16 -> 14 draws a layer); changes the rounding, off is the shipped two-draw norm"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,

@@ -101,6 +101,7 @@ void GPU::reset_targets(){
         ffn_ab_b_ = Target();
         ffn_h_a_ = Target();
         ffn_h_b_ = Target();
+        ffn_hm_ = Target();
         qkv_target_ = Target();
         att_scores_ = Target();
         att_stats_ = Target();

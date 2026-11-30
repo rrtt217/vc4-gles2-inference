@@ -139,6 +139,22 @@ numbers could not: `waiting-TMU` is 0.4% of fragment cycles on the act1/texel
 arm and 7.7% on fast decode, which is a kernel that has traded a decode for a
 stall.
 
+**The FFN's two chunk pairs become two draws (`FFN_MERGE`, 2026-11-30).**  The
+chunked FFN already fuses gate+swiglu per chunk, but the two chunks are two
+draws and the two down halves are two more.  The merge binds the four chunk
+matrices to one gate/up fragment (the fragment's half selects its pair) and both
+down halves to one fragment that sums them and folds in the residual; the dense
+decode goes **16 draws a layer to 14** (135 to 119 a token, like the norm fold).
+It is meant to be arithmetic-neutral -- the first down half's q16 store and its
+decode are reproduced inside the kernel -- and on Iris Xe it is: PPL 270.3170
+(nll 5.5996) and all 1416 STAGE_DUMP/QKV_DUMP/HIDDEN_DUMP lines match the chunked
+path.  VC4 is **not** bit-identical: one hidden value a layer lands on the other
+side of the q16 rounding boundary (the same one-ULP class as `ATTN_FUSE`'s known
+difference), and the divergence grows from there -- PPL 271.4925 -> 267.9412
+(nll 5.6039 -> 5.5908), with the dumps differing from the first `hidA` line.  A
+row-scaled or non-q16 FFN keeps the chunked path; the merged text has no form for
+it.
+
 **t3mv's conclusion is a ratio the counters name directly**: the 2-bit arms are
 98-100% QPU, and `t3u_fetch` (no unpack) is 0.6746 ms against `t3u`'s 2.5184, so
 the decode is ~73% of the arm's GPU time.  `t3t` (the engine's tiled text) is

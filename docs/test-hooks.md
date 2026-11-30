@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-171 switches: 30 permanent, 127 probe, 14 retired; 16 legacy spellings are translated.
+172 switches: 30 permanent, 128 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -107,6 +107,7 @@ same table with what *this* environment resolved to).
 | `BICROSS_FUSE` | `=1` | the BiCrossGate FFN's gate store folded into the up matvec (default on); BICROSS_FUSE=0 restores the mul2 pass |
 | `FFN_FLUSH` | `=1` | flush policy after the FFN (FFN_FLUSH=0 keeps the default) |
 | `FFN_FUSE` | `=1` | the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path |
+| `FFN_MERGE` | `=1` | dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the kernels keep the chunked path's rounding, off is the shipped chunked FFN |
 | `FFN_PAIR` | `=1` | two output rows per FFN fragment (default on); FFN_PAIR=0 disables |
 | `FFN_SW_INLINE` | value | FFN_SW_INLINE=0 restores the generic X4Q activation decode in the swiglu |
 | `FFN_SYNC` | `=1` | sync after the FFN's draws |

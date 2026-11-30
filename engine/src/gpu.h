@@ -196,6 +196,13 @@ public:
     void p2_split(GLuint xp2, Target& out, int which);
     GLuint ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs = 0);
 
+    // FFN_MERGE (J4/J5): the whole 2-chunk FFN as two draws -- one gate/up
+    // block and one down+residual block.  Both reproduce the two-draw chain's
+    // rounding, so the output is bit-identical to the chunked path.
+    GLuint ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                             GLuint x, int n1, int n2, int hs);
+    void matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint residual,
+                           Target& out, XFormat xf);
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
 
@@ -631,7 +638,7 @@ private:
     // output and the up-projection it multiplies.  Registered in
     // reset_targets() like every other member (gate/check_target_reset.sh).
     Target bic_ac_, bic_g_, bic_up_, bic_m_, bic_q_;
-    Target ffn_ab_a_, ffn_ab_b_, ffn_h_a_, ffn_h_b_;
+    Target ffn_ab_a_, ffn_ab_b_, ffn_h_a_, ffn_h_b_, ffn_hm_;
     Target ln_stat_;   // v5: row 0 (mean, sd)*2^-k, row 1 k
     Target ln_partial_; // v5: 64 lanes, sum(x) then sum(x^2), f32 bit-cast
     Target qkv_biased_;  // v5: the biased qkv, swapped with qkv_target_

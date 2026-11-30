@@ -227,6 +227,9 @@ std::string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wro
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
 std::string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, bool wrow = false, int hs = 0,
                                   bool consume = false);
+// FFN_MERGE: the two FFN chunks in one draw each (gate/up, and down+residual).
+std::string matvec_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat xf, int hs);
+std::string matvec_q8_add_pair_merged(int rows, int cols_half, XFormat xf, XFormat rf, XFormat of);
 // BiCrossGate: up(x) with the gate's projection store folded in, so the block's
 // `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
 // falls back to the two-pass path otherwise.

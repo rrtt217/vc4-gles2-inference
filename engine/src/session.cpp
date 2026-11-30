@@ -1809,7 +1809,37 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             }
             const FfnMats f = ffn_mats(m_, l, expert);
             const int hs = m_.hid_shift(l);   // FFN hidden store scale (key 15)
-            if (m_.ffn_chunked) {
+            // FFN_MERGE (J4/J5): the two chunk pairs collapse to one gate/up
+            // draw and one down+residual draw.  The kernels are the q8 pair
+            // family and reproduce the chunked path's two-step rounding, so the
+            // numbers are unchanged; a wr/other-format FFN keeps the chunked
+            // path (the merged text has no row-scale or non-q16 form).
+            static const bool ffn_merge_on = env_flag("FFN_MERGE");
+            const bool ffn_merge = ffn_merge_on && m_.ffn_chunked &&
+                gpu_.ffn_fmt_ == XFormat::I16_2 && gpu_.act_fmt_ == XFormat::I16_2 &&
+                gpu_.res_fmt_ == XFormat::I16_2 &&
+                f.w1a->type == WeightType::INT8 && f.w3a->type == WeightType::INT8 &&
+                f.w1b->type == WeightType::INT8 && f.w3b->type == WeightType::INT8 &&
+                f.w2a->type == WeightType::INT8 && f.w2b->type == WeightType::INT8 &&
+                !f.w1a->has_row_scale() && !f.w2a->has_row_scale() &&
+                (m_.ffn_chunk & 1) == 0 && ((f.width - m_.ffn_chunk) & 1) == 0;
+            if (ffn_merge) {
+                GLuint hm = gpu_.ffn_merged_swiglu(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
+                                                   m_.ffn_chunk, f.width - m_.ffn_chunk, hs);
+                if (getenv("FFN_DUMP") && l == 0) {
+                    gpu_.sync();
+                    gpu_.dump_target(gpu_.ffn_hm_, "hm", 8);
+                }
+                mark("ffn", l);
+                // The residual sits in hidden_b_ (x1), so the merged output
+                // lands in hidden_a_ (reading and writing one texture in a draw
+                // is a feedback loop).
+                gpu_.matvec_add_merged(*f.w2a, *f.w2b, hm, x1, gpu_.hidden_a_, gpu_.ffn_fmt_);
+                mark("w2", l);
+                h = gpu_.hidden_a_.tex;
+                if (getenv("HIDDEN_DUMP"))
+                    gpu_.dump_cpu_row(read_hidden(gpu_.hidden_a_), gpu_.act_fmt_, "hidA", 4096);
+            } else if (m_.ffn_chunked) {
                 GLuint ha, hb;
                 gpu_.ffn_split_chunked(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
                                        m_.ffn_chunk, f.width - m_.ffn_chunk, ha, hb, hs);

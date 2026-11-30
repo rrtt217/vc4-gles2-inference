@@ -65,6 +65,58 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
         return swiglu_fused(ffn_a_, hidden, hs);
     }
 
+GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, int hs){
+        const int aw = x_texels(n1 + n2, ffn_fmt_);
+        if (ffn_hm_.tex == 0 || ffn_hm_.w != aw) ffn_hm_ = make_target(aw, 1);
+        std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
+                          to_string(w1a.cols) + "_" + x_format_name(ffn_fmt_) +
+                          (hs ? "_h" + to_string(hs) : "");
+        GLuint p = x_prog(key, matvec_q8_pair_swiglu_merged(n1, n2, w1a.cols, ffn_fmt_, hs));
+        bind_fbo(ffn_hm_.fbo);
+        glViewport(0, 0, aw, 1);
+        use_program(p);
+        bind_tex(0, w1a.tex); set_sampler(p, "W1A", 0);
+        bind_tex(1, w3a.tex); set_sampler(p, "W2A", 1);
+        bind_tex(2, w1b.tex); set_sampler(p, "W1B", 2);
+        bind_tex(3, w3b.tex); set_sampler(p, "W2B", 3);
+        bind_tex(4, x);       set_sampler(p, "X", 4);
+        glUniform1f(uloc(p, "ws1a"), w1a.scale);
+        glUniform1f(uloc(p, "ws2a"), w3a.scale);
+        glUniform1f(uloc(p, "ws1b"), w1b.scale);
+        glUniform1f(uloc(p, "ws2b"), w3b.scale);
+        setup_attrib(p);
+        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return ffn_hm_.tex;
+}
+
+void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint residual,
+                            Target& out, XFormat xf){
+        const int rw = (w2a.rows + 1) / 2;
+        if (out.tex == 0 || out.w != rw) out = make_target(rw, 1);
+        std::string key = "xq8am_" + to_string(w2a.rows) + "_" + to_string(w2a.cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(res_fmt_);
+        GLuint p = x_prog(key, matvec_q8_add_pair_merged(w2a.rows, w2a.cols, xf, res_fmt_,
+                                                         res_fmt_));
+        bind_fbo(out.fbo);
+        glViewport(0, 0, rw, 1);
+        use_program(p);
+        bind_tex(0, w2a.tex); set_sampler(p, "WA", 0);
+        bind_tex(1, w2b.tex); set_sampler(p, "WB", 1);
+        bind_tex(2, x);       set_sampler(p, "X", 2);
+        bind_tex(3, residual);set_sampler(p, "R", 3);
+        glUniform1f(uloc(p, "wsa"), w2a.scale);
+        glUniform1f(uloc(p, "wsb"), w2b.scale);
+        setup_attrib(p);
+        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        else layer_finish("NF_MAT");
+        ffn_sync();
+}
+
 void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
         static const bool pair_env = !(env_zero("FFN_PAIR"));

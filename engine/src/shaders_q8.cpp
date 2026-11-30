@@ -362,6 +362,106 @@ string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl, bool wrow
         "gl_FragColor=x_st2(sl(qz(s10*" + A10 + "),qz(s20*" + A20 + "))" + HM + ",v1" + HM + ");}";
 }
 
+// J4 (FFN_MERGE): one gate/up block for both FFN chunks.  The two chunk
+// matrices are bound as four samplers and the fragment's half selects the pair,
+// so the whole 2-row hidden block is one draw instead of two.  Each output
+// value is computed by the same dot, the same X texels and the same qz/sl as
+// the per-chunk kernel, so the packed hidden is bit-identical.
+string matvec_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat xf, int hs) {
+    need_shape("matvec_q8_pair_swiglu_merged", n1 + n2, cols, 4);
+    const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
+    const int axw = x_texels(cols, xf);
+    const string COLS4 = to_string(cols / 4), AXW = to_string(axw);
+    const string N1 = to_string(n1), N2 = to_string(n2), N1H = to_string(n1 / 2);
+    // One branch per half; the store row is the fragment's own x either way.
+    auto half = [&](const char* W1, const char* W2, const char* S1, const char* S2,
+                    const string& rows, const string& base) {
+        return string("int r0=2*") + base + ";int r1=min(r0+1," + rows + "-1);"
+               "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
+               "for(int q=0;q<" + COLS4 + ";q++){"
+               "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
+               "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
+               "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
+               "vec4 c=texture2D(" + W1 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r0)+0.5)/float(" + rows + ")));vec4 w=c*255.0-128.0;"
+               "s10+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W2 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r0)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s20+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W1 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r1)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s11+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W2 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r1)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s21+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;}"
+               "float v1=(r0+1<" + rows + ")?sl(qz(s11*" + S1 + "),qz(s21*" + S2 + ")):0.0;"
+               "gl_FragColor=x_st2(sl(qz(s10*" + S1 + "),qz(s20*" + S2 + "))" + HM + ",v1" + HM + ");";
+    };
+    return head(xf) + HD +
+        "uniform sampler2D W1A,W2A,W1B,W2B,X;uniform float ws1a,ws2a,ws1b,ws2b;"
+        + kDec16A + kDec16B + qz_sl() +
+        "void main(){int t=int(gl_FragCoord.x);"
+        "if(t<" + N1H + "){" + half("W1A", "W2A", "ws1a", "ws2a", N1, "t") + "}"
+        "else{int tt=t-" + N1H + ";" + half("W1B", "W2B", "ws1b", "ws2b", N2, "tt") + "}}";
+}
+
+// J5 (FFN_MERGE): one down-projection block for both FFN chunks, with the
+// residual folded in.  Two chunk matrices are bound, each fragment sums both
+// dots (the same work the two separate adds did) and reproduces the two-draw
+// chain's rounding: the first add's q16 store and its decode are kept, so the
+// result is bit-identical to matvec_add_pair run twice.
+string matvec_q8_add_pair_merged(int rows, int cols_half, XFormat xf, XFormat rf, XFormat of) {
+    need_shape("matvec_q8_add_pair_merged", rows, 2 * cols_half, 4);
+    const int axw = x_texels(2 * cols_half, xf);      // the merged hidden plane
+    const int ct  = x_texels(cols_half, xf);          // one half's texel offset
+    const int rw  = (rows + 1) / 2;
+    const string ROWS = to_string(rows), CH = to_string(cols_half / 4),
+                 AXW = to_string(axw), CT = to_string(ct), RAW = to_string(rw);
+    if (xf == XFormat::I16_2 && rf == XFormat::I16_2 && of == XFormat::I16_2)
+        return "precision highp float;uniform sampler2D WA,WB,X,R;uniform float wsa,wsb;"
+               + kDec16A + kDec16B + kEnc16Raw +
+            "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;"
+            "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + RAW + "),0.5));"
+            "float res0=dA(rc),res1=dB(rc);"
+            // Two loops, not one: each is textually the chunked kernel's loop,
+            // so the compiler schedules and contracts them the same way.  A
+            // single fused loop reassociated the accumulators by one ULP on
+            // VC4 and flipped a q16 rounding boundary (2026-11-30).
+            "float sa0=0.0,sa1=0.0;"
+            "for(int q=0;q<" + CH + ";q++){"
+            "vec4 c0=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
+            "(float(r0)+0.5)/float(" + ROWS + ")));"
+            "vec4 c1=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
+            "(float(min(r1," + to_string(rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+            "vec4 w0=c0*255.0-128.0,w1=c1*255.0-128.0;"
+            "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
+            "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
+            "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
+            "sa0+=w0.x*a0+w0.y*a1+w0.z*a2+w0.w*a3;"
+            "sa1+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;}"
+            "float sb0=0.0,sb1=0.0;"
+            "for(int q=0;q<" + CH + ";q++){"
+            "vec4 d0=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
+            "(float(r0)+0.5)/float(" + ROWS + ")));"
+            "vec4 d1=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
+            "(float(min(r1," + to_string(rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+            "vec4 u0=d0*255.0-128.0,u1=d1*255.0-128.0;"
+            "vec4 ya=texture2D(X,vec2((float(2*q+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
+            "vec4 yb=texture2D(X,vec2((float(2*q+1+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
+            "float b0=dA(ya),b1=dB(ya),b2=dA(yb),b3=dB(yb);"
+            "sb0+=u0.x*b0+u0.y*b1+u0.z*b2+u0.w*b3;"
+            "sb1+=u1.x*b0+u1.y*b1+u1.z*b2+u1.w*b3;}"
+            // The first half's store is a q16 integer: reproduce it directly
+            // rather than decoding enc16's (hi/255, lo/255) floats, whose
+            // 65280*c.x reconstruction is not exact in fp32 and rounds the
+            // second half differently on VC4 (measured 2026-11-30).
+            "float h0=clamp(floor(sa0*wsa+res0+0.5),-32768.0,32767.0);"
+            "float h1=clamp(floor(sa1*wsa+res1+0.5),-32768.0,32767.0);"
+            "vec2 o1=enc16(sb0*wsb+h0),o2=enc16(sb1*wsb+h1);"
+            "gl_FragColor=vec4(o1.x,o1.y,o2.x,o2.y);}";
+    return string();   // other formats keep the two-draw path
+}
+
 // Two-position gate packing (WORKLOG item 7b).  One fragment evaluates one
 // gate row for BOTH positions: the two weight texels (W1 and W3, row r) are
 // fetched once and each feeds two activation quads, so a weight byte is used
