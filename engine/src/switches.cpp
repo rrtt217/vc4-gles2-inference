@@ -128,6 +128,8 @@ static const SwitchDef kSwitches[] = {
      "clear the target before every draw (a correctness oracle, not a setting)"},
     {"MATVEC_STRIP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Place,
      "override the fragment budget of the matvec draws"},
+    {"ATTN_FUSE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Att,
+     "dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6); off is the shipped two-draw block"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
      "column iterations merged per loop step in the generated matvec (1 = shipped)"},
     {"ROW2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,

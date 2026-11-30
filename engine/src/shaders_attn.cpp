@@ -1,5 +1,7 @@
 #include "shaders.h"
 #include "logits_grid.h"
+#include "common.h"
+#include "switches.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -413,6 +415,14 @@ string att_qnorm_scale(const AttnConfig& c) {
         "gl_FragColor=enc24s(min(rq,127.0),65536.0);}";
 }
 
+// ATTN_FUSE (stage 1): fold the qk-norm scale into the rotated-Q pass.  The
+// qknorm draw only produces the 12-texel qscale plane att_qrot reads
+// (att_kv_rope derives the K scale itself), so computing the head's sum of
+// squares here removes one dependent draw from the dense decoder's attention
+// block.  The consumer re-applies the same 1/65536 quantisation the store used
+// (enc24s/dec24s), so the fused form is bit-identical to the two-draw one.
+static bool qknorm_inline_on() { static const bool on = env_flag("ATTN_FUSE"); return on; }
+
 string att_qrot(const AttnConfig& c) {
     // Segmented: the rope plane for this position's segment, at the offset
     // inside it (the dispatch passes the global `pos`).
@@ -422,13 +432,28 @@ string att_qrot(const AttnConfig& c) {
     // decodes two q values per fetch instead of one 24-bit texel each, which is
     // the dominant cost of that loop.  The value grid is unchanged: enc24s(q,256)
     // stored the same integer that x_st2/q16 stores.
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
-        (c.nseg > 1 ? seg_uniforms(c, "RT") + "uniform sampler2D R,QN,QS;"
-                    : string("uniform sampler2D R,RT,QN,QS;")) +
-        "uniform float pos;" + qkv_read(c, "R", "RQKVQ") +
-        "float qval(int h,int i){"
-        "float rq=1.0;"
-        "if(QKNORM==1){rq=dec24s(texture2D(QS,vec2((float(h)+0.5)/float(HEADS),0.5)),65536.0);}"
+    const bool qn_inline = c.qk_norm && !c.rope_none && qknorm_inline_on();
+    const string decl = qn_inline
+        ? (c.nseg > 1 ? seg_uniforms(c, "RT") + "uniform sampler2D R,QN;"
+                      : string("uniform sampler2D R,RT,QN;"))
+        : (c.nseg > 1 ? seg_uniforms(c, "RT") + "uniform sampler2D R,QN,QS;"
+                      : string("uniform sampler2D R,RT,QN,QS;"));
+    const string sig = qn_inline ? "float qval(int h,int i,float rq){"
+                                 : "float qval(int h,int i){";
+    const string rq_src = qn_inline
+        ? string()
+        : string("float rq=1.0;if(QKNORM==1){rq=dec24s(texture2D(QS,vec2((float(h)+0.5)/float(HEADS),0.5)),65536.0);}");
+    // The fused main() derives rq from the same 64 Q values, in the same order,
+    // and puts it through the same store/load pair the qknorm draw used.
+    const string main_rq = qn_inline
+        ? string("float rq=1.0;if(QKNORM==1){float ss=0.0;"
+                 "for(int z=0;z<HEADDIM;z++){float zq=RQKVQ(h*HEADDIM+z);ss+=zq*zq;}"
+                 "rq=dec24s(enc24s(min(inversesqrt(ss/float(HEADDIM)+QKEPS),127.0),65536.0),65536.0);}")
+        : string();
+    const string call0 = qn_inline ? "qval(h,i0,rq)" : "qval(h,i0)";
+    const string call1 = qn_inline ? "qval(h,i0+1,rq)" : "qval(h,i0+1)";
+    return "precision highp float;\n" + att_defs(c) + att_helpers(c) + decl +
+        "uniform float pos;" + qkv_read(c, "R", "RQKVQ") + sig + rq_src +
         "float qv=RQKVQ(h*HEADDIM+i);"
         "int j,ti;int even=i-(i/2)*2;"
         "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
@@ -443,8 +468,8 @@ string att_qrot(const AttnConfig& c) {
                 : "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
                   "bool first=(ROPEHALF==1)?(i<HALF):(even==0);"
                   "return first?qv*co-b*sn:b*sn+qv*co;}") +
-        "void main(){int x=int(gl_FragCoord.x);int h=x/(HEADDIM/2);int i0=(x-h*(HEADDIM/2))*2;"
-        "vec4 p0=q16(qval(h,i0)),p1=q16(qval(h,i0+1));"
+        "void main(){int x=int(gl_FragCoord.x);int h=x/(HEADDIM/2);int i0=(x-h*(HEADDIM/2))*2;" + main_rq +
+        "vec4 p0=q16(" + call0 + "),p1=q16(" + call1 + ");"
         "gl_FragColor=vec4(p0.r,p0.g,p1.r,p1.g);}";
 }
 

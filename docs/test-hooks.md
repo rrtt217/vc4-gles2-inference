@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-169 switches: 30 permanent, 125 probe, 14 retired; 16 legacy spellings are translated.
+170 switches: 30 permanent, 126 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -81,6 +81,7 @@ same table with what *this* environment resolved to).
 | `ATT_SCORE_GRID` <br><sub>`ATT_SCALE`</sub> | N | score/(max) grid: round(score*N), so +-32768/N range and 1/N step (1024) |
 | `ATT_SUM` | `linear\|log2` | the sum's domain: linear grid (default) or log2(sum)*2048 — a trade, see the doc |
 | `ATT_SUM_GRID` <br><sub>`ATT_SUM_SCALE`</sub> | N | the linear sum grid in the same (max,sum) texel (32 = step 1/32) |
+| `ATTN_FUSE` | `=1` | dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6); off is the shipped two-draw block |
 
 ### The KV cache
 

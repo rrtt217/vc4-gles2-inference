@@ -52,6 +52,13 @@ static unsigned long long qkv_hash_row2(const Target& t, int rows) {
     return h;
 }
 
+// ATTN_FUSE (stage 1): the qk-norm scale folded into the rotated-Q pass.  The
+// qknorm draw has exactly one consumer (att_qrot; att_kv_rope derives the K
+// scale in its own kernel), so the dense decoder can drop the draw and let
+// qrot compute the head's sum of squares.  The shader builder reads the same
+// switch (shaders_attn.cpp), so the text and the dispatch cannot disagree.
+static bool qknorm_inline_on() { static const bool on = env_flag("ATTN_FUSE"); return on; }
+
 static bool attn_dup(const char* name){
     static const std::string env = getenv("ATTN_DUP") ? getenv("ATTN_DUP") : "";
     if (env.empty()) return false;
@@ -533,7 +540,10 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             stp = nw;
         };
         // Position-only work first: qk-norm factor per head, then the rotated q.
-        if (att_qk_norm_) {
+        // ATTN_FUSE: the scale has one consumer (this qrot), so the fused form
+        // computes it inside that kernel and the draw is gone (7 -> 6 draws).
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qknorm_inline_on();
+        if (att_qk_norm_ && !qn_inline) {
             if (qscale_target_.tex == 0 || qscale_target_.w != att_heads_)
                 qscale_target_ = make_target(att_heads_, 1);
             GLuint pq = x_qnorm();
@@ -583,11 +593,15 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                     set_sampler(pr, "RT", u_rt < 0 ? 1 : u_rt);
                 }
                 if (att_qk_norm_) {
-                    const int u_qn = uloc(pr, "QN"), u_qs = uloc(pr, "QS");
+                    const int u_qn = uloc(pr, "QN");
                     bind_tex(u_qn < 0 ? 2 : u_qn, q_norm_tex_[layer]);
                     set_sampler(pr, "QN", u_qn < 0 ? 2 : u_qn);
-                    bind_tex(u_qs < 0 ? 3 : u_qs, qscale_target_.tex);
-                    set_sampler(pr, "QS", u_qs < 0 ? 3 : u_qs);
+                    // The fused text has no QS: the scale is computed in qval.
+                    if (!qn_inline) {
+                        const int u_qs = uloc(pr, "QS");
+                        bind_tex(u_qs < 0 ? 3 : u_qs, qscale_target_.tex);
+                        set_sampler(pr, "QS", u_qs < 0 ? 3 : u_qs);
+                    }
                 }
                 if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
                 setup_attrib(pr);
@@ -977,7 +991,11 @@ void GPU::att_stage(const Mat& qkv, GLuint x, int layer, int pos, int b, int n){
 void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         if (qrot_batch_.tex == 0 || qrot_batch_.w != att_dim_ / 2 || qrot_batch_.h != n)
             qrot_batch_ = make_target(att_dim_ / 2, n);
-        if (att_qk_norm_) {
+        // The prefill stage shares the qrot builder, so the same ATTN_FUSE form
+        // has to drop the qknorm draw here as well (the dense family only: the
+        // v5 front has no rope and is excluded by the shader's own condition).
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qknorm_inline_on();
+        if (att_qk_norm_ && !qn_inline) {
             if (qscale_target_.tex == 0 || qscale_target_.w != att_heads_)
                 qscale_target_ = make_target(att_heads_, 1);
             GLuint pq = x_qnorm();
@@ -1005,8 +1023,10 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         if (att_qk_norm_) {
             bind_tex(2, q_norm_tex_[layer]);
             set_sampler(pr, "QN", 2);
-            bind_tex(3, qscale_target_.tex);
-            set_sampler(pr, "QS", 3);
+            if (!qn_inline) {   // the fused text computes rq in qval
+                bind_tex(3, qscale_target_.tex);
+                set_sampler(pr, "QS", 3);
+            }
         }
         if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
         setup_attrib(pr);
