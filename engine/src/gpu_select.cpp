@@ -249,15 +249,15 @@ GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
         return x_prog("xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : ""),
-                      matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow));
+                      mv_strip(matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
 }
 
 GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
         return x_prog("xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : ""),
-                      matvec_q8_add_pair(rows, cols, xf, res_fmt_, res_fmt_,
-                                         /*inl=*/true, wrow, /*bias=*/false, "xr"));
+                      mv_strip(matvec_q8_add_pair(rows, cols, xf, res_fmt_, res_fmt_,
+                                                  /*inl=*/true, wrow, /*bias=*/false, "xr")));
 }
 
 GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias){
@@ -272,7 +272,7 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
                       x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
                       (wrow ? "_wr" : "") + (bias ? "_b" : "") +
                       (res_fmt_ == XFormat::I16_2 ? std::string() : std::string("_") + x_format_name(res_fmt_)),
-                      matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias));
+                      mv_strip(matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias)));
     }
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
