@@ -229,14 +229,17 @@ Every kernel passes four steps on the board before it is trusted:
    instruction cycles in a one-row target, 1.35x for an interleaved two-row one.
 2. **Done.** The streaming rate for weights: `probes/wband_probe`, 0.48 to
    1.79 GB/s by fetches in flight, footprint-independent.
-3. What the interleaved geometry is worth *in the engine*: the probe's body is
-   the engine's loop shape, but the engine's targets, residuals and every
-   consumer's coordinate mapping change with it, so only an A/B on a container
-   can price it.
-4. The job turnaround floor under the new plan (5 jobs per layer).
-5. The difference in sampling speed between linear RGBA32R and LT or T.
-6. The ARMv6 submission cost per job, which has to stay below the GPU's job
-   time.
+3. **Done.** The geometry on the engine's own text: `probes/row2_real_probe`,
+   1.31x at the qkv shape with the pairs identical.
+4. **Done.** The activation codec: `probes/u8act_probe`, 1.39x for the
+   folded-scale u8 stream, and I8_4 is *slower* than q16 (0.92x).
+5. **Done.** Rows a fragment and the output packing: `probes/rows4_probe`,
+   1.10x for four rows with a u8 output, 1.33x once the -128 leaves the loop.
+6. **Done.** The loop shape: `probes/strip_probe`, 1.47x at K=4.
+7. **Done, and negative.** The per-position attention passes:
+   `probes/attpass_probe`, 0.17 ms a layer in total.
+8. Still open: the job turnaround floor under the new plan, the sampling speed
+   of linear RGBA32R against LT or T, and the ARMv6 submission cost per job.
 
 The risks:
 
@@ -337,25 +340,38 @@ container, the packer, the loader, the CLI or the server is where the time
 goes, and each of them carries an acceptance history that a rewrite would
 have to earn again.
 
-A bounded rebuild is worth it, in this order:
+A bounded rebuild is worth it. The five probes (2026-11-30, all on the board,
+all in [benchmarks.md](benchmarks.md)) price every lever the design rests on,
+and they reorder the work by value against risk:
 
-1. **Two measurements that bound the gain -- done.** An interleaved two-row
-   target executes 33% fewer instruction cycles and is 1.35x faster at the qkv
-   shape; the weight stream is 0.5 to 1.8 GB/s by fetches in flight. Both
-   landed as probes and both are read in
-   [benchmarks.md](benchmarks.md).
-2. **The row geometry in the engine.** The cheapest measured lever: the matvec
-   targets become two rows tall with `r = 2x + y`, which changes every
-   consumer's coordinate mapping but no arithmetic, so it is an A/B on a
-   container and a gate run, not a new kernel family. It is worth doing before
-   anything that assumes the current layout.
-3. **A new kernel family behind the existing seams**, for MiniMind3 first and
-   with the old kernels kept for every other family: u8 activations whose
-   scales are folded into the weights, straight-line bodies with literal
-   coordinates, four rows a fragment with u8 outputs.
-4. **The dense layer down to five jobs**, which touches the layer loop in
-   `engine/src/session.cpp`, `engine/src/gpu_attn.cpp` and the rmsnorm
-   path, and nothing above them.
+| lever | measured | ripples into |
+|---|---:|---|
+| strip-mine the column loop, K=4 | **1.47x** | nothing: the shader text only |
+| u8 activations, scale folded into the weights | **1.39x** | the packer and a container key |
+| four rows a fragment, u8 output, -128 folded | **1.33x** | the output layout, every consumer |
+| interleaved two-row target | **1.31x** | every consumer's coordinate mapping |
+| fusing the per-position attention draws | no gain to find | the layer loop |
+
+So the order is by `value / ripple`, not by the size of the idea:
+
+1. **Strip-mine first.** It is the largest measured win and it changes no
+   layout, no container and no consumer. The first artifact is the kernel
+   generator with `K` as a parameter, whose `K=1` output must be
+   **byte-identical** to the shipped text -- that golden is what proves the
+   generator before any new axis is trusted -- and `K=4` behind a switch for
+   the A/B.
+2. **The u8 activation stream.** An independent track (the packer gains a
+   calibration and the container a key), and the second codec the generator
+   emits. It does not wait on the geometry.
+3. **Geometry and output packing together.** The interleaved target and the
+   four-rows-a-texel output change the same consumers; doing them in one pass
+   is one migration of the coordinate mapping, not two.
+4. **The dense layer down to five jobs**, after the kernels stop moving: the
+   turnaround is 65 to 75 ms today and what is left of it depends on the draw
+   count the new kernels need.
+5. **Attention fusion last.** The three per-position passes are 0.17 ms a
+   layer; the ceiling on fusing them is two round trips, which is why the
+   probe exists.
 
 | | Today (measured) | After (estimate) | Why |
 |---|---|---|---|
