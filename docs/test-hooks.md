@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-167 switches: 30 permanent, 123 probe, 14 retired; 16 legacy spellings are translated.
+168 switches: 30 permanent, 124 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -126,7 +126,7 @@ same table with what *this* environment resolved to).
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
 | `GPU_FFN` | value | force the FFN onto the GPU |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
-| `MV_LOOP_STRIP` | `1..4` | column iterations merged per loop step in the generated matvec (1 = the shipped text) |
+| `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec (1 = shipped) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
 
 ### Cost attribution
