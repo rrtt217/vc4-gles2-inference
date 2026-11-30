@@ -311,6 +311,13 @@ probes/lanefill_probe: probes/lanefill_probe.cpp probes/egl_surfaceless.h $(PROB
 probes/lanefill_probe_pi: probes/lanefill_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# What do the per-position attention passes cost as draws (qk-norm, qrot,
+# stats) against a null draw measured the same way.
+probes/attpass_probe: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/attpass_probe_pi: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
 # Does the matvec loop want to be strip-mined?  K column iterations merged into
 # K independent accumulator chains, engine decode, same pairs.
 probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
