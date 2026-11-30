@@ -2,9 +2,10 @@
 
 A design record from 2026-11-30, written on branch `stack-redesign` before
 any of it existed in code. It starts from what the hardware and the unmodified
-driver are, not from the engine. The milliseconds are arithmetic on the
-architecture guide and are marked *estimate*; only the "today" column was
-measured on the board.
+driver are, not from the engine: the engine source was read afterwards, and
+what that reading concluded is in the last section. The milliseconds are
+arithmetic on the architecture guide and are marked *estimate*; only the
+"today" column was measured on the board.
 
 ## The shape it proposes
 
@@ -232,3 +233,105 @@ fp16, the 8-bit vector instructions, blending as an accumulator, VPM and
 V3DLib, lookup tables in textures, ternary weights. The first four are
 unreachable on the stock driver; the last two were measured as a loss in
 [benchmarks.md](benchmarks.md) and [future-optimization.md](future-optimization.md).
+
+## Source review: a rebuild is worth it, a rewrite is not
+
+Read after the design was written, on 2026-11-30: the shader text
+(`engine/src/shaders_q8.cpp`, `engine/src/xformat.cpp`), the layer loop
+(`engine/src/session.cpp`), the attention block (`engine/src/gpu_attn.cpp`),
+the draw and upload paths (`engine/src/gpu_matvec.cpp`,
+`engine/src/gpu_state.cpp`, `engine/src/gpu_upload.cpp`) and the seams
+(`engine/src/weight_format.h`, `engine/src/xformat.h`). A second, independent
+read of the pass structure and the seams was done by a separate agent; its
+draw count and its notes on the seam are folded in, and every number below
+was checked against the source.
+
+### Where the time goes, in the source
+
+- **The hot loops are issue-bound on decoding and addressing, not on the
+  multiply-adds.** The paired q8 kernel (`shaders_q8.cpp:199-206`) spends,
+  per 8 weights, about 80 scalar operations: three fetches and their
+  coordinate arithmetic (about 21), four q16 decodes through `x_q16raw_at`
+  (`xformat.cpp:193`, about 24), two `c*255.0-128.0` (16) and the 8 MACs
+  (16). The MACs are a fifth of the stream. The counters agree: the fused gate
+  executes 9.6 instructions per weight per lane (`exec` of 4.21 ms is 3.79M
+  instructions for 128 fragment groups of 3072 weights), against a floor of
+  1.25.
+- **Every viewport is one pixel tall** (`glViewport(x0, 0, w, 1)` at
+  `gpu_matvec.cpp:76` and `gpu_matvec.cpp:289`; the targets are
+  `make_target(w, 1)`). By the guide's 2 by 2 quads, a group of 16 lanes
+  then has 8 covered pixels, so half of each instruction is masked. *This is
+  a prediction of the lane model, not a measurement*: the first calibration
+  below confirms or kills it.
+- **The default activation codec is the expensive one.** `act_fmt_` and
+  `ffn_fmt_` default to I16_2 and the residual to I16_1
+  (`gpu_state.cpp:67-69`), which is why a decode sits in every loop.
+- **A layer is 16 dependent draws**: two for each rmsnorm
+  (`gpu_row.cpp:312-375`: the split, then the normalise), seven in the
+  attention block (qkv, the rope write, the qk-norm factor, the rotated q, the
+  scores, the stats, v: `gpu_attn.cpp:342-422` and `gpu_attn.cpp:465-559`),
+  the o projection, and a gate and a down projection for each of the two FFN
+  halves. Sixteen times eight, plus the final norm and five logits tiles, is
+  the 135 of [benchmarks.md](benchmarks.md). Each draw is a job. Nothing waits
+  inside a layer: `layer_finish` skips its three layer-local kinds once
+  `layer_fast_finish_` is set (`gpu_ffn.cpp:402-410`), the FFN producer
+  flushes, and a token has three forced syncs (the embedding upload, the
+  logits and one read-back), so the turnaround is the GPU's, not the CPU's.
+- **About 40 environment-switch reads per layer sit in the hot path**
+  (`getenv` through the loop at `session.cpp:1746-1845` and the attention
+  block), each a linear scan of the registry. That is CPU time, small next to
+  a token, and it belongs to whatever submission path survives.
+
+### What the tree already has
+
+- The seam a new kernel family needs: the capability table in
+  `engine/src/weight_format.h` with the adapter's exhaustive switches, the
+  XFormat contract in `engine/src/xformat.h`, and the program cache in
+  `engine/src/gpu_select.cpp`.
+- The dmabuf import of the design's container, already in the tree for the q4
+  textures (`engine/src/gpu_dmabuf.cpp`).
+- Everything a rewrite would put at risk and that the gain does not need:
+  the container toolchain (about 8000 lines in `engine/tools`), the server
+  (about 3300 lines), the evaluations, the gate, and the model families that
+  are not dense decoders: RWKV-7, the conv hybrid, the encoder-decoder, the
+  ternary and the gated blocks. Each family has its own layer loop
+  (`forward`, `forward_gpu_hidden`, `forward_rwkv`, `encdec_step` in
+  `engine/src/session.cpp`) and shares only the codecs and the draw layer.
+- The seam's limits, so that nothing is promised it cannot keep: it is keyed by
+  weight format (`wf_can`, `wf_accepts`), there is no model-level field that
+  selects a backend, and the family choices live in `session.cpp` (`pair_ok`,
+  `group_ok`, the chunked FFN branch). A new encoding is a new `WeightType`
+  row, its uploader and its shaders.
+- A gate that survives a kernel swap: steps 1 to 4 of
+  `engine/scripts/regression.sh` compare end to end and stay valid; the
+  shader digests fail by definition and are re-baselined; the compiled tests
+  do not cover GPU kernels, so a new family has to bring its own check.
+
+### The verdict
+
+A rewrite of the stack is not worth it. Nothing in the source says the
+container, the packer, the loader, the CLI or the server is where the time
+goes, and each of them carries an acceptance history that a rewrite would
+have to earn again.
+
+A bounded rebuild is worth it, in this order:
+
+1. **Two measurements that bound the gain, before any code.** A probe that
+   maps a matvec's rows onto a two-pixel-tall target: the same arithmetic with
+   16 covered lanes should nearly halve `exec`. If it does not, the lane
+   model behind the QPU estimate is wrong and step 3 is worth half as much.
+   And the streaming bandwidth for weights.
+2. **A new kernel family behind the existing seams**, for MiniMind3 first and
+   with the old kernels kept for every other family: u8 activations whose
+   scales are folded into the weights, straight-line bodies with literal
+   coordinates, four rows a fragment with u8 outputs.
+3. **The dense layer down to five jobs**, which touches the layer loop in
+   `engine/src/session.cpp`, `engine/src/gpu_attn.cpp` and the rmsnorm
+   path, and nothing above them.
+
+| | Today (measured) | After (estimate) | Why |
+|---|---|---|---|
+| QPU time | about 126 ms | 15 to 25 ms | 9.6 instructions per weight at 8 live lanes become 2.2 at 16 |
+| Job turnaround | 65 to 75 ms, 135 draws | 20 to 27 ms, 41 jobs | 16 draws a layer become 5 |
+| Weight bytes | not measured | 59 MB (q8) or 30 MB (q4) over the bandwidth | may be the floor |
+| A token | about 190 ms | 40 to 60 ms if the bandwidth allows | |

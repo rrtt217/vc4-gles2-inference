@@ -68,7 +68,7 @@ moves; the code and `AGENTS.md` are the present state.
 | [swap-drift.md](swap-drift.md) | `/model` has been wrong twice: what a swap owns, and the order of evidence that found it |
 | [vc4-1536-repro.md](vc4-1536-repro.md) | the runbook for two open VC4 questions: is a single 1536 draw wrong, and what changing the vocabulary grid costs |
 | [future-optimization.md](future-optimization.md) | prioritized future work, measured dead ends, explicit non-goals |
-| [stack-redesign.md](stack-redesign.md) | **the inference stack re-derived from the VC4 hardware and the stock Mesa 26.2.2 driver**: the three budgets, the stack they imply, what the unmodified driver can reach |
+| [stack-redesign.md](stack-redesign.md) | **the inference stack re-derived from the VC4 hardware and the stock Mesa 26.2.2 driver**: the three budgets, the stack they imply, what the unmodified driver can reach, and the source review: a rebuild is worth it, a rewrite is not |
 
 ## Working on a numerics question?
 
