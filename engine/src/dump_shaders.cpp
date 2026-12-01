@@ -3,6 +3,7 @@
 #include "dump_shaders.h"
 
 #include "gpu.h"
+#include "kernel_gen.h"
 #include "shaders.h"
 
 #include <algorithm>
@@ -96,12 +97,16 @@ vector<Case> cases() {
         [] { return matvec_q8_batch(768, 768, XFormat::I24_1, I24_1); });
     add(v, "matvec_q8_pair_2432x768_i16_2", [] { return matvec_q8_pair(2432, 768, I16_2); });
     add(v, "matvec_q8_pair_2432x768_i8_4", [] { return matvec_q8_pair(2432, 768, I8_4); });
-    add(v, "matvec_q8_pair_logits_6400x768_i16_2",
-        [] { return matvec_q8_pair_logits(6400, 768, I16_2); });
-    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl",
-        [] { return matvec_q8_pair_swiglu(2432, 768, I16_2, true); });
-    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_gen",
-        [] { return matvec_q8_pair_swiglu(2432, 768, I16_2, false); });
+    add(v, "matvec_q8_pair_logits_6400x768_i16_2", [] {
+        KMatvec s = kg_pair_logits(6400, 768, false); s.strip = 1; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl", [] {
+        KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.strip = 1; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_gen", [] {
+        KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.inline_decode = false; s.strip = 1;
+        return kg_matvec(s);
+    });
     add(v, "matvec_q8_gate2_2432x768", [] { return matvec_q8_gate2(2432, 768); });
     add(v, "matvec_q8_p2_768x768", [] { return matvec_q8_p2(768, 768); });
     add(v, "matvec_q8_gate2_p2_2432x768", [] { return matvec_q8_gate2_p2(2432, 768); });
@@ -116,10 +121,13 @@ vector<Case> cases() {
         [] { return matvec_q8_add(768, 768, I16_2, I16_1, I16_1); });
     add(v, "matvec_q8_add_768x768_i8_4_i16_1",
         [] { return matvec_q8_add(768, 768, I8_4, I16_1, I16_1); });
-    add(v, "matvec_q8_add_pair_768x768_i16_2_inl",
-        [] { return matvec_q8_add_pair(768, 768, I16_2, I16_2, I16_2, true); });
-    add(v, "matvec_q8_add_pair_768x768_i16_2_gen",
-        [] { return matvec_q8_add_pair(768, 768, I16_2, I16_2, I16_2, false); });
+    add(v, "matvec_q8_add_pair_768x768_i16_2_inl", [] {
+        KMatvec s = kg_add_pair(768, 768, false, false); s.strip = 1; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_pair_768x768_i16_2_gen", [] {
+        KMatvec s = kg_add_pair(768, 768, false, false); s.inline_decode = false; s.strip = 1;
+        return kg_matvec(s);
+    });
 
     // --- 2-bit ternary weights (dtype 7).  Two shapes: the FFN gate's 4096 rows
     // tile into four, the qkv's 1280 into two, and the residual add takes both

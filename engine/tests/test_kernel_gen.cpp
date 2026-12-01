@@ -164,6 +164,17 @@ void check_golden(const char* name, const KMatvec& s, const string& shipped) {
                      checks::esc(shipped.substr(at, 80)));
 }
 
+void check_gen_sha(const char* name, const string& text, const char* want) {
+    const string h = sha256_hex(text);
+    if (!want || !*want) {
+        printf("GENSHA %s %s\n", name, h.c_str());
+        fflush(stdout);
+        checks::fail(__FILE__, __LINE__, string(name) + ": no generic sha pinned");
+        return;
+    }
+    if (h != want) checks::fail(__FILE__, __LINE__, string(name) + ": sha " + h + " != " + want);
+}
+
 void check_strip(const char* name, KMatvec s, const char* acc0, int nacc, int steps, int K) {
     s.strip = K;
     const string text = kg_matvec(s);
@@ -246,6 +257,18 @@ int main() {
             check_golden("add_pair/generic", g,
                          matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
                                             XFormat::I16_2, false, false, false));
+        }
+        {
+            KMatvec g = kg_pair_swiglu(2432, 768, false, 0);
+            g.inline_decode = false;
+            g.strip = 1;
+            check_gen_sha("pair_swiglu/gen/2432x768", kg_matvec(g), "97df100cf1d51b499768dedfcd3dc71b7c79fe91e0b1e68d69dfad12ce70325a");
+        }
+        {
+            KMatvec g = kg_add_pair(768, 768, false, false);
+            g.inline_decode = false;
+            g.strip = 1;
+            check_gen_sha("add_pair/gen/768x768", kg_matvec(g), "f024035b29aecf794c3eb3b0c70f43813b3c4d4bbd1660ab230129e300fd4e38");
         }
         check_golden("single_row/i24", kg_single_row(sh.rows, sh.cols, XFormat::I24_1, false),
                      matvec_q8(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, false));
