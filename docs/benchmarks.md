@@ -492,28 +492,26 @@ the real token the driver overlaps more than that probe assumed.  The
 round-trip term is therefore smaller than 65 ms and the QPU term larger;
 every projection that treated 131 round trips as ~65 ms has to be read down.
 
-### The u8 activation plane is not a lever on VC4, and I8_4 is wrong there
+### The u8 activation plane is not a lever on VC4, and the format itself is fine
 
-Prototype: the rms_att plane written as I8_4 (four values a texel, the shape the
-1.39x probe used) and read by the qkv kernel, everything else unchanged.
-Board, same session, `IGNORE_EOS=1 --gen 256`, six alternating pairs:
+Prototype: the rms_att plane written as I8_4 (four values a texel) and read by
+the qkv kernel, everything else unchanged.  Board, same session,
+`IGNORE_EOS=1 --gen 256`, six alternating pairs: the qkv pass reads 5.613 ms
+against 5.632 (0.3%) and the paired token median is -1.70 ms, under the noise
+floor.  The probe's 1.39x does not reach this kernel, which is what the older
+1.8-2.5 ns/MAC reading already said; the lever is closed.
 
-| arm | qkv pass median | token pairs | paired median |
-|---|---:|---|---:|
-| I16_2 (shipped) | 5.613 ms | 203.98, 201.44, 201.43, 198.78, 199.62, 204.01 | — |
-| I8_4 | 5.632 ms | 198.84, 200.10, 199.22, 201.49, 202.17, 201.96 | **-1.70 ms** |
-
-The qkv pass moves 0.3% and the token difference is under the noise floor, so
-the probe's 1.39x does not reach this kernel: the q16 decode is not what the
-qkv pass spends its time on, which is what the older 1.8-2.5 ns/MAC reading
-already said.  The lever is closed.
-
-It also turned up a defect: on VC4 the I8_4 plane does not round-trip.  PPL
-271.4925 -> 93878 and the greedy string degenerates to a repeated character,
-with no dropped draw and no shader error; the same build on Xe is coherent
-(270.0329).  The engine's ACT8 path uses the same decoder, so this is a latent
-board bug in a shipped format, not a property of the prototype, and it wants its
-own investigation before anyone selects 8-bit activations on the Pi.
+The prototype also read PPL 93878 on VC4 against 270 on Xe with no dropped
+draw, and the first reading of that was a driver defect.  It was not:
+`probes/i8fmt_probe` maps all 256 bytes both ways -- a value b/255 rendered
+into an RGBA8 target reads back as b, and an uploaded byte b samples as b/255,
+on VC4 and on Xe alike, with zero deviation.  The numbers came from the
+probe's own fragment index (`floor(gl_FragCoord.x + 0.5)`), so the encoding is
+sound and the VC4 failure was in the prototype's path, not in the format.  A
+guard that refused 8-bit activations on the board was written on the strength
+of the bad reading and removed; what remains open is whether the shipped ACT8
+path is also affected, which the plane dump in the prototype can answer and
+this note does not.
 
 ### The strip does not transfer from the probe to the engine
 
