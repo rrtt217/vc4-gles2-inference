@@ -76,9 +76,10 @@ int main(int argc, char** argv) {
            (const char*)glGetString(GL_RENDERER), rows, cols);
 
     const string r2 = kg_matvec(kg_pair_swiglu(rows, cols, false, 0));
+    const string rf = kg_matvec(kg_pair_swiglu_fold(rows, cols, false, 0));
     const string r4 = kg_matvec(kg_pair_swiglu4(rows, cols, 0));
-    if (r2.empty() || r4.empty()) { printf("kernel_gen emitted nothing\n"); return 1; }
-    printf("R2 text %zu B, R4 text %zu B\n", r2.size(), r4.size());
+    if (r2.empty() || rf.empty() || r4.empty()) { printf("kernel_gen emitted nothing\n"); return 1; }
+    printf("R2 text %zu B, RF text %zu B, R4 text %zu B\n", r2.size(), rf.size(), r4.size());
 
     mb_quad();
     vector<unsigned char> w1((size_t)(cols / 4) * rows * 4), w2 = w1;
@@ -93,9 +94,10 @@ int main(int argc, char** argv) {
     vector<unsigned char> xb = x_pack(xv, XFormat::I16_2);
     GLuint xt = mb_texture(x_texels(cols, XFormat::I16_2), 1, xb);
 
-    GLuint p2 = mb_program(r2), p4 = mb_program(r4);
-    if (!p2 || !p4) return 1;
+    GLuint p2 = mb_program(r2), pf = mb_program(rf), p4 = mb_program(r4);
+    if (!p2 || !pf || !p4) return 1;
     MbTarget t2 = mb_target(rows / 2, 1);
+    MbTarget tf = mb_target(rows / 2, 1);
     MbTarget t4 = mb_target(rows / 4, 1);
     const float ws = 1.0f / 1024.0f, uo = 4.0f;
     auto setup = [&](GLuint p) {
@@ -111,8 +113,10 @@ int main(int argc, char** argv) {
         glUniform1i(glGetUniformLocation(p, "X"), 2);
     };
     setup(p2); const double ms2 = mb_time(p2, {wt1, wt2, xt}, t2, t2.w, 1, 5, 3);
+    setup(pf); const double msf = mb_time(pf, {wt1, wt2, xt}, tf, tf.w, 1, 5, 3);
     setup(p4); const double ms4 = mb_time(p4, {wt1, wt2, xt}, t4, t4.w, 1, 5, 3);
-    printf("timing: R2 %.3f ms, R4 %.3f ms, R2/R4 %.2fx\n", ms2, ms4, ms2 / ms4);
+    printf("timing: R2 %.3f ms, RF %.3f ms, R4 %.3f ms; R2/RF %.2fx, R2/R4 %.2fx\n",
+           ms2, msf, ms4, ms2 / msf, ms2 / ms4);
 
     if (perfcnt_enabled()) {
         PerfMon pm;
@@ -124,6 +128,12 @@ int main(int argc, char** argv) {
             glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
             PerfMon::Sample s2 = pm.end();
             gpu_line("R2", pm, s2, ms2);
+            setup(pf);
+            pm.begin();
+            glBindFramebuffer(GL_FRAMEBUFFER, tf.fbo); glViewport(0, 0, tf.w, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+            PerfMon::Sample sf = pm.end();
+            gpu_line("RF", pm, sf, msf);
             setup(p4);
             pm.begin();
             glBindFramebuffer(GL_FRAMEBUFFER, t4.fbo); glViewport(0, 0, t4.w, 1);
@@ -148,8 +158,15 @@ int main(int argc, char** argv) {
         const double den = std::fabs(a2) > 0.001 ? std::fabs(a2) : 0.001;
         max_rel = std::max(max_rel, ad / den);
     }
-    printf("pairs: rows=%d q16 range [%d,%d], max_abs=%.6f act, max_rel=%.3f\n",
-           n, mn, mx, max_abs, max_rel);
+    vector<unsigned char> qf = mb_read(tf);
+    int fold_abs = 0;
+    for (int r = 0; r < n; ++r) {
+        const int a = q16_raw(&q2[(size_t)(r / 2) * 4 + (r & 1) * 2]);
+        const int b = q16_raw(&qf[(size_t)(r / 2) * 4 + (r & 1) * 2]);
+        fold_abs = std::max(fold_abs, std::abs(a - b));
+    }
+    printf("pairs: rows=%d q16 range [%d,%d], max_abs=%.6f act, max_rel=%.3f, R2/RF max_abs=%d q16\n",
+           n, mn, mx, max_abs, max_rel, fold_abs);
     printf("fetch/16w: R2 4 weight + 2 activation (6), R4 4 weight + 1 activation (5)\n");
     return 0;
 }
