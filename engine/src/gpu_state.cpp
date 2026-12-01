@@ -103,6 +103,25 @@ void GPU::draw_tri() {
         ++cpu_cat_draws_[cpu_cat_];
 }
 
+void GPU::cpu_prof_decode_begin() {
+        cpu_prof_warm_ = true;   // from here on every step is steady
+        cpu_prof_steps_ = 0;
+        cpu_step_wall_ns_ = 0;
+        cpu_step_draw_ns_ = 0;
+        cpu_step_draws_ = 0;
+        cpu_step_finish_ns_ = 0;
+        cpu_step_finish_calls_ = 0;
+        for (int c = 0; c < CPU_CATS; ++c) {
+                cpu_step_scope_ns_[c] = 0;
+                cpu_step_scope_calls_[c] = 0;
+                cpu_step_cat_draw_ns_[c] = 0;
+                cpu_step_cat_draws_[c] = 0;
+                cpu_step_cat_finish_ns_[c] = 0;
+                cpu_step_cat_finish_calls_[c] = 0;
+                cpu_step_gl_calls_[c][0] = 0;
+        }
+}
+
 void GPU::cpu_prof_report() const {
         const double per_token = cpu_prof_steps_ > 0 ? (double)cpu_prof_steps_ : 1.0;
         const double wall_ms = (double)cpu_step_wall_ns_ / 1e6 / per_token;
@@ -114,6 +133,33 @@ void GPU::cpu_prof_report() const {
         // labelled so the two units cannot be read as one.
         const double draws_ps = cpu_prof_steps_ ? (double)draws / per_token : 0.0;
         const double setup_ms = scope_total - draw_ms;
+        // Closure: the per-step wall is the family scopes plus whatever ran
+        // outside them.  Printing the residual is what makes the two numbers
+        // comparable instead of two unrelated averages.
+        const double finish_ms = (double)cpu_step_finish_ns_ / 1e6 / per_token;
+        const double other_ms = wall_ms - draw_ms - finish_ms;
+        const double outside = wall_ms - scope_total;
+        cerr << "CLOSURE wall=" << wall_ms << "ms/step = draw=" << draw_ms
+             << " + finish=" << finish_ms << " + other=" << other_ms
+             << " (check: " << (wall_ms > 0 ? 100.0 * (draw_ms + finish_ms + other_ms) / wall_ms : 0)
+             << "% of wall) | submit=" << scope_total
+             << " + outside=" << outside << "ms (" << (wall_ms > 0 ? 100.0 * outside / wall_ms : 0)
+             << "%) scopes_vs_submit=" << (scope_total - (double)(cpu_step_scope_ns_[0] +
+                    cpu_step_scope_ns_[1] + cpu_step_scope_ns_[2] + cpu_step_scope_ns_[3] +
+                    cpu_step_scope_ns_[4] + cpu_step_scope_ns_[5]) / 1e6 / per_token)
+             << "ms\n";
+        {
+                // MiniMind3 dense decode: 135 draws a token (16 a layer + the
+                // final norm and the logits block).  A mismatch means the
+                // decode boundary is wrong, not that the model changed.
+                // The decode's draw count is a machine fact (VC4 135, Xe 152:
+                // the Xe logits path has one more tile block), so the check
+                // compares against this renderer's number.
+                const int expect = renderer_.find("VC4") != string::npos ? 135 : 152;
+                const double dps = draws_ps;
+                cerr << "DRAWS_CHECK draws/step=" << dps << " expect=" << expect << " "
+                     << (dps > expect - 1.0 && dps < expect + 1.0 ? "ok" : "MISMATCH") << "\n";
+        }
         cerr << "PROFILE_CPU steps=" << cpu_prof_steps_
              << " wall=" << wall_ms << "ms/step"
              << " submit=" << scope_total << "ms/step"
@@ -131,6 +177,7 @@ void GPU::cpu_prof_report() const {
                 const double scope_ms = (double)cpu_step_scope_ns_[c] / 1e6 / per_token;
                 const long d = cpu_step_cat_draws_[c];
                 const double draw_c = (double)cpu_step_cat_draw_ns_[c] / 1e6 / per_token;
+                const double finish_c = (double)cpu_step_cat_finish_ns_[c] / 1e6 / per_token;
                 const double setup_c = scope_ms - draw_c;
                 const double per_draw = d ? (double)cpu_step_cat_draw_ns_[c] / (double)d / 1e3 : 0.0;
                 const double per_draw_setup = d ? (scope_ms - draw_c) * 1e3 / (double)d : 0.0;
@@ -141,6 +188,10 @@ void GPU::cpu_prof_report() const {
                      << " scope=" << scope_ms << "ms/step"
                      << " draw=" << draw_c << "ms/step"
                      << " setup=" << setup_c << "ms/step"
+                     << " finish=" << finish_c << "ms/step"
+                     << " gl=" << (double)cpu_step_cat_gl_ns_[c] / 1e6 / per_token << "ms/step"
+                     << " math+str=" << (setup_c - (double)cpu_step_cat_gl_ns_[c] / 1e6 / per_token)
+                     << "ms/step"
                      << " per_draw=" << per_draw << "us"
                      << " setup_per_draw=" << per_draw_setup << "us"
                      << " gl/draw: bind=" << (double)cpu_step_gl_calls_[c][GL_BIND] / dd

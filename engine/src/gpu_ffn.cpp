@@ -56,7 +56,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             set_sampler(ps, "A", 0);
             setup_attrib(ps);
             draw_tri();
-            if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+            if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
             else layer_finish("NF_FFN");
             ffn_sync();
             return ffn_h_a_.tex;
@@ -88,7 +88,7 @@ GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, co
         uniform1f(uloc(p, "ws2b"), w3b.scale);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return ffn_hm_.tex;
@@ -114,7 +114,7 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         uniform1f(uloc(p, "wsb"), w2b.scale);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_MAT");
         ffn_sync();
 }
@@ -206,7 +206,7 @@ GLuint GPU::swiglu_2row(Target& src, int hidden, Target& out, int hs){
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -223,7 +223,7 @@ GLuint GPU::swiglu_split(Target& a, Target& b){
         bind_tex(1, b.tex); set_sampler(p, "B", 1);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return ffn_h_.tex;
@@ -239,7 +239,7 @@ GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return ffn_h_.tex;
@@ -282,7 +282,7 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         }
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -305,7 +305,7 @@ GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int 
             viewport(x0, 0, w, 1);
             draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -356,7 +356,7 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
             viewport(x0, 0, w, 1);
             draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -396,7 +396,7 @@ GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, T
         }
         setup_attrib(pp);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
 
         GLuint ps = x_swiglu_pair(hidden, hs);
         bind_fbo(out.fbo);
@@ -406,7 +406,7 @@ GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, T
         set_sampler(ps, "A", 0);
         setup_attrib(ps);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -452,7 +452,7 @@ GLuint GPU::swiglu_pair2row(Target& src, int hidden, Target& out, int hs){
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -475,6 +475,14 @@ GLuint GPU::ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden
 }
 
 void GPU::layer_finish(const char* skip_env){
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
+        struct Fin { GPU* g; bool on; unsigned long long t; ~Fin() {
+            if (!on) return;
+            const unsigned long long d = cpu_ns_now() - t;
+            g->cpu_finish_ns_ += d; ++g->cpu_finish_calls_;
+            g->cpu_cat_finish_ns_[g->cpu_cat_] += d; ++g->cpu_cat_finish_calls_[g->cpu_cat_];
+        } } fin{this, prof, t0};
         bool skip = skip_env && getenv(skip_env);
         if (skip_env && layer_fast_finish_ && !getenv("LAYER_SAFE_FINISH")) {
             string s(skip_env);
@@ -482,6 +490,15 @@ void GPU::layer_finish(const char* skip_env){
         }
         if (skip) return;
         if (needs_finish()) { glFlush(); glFinish(); }
+    }
+
+void GPU::ffn_flush() {
+        if (!cpu_prof()) { glFlush(); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glFlush();
+        const unsigned long long d = cpu_ns_now() - t0;
+        cpu_finish_ns_ += d; ++cpu_finish_calls_;
+        cpu_cat_finish_ns_[cpu_cat_] += d; ++cpu_cat_finish_calls_[cpu_cat_];
     }
 
 GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
@@ -500,7 +517,7 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
         uniform1f(uloc(p, "ps2"), w3.q4_param_scale);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;

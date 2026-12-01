@@ -63,7 +63,15 @@ bool GPU::gpu_layer_enabled() const{
         return env_flag("GPU_LAYER");
     }
 
-void GPU::sync(){ note_sync(); glFinish(); }
+void GPU::sync(){
+        note_sync();
+        if (!cpu_prof()) { glFinish(); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glFinish();
+        const unsigned long long d = cpu_ns_now() - t0;
+        cpu_finish_ns_ += d; ++cpu_finish_calls_;
+        cpu_cat_finish_ns_[cpu_cat_] += d; ++cpu_cat_finish_calls_[cpu_cat_];
+    }
 
 void GPU::forget_state(){ gl_state_forget_bindings(); }
 

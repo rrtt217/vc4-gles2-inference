@@ -28,7 +28,7 @@ void GPU::matvec_p2(const Mat& m, GLuint xp2, Target& out){
             viewport(x0, 0, w, 1);
             draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
     }
@@ -70,7 +70,7 @@ void GPU::matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out){
             viewport(x0, 0, w, 1);
             draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
     }
@@ -113,7 +113,7 @@ void GPU::matvec_p2_add(const Mat& m, GLuint xp2, GLuint ra, GLuint rb, Target& 
             viewport(x0, 0, w, 1);
             draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
     }
@@ -130,7 +130,7 @@ void GPU::p2_split(GLuint xp2, Target& out, int which){
         uniform1f(uloc(p, "which"), (float)which);
         setup_attrib(p);
         draw_tri();
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
     }

@@ -2151,17 +2151,21 @@ vector<float> Session::step(int token, int pos, bool want_logits){
         // glDrawArrays) and how much into the family scopes around them.  The
         // destructor runs on every return path, so no path is missed.
         struct StepProf {
-                GPU& g; Clock::time_point t0; long d0; unsigned long long n0; int pos;
-                unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS];
-                long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS];
+                GPU& g; Clock::time_point t0; long d0; unsigned long long n0, f0; int pos;
+                unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS], cf0[GPU::CPU_CATS],
+                                   cg0[GPU::CPU_CATS];
+                long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS], cfc0[GPU::CPU_CATS];
                 unsigned long long g0[GPU::CPU_CATS][GPU::GL_CALLS];
                 StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
-                        n0(gg.cpu_draw_ns_), pos(p) {
+                        n0(gg.cpu_draw_ns_), f0(gg.cpu_finish_ns_), pos(p) {
                         for (int c = 0; c < GPU::CPU_CATS; ++c) {
                                 s0[c] = gg.cpu_cat_scope_ns_[c];
                                 cd0[c] = gg.cpu_cat_draw_ns_[c];
                                 cc0[c] = gg.cpu_cat_draws_[c];
                                 cl0[c] = gg.cpu_cat_calls_[c];
+                                cf0[c] = gg.cpu_cat_finish_ns_[c];
+                                cfc0[c] = gg.cpu_cat_finish_calls_[c];
+                                cg0[c] = gg.cpu_cat_gl_ns_[c];
                                 for (int k = 0; k < GPU::GL_CALLS; ++k) g0[c][k] = gg.gl_calls_[c][k];
                         }
                 }
@@ -2172,10 +2176,20 @@ vector<float> Session::step(int token, int pos, bool want_logits){
                         const long d = (long)g.draws() - d0;
                         const unsigned long long n = g.cpu_draw_ns_ - n0;
                         unsigned long long s = 0;
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) s += g.cpu_cat_scope_ns_[c] - s0[c];
+                        const unsigned long long f = g.cpu_finish_ns_ - f0;
+                        if (!g.cpu_prof_warm_ && g.cpu_prof_steps_ < 2) {
+                                // The first steps pay the lazy shader compiles;
+                                // their own lines, never averaged in.
+                                cerr << "PROFILE_CPU_COLD pos=" << pos
+                                     << " wall=" << wall << "ms submit=" << (double)s / 1e6
+                                     << "ms draw=" << (double)n / 1e6
+                                     << "ms finish=" << (double)f / 1e6 << "ms\n";
+                                ++g.cpu_prof_steps_;
+                                return;
+                        }
                         for (int c = 0; c < GPU::CPU_CATS; ++c) {
-                                const unsigned long long ds = g.cpu_cat_scope_ns_[c] - s0[c];
-                                s += ds;
-                                g.cpu_step_scope_ns_[c] += ds;
+                                g.cpu_step_scope_ns_[c] += g.cpu_cat_scope_ns_[c] - s0[c];
                                 g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
                                 g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
                                 g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
@@ -2186,13 +2200,22 @@ vector<float> Session::step(int token, int pos, bool want_logits){
                         g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);
                         g.cpu_step_draw_ns_ += n;
                         g.cpu_step_draws_ += d;
+                        g.cpu_step_finish_ns_ += f;
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                g.cpu_step_cat_finish_ns_[c] += g.cpu_cat_finish_ns_[c] - cf0[c];
+                                g.cpu_step_cat_gl_ns_[c] += g.cpu_cat_gl_ns_[c] - cg0[c];
+                                g.cpu_step_cat_finish_calls_[c] += g.cpu_cat_finish_calls_[c] - cfc0[c];
+                        }
                         // The per-step counters are for the report; the calls
                         // accumulator is per category over the whole run, so
                         // the step table reads it from the cumulative one.
+                        const double submit = (double)s / 1e6;
                         cerr << "PROFILE_CPU pos=" << pos
                              << " wall=" << wall << "ms"
                              << " draw=" << (double)n / 1e6 << "ms"
-                             << " submit=" << (double)s / 1e6 << "ms"
+                             << " submit=" << submit << "ms"
+                             << " outside=" << (wall - submit) << "ms"
+                             << " (" << (wall > 0 ? 100.0 * (wall - submit) / wall : 0) << "%)"
                              << " draws=" << d
                              << " per_draw=" << (d ? (double)n / (double)d / 1e3 : 0.0) << "us"
                              << "\n";

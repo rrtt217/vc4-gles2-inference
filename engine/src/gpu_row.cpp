@@ -303,7 +303,7 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
         draw_tri();
         // The same finish as ffn_pair_swiglu_chunk: this is a fused FFN producer
         // and the down matvec samples it next.
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;

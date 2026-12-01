@@ -621,6 +621,22 @@ public:
         ~CpuScope();
         GPU* g; int c; int prev; unsigned long long t0;
     };
+    // The third counter: time inside glFlush()/glFinish().  It is inside the
+    // family scopes, so it is part of "submit", but it is not CPU encode work
+    // and it is not glDrawArrays -- a separate column is the only way to see it.
+    // Decode boundary: the prompt's steps are a different mix of draws, so the
+    // per-step table starts counting at begin_decode().
+    void cpu_prof_decode_begin();
+    bool cpu_prof_warm_ = false;   // the first two steps are the warm-up
+    void ffn_flush();
+    unsigned long long cpu_finish_ns_ = 0;
+    long cpu_finish_calls_ = 0;
+    unsigned long long cpu_cat_finish_ns_[CPU_CATS] = {};
+    long cpu_cat_finish_calls_[CPU_CATS] = {};
+    unsigned long long cpu_step_finish_ns_ = 0;
+    long cpu_step_finish_calls_ = 0;
+    unsigned long long cpu_step_cat_finish_ns_[CPU_CATS] = {};
+    long cpu_step_cat_finish_calls_[CPU_CATS] = {};
     bool cpu_prof_on_ = false;   // PROFILE_CPU, latched at renderer setup
     long cpu_cat_ = CPU_OTHER;
     unsigned long long cpu_draw_ns_ = 0;       // time inside glDrawArrays
@@ -648,21 +664,38 @@ public:
     // Inline so the default path is the shipped gl* call plus one predictable
     // branch: the instrumented build must not cost the unprofiled run anything
     // (measured before this change: +0.5-1.3% wall, 2026-12-01).
+    // setup is split into the GL calls and everything else (engine maths and
+    // the string/key work): the wrappers time their own gl* call, and the
+    // residual is what the report calls "math+str".
+    unsigned long long cpu_cat_gl_ns_[CPU_CATS] = {};
+    unsigned long long cpu_step_cat_gl_ns_[CPU_CATS] = {};
     void viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+        if (!cpu_prof_on_) { glViewport(x, y, w, h); return; }
+        const unsigned long long t0 = cpu_ns_now();
         glViewport(x, y, w, h);
-        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_VIEW];
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_VIEW];
     }
     void uniform1f(GLint loc, GLfloat v) {
+        if (!cpu_prof_on_) { glUniform1f(loc, v); return; }
+        const unsigned long long t0 = cpu_ns_now();
         glUniform1f(loc, v);
-        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
     }
     void uniform1i(GLint loc, GLint v) {
+        if (!cpu_prof_on_) { glUniform1i(loc, v); return; }
+        const unsigned long long t0 = cpu_ns_now();
         glUniform1i(loc, v);
-        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
     }
     void uniform2f(GLint loc, GLfloat a, GLfloat b) {
+        if (!cpu_prof_on_) { glUniform2f(loc, a, b); return; }
+        const unsigned long long t0 = cpu_ns_now();
         glUniform2f(loc, a, b);
-        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
     }
     long syncs_ = 0;
     void note_sync() { ++syncs_; }

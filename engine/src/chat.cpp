@@ -340,7 +340,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     }
     pref.end();
     if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
-    tt.begin_decode();
+    tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
     // DRAWCOUNT / SYNCCOUNT count the decode loop only: the prompt's draws are a
     // prompt-specific extra, and a per-token figure that includes them moves with
     // the prompt rather than with the kernel (docs/test-hooks.md).
@@ -558,7 +558,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             }
         }
         if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
-        tt.begin_decode();
+        tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
         cout << "Assistant: "; cout.flush();
         string out;
         string pending;
@@ -1213,7 +1213,7 @@ if (!cand_mode && getenv("LOGITS_OUT")) {
     ofstream f(getenv("LOGITS_OUT"), ios::binary);
     f.write((char*)logits.data(), logits.size() * 4);
 }
-tt.begin_decode();
+tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
 const long cdraw0 = app.gpu.draws(), csync0 = app.gpu.syncs();
 int generated = 0;
 double decode_ms = 0;

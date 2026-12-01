@@ -58,10 +58,15 @@ void GPU::check_program_runs(GLuint p, const string& key){
 
 void GPU::bind_tex(int unit, GLuint tex) {
         if (unit < 0 || unit > 7 || g_bound_tex[unit] == tex) return;
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, tex);
         g_bound_tex[unit] = tex;
-        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_BIND];
+        if (prof) {
+            cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+            ++gl_calls_[cpu_cat_][GL_BIND];
+        }
     }
 
 // Bind a texture for a *client upload*.  `bind_tex()` skips the glActiveTexture
@@ -87,9 +92,14 @@ void GPU::bind_fbo(GLuint fbo) {
 
 void GPU::use_program(GLuint prog) {
         if (g_cur_prog == prog) return;
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
         glUseProgram(prog);
         g_cur_prog = prog;
-        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_PROG];
+        if (prof) {
+            cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+            ++gl_calls_[cpu_cat_][GL_PROG];
+        }
     }
 
 void GPU::set_sampler(GLuint prog, const char* name, int unit) {
