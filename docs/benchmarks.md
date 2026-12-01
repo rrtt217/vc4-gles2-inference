@@ -499,11 +499,14 @@ single-threaded shader can only cover a TMU fetch by emitting `qpu_NOP()` in
 the scheduler's scoreboard loop.  The fix would be to fit the two-thread
 register budget.  It does not fit: four source-level reductions, from two
 activation temporaries up to two accumulators with the rows processed in two
-passes, all stay at `sig_thread_switch=0` with the same peak register `r31`,
-and all keep the pairs bit-identical, so the arithmetic is right and the
-register plan is what fails.  Mesa reports the threaded failure silently, so
-this note cannot say whether it is the allocator or the top-level thread switch
-that rejects it; either way a source-level reduction does not reach it.
+passes, all stay at `sig_thread_switch=0`, keep the pairs bit-identical and
+still use the high register file.  The QPU disassembly settles the Mesa
+ambiguity: the single-thread xq8ps uses **r16 and above** in 31 distinct A/B slots
+(K=1) and 32 (K=2); peak live is 23 at instruction 100 and 27 at 97, so
+the two-thread windows r0-r15 / r16-r31 cannot hold it.  This is the
+**register allocator** path (`vc4_register_allocate`), not
+`last_thrsw_at_top_level`; the threaded compile is rejected before the
+top-level thread-switch check matters.
 
 So the FFN's 21 ms is the price of a two-row q16 kernel at the RGBA packing on
 this driver, not of the loop shape: strip does not touch it (the fetch count is
