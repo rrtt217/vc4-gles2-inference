@@ -327,19 +327,19 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                                     matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr, row2,
                                                           consume));
             bind_fbo(dst.fbo);
-            glViewport(0, row2 ? 0 : row, row2 ? (pairs + 1) / 2 : pairs, row2 ? 2 : 1);
+            viewport(0, row2 ? 0 : row, row2 ? (pairs + 1) / 2 : pairs, row2 ? 2 : 1);
             use_program(p);
             bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
             bind_tex(1, x); set_sampler(p, "X", 1);
-            glUniform1f(uloc(p, "ws"), qkv.scale);
+            uniform1f(uloc(p, "ws"), qkv.scale);
             if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
             if (consume) {
                 bind_tex(3, rms_partial_.tex); set_sampler(p, "RS", 3);
                 bind_tex(4, rms_w_pending_); set_sampler(p, "RW", 4);
-                glUniform1f(uloc(p, "eps"), rms_eps_);
+                uniform1f(uloc(p, "eps"), rms_eps_);
             }
             setup_attrib(p);
-            tri();
+            draw_tri();
         } else {
             matvec_to_row(qkv, x, dst, row);
         }
@@ -408,7 +408,7 @@ void GPU::kv_write_batch(int layer, int n){
         if (!enc_front_batch_ok() || n <= 0 || enc_qkv_src_ == 0) return;
         GLuint p = x_kv_batch(n);
         bind_fbo(kv_part(layer, 0).fbo);
-        glViewport(0, 0, kv_.texels, n);
+        viewport(0, 0, kv_.texels, n);
         use_program(p);
         const int u_qkv = uloc(p, "QKV");
         if (u_qkv != 0) forget_state();
@@ -422,7 +422,7 @@ void GPU::kv_write_batch(int layer, int n){
                 set_sampler(p, "KN", u_kn < 0 ? 1 : u_kn);
         }
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
@@ -531,7 +531,7 @@ void GPU::kv_vscale(int layer, int pos){
         // layer before the previous layer attention is read back.
         GLuint p = x_vscale();
         bind_fbo(vs_targets_[layer].fbo);
-        glViewport(0, pos, att_kv_heads_, 1);
+        viewport(0, pos, att_kv_heads_, 1);
         use_program(p);
         // This kernel reads one sampler, QKV, and nothing else: the rope table
         // was never one of its inputs, so asking for RT here only produced a
@@ -541,7 +541,7 @@ void GPU::kv_vscale(int layer, int pos){
         bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
         set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
@@ -567,12 +567,12 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             GLuint pq = x_qnorm();
             auto go = [&]{
                 bind_fbo(qscale_target_.fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(pq);
                 bind_tex(0, qkv_target_.tex);
                 set_sampler(pq, "R", 0);
                 setup_attrib(pq);
-                tri();
+                draw_tri();
                 att_finish();
             };
             go();
@@ -597,7 +597,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             GLuint pr = x_qrot(qseg);
             auto go_qrot = [&]{
                 bind_fbo(qrot_target_.fbo);
-                glViewport(0, 0, att_dim_ / 2, 1);
+                viewport(0, 0, att_dim_ / 2, 1);
                 use_program(pr);
                 // NOROPE: the compiler drops RT and pos, so the host does not ask
                 // for them (a "uniform not found" here reads like a typo).
@@ -621,9 +621,9 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                         set_sampler(pr, "QS", u_qs < 0 ? 3 : u_qs);
                     }
                 }
-                if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
+                if (!att_rope_none_) uniform1f(uloc(pr, "pos"), (float)pos);
                 setup_attrib(pr);
-                tri();
+                draw_tri();
                 att_finish();
             };
             go_qrot();
@@ -652,16 +652,16 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 // value pass as if they were real.
                 const int rows = std::min(att_seg_, att_seq_ - k * att_seg_);
                 bind_fbo(score_parts_[k].fbo);
-                glViewport(0, 0, (rows + 1) / 2, att_heads_);
+                viewport(0, 0, (rows + 1) / 2, att_heads_);
                 use_program(p);
                 bind_tex(0, q_direct ? qkv_target_.tex : qrot_target_.tex);
                 set_sampler(p, "Q", 0);
                 bind_tex(1, (kv && k == 0) ? kv : kv_part(layer, k).tex);
                 set_sampler(p, "KV", 1);
-                glUniform1f(uloc(p, "pos"), (float)pos);
-                glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+                uniform1f(uloc(p, "pos"), (float)pos);
+                uniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
                 setup_attrib(p);
-                tri();
+                draw_tri();
             }
             att_finish();
         };
@@ -675,13 +675,13 @@ void GPU::att_stats(int pos){
                 // The shipped form, unchanged: one draw into att_stats_ itself.
                 GLuint p0 = x_stats();
                 bind_fbo(att_stats_.fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(p0);
                 bind_tex(0, att_scores_.tex);
                 set_sampler(p0, "S", 0);
-                glUniform1f(uloc(p0, "pos"), (float)pos);
+                uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                tri();
+                draw_tri();
                 att_finish();
                 return;
         }
@@ -700,18 +700,18 @@ void GPU::att_stats(int pos){
                     stats_parts_[k] = make_target(att_heads_, 1);
                 GLuint p = x_stats(k);
                 bind_fbo(stats_parts_[k].fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(p);
                 bind_tex(0, score_parts_[k].tex);
                 set_sampler(p, "S", 0);
-                glUniform1f(uloc(p, "use_gmax"), use_gmax ? 1.0f : 0.0f);
+                uniform1f(uloc(p, "use_gmax"), use_gmax ? 1.0f : 0.0f);
                 if (use_gmax) {
                         bind_tex(1, stats_gmax_.tex);
                         set_sampler(p, "GM", 1);
                 }
-                glUniform1f(uloc(p, "pos"), (float)pos);
+                uniform1f(uloc(p, "pos"), (float)pos);
                 setup_attrib(p);
-                tri();
+                draw_tri();
             }
             att_finish();
         };
@@ -796,15 +796,15 @@ void GPU::att_stats_fold(bool final){
 void GPU::att_probs(int pos){
         GLuint p = x_prob();
         bind_fbo(att_probs_.fbo);
-        glViewport(0, 0, att_seq_ / 2, att_heads_);
+        viewport(0, 0, att_seq_ / 2, att_heads_);
         use_program(p);
         bind_tex(0, att_scores_.tex);
         set_sampler(p, "S", 0);
         bind_tex(1, att_stats_.tex);
         set_sampler(p, "ST", 1);
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
     }
 
@@ -813,7 +813,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
         if (att_nseg_ == 1) {
                 GLuint p0 = x_v();
                 bind_fbo(att_out_.fbo);
-                glViewport(0, 0, att_out_.w, 1);
+                viewport(0, 0, att_out_.w, 1);
                 use_program(p0);
                 bind_tex(0, att_scores_.tex);
                 set_sampler(p0, "S", 0);
@@ -825,9 +825,9 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                         bind_tex(3, vs_targets_[layer].tex);
                         set_sampler(p0, "VS", 3);
                 }
-                glUniform1f(uloc(p0, "pos"), (float)pos);
+                uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                tri();
+                draw_tri();
                 att_finish();
                 return;
         }
@@ -841,7 +841,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 v_parts_[k] = make_target(att_out_.w, 1);
             GLuint p = x_v(k, false);
             bind_fbo(v_parts_[k].fbo);
-            glViewport(0, 0, att_out_.w, 1);
+            viewport(0, 0, att_out_.w, 1);
             use_program(p);
             bind_tex(0, score_parts_[k].tex);
             set_sampler(p, "S", 0);
@@ -853,9 +853,9 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 bind_tex(3, vs_part(layer, k).tex);
                 set_sampler(p, "VS", 3);
             }
-            glUniform1f(uloc(p, "pos"), (float)pos);
+            uniform1f(uloc(p, "pos"), (float)pos);
             setup_attrib(p);
-            tri();
+            draw_tri();
         }
         att_finish();
         att_v_fold();
@@ -904,7 +904,7 @@ void GPU::att_v_fold(){
                                    : ((round & 1) ? v_fold_tmp2_ : v_fold_tmp_);
                 const Target& src = (round & 1) ? v_fold_tmp_ : v_fold_tmp2_;
                 bind_fbo(dst.fbo);
-                glViewport(0, 0, att_out_.w, 1);
+                viewport(0, 0, att_out_.w, 1);
                 use_program(fp);
                 forget_state();
                 for (int k = 0; k < n; ++k) {
@@ -916,9 +916,9 @@ void GPU::att_v_fold(){
                         bind_tex(n, src.tex);
                         set_sampler(fp, "ACC", n);
                 }
-                glUniform1f(uloc(fp, "VW"), (float)att_out_.w);
+                uniform1f(uloc(fp, "VW"), (float)att_out_.w);
                 setup_attrib(fp);
-                tri();
+                draw_tri();
                 att_finish();
         }
 }
@@ -942,7 +942,7 @@ void GPU::kv_rope_write(int layer, int pos){
         // text, so this is the identical call; a split session writes into the
         // segment's own texture at the offset, and SEGK in the text makes the
         // rope table agree.
-        glViewport(0, seg_off(pos), kv_.texels, 1);
+        viewport(0, seg_off(pos), kv_.texels, 1);
         use_program(p);
         // Bind every sampler to the unit the *program* declares.  The shipped
         // text puts QKV on unit 0 and RT on 1; a segmented text declares its
@@ -982,9 +982,9 @@ void GPU::kv_rope_write(int layer, int pos){
         // plane it reads are segment-sized.  Handing it the global position
         // read past the end of both planes for every position past the first
         // segment.
-        if (!att_rope_none_) glUniform1f(uloc(p, "pos"), (float)seg_off(pos));
+        if (!att_rope_none_) uniform1f(uloc(p, "pos"), (float)seg_off(pos));
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
     }
 
@@ -1018,19 +1018,19 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
                 qscale_target_ = make_target(att_heads_, 1);
             GLuint pq = x_qnorm();
             bind_fbo(qscale_target_.fbo);
-            glViewport(0, 0, att_heads_, 1);
+            viewport(0, 0, att_heads_, 1);
             use_program(pq);
             bind_tex(0, qkv_target_.tex);
             set_sampler(pq, "R", 0);
             setup_attrib(pq);
-            tri();
+            draw_tri();
             att_finish();
         }
         GLuint pr = x_qrot();
         bind_fbo(qrot_batch_.fbo);
         // The qrot kernel reads gl_FragCoord.x only, so rendering at y = b
         // stages row b with the serial text unchanged.
-        glViewport(0, b, att_dim_ / 2, 1);
+        viewport(0, b, att_dim_ / 2, 1);
         use_program(pr);
         bind_tex(0, qkv_target_.tex);
         set_sampler(pr, "R", 0);
@@ -1046,9 +1046,9 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
                 set_sampler(pr, "QS", 3);
             }
         }
-        if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
+        if (!att_rope_none_) uniform1f(uloc(pr, "pos"), (float)pos);
         setup_attrib(pr);
-        tri();
+        draw_tri();
         att_finish();
 }
 
@@ -1102,9 +1102,9 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         if (wrow) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         // Both divisors are the textures' own dimensions: the X plane is a row
         // of the activation layout, the outputs land in rows 0..n-1 of `out`.
-        glUniform1f(uloc(p, "xh"), (float)out.h);
-        glUniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
-        glUniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "xh"), (float)out.h);
+        uniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
+        uniform1f(uloc(p, "ws"), m.scale);
         setup_attrib(p);
         // VC4's 1024-fragment draw cap: a batch of n rows shrinks the strip so
         // width*n stays inside it (the RWKV chunked path's rule).  On a
@@ -1114,8 +1114,8 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         if (needs_finish()) strip = std::max(1, std::min(strip, kDrawCap / n));
         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                 const int w = std::min(std::max(1, strip), m.rows - x0);
-                glViewport(x0, 0, w, n);
-                tri();
+                viewport(x0, 0, w, n);
+                draw_tri();
         }
         layer_finish("NF_MAT");
 }
@@ -1132,15 +1132,15 @@ void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuin
         // Rows 0..n-1 of both planes; the row is gl_FragCoord.y in the shader,
         // and NB is the shared height (att_seq_), not n, because the KV plane
         // is addressed with the compile-time SEQ.
-        glViewport(v_half ? half : 0, 0, half, n);
+        viewport(v_half ? half : 0, 0, half, n);
         use_program(p);
         bind_tex(0, proj);
         set_sampler(p, "XS", 0);
         if (bias) { bind_tex(1, bias); set_sampler(p, "BS", 1); }
-        glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
-        glUniform1f(uloc(p, "NB"), (float)att_seq_);
+        uniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
+        uniform1f(uloc(p, "NB"), (float)att_seq_);
         setup_attrib(p);
-        tri();
+        draw_tri();
 }
 
 // One half of one row of the cross plane.  The viewport is where the values go --
@@ -1154,14 +1154,14 @@ void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
                               "_" + x_format_name(proj_fmt_),
                           ::att_cross_kv(att_cfg(), v_half, proj_fmt_, bias != 0));
         bind_fbo(cross_kv_[layer].fbo);
-        glViewport(v_half ? half : 0, b, half, 1);
+        viewport(v_half ? half : 0, b, half, 1);
         use_program(p);
         bind_tex(0, x);
         set_sampler(p, "XS", 0);
         if (bias) { bind_tex(1, bias); set_sampler(p, "BS", 1); }
-        glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
+        uniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
         setup_attrib(p);
-        tri();
+        draw_tri();
 }
 
 void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
@@ -1170,7 +1170,7 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
             scores_batch_ = make_target(att_seq_ / 2, att_heads_ * n);
         GLuint p = x_score_batch(n, q_tex != 0);
         bind_fbo(scores_batch_.fbo);
-        glViewport(0, 0, att_seq_ / 2, att_heads_ * n);
+        viewport(0, 0, att_seq_ / 2, att_heads_ * n);
         use_program(p);
         bind_tex(0, q_tex ? q_tex : qrot_batch_.tex);
         set_sampler(p, "Q", 0);
@@ -1179,17 +1179,17 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
         // The bidirectional build has no clip to make, so the compiler prunes
         // `pos` out and uloc() prints "uniform not found" -- which is the
         // warning a typo produces, so a deliberate absence has to be silent.
-        if (att_causal_) glUniform1f(uloc(p, "pos"), (float)pos0);
-        glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+        if (att_causal_) uniform1f(uloc(p, "pos"), (float)pos0);
+        uniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
 void GPU::att_stats_row(int pos, int b, int n){
         GLuint p = x_stats_row(n);
         bind_fbo(att_stats_.fbo);
-        glViewport(0, 0, att_heads_, 1);
+        viewport(0, 0, att_heads_, 1);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1198,10 +1198,10 @@ void GPU::att_stats_row(int pos, int b, int n){
         // keys enter the softmax either way).  Gating this on `causal` left the
         // uniform at its default of 0, so every query saw exactly one key and
         // the encoder's attention returned V of position 0.
-        glUniform1f(uloc(p, "pos"), (float)pos);
-        glUniform1f(uloc(p, "qrow0"), (float)b);
+        uniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
@@ -1216,13 +1216,13 @@ void GPU::att_stats_batch(int pos, int n){
         alloc_stats_batch();
         GLuint p = x_stats_batch(n);
         bind_fbo(stats_batch_.fbo);
-        glViewport(0, 0, att_heads_, n);
+        viewport(0, 0, att_heads_, n);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
@@ -1237,7 +1237,7 @@ void GPU::att_v_batch(int layer, int pos, int n){
         alloc_enc_ctx();
         GLuint p = x_v_batch(n);
         bind_fbo(enc_ctx_.fbo);
-        glViewport(0, 0, enc_ctx_.w, n);
+        viewport(0, 0, enc_ctx_.w, n);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1249,16 +1249,16 @@ void GPU::att_v_batch(int layer, int pos, int n){
                 bind_tex(3, vs_targets_[layer].tex);
                 set_sampler(p, "VS", 3);
         }
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }
 
 void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         GLuint p = x_v_row(n, stats_batched);
         bind_fbo(att_out_.fbo);
-        glViewport(0, 0, att_out_.w, 1);
+        viewport(0, 0, att_out_.w, 1);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1275,9 +1275,9 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         // keys enter the softmax either way).  Gating this on `causal` left the
         // uniform at its default of 0, so every query saw exactly one key and
         // the encoder's attention returned V of position 0.
-        glUniform1f(uloc(p, "pos"), (float)pos);
-        glUniform1f(uloc(p, "qrow0"), (float)b);
+        uniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        tri();
+        draw_tri();
         att_finish();
 }

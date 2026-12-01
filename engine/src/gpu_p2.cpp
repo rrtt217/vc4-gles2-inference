@@ -20,13 +20,13 @@ void GPU::matvec_p2(const Mat& m, GLuint xp2, Target& out){
         use_program(p);
         bind_tex(0, m.tex); set_sampler(p, "W", 0);
         bind_tex(1, xp2); set_sampler(p, "X", 1);
-        glUniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "ws"), m.scale);
         if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         setup_attrib(p);
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
-            glViewport(x0, 0, w, 1);
-            tri();
+            viewport(x0, 0, w, 1);
+            draw_tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -59,16 +59,16 @@ void GPU::matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out){
         bind_tex(2, rp2); set_sampler(p, "RA", 2);
         if (m.type == WeightType::INT4) {
             bind_tex(3, m.q4_param_tex); set_sampler(p, "P", 3);
-            glUniform1f(uloc(p, "ps"), m.q4_param_scale);
+            uniform1f(uloc(p, "ps"), m.q4_param_scale);
         } else {
-            glUniform1f(uloc(p, "ws"), m.scale);
+            uniform1f(uloc(p, "ws"), m.scale);
             if (wr) { bind_tex(4, m.row_scale_tex); set_sampler(p, "WS", 4); }
         }
         setup_attrib(p);
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
-            glViewport(x0, 0, w, 1);
-            tri();
+            viewport(x0, 0, w, 1);
+            draw_tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -102,16 +102,16 @@ void GPU::matvec_p2_add(const Mat& m, GLuint xp2, GLuint ra, GLuint rb, Target& 
         bind_tex(3, rb); set_sampler(p, "RB", 3);
         if (m.type == WeightType::INT4) {
             bind_tex(4, m.q4_param_tex); set_sampler(p, "P", 4);
-            glUniform1f(uloc(p, "ps"), m.q4_param_scale);
+            uniform1f(uloc(p, "ps"), m.q4_param_scale);
         } else {
-            glUniform1f(uloc(p, "ws"), m.scale);
+            uniform1f(uloc(p, "ws"), m.scale);
             if (wr) { bind_tex(4, m.row_scale_tex); set_sampler(p, "WS", 4); }
         }
         setup_attrib(p);
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
-            glViewport(x0, 0, w, 1);
-            tri();
+            viewport(x0, 0, w, 1);
+            draw_tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -124,12 +124,12 @@ void GPU::p2_split(GLuint xp2, Target& out, int which){
         if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
         GLuint p = x_p2_split(att_dim_);
         bind_fbo(out.fbo);
-        glViewport(0, 0, ow, 1);
+        viewport(0, 0, ow, 1);
         use_program(p);
         bind_tex(0, xp2); set_sampler(p, "X", 0);
-        glUniform1f(uloc(p, "which"), (float)which);
+        uniform1f(uloc(p, "which"), (float)which);
         setup_attrib(p);
-        tri();
+        draw_tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();

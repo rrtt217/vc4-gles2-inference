@@ -65,11 +65,6 @@ GLint GPU::aloc(GLuint prog, const char* name) {
 // ---- PROFILE_CPU ----------------------------------------------------------
 // The switch is latching on purpose: a token that reads it once costs one
 // getenv, and nothing else in the file may change a GL call because of it.
-bool GPU::cpu_prof() const {
-        static const bool on = env_flag("PROFILE_CPU");
-        return on;
-}
-
 unsigned long long GPU::cpu_ns_now() {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -91,7 +86,7 @@ GPU::CpuScope::~CpuScope() {
         g->cpu_cat_ = prev;
 }
 
-void GPU::tri() {
+void GPU::draw_tri() {
         if (!cpu_prof()) {
                 // The shipped path, byte for byte.
                 glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -115,24 +110,44 @@ void GPU::cpu_prof_report() const {
         const long draws = cpu_step_draws_;
         double scope_total = 0.0;
         for (int c = 0; c < CPU_CATS; ++c) scope_total += (double)cpu_step_scope_ns_[c] / 1e6 / per_token;
+        // Every number below is per STEP (the run's average); the totals are
+        // labelled so the two units cannot be read as one.
+        const double draws_ps = cpu_prof_steps_ ? (double)draws / per_token : 0.0;
+        const double setup_ms = scope_total - draw_ms;
         cerr << "PROFILE_CPU steps=" << cpu_prof_steps_
-             << " wall=" << wall_ms << "ms"
-             << " submit=" << scope_total << "ms"
-             << " draw=" << draw_ms << "ms"
-             << " draws=" << draws
-             << " draws_per_step=" << (cpu_prof_steps_ ? (double)draws / per_token : 0.0)
-             << " per_draw=" << (draws ? (double)cpu_step_draw_ns_ / (double)draws / 1e3 : 0.0) << "us\n";
+             << " wall=" << wall_ms << "ms/step"
+             << " submit=" << scope_total << "ms/step"
+             << " draw=" << draw_ms << "ms/step"
+             << " setup=" << setup_ms << "ms/step"
+             << " draws=" << draws_ps << "/step"
+             << " draws_total=" << draws
+             << " per_draw=" << (draws ? (double)cpu_step_draw_ns_ / (double)draws / 1e3 : 0.0) << "us"
+             << " setup_per_draw=" << (draws ? (double)(cpu_step_scope_ns_[0] + cpu_step_scope_ns_[1] +
+                                                 cpu_step_scope_ns_[2] + cpu_step_scope_ns_[3] +
+                                                 cpu_step_scope_ns_[4] + cpu_step_scope_ns_[5] -
+                                                 cpu_step_draw_ns_) / (double)draws / 1e3 : 0.0) << "us\n";
         static const char* names[CPU_CATS] = {"matvec", "attn", "ffn", "rms", "logits", "other"};
         for (int c = 0; c < CPU_CATS; ++c) {
                 const double scope_ms = (double)cpu_step_scope_ns_[c] / 1e6 / per_token;
                 const long d = cpu_step_cat_draws_[c];
                 const double draw_c = (double)cpu_step_cat_draw_ns_[c] / 1e6 / per_token;
+                const double setup_c = scope_ms - draw_c;
+                const double per_draw = d ? (double)cpu_step_cat_draw_ns_[c] / (double)d / 1e3 : 0.0;
+                const double per_draw_setup = d ? (scope_ms - draw_c) * 1e3 / (double)d : 0.0;
+                const double dd = d ? (double)d : 1.0;
                 cerr << "PROF_CPU " << names[c]
-                     << " calls=" << cpu_step_scope_calls_[c]
-                     << " draws=" << d
+                     << " draws=" << (double)d / per_token << "/step"
+                     << " calls=" << (double)cpu_step_scope_calls_[c] / per_token << "/step"
                      << " scope=" << scope_ms << "ms/step"
                      << " draw=" << draw_c << "ms/step"
-                     << " per_draw=" << (d ? (double)cpu_step_cat_draw_ns_[c] / (double)d / 1e3 : 0.0) << "us\n";
+                     << " setup=" << setup_c << "ms/step"
+                     << " per_draw=" << per_draw << "us"
+                     << " setup_per_draw=" << per_draw_setup << "us"
+                     << " gl/draw: bind=" << (double)cpu_step_gl_calls_[c][GL_BIND] / dd
+                     << " unif=" << (double)cpu_step_gl_calls_[c][GL_UNIF] / dd
+                     << " prog=" << (double)cpu_step_gl_calls_[c][GL_PROG] / dd
+                     << " view=" << (double)cpu_step_gl_calls_[c][GL_VIEW] / dd
+                     << " attr=" << (double)cpu_step_gl_calls_[c][GL_ATTR] / dd << "\n";
         }
 }
 

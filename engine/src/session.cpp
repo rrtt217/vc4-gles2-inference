@@ -2154,6 +2154,7 @@ vector<float> Session::step(int token, int pos, bool want_logits){
                 GPU& g; Clock::time_point t0; long d0; unsigned long long n0; int pos;
                 unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS];
                 long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS];
+                unsigned long long g0[GPU::CPU_CATS][GPU::GL_CALLS];
                 StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
                         n0(gg.cpu_draw_ns_), pos(p) {
                         for (int c = 0; c < GPU::CPU_CATS; ++c) {
@@ -2161,6 +2162,7 @@ vector<float> Session::step(int token, int pos, bool want_logits){
                                 cd0[c] = gg.cpu_cat_draw_ns_[c];
                                 cc0[c] = gg.cpu_cat_draws_[c];
                                 cl0[c] = gg.cpu_cat_calls_[c];
+                                for (int k = 0; k < GPU::GL_CALLS; ++k) g0[c][k] = gg.gl_calls_[c][k];
                         }
                 }
                 ~StepProf() {
@@ -2177,6 +2179,8 @@ vector<float> Session::step(int token, int pos, bool want_logits){
                                 g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
                                 g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
                                 g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
+                                for (int k = 0; k < GPU::GL_CALLS; ++k)
+                                        g.cpu_step_gl_calls_[c][k] += g.gl_calls_[c][k] - g0[c][k];
                         }
                         ++g.cpu_prof_steps_;
                         g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);

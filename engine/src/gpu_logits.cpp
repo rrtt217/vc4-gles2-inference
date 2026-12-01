@@ -39,11 +39,11 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 use_program(p);
                 bind_tex(0, m.tex); set_sampler(p, "W", 0);
                 bind_tex(1, x); set_sampler(p, "X", 1);
-                glUniform1f(uloc(p, "ws"), m.scale);
+                uniform1f(uloc(p, "ws"), m.scale);
                 if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
                 setup_attrib(p);
-                glViewport(0, i, (m.rows + 1) / 2, 1);
-                tri();
+                viewport(0, i, (m.rows + 1) / 2, 1);
+                draw_tri();
             }
             return;
         }
@@ -87,14 +87,14 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
                 GLuint p = logits_packed_ ? x_top2_fast_packed(tiles[i].rows, chunk)
                           : x_top2_fast(tiles[i].rows, chunk);
                 bind_fbo(candidate_target_.fbo);
-                glViewport(0, i, chunks * 2, 1);
+                viewport(0, i, chunks * 2, 1);
                 use_program(p);
                 bind_tex(0, logits_target_.tex);
                 set_sampler(p, "L", 0);
-                glUniform1f(uloc(p, "tr"), (float)i);
-                glUniform1f(uloc(p, "nr"), (float)rows);
+                uniform1f(uloc(p, "tr"), (float)i);
+                uniform1f(uloc(p, "nr"), (float)rows);
                 setup_attrib(p);
-                tri();
+                draw_tri();
             }
             if (needs_finish()) { glFlush(); glFinish(); }
             vector<uint8_t> raw = read_bytes(candidate_target_, out_w, rows);
@@ -127,15 +127,15 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
             GLuint p = logits_packed_ ? x_top2_packed(tiles[i].rows, chunk)
                           : x_top2(tiles[i].rows, chunk);
             bind_fbo(candidate_target_.fbo);
-            glViewport(0, i, chunks * 3, 1);
+            viewport(0, i, chunks * 3, 1);
             use_program(p);
             bind_tex(0, logits_target_.tex);
             set_sampler(p, "L", 0);
-            glUniform1f(uloc(p, "tr"), (float)i);
-            glUniform1f(uloc(p, "nr"), (float)rows);
-            glUniform1f(uloc(p, "invt"), 1.0f / max(0.0001f, temp));
+            uniform1f(uloc(p, "tr"), (float)i);
+            uniform1f(uloc(p, "nr"), (float)rows);
+            uniform1f(uloc(p, "invt"), 1.0f / max(0.0001f, temp));
             setup_attrib(p);
-            tri();
+            draw_tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         vector<uint8_t> raw = read_bytes(candidate_target_, out_w, rows);
@@ -290,14 +290,14 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
         for (int i = 0; i < rows; ++i) {
             GLuint p = x_top2_fast_packed(tiles[i].rows, chunk);
             bind_fbo(argmax_chunk_.fbo);
-            glViewport(0, i, ((tiles[i].rows + chunk - 1) / chunk) * 2, 1);
+            viewport(0, i, ((tiles[i].rows + chunk - 1) / chunk) * 2, 1);
             use_program(p);
             bind_tex(0, logits_target_.tex);
             set_sampler(p, "L", 0);
-            glUniform1f(uloc(p, "tr"), (float)i);
-            glUniform1f(uloc(p, "nr"), (float)rows);
+            uniform1f(uloc(p, "tr"), (float)i);
+            uniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            tri();
+            draw_tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("stage1");
@@ -329,13 +329,13 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
         {
             GLuint p = x_top1_group(max_chunks);
             bind_fbo(argmax_group_.fbo);
-            glViewport(0, 0, groups, rows);
+            viewport(0, 0, groups, rows);
             use_program(p);
             bind_tex(0, argmax_chunk_.tex);
             set_sampler(p, "L", 0);
-            glUniform1f(uloc(p, "nr"), (float)rows);
+            uniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            tri();
+            draw_tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("group");
@@ -344,13 +344,13 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
         {
             GLuint p = x_top1_final(groups);
             bind_fbo(argmax_tile_.fbo);
-            glViewport(0, 0, 1, rows);
+            viewport(0, 0, 1, rows);
             use_program(p);
             bind_tex(0, argmax_group_.tex);
             set_sampler(p, "L", 0);
-            glUniform1f(uloc(p, "nr"), (float)rows);
+            uniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            tri();
+            draw_tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("final");

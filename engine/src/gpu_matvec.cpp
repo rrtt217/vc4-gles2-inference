@@ -67,17 +67,17 @@ void GPU::matvec_add_rf_xrow(const Mat& m, GLuint x, int xrow, GLuint residual,
         bind_tex(0, m.tex); set_sampler(p, "W", 0);
         bind_tex(1, x); set_sampler(p, "X", 1);
         bind_tex(2, residual); set_sampler(p, "R", 2);
-        glUniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "ws"), m.scale);
         // The pair form emits `xr`; the non-pair xrow form does too.
         // The context plane is att_seq_ tall; the row is the source position.
-        glUniform1f(uloc(p, "xr"), ((float)xrow + 0.5f) / (float)att_seq_);
+        uniform1f(uloc(p, "xr"), ((float)xrow + 0.5f) / (float)att_seq_);
         if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         setup_attrib(p);
         const int strip = std::min(kDrawCap, m.rows);
         for (int x0 = 0; x0 < m.rows; x0 += strip) {
                 const int w = std::min(strip, m.rows - x0);
-                glViewport(x0, 0, w, 1);
-                tri();
+                viewport(x0, 0, w, 1);
+                draw_tri();
         }
         layer_finish("NF_MAT");
 }
@@ -142,13 +142,13 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
             set_sampler(p, "P", 2);
             bind_tex(3, residual);
             set_sampler(p, "R", 3);
-            glUniform1f(uloc(p, "ps"), m.q4_param_scale);
+            uniform1f(uloc(p, "ps"), m.q4_param_scale);
         } else {
             bind_tex(2, residual);
             set_sampler(p, "R", 2);
         }
         // The q4 kernels take their scale as "ps"; "ws" does not exist there.
-        if (m.type != WeightType::INT4) glUniform1f(uloc(p, "ws"), m.scale);
+        if (m.type != WeightType::INT4) uniform1f(uloc(p, "ws"), m.scale);
         if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         // The bias arm's sampler: unit 4 is free here (W 0, X 1, R 2, WS 3), and
         // a kernel without the arm has no `B` uniform, so the bind only happens
@@ -168,8 +168,8 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
         const int strip = min(cap, ow);
         for (int x0 = 0; x0 < ow; x0 += strip) {
             int w = min(strip, ow - x0);
-            glViewport(x0, out_row, w, 1);
-            tri();
+            viewport(x0, out_row, w, 1);
+            draw_tri();
         }
         layer_finish("NF_MAT");
     }
@@ -265,9 +265,9 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
         if (m.type == WeightType::INT4) {
             bind_tex(2, m.q4_param_tex);
             set_sampler(p, "P", 2);
-            glUniform1f(uloc(p, "ps"), m.q4_param_scale);
+            uniform1f(uloc(p, "ps"), m.q4_param_scale);
         } else {
-            glUniform1f(uloc(p, "ws"), m.scale);
+            uniform1f(uloc(p, "ws"), m.scale);
             if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         }
         setup_attrib(p);
@@ -290,7 +290,7 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
         const int strip = std::min(cap, m.rows);
         for (int x0 = 0; x0 < m.rows; x0 += strip) {
             int w = min(strip, m.rows - x0);
-            glViewport(x0, row, w, 1);
-            tri();
+            viewport(x0, row, w, 1);
+            draw_tri();
         }
     }

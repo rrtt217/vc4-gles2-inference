@@ -209,6 +209,8 @@ GLuint GPU::upload_input(const vector<float>& x){ return upload_activations(x); 
 void GPU::init_persistent(int dim, int layers, const vector<float>& rms_att,
                         const vector<float>& rms_ffn, const vector<float>& rms_final){
         layer_fast_finish_ = true;
+        // PROFILE_CPU is latched here so the hot path only reads a bool.
+        cpu_prof_on_ = env_flag("PROFILE_CPU");
         // rmsnorm() sizes its target from att_dim_, which init_attention sets
         // on the fused path; the CPU loop's A/B probe calls rmsnorm without it.
         att_dim_ = dim;

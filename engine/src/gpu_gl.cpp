@@ -27,7 +27,7 @@
 
 vector<uint8_t> GPU::read_bytes(Target& t, int w, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -38,12 +38,12 @@ void GPU::check_program_runs(GLuint p, const string& key){
         if (getenv("NO_SHADER_SELFTEST")) return;
         if (probe_.tex == 0) probe_ = make_target(1, 1);
         bind_fbo(probe_.fbo);
-        glViewport(0, 0, 1, 1);
+        viewport(0, 0, 1, 1);
         glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         use_program(p);
         setup_attrib(p);
-        tri();
+        draw_tri();
         glFinish();
         vector<uint8_t> b = read_bytes(probe_, 1, 1);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -61,6 +61,7 @@ void GPU::bind_tex(int unit, GLuint tex) {
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, tex);
         g_bound_tex[unit] = tex;
+        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_BIND];
     }
 
 // Bind a texture for a *client upload*.  `bind_tex()` skips the glActiveTexture
@@ -88,6 +89,7 @@ void GPU::use_program(GLuint prog) {
         if (g_cur_prog == prog) return;
         glUseProgram(prog);
         g_cur_prog = prog;
+        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_PROG];
     }
 
 void GPU::set_sampler(GLuint prog, const char* name, int unit) {
@@ -99,10 +101,10 @@ void GPU::set_sampler(GLuint prog, const char* name, int unit) {
             if (e.name != name) continue;
             if (e.unit == unit) return;
             e.unit = unit;
-            glUniform1i(uloc(prog, name), unit);
+            uniform1i(uloc(prog, name), unit);
             return;
         }
-        glUniform1i(uloc(prog, name), unit);
+        uniform1i(uloc(prog, name), unit);
         v.push_back({name, unit});
     }
 
@@ -114,6 +116,7 @@ void GPU::setup_attrib(GLuint prog) {
         if (attrib_ready_ && loc == attrib_p_) return;
         glEnableVertexAttribArray((GLuint)loc);
         glVertexAttribPointer((GLuint)loc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_ATTR];
         attrib_p_ = loc;
         attrib_ready_ = true;
     }
@@ -249,7 +252,7 @@ void GPU::init_gl(){
 
 vector<int32_t> GPU::read_i32_rows(Target& t, int w, int y, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -265,7 +268,7 @@ vector<int32_t> GPU::read_i32_rows(Target& t, int w, int y, int h){
 vector<float> GPU::read_proj(Target& t, int w, int h){
         if (proj_fmt_ == XFormat::F32) {
                 bind_fbo(t.fbo);
-                glViewport(0, 0, t.w, t.h);
+                viewport(0, 0, t.w, t.h);
                 vector<uint8_t> b((size_t)w * h * 4);
                 note_sync();
                 glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -291,7 +294,7 @@ vector<float> GPU::read_proj(Target& t, int w, int h){
 
 vector<int32_t> GPU::read_i32(Target& t, int w, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -314,11 +317,11 @@ void GPU::draw_row(GLuint prog, int w, int h){
             // Split into strips; gl_FragCoord.x is absolute, so the shader is
             // unchanged.  Xe drives the wide draw in one piece (its own rounding).
             for (int x0 = 0; x0 < w; x0 += kDrawCap) {
-                glViewport(x0, 0, std::min(kDrawCap, w - x0), h);
-                tri();
+                viewport(x0, 0, std::min(kDrawCap, w - x0), h);
+                draw_tri();
             }
         } else {
-            glViewport(0, 0, w, h);
-            tri();
+            viewport(0, 0, w, h);
+            draw_tri();
         }
 }

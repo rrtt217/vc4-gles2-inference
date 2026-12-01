@@ -163,9 +163,9 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                 // every row of every later batch off by a stretch, which is
                 // exactly what RWKV_PREFILL_CHECK reports on a 100-token prompt
                 // while a short prompt (one block size) looks clean.
-                glUniform1f(uloc(p, "xh"), (float)tin.h);
-                glUniform1f(uloc(p, "xw"), (float)tstride);
-                glUniform1f(uloc(p, "ws"), m.scale);
+                uniform1f(uloc(p, "xh"), (float)tin.h);
+                uniform1f(uloc(p, "xw"), (float)tstride);
+                uniform1f(uloc(p, "ws"), m.scale);
                 setup_attrib(p);
                 int b = 0;
                 while (b < (int)xs.size()) {
@@ -175,15 +175,15 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         // The serial path's Mat view: the same matrix with its
                         // scale pre-multiplied by this group's 2^k.  A power of
                         // two, so the multiply the kernel does is exact.
-                        glUniform1f(uloc(p, "ws"), k > 0 ? std::ldexp(m.scale, k) : m.scale);
+                        uniform1f(uloc(p, "ws"), k > 0 ? std::ldexp(m.scale, k) : m.scale);
                         const int yn = (int)i * (int)N + b;
                         int strip = std::min(strip_cap, m.rows);
                         if (needs_finish())
                                 strip = std::max(1, std::min(strip, strip_cap / (b1 - b)));
                         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                                 const int w = std::min(std::max(1, strip), m.rows - x0);
-                                glViewport(x0, yn, w, b1 - b);
-                                tri();
+                                viewport(x0, yn, w, b1 - b);
+                                draw_tri();
                         }
                         b = b1;
                 }

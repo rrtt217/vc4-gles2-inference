@@ -361,7 +361,7 @@ GLuint GPU::ln_affine(GLuint x, GLuint wb, Target& out){
         GLuint ps = x_prog("lns_" + to_string(dim), rwkv_ln_stats(dim, res_fmt_));
         bind_fbo(stat.fbo); use_program(ps);
         bind_tex(0, x); set_sampler(ps, "X", 0);
-        glUniform1f(uloc(ps, "eps"), rwkv_eps_);
+        uniform1f(uloc(ps, "eps"), rwkv_eps_);
         draw_row(ps, 2);
         GLuint pn = x_prog("lnn_" + to_string(dim), rwkv_ln_norm(dim, res_fmt_));
         bind_fbo(out.fbo); use_program(pn);
@@ -390,7 +390,7 @@ GLuint GPU::ln_affine_p(GLuint x, GLuint wb, Target& out){
         GLuint ps = x_prog("lnsp_" + to_string(dim), ::rwkv_ln_stats_p(dim));
         bind_fbo(stat.fbo); use_program(ps);
         bind_tex(0, x); set_sampler(ps, "X", 0);
-        glUniform1f(uloc(ps, "eps"), rwkv_eps_);
+        uniform1f(uloc(ps, "eps"), rwkv_eps_);
         draw_row(ps, 2);
         GLuint pn = x_prog("lnp_" + to_string(dim), ::rwkv_ln_norm_p(dim));
         bind_fbo(out.fbo); use_program(pn);
@@ -590,12 +590,12 @@ GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint k
             // the fragments and their arithmetic are identical either way.
             const int rps = kDrawCap / hs;
             for (int y0 = 0; y0 < ROWS; y0 += rps) {
-                glViewport(0, y0, hs, std::min(rps, ROWS - y0));
-                tri();
+                viewport(0, y0, hs, std::min(rps, ROWS - y0));
+                draw_tri();
             }
         } else {
-            glViewport(0, 0, hs, ROWS);
-            tri();
+            viewport(0, 0, hs, ROWS);
+            draw_tri();
         }
         // out: dot the updated state with r.
         GLuint po = x_prog("rwkv_wkv_out_" + shape, ::rwkv_wkv_out(H, hs));

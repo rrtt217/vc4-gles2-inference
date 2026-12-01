@@ -603,7 +603,6 @@ private:
     GLuint uloc_prog_ = 0;
     vector<ULocRec>* uloc_tab_ = nullptr;
     GLint uloc(GLuint prog, const char* name);
-    void draw_tri();
     long draws_ = 0;
     // ---- PROFILE_CPU ------------------------------------------------------
     // Where a token's CPU time goes.  tri() is the one draw entry: it issues
@@ -614,14 +613,15 @@ private:
 public:
     enum CpuCat { CPU_MATVEC = 0, CPU_ATTN, CPU_FFN, CPU_RMS, CPU_LOGITS, CPU_OTHER, CPU_CATS };
     static unsigned long long cpu_ns_now();
-    bool cpu_prof() const;
-    void tri();
+    bool cpu_prof() const { return cpu_prof_on_; }
+    void draw_tri();
     void cpu_prof_report() const;
     struct CpuScope {
         CpuScope(GPU* g_, int c_);
         ~CpuScope();
         GPU* g; int c; int prev; unsigned long long t0;
     };
+    bool cpu_prof_on_ = false;   // PROFILE_CPU, latched at renderer setup
     long cpu_cat_ = CPU_OTHER;
     unsigned long long cpu_draw_ns_ = 0;       // time inside glDrawArrays
     long cpu_prof_draws_ = 0;
@@ -640,6 +640,30 @@ public:
     long cpu_step_scope_calls_[CPU_CATS] = {};
     unsigned long long cpu_step_cat_draw_ns_[CPU_CATS] = {};
     long cpu_step_cat_draws_[CPU_CATS] = {};
+    // The GL calls the state setters actually issue (the caches in gpu_gl.cpp
+    // mean a call site is not a GL call).  One counter a class, per category.
+    enum GlCall { GL_BIND = 0, GL_UNIF, GL_PROG, GL_VIEW, GL_ATTR, GL_CALLS };
+    unsigned long long gl_calls_[CPU_CATS][GL_CALLS] = {};
+    unsigned long long cpu_step_gl_calls_[CPU_CATS][GL_CALLS] = {};
+    // Inline so the default path is the shipped gl* call plus one predictable
+    // branch: the instrumented build must not cost the unprofiled run anything
+    // (measured before this change: +0.5-1.3% wall, 2026-12-01).
+    void viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+        glViewport(x, y, w, h);
+        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_VIEW];
+    }
+    void uniform1f(GLint loc, GLfloat v) {
+        glUniform1f(loc, v);
+        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
+    void uniform1i(GLint loc, GLint v) {
+        glUniform1i(loc, v);
+        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
+    void uniform2f(GLint loc, GLfloat a, GLfloat b) {
+        glUniform2f(loc, a, b);
+        if (cpu_prof_on_) ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
     long syncs_ = 0;
     void note_sync() { ++syncs_; }
     GLint aloc(GLuint prog, const char* name);
