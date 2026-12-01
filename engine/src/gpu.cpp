@@ -123,8 +123,15 @@ bool GPU::rms_fused() const{
     }
 
 bool GPU::needs_finish() const{
-        if (getenv("FORCE_GLFINISH")) return true;
-        return renderer_.find("VC4") != string::npos || renderer_.find("VideoCore") != string::npos;
+        // Driver property, fixed once the renderer string is known; the two
+        // string searches used to run on every layer_finish (80 a decode step),
+        // which showed up in the attention setup's residual.
+        if (needs_finish_cache_ >= 0) return needs_finish_cache_ != 0;
+        const bool v = getenv("FORCE_GLFINISH") != nullptr ||
+                       renderer_.find("VC4") != string::npos ||
+                       renderer_.find("VideoCore") != string::npos;
+        needs_finish_cache_ = v ? 1 : 0;
+        return v;
     }
 
 AttnConfig GPU::att_cfg(int segk, bool accumulate) const{

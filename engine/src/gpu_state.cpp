@@ -15,6 +15,7 @@
 #include "gpu.h"
 #include "gpu_internal.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,6 +107,7 @@ void GPU::draw_tri() {
 void GPU::cpu_prof_decode_begin() {
         cpu_prof_warm_ = true;   // from here on every step is steady
         cpu_prof_steps_ = 0;
+        attn_key_ns_ = attn_uloc_ns_ = attn_coord_ns_ = attn_fbo_ns_ = 0;
         cpu_step_wall_ns_ = 0;
         cpu_step_draw_ns_ = 0;
         cpu_step_draws_ = 0;
@@ -118,7 +120,8 @@ void GPU::cpu_prof_decode_begin() {
                 cpu_step_cat_draws_[c] = 0;
                 cpu_step_cat_finish_ns_[c] = 0;
                 cpu_step_cat_finish_calls_[c] = 0;
-                cpu_step_gl_calls_[c][0] = 0;
+                cpu_step_cat_gl_ns_[c] = 0;
+                for (int k = 0; k < GL_CALLS; ++k) cpu_step_gl_calls_[c][k] = 0;
         }
 }
 
@@ -199,6 +202,33 @@ void GPU::cpu_prof_report() const {
                      << " prog=" << (double)cpu_step_gl_calls_[c][GL_PROG] / dd
                      << " view=" << (double)cpu_step_gl_calls_[c][GL_VIEW] / dd
                      << " attr=" << (double)cpu_step_gl_calls_[c][GL_ATTR] / dd << "\n";
+        }
+        {
+                // PROF_ATTN_SPLIT: the attention entry's setup, split into the
+                // key+x_prog call, uloc, the explicit coordinate/rope work and
+                // the residual (bind/uniform/finish).  attn_setup is the same
+                // scope - draw the attn table above prints, so the four terms
+                // must close on it.
+                const double attn_setup = (double)(cpu_step_scope_ns_[CPU_ATTN] -
+                                                   cpu_step_cat_draw_ns_[CPU_ATTN]) / 1e6 / per_token;
+                const double a = (double)attn_key_ns_ / 1e6 / per_token;
+                const double b = (double)attn_uloc_ns_ / 1e6 / per_token;
+                const double c = (double)attn_coord_ns_ / 1e6 / per_token;
+                const double d = attn_setup - a - b - c;
+                const double sum = a + b + c + d;
+                const double err = attn_setup > 0 ? 100.0 * std::fabs(sum - attn_setup) / attn_setup : 0.0;
+                cerr << "PROF_ATTN_SPLIT a=" << a << " b=" << b << " c=" << c
+                     << " d=" << d << " total=" << attn_setup << " err=" << err << "%\n";
+                // d's own split: bind_fbo is a GL call but its timing was not in
+                // the gl column, so this says whether the residual is the
+                // necessary target bind or CPU work we can still remove.
+                const double d_fbo = (double)attn_fbo_ns_ / 1e6 / per_token;
+                const double d_gl = (double)cpu_step_cat_gl_ns_[CPU_ATTN] / 1e6 / per_token;
+                const double d_finish = (double)cpu_step_cat_finish_ns_[CPU_ATTN] / 1e6 / per_token;
+                const double d_other = d - d_fbo - d_gl - d_finish;
+                cerr << "PROF_ATTN_D fbo=" << d_fbo << " gl=" << d_gl
+                     << " finish=" << d_finish << " other=" << d_other
+                     << " d=" << d << "\n";
         }
 }
 

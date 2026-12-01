@@ -457,15 +457,35 @@ GLuint GPU::x_rms_norm(bool use_eps_uniform){
 static string seg_suffix(int k) { return k > 0 ? "_s" + to_string(k) : string(); }
 
 GLuint GPU::x_v(int segk, bool accumulate){
-        return x_prog("xv_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
-                          seg_suffix(segk) + (accumulate ? "_add" : ""),
-                      ::att_v(att_cfg(segk, accumulate), act_fmt_));
+        AttnConfig c = att_cfg(segk, accumulate);
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
+        k = key64(k, (uint64_t)accumulate);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)(uint32_t)c.qbatch);
+        k = key64(k, (uint64_t)c.stats_batched);
+        k = key64(k, (uint64_t)(uint32_t)c.stats_rows);
+        k = key64(k, (uint64_t)c.v_batch);
+        return x_prog_cached(k,
+            [&]{ return "xv_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
+                        seg_suffix(segk) + (accumulate ? "_add" : ""); },
+            [&]{ return ::att_v(c, act_fmt_); });
     }
 
 GLuint GPU::x_v_fold(int n, bool accumulate){
-        return x_prog("xvf_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
-                          "_" + to_string(n) + (accumulate ? "_add" : ""),
-                      att_v_fold_shader(att_cfg(), act_fmt_, n, accumulate));
+        AttnConfig c = att_cfg();
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)n);
+        k = key64(k, (uint64_t)accumulate);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        return x_prog_cached(k,
+            [&]{ return "xvf_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
+                        "_" + to_string(n) + (accumulate ? "_add" : ""); },
+            [&]{ return att_v_fold_shader(c, act_fmt_, n, accumulate); });
     }
 
 // ROW2 (init_attention): the qkv plane is two rows deep, pair p at (p/2, p&1).
@@ -479,25 +499,63 @@ static bool qkv_row2(const Target& t) { return t.h == 2; }
 GLuint GPU::x_kv_rope(int segk){
         AttnConfig c = att_cfg(segk);
         c.qkv_row2 = qkv_row2(qkv_target_);
-        return x_prog("xkv" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""), att_kv_rope(c));
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
+        k = key64(k, (uint64_t)c.qkv_row2);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.texels);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
+        k = key64(k, (uint64_t)c.kv.vstep);
+        return x_prog_cached(k,
+            [&]{ return "xkv" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return att_kv_rope(c); });
     }
 
 GLuint GPU::x_vscale(){
         AttnConfig c = att_cfg();
         c.qkv_row2 = qkv_row2(qkv_target_);
-        return x_prog(std::string("xvscale") + (c.qkv_row2 ? "_r2" : ""), ::att_vscale(c));
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.qkv_row2);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.texels);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
+        k = key64(k, (uint64_t)c.kv.vstep);
+        return x_prog_cached(k,
+            [&]{ return std::string("xvscale") + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return ::att_vscale(c); });
     }
 
 GLuint GPU::x_qnorm(){
         AttnConfig c = att_cfg();
         c.qkv_row2 = qkv_row2(qkv_target_);
-        return x_prog(std::string("xqn") + (c.qkv_row2 ? "_r2" : ""), att_qnorm_scale(c));
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.qkv_row2);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        return x_prog_cached(k,
+            [&]{ return std::string("xqn") + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return att_qnorm_scale(c); });
     }
 
 GLuint GPU::x_qrot(int segk){
         AttnConfig c = att_cfg(segk);
         c.qkv_row2 = qkv_row2(qkv_target_);
-        return x_prog("xqr" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""), att_qrot(c));
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
+        k = key64(k, (uint64_t)c.qkv_row2);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        return x_prog_cached(k,
+            [&]{ return "xqr" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return att_qrot(c); });
     }
 
 GLuint GPU::x_score(int segk, bool q_from_qkv){
@@ -509,11 +567,31 @@ GLuint GPU::x_score(int segk, bool q_from_qkv){
         // so the height, not the width, says whether this target is the Q plane.
         c.q_width = q_from_qkv ? qkv_target_.w : c.dim / 2;
         c.qkv_row2 = q_from_qkv && qkv_row2(qkv_target_);
-        return x_prog("xsc" + seg_suffix(segk) + (q_from_qkv ? "_qkvq" : "") +
-                          (c.qkv_row2 ? "_r2" : ""), att_score(c));
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
+        k = key64(k, (uint64_t)q_from_qkv);
+        k = key64(k, (uint64_t)(uint32_t)c.q_width);
+        k = key64(k, (uint64_t)(uint32_t)c.q_rows);
+        k = key64(k, (uint64_t)c.qkv_row2);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        return x_prog_cached(k,
+            [&]{ return "xsc" + seg_suffix(segk) + (q_from_qkv ? "_qkvq" : "") +
+                        (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return att_score(c); });
     }
 
-GLuint GPU::x_stats(int segk){ return x_prog("xst" + seg_suffix(segk), ::att_stats(att_cfg(segk))); }
+GLuint GPU::x_stats(int segk){
+        AttnConfig c = att_cfg(segk);
+        uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        return x_prog_cached(k,
+            [&]{ return "xst" + seg_suffix(segk); },
+            [&]{ return ::att_stats(c); });
+    }
 
 // The qbatch variants bake n into the shader text (QB) and take the position's
 // row offset qrow0 as a uniform; the serial getters above stay qbatch = 1.

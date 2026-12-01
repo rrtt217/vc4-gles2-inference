@@ -6,6 +6,8 @@
 #include "shaders.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -486,6 +488,7 @@ public:
     std::vector<int> qkv_values(int rows);
     unsigned long long qkv_hash(int rows);
     bool needs_finish() const;
+    mutable int needs_finish_cache_ = -1;   // -1 unknown, 0/1 after the renderer string is set
     bool rms_fused() const;
     int max_target_dim() const { return max_target_dim_; }
     // GL_MAX_TEXTURE_IMAGE_UNITS: how many samplers one draw may bind.
@@ -501,6 +504,26 @@ public:
 private:
     AttnConfig att_cfg(int segk = 0, bool accumulate = false) const;
     GLuint x_prog(const string& key, const string& src);
+    // Integer-key front for the attention programs: the key and the shader
+    // text are built only on a miss, so a steady decode step does no string
+    // concatenation and no GLSL source generation for a program it already
+    // has.  The u64 must contain every input the text depends on.
+    static uint64_t key64(uint64_t h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+    template <class KeyF, class SrcF>
+    GLuint x_prog_cached(uint64_t k, KeyF keyf, SrcF srcf) {
+        // GLSL_OVERRIDE deliberately replaces a key's text; the integer cache
+        // must not hide that, so the override path keeps going through x_prog.
+        static const bool bypass = getenv("GLSL_OVERRIDE") != nullptr;
+        if (bypass) return x_prog(keyf(), srcf());
+        auto it = prog_u64_.find(k);
+        if (it != prog_u64_.end()) return it->second;
+        GLuint p = x_prog(keyf(), srcf());
+        prog_u64_.emplace(k, p);
+        return p;
+    }
     GLuint x_q8(int rows, int cols, bool wrow = false);
     GLuint x_q8_batch(int rows, int cols, bool wrow);
     GLuint x_q6(int rows, int cols, bool wrow = false);
@@ -587,6 +610,9 @@ private:
     EGLDisplay dpy_ = EGL_NO_DISPLAY;
     EGLContext ctx_ = EGL_NO_CONTEXT;
     unordered_map<string, GLuint> programs_;
+    // The attention integer front: x_prog_cached() stores the same GLuint the
+    // string-keyed cache would, keyed by the full input set (see key64()).
+    unordered_map<uint64_t, GLuint> prog_u64_;
     // Which shader text each key in programs_ was built from.  A key alone is
     // not enough: the same key produces different GLSL for another model or
     // format plan, and the entry used to be returned without looking at the
@@ -649,6 +675,13 @@ public:
     // Only the step() deltas are reported: the startup draws (bias uploads,
     // the CLI prefix-cache build) are not part of a token.
     long cpu_prof_steps_ = 0;
+    // PROF_ATTN_SPLIT: attention entry setup split.  Reset at decode begin so
+    // the numbers are the decode loop's.  a = key+x_prog, b = uloc, c = the
+    // explicit coordinate/rope work, d = the residual (bind/uniform/finish).
+    unsigned long long attn_key_ns_ = 0;
+    unsigned long long attn_uloc_ns_ = 0;
+    unsigned long long attn_coord_ns_ = 0;
+    unsigned long long attn_fbo_ns_ = 0;
     unsigned long long cpu_step_wall_ns_ = 0;
     unsigned long long cpu_step_draw_ns_ = 0;
     long cpu_step_draws_ = 0;
@@ -717,6 +750,10 @@ public:
     vector<ULocRec>* aloc_tab_ = nullptr;
     struct SampRec { const char* name; int unit; };
     unordered_map<GLuint, vector<SampRec>> sampler_set_;
+    // The per-program vector for the program used last; a draw sets several
+    // samplers on one program, so this removes the repeated hash lookup.
+    GLuint sampler_prog_ = 0;
+    vector<SampRec>* sampler_tab_ = nullptr;
     unordered_map<int, GLuint> input_textures_;
     unordered_map<int, GLuint> input_textures2_;  // pair-of-positions activation
     unordered_map<int, Target> targets_;
@@ -811,6 +848,9 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rope_tex_ = 0;
     int att_dim_ = 0, att_kv_dim_ = 0, att_heads_ = 0, att_kv_heads_ = 0;
     int att_head_dim_ = 0, att_seq_ = 0;
+    // Bumped by init_attention; the attention integer program keys include it,
+    // so a model swap cannot reuse a program built from another config.
+    uint64_t att_cfg_epoch_ = 0;
     bool att_rope_half_ = false;
     bool att_qk_norm_ = false;
     bool att_qkv_pair_ = false;  // qkv target holds two q16 per texel

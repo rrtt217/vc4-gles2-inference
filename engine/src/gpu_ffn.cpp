@@ -12,7 +12,9 @@
 #include "xformat.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 GLuint GPU::ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
@@ -474,6 +476,20 @@ GLuint GPU::ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden
         return swiglu_pair2row(ab, hidden, out, hs);
 }
 
+// The skip_env switches are process constants and layer_finish runs on every
+// decode draw.  Cache by name without spelling getenv("NF_...") here: the
+// switch inventory only knows the registry's names, and the dynamic getenv
+// this replaces was invisible to it.
+static bool env_flag_cached(const char* name) {
+        if (!name) return false;
+        static std::unordered_map<std::string, bool> cache;
+        auto it = cache.find(name);
+        if (it != cache.end()) return it->second;
+        const bool v = getenv(name) != nullptr;
+        cache.emplace(name, v);
+        return v;
+}
+
 void GPU::layer_finish(const char* skip_env){
         const bool prof = cpu_prof();
         const unsigned long long t0 = prof ? cpu_ns_now() : 0;
@@ -483,10 +499,13 @@ void GPU::layer_finish(const char* skip_env){
             g->cpu_finish_ns_ += d; ++g->cpu_finish_calls_;
             g->cpu_cat_finish_ns_[g->cpu_cat_] += d; ++g->cpu_cat_finish_calls_[g->cpu_cat_];
         } } fin{this, prof, t0};
-        bool skip = skip_env && getenv(skip_env);
-        if (skip_env && layer_fast_finish_ && !getenv("LAYER_SAFE_FINISH")) {
-            string s(skip_env);
-            if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT") skip = true;
+        bool skip = skip_env && env_flag_cached(skip_env);
+        if (skip_env && layer_fast_finish_) {
+            static const bool safe_finish = getenv("LAYER_SAFE_FINISH") != nullptr;
+            if (!safe_finish) {
+                string s(skip_env);
+                if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT") skip = true;
+            }
         }
         if (skip) return;
         if (needs_finish()) { glFlush(); glFinish(); }

@@ -18,6 +18,30 @@
 #include <string>
 #include <vector>
 
+namespace {
+// PROF_ATTN_SPLIT's a and c terms.  Both are RAII and both cost nothing when
+// PROFILE_CPU is off: one bool check at construction, which the branch
+// predictor folds away in the unprofiled run.
+struct AttnKeyScope {
+        GPU* g; bool on; unsigned long long t0;
+        explicit AttnKeyScope(GPU* g_) : g(g_), on(g_->cpu_prof()) {
+                if (on) t0 = GPU::cpu_ns_now();
+        }
+        ~AttnKeyScope() {
+                if (on) g->attn_key_ns_ += GPU::cpu_ns_now() - t0;
+        }
+};
+struct AttnCoordScope {
+        GPU* g; bool on; unsigned long long t0;
+        explicit AttnCoordScope(GPU* g_) : g(g_), on(g_->cpu_prof()) {
+                if (on) t0 = GPU::cpu_ns_now();
+        }
+        ~AttnCoordScope() {
+                if (on) g->attn_coord_ns_ += GPU::cpu_ns_now() - t0;
+        }
+};
+}  // namespace
+
 // Default-off probe (ATTN_DUP=qkv,rope,qknorm,qrot,score,stats,v or all):
 // replay one attention pass per layer.  Every shader involved is deterministic
 // and writes the same FBO from unchanged inputs, so the second draw reproduces
@@ -103,6 +127,8 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
                         bool hybrid, const vector<uint8_t>* layer_type, bool rope_none){
+        // A new model/config invalidates every attention integer key below.
+        ++att_cfg_epoch_;
         // v5: no rotation at all.  The causal/rope flags are AttnConfig, so the
         // builders emit NOROPE only for this caller.
         att_rope_none_ = rope_none;
@@ -318,14 +344,27 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
-            GLuint p = qkv.type == WeightType::T3
-                           ? x_t3_pair(qkv, wr)
-                           : x_prog("xqkvp_" + to_string(qkv.rows) + "_" +
+            GLuint p;
+            {
+                AttnKeyScope ks(this);
+                if (qkv.type == WeightType::T3) {
+                    p = x_t3_pair(qkv, wr);
+                } else {
+                    uint64_t k = key64(0x9e3779b97f4a7c15ull, (uint64_t)(uint32_t)qkv.rows);
+                    k = key64(k, (uint64_t)(uint32_t)qkv.cols);
+                    k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+                    k = key64(k, (uint64_t)wr);
+                    k = key64(k, (uint64_t)row2);
+                    k = key64(k, (uint64_t)consume);
+                    p = x_prog_cached(k,
+                        [&]{ return "xqkvp_" + to_string(qkv.rows) + "_" +
                                     to_string(qkv.cols) + "_" + x_format_name(act_fmt_) +
                                     (wr ? "_wr" : "") + (row2 ? "_r2" : "") +
-                                    (consume ? "_rc" : ""),
-                                    matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr, row2,
-                                                          consume));
+                                    (consume ? "_rc" : ""); },
+                        [&]{ return matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr, row2,
+                                                          consume); });
+                }
+            }
             bind_fbo(dst.fbo);
             viewport(0, row2 ? 0 : row, row2 ? (pairs + 1) / 2 : pairs, row2 ? 2 : 1);
             use_program(p);
@@ -478,8 +517,9 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // (QKV_DUMP=1 hashes every layer/position, 2 also prints the first two
         // positions).  This is how a 1-LSB scheduling difference is caught: the
         // row-pair family has produced one before.
-        if (getenv("QKV_DUMP") && layer < 8) {
-            const char* d = getenv("QKV_DUMP");
+        static const char* qkv_dump = getenv("QKV_DUMP");
+        if (qkv_dump && layer < 8) {
+            const char* d = qkv_dump;
             // ROW2: qkv_values()/qkv_hash() read the shipped one-row layout.
             // The two-row target is decoded here, in matrix-row order, so the
             // two arms' dumps are the same lines in the same order; ROW2=0
@@ -512,7 +552,8 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         lap("probs");
         att_v(layer, pos, kv);
         if (attn_dup("v")) dup_price("v", [&]{ att_v(layer, pos, kv); });
-        if (getenv("ATT_DUMP") && pos == atoi(getenv("ATT_DUMP"))) dump_attention(layer, pos, kv);
+        static const char* att_dump = getenv("ATT_DUMP");
+        if (att_dump && pos == atoi(att_dump)) dump_attention(layer, pos, kv);
         lap("v");
         return att_out_.tex;
     }
@@ -529,7 +570,8 @@ void GPU::kv_vscale(int layer, int pos){
         // always agree.  It is per layer: the head max is a property of this
         // layer qkv, and one shared plane would be overwritten by the next
         // layer before the previous layer attention is read back.
-        GLuint p = x_vscale();
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_vscale(); }
         bind_fbo(vs_targets_[layer].fbo);
         viewport(0, pos, att_kv_heads_, 1);
         use_program(p);
@@ -564,7 +606,8 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
         if (att_qk_norm_ && !qn_inline) {
             if (qscale_target_.tex == 0 || qscale_target_.w != att_heads_)
                 qscale_target_ = make_target(att_heads_, 1);
-            GLuint pq = x_qnorm();
+            GLuint pq;
+            { AttnKeyScope ks(this); pq = x_qnorm(); }
             auto go = [&]{
                 bind_fbo(qscale_target_.fbo);
                 viewport(0, 0, att_heads_, 1);
@@ -593,8 +636,10 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             // The rope table is segmented with the KV cache, so the rotated-Q pass
             // reads the plane for *this* position's segment.  A one-segment session
             // is segment 0 and the shipped text, so this is the identical call.
-            const int qseg = seg_of(pos);
-            GLuint pr = x_qrot(qseg);
+            int qseg;
+            { AttnCoordScope cs(this); qseg = seg_of(pos); }
+            GLuint pr;
+            { AttnKeyScope ks(this); pr = x_qrot(qseg); }
             auto go_qrot = [&]{
                 bind_fbo(qrot_target_.fbo);
                 viewport(0, 0, att_dim_ / 2, 1);
@@ -631,6 +676,10 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             slap("qrot");
         }
 
+        const float invsqrt = [&] {
+            AttnCoordScope cs(this);
+            return 1.0f / sqrtf((float)att_head_dim_);
+        }();
         auto go_score = [&]{
             // Long context: one program and one draw a segment.  Segment k's
             // grid is `seg/2` wide and its fragments are the global positions
@@ -645,7 +694,8 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 // is still the Q plane when the width no longer does.
                 const bool q_plane = q_direct && (qkv_target_.h == 2 ||
                                                   qkv_target_.w != att_dim_ / 2);
-                GLuint p = x_score(k, q_plane);
+                GLuint p;
+                { AttnKeyScope ks(this); p = x_score(k, q_plane); }
                 // The last slice can be shorter than `seg` when the window does
                 // not divide evenly.  Drawing its full width would score pairs
                 // that hold no position, which then feed the stats scan and the
@@ -659,7 +709,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 bind_tex(1, (kv && k == 0) ? kv : kv_part(layer, k).tex);
                 set_sampler(p, "KV", 1);
                 uniform1f(uloc(p, "pos"), (float)pos);
-                uniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+                uniform1f(uloc(p, "invsqrt"), invsqrt);
                 setup_attrib(p);
                 draw_tri();
             }
@@ -673,7 +723,8 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
 void GPU::att_stats(int pos){
         if (att_nseg_ == 1) {
                 // The shipped form, unchanged: one draw into att_stats_ itself.
-                GLuint p0 = x_stats();
+                GLuint p0;
+                { AttnKeyScope ks(this); p0 = x_stats(); }
                 bind_fbo(att_stats_.fbo);
                 viewport(0, 0, att_heads_, 1);
                 use_program(p0);
@@ -698,7 +749,8 @@ void GPU::att_stats(int pos){
                 if (k >= (int)stats_parts_.size()) stats_parts_.resize(att_nseg_);
                 if (stats_parts_[k].tex == 0 || stats_parts_[k].w != att_heads_)
                     stats_parts_[k] = make_target(att_heads_, 1);
-                GLuint p = x_stats(k);
+                GLuint p;
+                { AttnKeyScope ks(this); p = x_stats(k); }
                 bind_fbo(stats_parts_[k].fbo);
                 viewport(0, 0, att_heads_, 1);
                 use_program(p);
@@ -811,7 +863,8 @@ void GPU::att_probs(int pos){
 void GPU::att_v(int layer, int pos, GLuint kv){
         // q16 score/stats layout has one packed texel per head; fused decode is mandatory.
         if (att_nseg_ == 1) {
-                GLuint p0 = x_v();
+                GLuint p0;
+                { AttnKeyScope ks(this); p0 = x_v(); }
                 bind_fbo(att_out_.fbo);
                 viewport(0, 0, att_out_.w, 1);
                 use_program(p0);
@@ -839,7 +892,8 @@ void GPU::att_v(int layer, int pos, GLuint kv){
             if (k >= (int)v_parts_.size()) v_parts_.resize(att_nseg_);
             if (v_parts_[k].tex == 0 || v_parts_[k].w != att_out_.w)
                 v_parts_[k] = make_target(att_out_.w, 1);
-            GLuint p = x_v(k, false);
+            GLuint p;
+            { AttnKeyScope ks(this); p = x_v(k, false); }
             bind_fbo(v_parts_[k].fbo);
             viewport(0, 0, att_out_.w, 1);
             use_program(p);
@@ -898,7 +952,8 @@ void GPU::att_v_fold(){
         for (int base = 0; base < att_nseg_; base += per_round, ++round) {
                 const int n = std::min(per_round, att_nseg_ - base);
                 const bool add = round > 0;
-                GLuint fp = x_v_fold(n, add);
+                GLuint fp;
+                { AttnKeyScope ks(this); fp = x_v_fold(n, add); }
                 const bool last = (base + n >= att_nseg_);
                 Target& dst = last ? att_out_
                                    : ((round & 1) ? v_fold_tmp2_ : v_fold_tmp_);
@@ -928,13 +983,15 @@ void GPU::kv_rope_write(int layer, int pos){
         // its offset inside that segment.  The rope table and the V step plane
         // carry the same cut, so every sampler this kernel reads is bound for
         // the segment it is writing.
-        const int sg = seg_of(pos);
+        int sg, off;
+        { AttnCoordScope cs(this); sg = seg_of(pos); off = seg_off(pos); }
         // The program is the one for *this* segment: SEGK is a compile-time
         // constant in its text, so the rope table's y and the V step plane's y
         // are both `pos - SEGK*SEG`.  Asking for segment 0's program while
         // writing segment k's row is how every position past the first segment
         // read the wrong rope pair (a silent, plausible-looking wrong number).
-        GLuint p = x_kv_rope(sg);
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_kv_rope(sg); }
         bind_fbo(kv_part(layer, sg).fbo);
         // The viewport's y is where the row goes, and the kernel's rope/V-step
         // fetch must read the *same* row of its segment-sized plane.  A
@@ -942,7 +999,7 @@ void GPU::kv_rope_write(int layer, int pos){
         // text, so this is the identical call; a split session writes into the
         // segment's own texture at the offset, and SEGK in the text makes the
         // rope table agree.
-        viewport(0, seg_off(pos), kv_.texels, 1);
+        viewport(0, off, kv_.texels, 1);
         use_program(p);
         // Bind every sampler to the unit the *program* declares.  The shipped
         // text puts QKV on unit 0 and RT on 1; a segmented text declares its
@@ -982,7 +1039,7 @@ void GPU::kv_rope_write(int layer, int pos){
         // plane it reads are segment-sized.  Handing it the global position
         // read past the end of both planes for every position past the first
         // segment.
-        if (!att_rope_none_) uniform1f(uloc(p, "pos"), (float)seg_off(pos));
+        if (!att_rope_none_) uniform1f(uloc(p, "pos"), (float)off);
         setup_attrib(p);
         draw_tri();
         att_finish();

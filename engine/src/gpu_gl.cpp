@@ -86,8 +86,11 @@ GLuint GPU::bound_tex(int u) { return (u >= 0 && u < 8) ? g_bound_tex[u] : 0; }
 
 void GPU::bind_fbo(GLuint fbo) {
         if (g_cur_fbo == fbo) return;
+        const bool attn_prof = cpu_prof_on_ && cpu_cat_ == CPU_ATTN;
+        const unsigned long long t0 = attn_prof ? cpu_ns_now() : 0;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         g_cur_fbo = fbo;
+        if (attn_prof) attn_fbo_ns_ += cpu_ns_now() - t0;
     }
 
 void GPU::use_program(GLuint prog) {
@@ -106,7 +109,11 @@ void GPU::set_sampler(GLuint prog, const char* name, int unit) {
         // Usually a sampler keeps one unit for the life of its program, so the
         // uniform is written once; the q4 kernels re-point R from unit 2 to 3, so
         // the cached unit is verified rather than assumed.
-        auto& v = sampler_set_[prog];
+        if (prog != sampler_prog_ || !sampler_tab_) {
+            sampler_tab_ = &sampler_set_[prog];
+            sampler_prog_ = prog;
+        }
+        auto& v = *sampler_tab_;
         for (auto& e : v) {
             if (e.name != name) continue;
             if (e.unit == unit) return;
@@ -132,6 +139,14 @@ void GPU::setup_attrib(GLuint prog) {
     }
 
 GLint GPU::uloc(GLuint prog, const char* name) {
+        // PROF_ATTN_SPLIT's b term: the lookup itself, only while the attention
+        // family is the current category.  The lambda books it on every return.
+        const bool attn_prof = cpu_prof_on_ && cpu_cat_ == CPU_ATTN;
+        const unsigned long long attn_t0 = attn_prof ? cpu_ns_now() : 0;
+        auto done = [&](GLint loc) {
+                if (attn_prof) attn_uloc_ns_ += cpu_ns_now() - attn_t0;
+                return loc;
+        };
         // The cache key is the name itself, not its address: several callers
         // pass the .c_str() of a temporary ("V" + to_string(k)), and a pointer
         // comparison then either misses every time or, worse, matches a stale
@@ -140,7 +155,7 @@ GLint GPU::uloc(GLuint prog, const char* name) {
             uloc_tab_ = &uloc_cache_[prog];
             uloc_prog_ = prog;
         }
-        for (const auto& e : *uloc_tab_) if (e.name == name) return e.loc;
+        for (const auto& e : *uloc_tab_) if (e.name == name) return done(e.loc);
         GLint loc = glGetUniformLocation(prog, name);
         // -1 is what a misspelt name and a name the compiler dropped both look
         // like, and glUniform* then silently does nothing: the kernel runs with
@@ -149,7 +164,7 @@ GLint GPU::uloc(GLuint prog, const char* name) {
                 fprintf(stderr, "program '%s': uniform '%s' not found (typo, or the "
                                 "compiler removed it)\n", g_prog_key.c_str(), name);
         uloc_tab_->push_back({name, loc});
-        return loc;
+        return done(loc);
     }
 
 void GPU::init_egl(){
@@ -224,6 +239,7 @@ void GPU::init_egl(){
         gpu_dmabuf_init(dpy_);
         const char* r = (const char*)glGetString(GL_RENDERER);
         renderer_ = r ? r : "";
+        needs_finish_cache_ = -1;   // the renderer string just became known
         // A software rasteriser is not a machine the pins apply to: the golden
         // strings and PPL are per GPU, and llvmpipe means the sandbox lost
         // /dev/dri (2026-11-15).  Say it once, loudly, so a green gate cannot be
