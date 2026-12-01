@@ -215,9 +215,12 @@ GLuint GPU::x_p2_split(int rows){
     }
 
 GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
-        return x_prog("xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) +
-                      (wrow ? "_wr" : ""),
-                      matvec_q8_pair_fused(rows, cols, act_fmt_, wrow));
+        KMatvec s = kg_pair_fused(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        std::string key = "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key, matvec_q8_pair_fused(rows, cols, act_fmt_, wrow)));
     }
 
 GLuint GPU::x_i4_pair(int rows, int cols){

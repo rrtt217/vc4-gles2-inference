@@ -334,6 +334,12 @@ probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surf
 probes/strip_probe_pi: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 
+# The fixed cost of one GPU job: one wide target with K viewports against K
+# target/FBO pairs, with the same total fragment count and the same real text.
+probes/jobcost_probe: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/jobcost_probe_pi: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 # The interleaved two-row target on the engine's own pair kernel text.
 probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)

@@ -118,6 +118,8 @@ int main() {
                      matvec_q8_pair_logits(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("pair_swiglu", kg_pair_swiglu(sh.rows, sh.cols, false, 0),
                      matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, true, false, 0));
+        check_golden("pair_fused", kg_pair_fused(sh.rows, sh.cols, false),
+                     matvec_q8_pair_fused(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
@@ -136,6 +138,8 @@ int main() {
                  matvec_q8_pair_logits(1536, 768, XFormat::I16_2, true));
     check_golden("pair_swiglu/wrow/hs1", kg_pair_swiglu(1536, 768, true, 1),
                  matvec_q8_pair_swiglu(1536, 768, XFormat::I16_2, true, true, 1));
+    check_golden("pair_fused/wrow", kg_pair_fused(1536, 768, true),
+                 matvec_q8_pair_fused(1536, 768, XFormat::I16_2, true));
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
@@ -244,6 +248,7 @@ int main() {
     for (int K : {2, 4}) {
         check_strip("pair_logits", kg_pair_logits(1536, 768, false), "s0", 2, 192, K);
         check_strip("pair_swiglu", kg_pair_swiglu(1536, 768, false, 0), "s10", 4, 192, K);
+        check_strip("pair_fused", kg_pair_fused(1536, 768, false), "s1", 2, 192, K);
         check_strip("add", kg_add(1536, 768, false), "s", 1, 192, K);
         check_strip("add_xrow", kg_add_xrow(1536, 768, false), "s", 1, 192, K);
         check_strip("add_pair", kg_add_pair(1536, 768, false, false), "s0", 2, 192, K);

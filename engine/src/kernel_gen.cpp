@@ -31,6 +31,7 @@ const char* kT3Dec =
 
 const char* const kPairLogitsAcc[] = {"s0", "s1"};
 const char* const kPairSwigluAcc[] = {"s10", "s20", "s11", "s21"};
+const char* const kPairFusedAcc[] = {"s1", "s2"};
 const char* const kAddAcc[] = {"s"};
 const char* const kAddPairAcc[] = {"s0", "s1"};
 const char* const kSingleAcc[] = {"s"};
@@ -98,6 +99,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::PairLogits: return kPairLogitsAcc;
             case KFamily::PairSwiglu: return kPairSwigluAcc;
+            case KFamily::PairFused: return kPairFusedAcc;
             case KFamily::Add:
             case KFamily::AddXRow: return kAddAcc;
             case KFamily::AddPair: return kAddPairAcc;
@@ -115,6 +117,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::PairLogits: return 2;
             case KFamily::PairSwiglu: return 4;
+            case KFamily::PairFused: return 2;
             case KFamily::Add: return 1;
             case KFamily::AddPair: return 2;
             case KFamily::AddXRow: return 1;
@@ -164,6 +167,18 @@ struct Emit {
                acc("s11", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
                "c=texture2D(W2," + w1 + ");w=c*255.0-128.0;" +
                acc("s21", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
+    }
+    string body_pair_fused(int k) const {
+        const string Q = q(k);
+        const string rows2 = to_string(2 * s.rows);
+        return act_named(k, "0.5") +
+               "vec4 c1=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
+               "(float(r)+0.5)/float(" + rows2 + ")));"
+               "vec4 c2=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
+               "(float(r+" + ROWS + ")+0.5)/float(" + rows2 + ")));"
+               "vec4 w1=c1*255.0-128.0;vec4 w2=c2*255.0-128.0;" +
+               acc("s1", k) + "+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;" +
+               acc("s2", k) + "+=w2.x*a0+w2.y*a1+w2.z*a2+w2.w*a3;";
     }
     string body_add(int k) const {
         return "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;" +
@@ -246,6 +261,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::PairLogits: return body_pair_logits(k);
             case KFamily::PairSwiglu: return body_pair_swiglu(k);
+            case KFamily::PairFused: return body_pair_fused(k);
             case KFamily::Add: return body_add(k);
             case KFamily::AddXRow: return body_add_xrow(k);
             case KFamily::AddPair: return body_add_pair(k);
@@ -366,6 +382,10 @@ struct Emit {
                                  wrow_scale(s.rows, "WS2", "wsr2", "ws2")
                                : "") +
                        kDec16A + kDec16B + qz_sl();
+            case KFamily::PairFused:
+                return "precision highp float;uniform sampler2D W,X;uniform float ws;" +
+                       (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
+                       kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Add:
                 return "precision highp float;uniform sampler2D W,X,R;uniform float ws;" + WD +
                        kDec16A + kDec16B;
@@ -419,6 +439,9 @@ struct Emit {
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
                        (s.wrow ? "vec2 s1=wsr12(r0),s2=wsr22(r0);" : "");
+            case KFamily::PairFused:
+                return string("void main(){int r=int(gl_FragCoord.x);") +
+                       (s.wrow ? "vec2 s=wsr2(r);" : "");
             case KFamily::Add:
             case KFamily::AddXRow:
             case KFamily::SingleRow:
@@ -462,6 +485,11 @@ struct Emit {
                        ")):0.0;"
                        "gl_FragColor=x_st2(sl(qz(s10*" + A10 + "),qz(s20*" + A20 + "))" + HM +
                        ",v1" + HM + ");}";
+            }
+            case KFamily::PairFused: {
+                const string SC1 = s.wrow ? "s.x" : "ws", SC2 = s.wrow ? "s.y" : "ws";
+                return "vec2 p1=enc16(s1," + SC1 + "),p2=enc16(s2," + SC2 + ");"
+                       "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
             case KFamily::Add: {
                 const string SC = s.wrow ? "wsr(r)" : "ws";
@@ -549,6 +577,11 @@ bool kg_supported(const KMatvec& s) {
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows_per_frag == 2 &&
                    s.pack == KOutPack::SwigluPair && !s.bias && s.hs >= 0 && s.hs <= 5 &&
                    s.xrow == "0.5" && s.inline_decode;
+        case KFamily::PairFused:
+            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+                   s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
+                   s.pack == KOutPack::PairFused && !s.bias && s.hs == 0 &&
+                   s.xrow == "0.5" && s.inline_decode;
         case KFamily::Add:
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
@@ -623,6 +656,17 @@ KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs) {
     s.hs = hs;
     s.rows_per_frag = 2;
     s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_pair_fused(int rows, int cols, bool wrow) {
+    KMatvec s;
+    s.family = KFamily::PairFused;
+    s.rows = rows;
+    s.cols = cols;
+    s.wrow = wrow;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::PairFused;
     return s;
 }
 

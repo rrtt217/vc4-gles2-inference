@@ -29,6 +29,7 @@ enum class KFamily : uint8_t {
     // q8
     PairLogits,  // two output rows a fragment, one q16 pair written
     PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
+    PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
     Add,         // one row, q16 base plus a packed residual, q16 add store
     AddPair,     // two rows, q16 pair plus a packed residual
     AddXRow,     // one row, the batch context row (X2R), residual add
@@ -48,6 +49,7 @@ enum class KFamily : uint8_t {
 // expression and differ only in the store.
 enum class KOutPack : uint8_t {
     Q16Pair,     // enc16 pair, .rgba = row 2t then row 2t+1
+    PairFused,   // raw q16 pair for rows r and r+rows of a W13 plane
     SwigluPair,  // x_st2(sl(qz(gate)), v1) with the optional HIDSCALE fold
     AddQ16,      // x_q16enc_at of (q16 matvec + q16 residual)
     AddRes,      // YST1Q/xs1 of (q16 matvec + residual) for the add families
@@ -90,6 +92,7 @@ struct KMatvec {
 // untouched gets the K=1 text the hand-written builder emits.
 KMatvec kg_pair_logits(int rows, int cols, bool wrow);
 KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs);
+KMatvec kg_pair_fused(int rows, int cols, bool wrow);
 KMatvec kg_add(int rows, int cols, bool wrow);
 KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
 KMatvec kg_add_xrow(int rows, int cols, bool wrow);
