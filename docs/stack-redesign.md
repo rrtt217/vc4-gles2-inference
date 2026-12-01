@@ -52,7 +52,7 @@ derived from them, each on a path the unmodified Mesa 26.2.2 can reach:
 | The TMU does random 32-bit reads with about 100 cycles of latency and four (s, t) requests in flight per QPU, halved for a threaded shader | guide, chapter 4 | about 25 independent instructions between two fetches; one fetch per four weights |
 | The compiler inserts a thread switch after every texture fetch of a threaded shader | `vc4_program.c:80-94` | latency is hidden by the other thread's stretch of code |
 | A fragment writes one 32-bit colour per draw; the writable formats are RGBA8888 and RGB565 | guide, chapter 5; `vc4_formats.c:73-107` | four output bytes are the ceiling: four u8, two q16 or one raw f32 |
-| A job is one bin and render pass; a job that reads a texture an unsubmitted job has written forces that job to be submitted first, at about 0.42 to 0.65 ms that no counter sees | [benchmarks.md](benchmarks.md); `vc4_job.c:196-257` | the job count is a first-class cost; draws inside one job are cheap |
+| A job is one bin and render pass, and a job that reads a texture an unsubmitted job has written forces that job to be submitted first; the isolated probe prices the round trip at 0.42 to 0.65 ms, but removing 18% of a token's round trips bought only 3 to 5%, because a fused kernel recomputes the producer's arithmetic in the consumer | [benchmarks.md](benchmarks.md); `vc4_job.c:196-257`; `vc4_job.c:262-273` | the round trip's price is mostly the CPU re-emitting the new job's state (`vc4->dirty = ~0`), which fusion does not remove |
 | A loop the compiler does not unroll runs under the execution mask, every store in it costs one more SF, and it loses conditional index updates | `vc4_program.c:238-251`; [vc4-glsl-costs.md](vc4-glsl-costs.md) | inner loops are literal-bound and at most 32 iterations; longer ones are strip-mined by hand |
 | 32+32 vector registers, halved for two threads, no spilling; a variant that fails to allocate drops the draw silently, and an unsupported operation aborts at draw time | `vc4_program.c:1291-1294`; `vc4_draw.c:361-364` | a start-up self-test of every kernel is part of the stack |
 | Limits: 2048 by 2048 textures, 8 varyings, 16 samplers; a job referencing more than 128 MB of buffers is flushed; more than 5 jobs in flight throttles the CPU | `vc4_screen.c:146-199`; `vc4_draw.c:521-526`; `vc4_job.c:533-540` | tiling and each job's working set are fixed in the container |
@@ -65,7 +65,7 @@ For MiniMind3, which multiplies about 6 times 10^7 weights per token:
 | Budget | Formula | Re-derived | Today (measured) |
 |---|---|---|---|
 | QPU issue | weights / 16 x instructions per weight / 0.9 G per s | 1.25 instructions: 5 ms; 2.2 instructions: 9 ms (*estimate*) | about 126 ms on the QPU; 9.6 instructions per weight per lane on the fused gate |
-| Job turnaround | jobs x 0.42 to 0.65 ms | 5 per layer, 41 per token: 17 to 27 ms (*estimate*) | 135 dependent draws, 65 to 75 ms |
+| Job turnaround | jobs x 0.42 to 0.65 ms, minus what the consumer pays | 5 per layer, 41 per token: 8 to 12 ms (*estimate, revised after measurement*) | 135 dependent draws; removing 24 of them bought 3 to 5% of a token |
 | Weight bytes | weight bytes / measured streaming rate | q8 about 59 MB, q4 about 30 MB, at 0.5 to 1.8 GB/s | 33 to 74 ms of the 190 |
 
 The two numbers the design was missing were measured on the board on
@@ -376,6 +376,6 @@ So the order is by `value / ripple`, not by the size of the idea:
 | | Today (measured) | After (estimate) | Why |
 |---|---|---|---|
 | QPU time | about 126 ms | 60 to 85 ms | 33% from the row geometry (measured); the rest from removing the decode |
-| Job turnaround | 65 to 75 ms, 135 draws | 20 to 27 ms, 41 jobs | 16 draws a layer become 5 |
+| Job turnaround | the CPU's 555 us of state re-emit a draw, 135 draws | 8 to 12 ms net at 41 jobs | measured: 24 round trips removed bought 3 to 5%, and the fusion's added arithmetic ate the rest |
 | Weight bytes | 57 ms at 1 GB/s (measured) | 33 ms at 1.8 GB/s | more fetches in flight |
-| A token | about 190 ms | 70 to 110 ms | once the arithmetic is fixed, the weight stream is the floor |
+| A token | about 190 ms | 150 to 170 ms | GPU work plus the per-draw CPU re-emit, serialized (`PROFILE_CPU`); a token near 130 ms needs either far fewer draws or a deeper submit queue, and the second is the kernel's to give |
