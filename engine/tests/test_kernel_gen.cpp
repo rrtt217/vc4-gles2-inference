@@ -226,6 +226,12 @@ int main() {
                      matvec_q8_pair_logits(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("pair_swiglu", kg_pair_swiglu(sh.rows, sh.cols, false, 0),
                      matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, true, false, 0));
+        {
+            KMatvec g = kg_pair_swiglu(sh.rows, sh.cols, false, 0);
+            g.inline_decode = false;
+            check_golden("pair_swiglu/generic", g,
+                         matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, false, false, 0));
+        }
         check_golden("pair_fused", kg_pair_fused(sh.rows, sh.cols, false),
                      matvec_q8_pair_fused(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("add", kg_add(sh.rows, sh.cols, false),
@@ -234,6 +240,13 @@ int main() {
         check_golden("add_pair", kg_add_pair(sh.rows, sh.cols, false, false),
                      matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
                                         XFormat::I16_2, true, false, false));
+        {
+            KMatvec g = kg_add_pair(sh.rows, sh.cols, false, false);
+            g.inline_decode = false;
+            check_golden("add_pair/generic", g,
+                         matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
+                                            XFormat::I16_2, false, false, false));
+        }
         check_golden("single_row/i24", kg_single_row(sh.rows, sh.cols, XFormat::I24_1, false),
                      matvec_q8(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, false));
         check_golden("single_row/f32", kg_single_row(sh.rows, sh.cols, XFormat::F32, false),
@@ -394,11 +407,6 @@ int main() {
         check_unsupported("pair_logits/strip does not divide", s);
     }
     {
-        KMatvec s = kg_pair_swiglu(1536, 768, false, 0);
-        s.inline_decode = false;
-        check_unsupported("pair_swiglu/generic decode", s);
-    }
-    {
         KMatvec s = kg_add(1536, 768, false);
         s.res = XFormat::I16_2;
         check_unsupported("add/res=i16_2", s);
@@ -431,11 +439,6 @@ int main() {
         KMatvec s = kg_add(1536, 768, false);
         s.inline_decode = false;
         check_unsupported("add/generic decode", s);
-    }
-    {
-        KMatvec s = kg_add_pair(1536, 768, false, false);
-        s.inline_decode = false;
-        check_unsupported("add_pair/generic decode", s);
     }
     {
         KMatvec s = kg_add_xrow(1536, 768, false);

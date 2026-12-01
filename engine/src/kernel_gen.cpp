@@ -161,6 +161,18 @@ struct Emit {
         const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
         const string dec = s.fold ? "c*255.0" : "c*255.0-128.0";
         const string xs = s.fold ? "xsum+=a0+a1+a2+a3;" : "";
+        if (!s.inline_decode) {
+            // Generic X4Q form: the two texel fetches are macro arguments.
+            return "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
+                   "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
+                   acc("s10", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
+                   "c=texture2D(W2," + w0 + ");w=" + dec + ";" +
+                   acc("s20", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
+                   "c=texture2D(W1," + w1 + ");w=" + dec + ";" +
+                   acc("s11", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
+                   "c=texture2D(W2," + w1 + ");w=" + dec + ";" +
+                   acc("s21", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
+        }
         return act_named(k, "0.5") + xs +
                "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
                acc("s10", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
@@ -238,6 +250,14 @@ struct Emit {
     string body_add_pair(int k) const {
         const string w0 = coord(k, "r0");
         const string w1 = coord(k, "min(r1," + to_string(s.rows - 1) + ")");
+        if (!s.inline_decode) {
+            return "vec4 c0=texture2D(W," + w0 + ");" +
+                   "vec4 c1=texture2D(W," + w1 + ");" +
+                   "vec4 w0=c0*255.0-128.0;vec4 w1=c1*255.0-128.0;" +
+                   "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
+                   acc("s0", k) + "+=w0.x*x.x+w0.y*x.y+w0.z*x.z+w0.w*x.w;" +
+                   acc("s1", k) + "+=w1.x*x.x+w1.y*x.y+w1.z*x.z+w1.w*x.w;";
+        }
         return "vec4 c0=texture2D(W," + w0 + ");" +
                "vec4 c1=texture2D(W," + w1 + ");" +
                "vec4 w0=c0*255.0-128.0;vec4 w1=c1*255.0-128.0;" +
@@ -428,7 +448,7 @@ struct Emit {
                        (s.wrow ? wrow_scale(s.rows, "WS1", "wsr1", "ws1") +
                                  wrow_scale(s.rows, "WS2", "wsr2", "ws2")
                                : "") +
-                       kDec16A + kDec16B + qz_sl();
+                       (s.inline_decode ? kDec16A + kDec16B : std::string()) + qz_sl();
             case KFamily::PairFused:
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" +
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
@@ -443,6 +463,9 @@ struct Emit {
                        "vec2 X2R(int b){return x_i16pairq(texture2D(X,vec2((float(b/2)+0.5)/float(" +
                        AXW + "),xr)));}";
             case KFamily::AddPair:
+                if (!s.inline_decode)
+                    return head(s.act) + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
+                           "uniform sampler2D W,X,R;uniform float ws;" + WD;
                 return "precision highp float;uniform sampler2D W,X,R" +
                        string(s.bias ? ",B" : "") + ";uniform float ws;" +
                        (s.xrow == "0.5" ? "" : "uniform float xr;") + WD +
@@ -510,6 +533,11 @@ struct Emit {
                 const string rw = to_string((s.rows + 1) / 2);
                 string out = string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
                              (s.wrow ? "vec2 sc=wsr2(r0);" : "");
+                if (!s.inline_decode) {
+                    out += "float res0=Y1Q(R,r0," + to_string(x_texels(s.rows, s.res)) + ".0);"
+                           "float res1=Y1Q(R,r1," + to_string(x_texels(s.rows, s.res)) + ".0);";
+                    return out;
+                }
                 out += "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + rw + "),0.5));"
                        "float res0=dA(rc),res1=dB(rc);";
                 if (s.bias)
@@ -569,6 +597,8 @@ struct Emit {
                        "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
             }
             case KFamily::AddPair: {
+                if (!s.inline_decode)
+                    return "gl_FragColor=x_p2_stq(s0*ws+res0,s1*ws+res1);}";
                 const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
                 const string B0 = s.bias ? "+b0" : "", B1 = s.bias ? "+b1" : "";
                 return "vec2 p1=enc16(s0*" + SC0 + "+res0" + B0 + "),"
@@ -646,7 +676,7 @@ bool kg_supported(const KMatvec& s) {
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows_per_frag == 2 &&
                    s.pack == KOutPack::SwigluPair && !s.bias && s.hs >= 0 && s.hs <= 5 &&
-                   s.xrow == "0.5" && s.inline_decode;
+                   s.xrow == "0.5" && !s.lowreg && !s.fold;
         case KFamily::PairFused:
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
@@ -668,7 +698,8 @@ bool kg_supported(const KMatvec& s) {
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows_per_frag == 2 &&
                    s.pack == KOutPack::Q16Pair && s.res == XFormat::I16_2 &&
                    s.out == XFormat::I16_2 && s.hs == 0 &&
-                   (s.xrow == "0.5" || s.xrow == "xr") && s.inline_decode;
+                   (((s.xrow == "0.5" || s.xrow == "xr") && s.inline_decode) ||
+                    (!s.inline_decode && s.xrow == "0.5" && !s.wrow && !s.bias));
         case KFamily::SingleRow:
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
