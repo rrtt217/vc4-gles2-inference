@@ -38,6 +38,41 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             if (ffn_pair_a_.tex == 0 || ffn_pair_a_.w != hidden) ffn_pair_a_ = make_target(hidden, 1);
             if (ffn_h_a_.tex == 0 || ffn_h_a_.w != aw) ffn_h_a_ = make_target(aw, 1);
             const bool wr = w13.has_row_scale();
+            // Split the FFN family: pair_fused (the matvec strip can reach) and
+            // the pointwise swiglu (it cannot).  The parent LAYER_PROFILE mark
+            // already owns the monitor, so close its region, bracket each draw,
+            // then re-arm the parent for its tail.  Off unless LAYER_PROFILE
+            // and PERFCNT ask for it.
+            static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
+            auto sub_pt = Clock::now();
+            long sub_d0 = (long)draws();
+            auto sub_begin = [&](const char*) {
+                if (!subprof) return;
+                sync();
+                unsigned long long i, f, e, q;
+                pc_stage_end(i, f, e, q);   // close the parent/previous region
+                pc_stage_begin();
+                sub_pt = Clock::now();
+                sub_d0 = (long)draws();
+            };
+            auto sub_end = [&](const char* name) {
+                if (!subprof) return;
+                sync();
+                const auto now = Clock::now();
+                const double ms = elapsed_ms(sub_pt, now);
+                unsigned long long i = 0, f = 0, e = 0, q = 0;
+                const bool have = pc_stage_end(i, f, e, q);
+                const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
+                fprintf(stderr, "PROF_FFN %s wall=%.4f draws=%ld", name, ms,
+                        (long)draws() - sub_d0);
+                if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
+                                  (double)f * to, (double)e * to, (double)i * to, q);
+                fprintf(stderr, "\n");
+                pc_stage_begin();           // re-arm the parent for its tail
+                sub_pt = now;
+                sub_d0 = (long)draws();
+            };
+            sub_begin("pair_fused");
             GLuint p = x_q8_pair_fused(hidden, w13.cols, wr);
             bind_fbo(ffn_pair_a_.fbo);
             viewport(0, 0, hidden, 1);
@@ -50,6 +85,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             if (wr) { bind_tex(2, w13.row_scale_tex); set_sampler(p, "WS", 2); }
             setup_attrib(p);
             draw_tri();
+            sub_end("pair_fused");
             GLuint ps = x_swiglu_pair(hidden, hs);
             bind_fbo(ffn_h_a_.fbo);
             viewport(0, 0, aw, 1);
@@ -58,6 +94,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             set_sampler(ps, "A", 0);
             setup_attrib(ps);
             draw_tri();
+            sub_end("swiglu_pair");
             if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
             else layer_finish("NF_FFN");
             ffn_sync();
@@ -262,6 +299,41 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         }
         GLuint p = consume ? x_q8_pair_swiglu_consume(rows, w1.cols, wr, hs)
                            : x_q8_pair_swiglu(rows, w1.cols, wr, hs);
+        // The dense FFN on MiniMind is this pair_swiglu chunk, not the
+        // pair_fused + pointwise-swiglu pair: SHADER_TIME shows xq8ps_1216_768,
+        // and both FFN draws are chunks of it.  Bracket the chunk's setup+draw
+        // so the family's stall can be attributed.  Off unless LAYER_PROFILE
+        // and PERFCNT ask for it.
+        static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
+        auto sub_pt = Clock::now();
+        long sub_d0 = (long)draws();
+        auto sub_begin = [&]() {
+            if (!subprof) return;
+            sync();
+            unsigned long long i, f, e, q;
+            pc_stage_end(i, f, e, q);   // close the parent/previous region
+            pc_stage_begin();
+            sub_pt = Clock::now();
+            sub_d0 = (long)draws();
+        };
+        auto sub_end = [&]() {
+            if (!subprof) return;
+            sync();
+            const auto now = Clock::now();
+            const double ms = elapsed_ms(sub_pt, now);
+            unsigned long long i = 0, f = 0, e = 0, q = 0;
+            const bool have = pc_stage_end(i, f, e, q);
+            const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
+            fprintf(stderr, "PROF_FFN pair_swiglu wall=%.4f draws=%ld", ms,
+                    (long)draws() - sub_d0);
+            if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
+                              (double)f * to, (double)e * to, (double)i * to, q);
+            fprintf(stderr, "\n");
+            pc_stage_begin();           // re-arm the parent for its tail
+            sub_pt = now;
+            sub_d0 = (long)draws();
+        };
+        sub_begin();
         bind_fbo(out.fbo);
         viewport(0, 0, aw, 1);
         use_program(p);
@@ -284,6 +356,7 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         }
         setup_attrib(p);
         draw_tri();
+        sub_end();
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
