@@ -340,6 +340,11 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                 AttnKeyScope ks(this);
                 if (qkv.type == WeightType::T3) {
                     p = x_t3_pair(qkv, wr);
+                } else if (!row2) {
+                    // The cased-off geometry goes through the generator, pinned
+                    // to strip 1; the two-row form keeps its own cached entry
+                    // until ROW2 is retired.
+                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
                 } else {
                     uint64_t k = key64(0x9e3779b97f4a7c15ull, (uint64_t)(uint32_t)qkv.rows);
                     k = key64(k, (uint64_t)(uint32_t)qkv.cols);

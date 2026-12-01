@@ -584,6 +584,11 @@ private:
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
+    // The qkv front's own entry: the same kernel, pinned to strip 1.  The
+    // attention block used to call the builder directly, which is why qkv never
+    // took the strip when the default moved to 2; this keeps its text (and the
+    // PPL pins) at K=1 while putting it behind the generator like the rest.
+    GLuint x_q8_pair_logits_k1(int rows, int cols, bool wrow);
     GLuint x_top2_fast_packed(int rows, int chunk);
     GLuint x_top2_packed(int rows, int chunk);
     GLuint x_top1_group(int n);

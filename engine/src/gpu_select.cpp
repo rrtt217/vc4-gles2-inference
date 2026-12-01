@@ -667,6 +667,16 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
                                   matvec_q8_pair_logits(rows, cols, act_fmt_, wrow)));
     }
 
+GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
+        KMatvec s = kg_pair_logits(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
+        std::string key = "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_logits(rows, cols, act_fmt_, wrow)));
+    }
+
 GLuint GPU::x_top2_fast_packed(int rows, int chunk){
         return x_prog("xt2fp_" + to_string(rows) + "_" + to_string(chunk), top2_fast_packed(rows, chunk));
     }
