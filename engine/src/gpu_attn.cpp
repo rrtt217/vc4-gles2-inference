@@ -355,8 +355,7 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                         [&]{ return "xqkvp_" + to_string(qkv.rows) + "_" +
                                     to_string(qkv.cols) + "_" + x_format_name(act_fmt_) +
                                     (wr ? "_wr" : "") + (row2 ? "_r2" : ""); },
-                        [&]{ return matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr, row2,
-                                                          false); });
+                        [&]{ return matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr); });
                 }
             }
             bind_fbo(dst.fbo);

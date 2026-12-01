@@ -71,15 +71,7 @@ struct AttnConfig {
     bool rope_half = false;
     bool qk_norm = false;
     bool qkv_pair = false;  // qkv matvec writes two q16 rows per texel
-    // ROW2: the paired qkv target is two rows deep and the pair index is
-    // interleaved, t = 2*gl_FragCoord.x + gl_FragCoord.y (the pair p then sits
-    // at texel (p/2, p&1)).  Measured at the qkv shape: 1.31x on the board,
-    // pairs identical (probes/row2_real_probe, docs/benchmarks.md).  Every
-    // reader of the plane changes coordinate only.  Emitted only when true, so
-    // no shipped program's text moves (gate/shader_hashes.sh); the prefill
-    // batch plane, the unpaired store and the v5 bias add keep the one-row
-    // layout and set it false.
-    bool qkv_row2 = false;
+    bool qkv_row2 = false;  // substep A: selector cleanup lands in B
     // Every key is visible: a bidirectional pass (the encoder) or a
     // cross-attention.  Emitting nothing when it is true is what keeps every
     // decoder-only program's text byte-identical (gate/shader_hashes.sh).
@@ -249,8 +241,7 @@ std::string matvec_i4_p2_add_4x4(int rows, int cols, XFormat rf);
 std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
 std::string matvec_q8_pair_fused(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false,
-                                  bool row2 = false, bool consume = false);
+std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false);
 std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow = false);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,

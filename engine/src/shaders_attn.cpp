@@ -32,17 +32,6 @@ string qkv_read(const AttnConfig& c, const char* tex, const char* macro,
         return "\n#define " + m + "(I) dec24q(texture2D(" + t +
                ",vec2((float(I)+0.5)/float(QKVDIM)," + y + ")))\n";
     const string fn = string("qkvr_") + t;
-    if (c.qkv_row2) {
-        // The target's texel width is ceil(pairs/2), pairs = ceil(QKVDIM/2).
-        const int pairs = (c.dim + 2 * c.kv_dim + 1) / 2;
-        const string w = to_string((pairs + 1) / 2);
-        return "\nfloat " + fn + "(int i){int t=i/2;int tx=t/2;int ty=t-tx*2;"
-               "vec4 c=texture2D(" + t + ",vec2((float(tx)+0.5)/float(" + w +
-               "),(float(ty)+0.5)/2.0));"
-               "vec2 p=(((i-t*2)==0)?c.rg:c.ba);"
-               "return x_q16dec_at(p,256.0);}\n"
-               "#define " + m + "(I) " + fn + "(I)\n";
-    }
     return "\nfloat " + fn + "(int i){int t=i/2;vec4 c=texture2D(" + t +
            ",vec2((float(t)+0.5)/float(QKVTW)," + y + "));"
            "vec2 p=(((i-t*2)==0)?c.rg:c.ba);"
@@ -507,13 +496,7 @@ string att_score(const AttnConfig& c) {
     // cross, where the two agree).  Only the v5 form changes the text.
     const string qden = c.q_from_qkv ? ("float(" + std::to_string(c.q_width) + ")")
                                      : string("float(DIM/2)");
-    // ROW2: when this pass reads Q straight out of the two-row projection
-    // target (v5's q_direct), the Q pair p = (h*HEADDIM+i)/2 sits at
-    // (p/2, p&1).  Every other Q descent is one row and keeps `qrow`.
-    const string q_texel = (c.qkv_row2 && c.q_from_qkv)
-        ? ("(float((h*HEADDIM+i)/4)+0.5)/" + qden +
-           ",(float(((h*HEADDIM+i)/2)-((h*HEADDIM+i)/4)*2)+0.5)/2.0")
-        : ("(float((h*HEADDIM+i)/2)+0.5)/" + qden + "," + qrow);
+    const string q_texel = "(float((h*HEADDIM+i)/2)+0.5)/" + qden + "," + qrow;
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "KV") + "uniform sampler2D Q;"
                     : string("uniform sampler2D Q,KV;")) +
