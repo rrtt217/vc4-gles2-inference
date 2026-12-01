@@ -58,38 +58,55 @@ derived from them, each on a path the unmodified Mesa 26.2.2 can reach:
 | Limits: 2048 by 2048 textures, 8 varyings, 16 samplers; a job referencing more than 128 MB of buffers is flushed; more than 5 jobs in flight throttles the CPU | `vc4_screen.c:146-199`; `vc4_draw.c:521-526`; `vc4_job.c:533-540` | tiling and each job's working set are fixed in the container |
 | fp16, the 8-bit vector instructions and multiple render targets are unreachable on the stock driver | `vc4_qir.h:739-745` (the fp16 unpack has no caller); `vc4_nir_lower_blend.c:222-244`; [benchmarks.md](benchmarks.md) | these routes are not in the design |
 
-## The three budgets
+## The four buckets
 
-For MiniMind3, which multiplies about 6 times 10^7 weights per token:
+The 150-170 ms target was an instruction/job/bytes estimate.  The measured
+token is 184.9 ms/step on the Pi, and it is now kept as four **disjoint**
+buckets, not three budgets:
 
-| Budget | Formula | Re-derived | Today (measured) |
+| Bucket | ms/step | How it is measured |
+|---|---:|---|
+| exec | 109.1 | `PERFCNT=1` + `LAYER_PROFILE=1`; `PROF ... exec=` (sum of the family marks; `executing-valid-instr` cycles converted at the PERFCNT clock) |
+| idle | 15.5 | same run, the `idle=` field (`idle-clk-cycles`) |
+| stall | 37.4 | `frag - exec - idle`; `frag` is `clk-cycles-fragment-shading`.  `frag-exec` alone is 52.9 and already contains idle, so it must not be added to the idle row |
+| other | 23.7 | `wall - frag` from `CLOSURE`/`PROFILE_CPU=1`: CPU submit, setup and readback; the per-draw job tax is about 16 of this, 0.10-0.13 ms x 135 draws |
+
+The four sum to 185.7 against the 184.9 wall; the 0.8 is rounding across the
+sixteen family marks (within 0.5%).  The old "QPU issue / job turnaround /
+weight bytes" table was not additive: it counted the same time in two rows and
+its 150-170 total was never measured.  The additive split is the budget.
+
+## What moves each bucket
+
+| Lever | Bucket | Measured | Ceiling / why it stops |
 |---|---|---|---|
-| QPU issue | weights / 16 x instructions per weight / 0.9 G per s | 1.25 instructions: 5 ms; 2.2 instructions: 9 ms (*estimate*) | about 126 ms on the QPU; 9.6 instructions per weight per lane on the fused gate |
-| Job turnaround | jobs x 0.42 to 0.65 ms, minus what the consumer pays | 5 per layer, 41 per token: 8 to 12 ms (*estimate, revised after measurement*) | 135 dependent draws; removing 24 of them bought 3 to 5% of a token |
-| Weight bytes | weight bytes / measured streaming rate | q8 about 59 MB, q4 about 30 MB, at 0.5 to 1.8 GB/s | 33 to 74 ms of the 190 |
+| strip K=2 (default 2026-12-01) | stall | 41.1 -> 37.4, **-9.1%**; wall 190.4 -> 184.9 | K=4 is worse (registers/icache); strip has no further column factor to give |
+| attention key | other (CPU attn setup) | **-72%** of the attention setup | only the CPU part; does not touch exec, idle or the TMU stall |
+| FFN format | stall (the FFN share is **21 ms**) | q4 FFN fe 20.8 -> 11.5 (-44.8%) but matvec fe 10.2 -> 31.0 and PPL 277 -> 326.8; q8 fold only 19% and not robust | the q8 pair_swiglu body is single-threaded and the q8 RGBA fetch floor is already 4 weights + 2 activations; a format is a quality decision, not free |
+| job tax | other | 0.10-0.13 ms/draw at 135 draws, about 16 ms | removing all 135 draws would remove ~16 ms; fusion cannot remove it because the CPU still re-emits state per job |
+| batching | none of these for batch=1 | -- | it reuses each weight's MAC across sequences; it does not lower the per-token exec/idle/stall/other split |
 
-The two numbers the design was missing were measured on the board on
-2026-11-30 (both probes are in `engine/probes/`, both tables in
-[benchmarks.md](benchmarks.md)):
+The gate blind spot is a correctness item, not a bucket: adding K=2/K=4
+digests buys no milliseconds.
 
-- **A one-row target wastes a third of the issue, and the lane fix only pays
-  when the rows are interleaved.** The same matvec over the same fragments
-  executes 33% more instruction cycles when the rows live in a target one pixel
-  tall (1.131 against 0.753 ms per ten draws), and an interleaved two-row
-  target is 1.35x faster at the qkv shape with byte-identical results. The
-  strided two-row layout that a naive change produces is 31% *slower*, because
-  a 2x2 quad then touches matrix rows r, r+1, r+W and r+W+1.
-- **The weight stream is 1.0 GB/s at four fetches in flight, 0.48 at one,
-  1.79 at sixteen.** Footprint does not matter between 4 and 32 MB, so this is
-  the board's rate. 59 MB of q8 weights is 57 ms at the engine's two-to-four
-  fetches an iteration.
+## The new target interval
 
-The consequence for this design: the instruction count is still the first
-lever, but 33% of it is the target geometry rather than the decode, and a
-fifth of it (the fetch stream) can be pushed by more requests in flight. The
-order that follows is different from the one this page first proposed --
-the interleaved row geometry is a small change with a measured 1.35x, and it
-comes before a new kernel family.
+With only the remaining movable items -- the gate fix, the residual CPU work
+after the attention key, and no format change -- the floor is **180-183 ms/step**:
+
+- other is 23.7; the job tax is about 16 and is a floor without fewer draws;
+  the non-job CPU is about 7.7, of which a few milliseconds are realistically
+  removable after the -72% attention setup already measured.
+- exec 109.1 and idle 15.5 do not move without a kernel body, and stall 37.4
+  retains the 21 ms FFN share.
+
+The 130-150 ms region cannot be reached by CPU cleanup: it needs 35-55 ms out
+of exec/stall.  That requires either a **format/body change across the matvecs**
+(the q4 experiment shows the FFN half is reachable, but its matvec +20.9 ms and
+PPL +18% make q4-as-is a net loss) or **batching / more positions per weight
+fetch**, which amortizes exec and the weight stream across sequences rather
+than shrinking any of these four single-token buckets.  Until one of those
+lands, the honest target is 180-183, not 150-170.
 
 ## The stack
 
@@ -373,9 +390,10 @@ So the order is by `value / ripple`, not by the size of the idea:
    layer; the ceiling on fusing them is two round trips, which is why the
    probe exists.
 
-| | Today (measured) | After (estimate) | Why |
+| | Today (measured) | After remaining movable work | Why |
 |---|---|---|---|
-| QPU time | about 126 ms | 60 to 85 ms | 33% from the row geometry (measured); the rest from removing the decode |
-| Job turnaround | the CPU's 555 us of state re-emit a draw, 135 draws | 8 to 12 ms net at 41 jobs | measured: 24 round trips removed bought 3 to 5%, and the fusion's added arithmetic ate the rest |
-| Weight bytes | 57 ms at 1 GB/s (measured) | 33 ms at 1.8 GB/s | more fetches in flight |
-| A token | about 190 ms | 150 to 170 ms | GPU work plus the per-draw CPU re-emit, serialized (`PROFILE_CPU`); a token near 130 ms needs either far fewer draws or a deeper submit queue, and the second is the kernel's to give |
+| exec | 109.1 ms | 109.1 ms | strip is done; only a new body/format moves useful issue |
+| idle | 15.5 ms | 15.5 ms | no lever in the current kernels |
+| stall | 37.4 ms (FFN 21) | 34-37 ms | strip already took 9.1%; q4 is not free (matvec +20.9, PPL +18%), q8 fold ~19% |
+| other | 23.7 ms (job tax ~16) | 20-23 ms | job tax is a draw-count floor; attention key already took -72% of its setup |
+| A token | 184.9 ms | **180-183 ms** | the four buckets above; 130-150 needs a format/body change or batching, not CPU cleanup |

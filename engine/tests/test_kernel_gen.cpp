@@ -29,6 +29,101 @@ bool gpu_q4_shift() { return g_q4_shift; }
 
 namespace {
 
+// SHA-256 over the generated GLSL.  The strip text is not in the 204-program
+// --dump-shaders table (that path calls the shipped builders, not mv_gen), so
+// these digests are the gate for the generator's K=2/K=4 output.  Values were
+// produced by running this test once on 2026-12-01 and pasting the printed
+// "SHA <family> K=<K> <hex>" lines; the specs below are fixed (no env is read).
+// A byte change to a strip body must move this digest and fail the test.
+static const uint32_t kShaK[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+
+static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+
+struct StripSha { const char* name; int k; const char* hex; };
+// Filled by the test's own output; see the comment above sha256_hex().
+static const StripSha kStripSha[] = {
+    {"pair_logits", 2, "b9e247eed5835136e8cbd7602f217da4c957e986e5b1fdcc61bda2c3f3cdf08c"},
+    {"pair_swiglu", 2, "243e173e593bfdb504d8276a9b7297c9301b98c4ed6593a51900fbafe1afaa29"},
+    {"pair_fused", 2, "e803d9b41a985382eea5765468aefe9d1285d8d97631d77b79587b8af663bc4d"},
+    {"add", 2, "f4a15d30ade84c9c9c0909edbb43c01b9b17625c133960433ef2c08d29668744"},
+    {"add_xrow", 2, "c4f4c0d738d883d74eefb224978e49ce013cd747ff268d43b27efaf36cafbba8"},
+    {"add_pair", 2, "1f34c84b1fb761e7ca3fb99e55432a50c70257764dc592f61e74dd2306051b3a"},
+    {"single_row", 2, "f5b607924800e933d16fd6586615c0f2af1e5ee0e179311f2598d71dc2566bee"},
+    {"i16_row", 2, "a2363100530d6fc40d843737ce6d3edceb939d22767f8a08c8b7406ae17e1422"},
+    {"i16_add", 2, "c158a857d8aac09e6004d13f49c14eacb280fc5041418f105060be25cdc74560"},
+    {"t3_row", 2, "d35149688ddab25c72def4c1dd254045093fff6ce5000a3a21968ab8b9138bf4"},
+    {"t3_add", 2, "9f3746455dc76adc76d9ac2a7654a17598daa840b0d9abf735e30d3baf710ab8"},
+    {"q4_row", 2, "2fa0060215824688beee6e36e53feacd129ab3e11f025ddbab76bc28c1e5be04"},
+    {"q4_add", 2, "10eca1c4f82b98ea7b401398d380d0d108672df6af5bb10aa3167154040ef833"},
+    {"pair_logits", 4, "b454975216406f31c59fc779d04049eeba8dbd76428ef7f940a74bbaee565a9a"},
+    {"pair_swiglu", 4, "bc8812dd9875693b6fb811a42884d8c7b7c806ffe32033ae839649b0af8269f8"},
+    {"pair_fused", 4, "049e1efcec070cfc3ca5ffebcc07309683246c2ff47fed72fd489c98028d8832"},
+    {"add", 4, "c379ce747acf24ff3644b6b09d7954f21f3116a8504d84b7f5f2f805879e7ecb"},
+    {"add_xrow", 4, "1f8ce7ce33b1b48c13b1aeac69b48c00ebac4e842b71910390f51a6a16c08153"},
+    {"add_pair", 4, "2f8ffe8c51822529275c631cfa24865046c6e8909a899a64624364b199ca07a6"},
+    {"single_row", 4, "2f7f9718ea11d195d7105bc741b1814628f3eb62f252f7c72728ff25fd083267"},
+    {"i16_row", 4, "c8f943af572909de002d167e2e89c2b5ddd42bd6f5b93ceac8df780b4b8defa1"},
+    {"i16_add", 4, "9fcea44fc53b2de2debc368c3b69009db7e508cc541e25fc222e3be60e2f9d8b"},
+    {"t3_row", 4, "42a06ea4276dc8dabe5109727a485456596b1f9a0a46a4c743e7b34f20e97d86"},
+    {"t3_add", 4, "a2f2b606195f8e08ebede419b24a63b280502a0fbe6c928836a5953c20cca4ff"},
+    {"q4_row", 4, "f0c8b6ad5ab16e840e7104c2e4104dc0748c541cdfe63bce22d095ce9fc2e30c"},
+    {"q4_add", 4, "e8f0ef6cba774840373bf4e5e68fb2ff57d4a3b9e3e9fbacc239a28b0ce98d57"},
+};
+
+static const char* strip_sha_want(const char* name, int k) {
+    for (const StripSha& e : kStripSha)
+        if (e.k == k && string(e.name) == name) return e.hex;
+    return nullptr;
+}
+
+static string sha256_hex(const string& s) {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                     0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    string m = s;
+    const uint64_t bits = (uint64_t)s.size() * 8;
+    m += (char)0x80;
+    while (m.size() % 64 != 56) m += (char)0;
+    for (int i = 7; i >= 0; --i) m += (char)((bits >> (i * 8)) & 0xff);
+    for (size_t off = 0; off < m.size(); off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)(unsigned char)m[off + i * 4] << 24) |
+                   ((uint32_t)(unsigned char)m[off + i * 4 + 1] << 16) |
+                   ((uint32_t)(unsigned char)m[off + i * 4 + 2] << 8) |
+                   (uint32_t)(unsigned char)m[off + i * 4 + 3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t a = w[i - 15], b = w[i - 2];
+            uint32_t s0 = rotr(a, 7) ^ rotr(a, 18) ^ (a >> 3);
+            uint32_t s1 = rotr(b, 17) ^ rotr(b, 19) ^ (b >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + kShaK[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    char out[65];
+    for (int i = 0; i < 8; ++i) snprintf(out + i * 8, 9, "%08x", h[i]);
+    return string(out, 64);
+}
+
 int count_sub(const string& s, const string& needle) {
     int n = 0;
     for (size_t at = s.find(needle); at != string::npos; at = s.find(needle, at + needle.size()))
@@ -74,6 +169,19 @@ void check_strip(const char* name, KMatvec s, const char* acc0, int nacc, int st
     const string text = kg_matvec(s);
     if (text.empty()) {
         checks::fail(__FILE__, __LINE__, string(name) + ": strip emitted nothing");
+        return;
+    }
+    const string hash = sha256_hex(text);
+    const char* want_hash = strip_sha_want(name, K);
+    if (!want_hash) {
+        printf("SHA %s K=%d %s\n", name, K, hash.c_str());
+        fflush(stdout);
+        checks::fail(__FILE__, __LINE__, string(name) + ": no strip sha256 pinned");
+        return;
+    }
+    if (hash != want_hash) {
+        checks::fail(__FILE__, __LINE__, string(name) + " K=" + to_string(K) +
+                     ": strip sha256 " + hash + " != " + want_hash);
         return;
     }
     const string bound_q = "for(int q=0;q<" + to_string(steps / K) + ";q++)";
