@@ -48,34 +48,6 @@ struct AttnCoordScope {
 // the same texels and the output stays byte-identical.  The end-to-end delta is
 // the true marginal cost of that pass, unlike the LAYER_PROFILE laps, whose glFinish
 // also retires the draw issued before the lap started.
-// ROW2: the two-row qkv target holds pair p at texel (p/2, p&1).  This is
-// qkv_values()/qkv_hash()'s decode (gpu.cpp:74-108) re-addressed, not a second
-// codec: the q16 pair bytes, the sign rule and the output order are the same,
-// so the two arms of a ROW2 A/B diff line for line instead of sorting.  Only
-// the dump reads these; the shipped layout never calls them.
-static std::vector<int> qkv_values_row2(const Target& t, int rows) {
-    std::vector<int> out((size_t)rows, 0);
-    if (t.tex == 0) return out;
-    std::vector<uint8_t> plane[2] = { gpu_read_target_row(t, 0), gpu_read_target_row(t, 1) };
-    for (int i = 0; i < rows; ++i) {
-        const int p = i / 2, tx = p / 2, ty = p - tx * 2;
-        const uint8_t* b = plane[ty].data() + (size_t)tx * 4 + ((i & 1) ? 2 : 0);
-        int v = (int)b[0] * 256 + (int)b[1];
-        if (v >= 32768) v -= 65536;
-        out[(size_t)i] = v;
-    }
-    return out;
-}
-
-static unsigned long long qkv_hash_row2(const Target& t, int rows) {
-    // GPU::qkv_hash's recurrence over the row2 decode, so a QKV_DUMP=1 run
-    // prints a hash comparable between the two arms.
-    const std::vector<int> v = qkv_values_row2(t, rows);
-    unsigned long long h = 1469598103934665603ull;
-    for (int x : v) { h ^= (unsigned long long)(uint32_t)x; h *= 1099511628211ull; }
-    return h;
-}
-
 // ATTN_FUSE (stage 1): the qk-norm scale folded into the rotated-Q pass.  The
 // qknorm draw has exactly one consumer (att_qrot; att_kv_rope derives the K
 // scale in its own kernel), so the dense decoder can drop the draw and let
@@ -192,30 +164,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         const int half = head_dim / 2;
         const int qkv_rows = dim + 2 * kv_dim;
         const int qkv_pairs = (qkv_rows + 1) / 2;
-        // ROW2 (default off): the paired qkv target two rows deep, pair index
-        // t = 2*gl_FragCoord.x + gl_FragCoord.y.  Board: 1.31x on the qkv shape
-        // with the same pairs (probes/row2_real_probe, docs/benchmarks.md).
-        // The gate is the chain that was measured: the q8 pair kernel on the
-        // dense decode path.  The prefill batch plane, the unpaired store and
-        // the v5 encoder-decoder's bias add are other layouts, and they keep
-        // the one-row target -- said out loud, because a silently changed
-        // layout reads as a slow one.
-        const bool row2_want = env_flag("ROW2");
-        const bool row2 = row2_want && att_qkv_pair_ && !rope_none;
-        if (row2_want && !row2) {
-            if (!att_qkv_pair_)
-                cerr << "ROW2: the qkv store is not the q16 pair (QKV_PAIR=0 or an odd "
-                        "width); keeping the one-row target\n";
-            else
-                cerr << "ROW2: the v5 encoder-decoder qkv bias add is not row2-aware; "
-                        "keeping the one-row target\n";
-        }
-        qkv_target_ = make_target(row2 ? (qkv_pairs + 1) / 2
-                                       : (att_qkv_pair_ ? qkv_pairs : qkv_rows),
-                                  row2 ? 2 : 1);
-        if (row2)
-            fprintf(stderr, "ROW2: qkv target %dx2, pair t=2x+y (dim %d, kv_dim %d)\n",
-                    (qkv_pairs + 1) / 2, dim, kv_dim);
+        qkv_target_ = make_target(att_qkv_pair_ ? qkv_pairs : qkv_rows, 1);
         // Long context: how many seq-sized textures the driver's limit forces.
         // `seg` is the positions a texture holds, `nseg` how many textures the
         // cache is cut into; nseg == 1 is the shipped layout and every kernel
@@ -331,7 +280,6 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
             // ROW2: only the single-position decode target is two rows deep.
             // The prefill batch plane holds one position a row, so it keeps
             // the shipped kernel and viewport even while qkv_target_ is row2.
-            const bool row2 = &dst == &qkv_target_ && dst.h == 2;
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
@@ -340,26 +288,12 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                 AttnKeyScope ks(this);
                 if (qkv.type == WeightType::T3) {
                     p = x_t3_pair(qkv, wr);
-                } else if (!row2) {
-                    // The cased-off geometry goes through the generator, pinned
-                    // to strip 1; the two-row form keeps its own cached entry
-                    // until ROW2 is retired.
-                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
                 } else {
-                    uint64_t k = key64(0x9e3779b97f4a7c15ull, (uint64_t)(uint32_t)qkv.rows);
-                    k = key64(k, (uint64_t)(uint32_t)qkv.cols);
-                    k = key64(k, (uint64_t)(uint32_t)act_fmt_);
-                    k = key64(k, (uint64_t)wr);
-                    k = key64(k, (uint64_t)row2);
-                    p = x_prog_cached(k,
-                        [&]{ return "xqkvp_" + to_string(qkv.rows) + "_" +
-                                    to_string(qkv.cols) + "_" + x_format_name(act_fmt_) +
-                                    (wr ? "_wr" : "") + (row2 ? "_r2" : ""); },
-                        [&]{ return matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr); });
+                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
                 }
             }
             bind_fbo(dst.fbo);
-            viewport(0, row2 ? 0 : row, row2 ? (pairs + 1) / 2 : pairs, row2 ? 2 : 1);
+            viewport(0, row, pairs, 1);
             use_program(p);
             bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
             bind_tex(1, x); set_sampler(p, "X", 1);
@@ -380,12 +314,6 @@ void GPU::att_qkv_draw(const Mat& qkv, GLuint x){
         // their text moves -- the same "flag, not a new kernel" rule the causal
         // and rope switches follow.
         if (att_qkv_bias_) {
-                if (qkv_target_.h == 2) {
-                        // init_attention keeps ROW2 off the v5 front for exactly
-                        // this: the bias add reads and writes the one-row layout.
-                        cerr << "ROW2: the qkv bias add is not row2-aware\n";
-                        exit(2);
-                }
                 // In and out are the qkv target's own layout, not res: the
                 // rope/score/KV readers decode q16 pairs from this texture, and
                 // the bias is uploaded in the same one (upload_v5_rows).  It
@@ -512,16 +440,13 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
             // The two-row target is decoded here, in matrix-row order, so the
             // two arms' dumps are the same lines in the same order; ROW2=0
             // still goes through qkv_values() unchanged.
-            const bool r2 = qkv_target_.h == 2;
             if (atoi(d) >= 2 && pos < 2) {
-                const vector<int> v = r2 ? qkv_values_row2(qkv_target_, qkv.rows)
-                                         : qkv_values(qkv.rows);
+                const vector<int> v = qkv_values(qkv.rows);
                 cerr << "QKVV " << layer << " " << pos;
                 for (int x : v) cerr << " " << x;
                 cerr << "\n";
             } else {
-                const unsigned long long h = r2 ? qkv_hash_row2(qkv_target_, qkv.rows)
-                                                : qkv_hash(qkv.rows);
+                const unsigned long long h = qkv_hash(qkv.rows);
                 cerr << "QKVD " << layer << " " << pos << " " << h << "\n";
             }
         }
@@ -680,7 +605,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 // ROW2 narrows the projection target to rows/4, which for
                 // kv_dim == dim/2 is dim/2: the height, not the width, says it
                 // is still the Q plane when the width no longer does.
-                const bool q_plane = q_direct && (qkv_target_.h == 2 ||
+                const bool q_plane = q_direct && (
                                                   qkv_target_.w != att_dim_ / 2);
                 GLuint p;
                 { AttnKeyScope ks(this); p = x_score(k, q_plane); }

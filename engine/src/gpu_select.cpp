@@ -485,14 +485,11 @@ GLuint GPU::x_v_fold(int n, bool accumulate){
 // because the text differs.  Every other construction (the prefill batch
 // plane, the v5 bias front, the unpaired store) leaves the height at 1 and
 // keeps the shipped text.
-static bool qkv_row2(const Target& t) { return t.h == 2; }
 
 GLuint GPU::x_kv_rope(int segk){
         AttnConfig c = att_cfg(segk);
-        c.qkv_row2 = qkv_row2(qkv_target_);
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)segk);
-        k = key64(k, (uint64_t)c.qkv_row2);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
@@ -501,15 +498,13 @@ GLuint GPU::x_kv_rope(int segk){
         k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
         k = key64(k, (uint64_t)c.kv.vstep);
         return x_prog_cached(k,
-            [&]{ return "xkv" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return "xkv" + seg_suffix(segk) + ""; },
             [&]{ return att_kv_rope(c); });
     }
 
 GLuint GPU::x_vscale(){
         AttnConfig c = att_cfg();
-        c.qkv_row2 = qkv_row2(qkv_target_);
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
-        k = key64(k, (uint64_t)c.qkv_row2);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
@@ -518,34 +513,30 @@ GLuint GPU::x_vscale(){
         k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
         k = key64(k, (uint64_t)c.kv.vstep);
         return x_prog_cached(k,
-            [&]{ return std::string("xvscale") + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return std::string("xvscale") + ""; },
             [&]{ return ::att_vscale(c); });
     }
 
 GLuint GPU::x_qnorm(){
         AttnConfig c = att_cfg();
-        c.qkv_row2 = qkv_row2(qkv_target_);
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
-        k = key64(k, (uint64_t)c.qkv_row2);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
         return x_prog_cached(k,
-            [&]{ return std::string("xqn") + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return std::string("xqn") + ""; },
             [&]{ return att_qnorm_scale(c); });
     }
 
 GLuint GPU::x_qrot(int segk){
         AttnConfig c = att_cfg(segk);
-        c.qkv_row2 = qkv_row2(qkv_target_);
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)segk);
-        k = key64(k, (uint64_t)c.qkv_row2);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
         return x_prog_cached(k,
-            [&]{ return "xqr" + seg_suffix(segk) + (c.qkv_row2 ? "_r2" : ""); },
+            [&]{ return "xqr" + seg_suffix(segk) + ""; },
             [&]{ return att_qrot(c); });
     }
 
@@ -557,19 +548,17 @@ GLuint GPU::x_score(int segk, bool q_from_qkv){
         // ROW2 that width is rows/4, which for kv_dim == dim/2 equals dim/2 --
         // so the height, not the width, says whether this target is the Q plane.
         c.q_width = q_from_qkv ? qkv_target_.w : c.dim / 2;
-        c.qkv_row2 = q_from_qkv && qkv_row2(qkv_target_);
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)q_from_qkv);
         k = key64(k, (uint64_t)(uint32_t)c.q_width);
         k = key64(k, (uint64_t)(uint32_t)c.q_rows);
-        k = key64(k, (uint64_t)c.qkv_row2);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
         return x_prog_cached(k,
             [&]{ return "xsc" + seg_suffix(segk) + (q_from_qkv ? "_qkvq" : "") +
-                        (c.qkv_row2 ? "_r2" : ""); },
+                        ""; },
             [&]{ return att_score(c); });
     }
 

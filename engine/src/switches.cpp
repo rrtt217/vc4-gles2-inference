@@ -138,8 +138,8 @@ static const SwitchDef kSwitches[] = {
      "2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
      "column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text)"},
-    {"ROW2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
-     "put the q8 paired qkv target two rows deep with an interleaved pair index (t = 2x+y); off is the shipped one-row target, text byte for byte"},
+    {"ROW2", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Place,
+     "2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%)"},
 
     // ---- Act: the activation streams' precision ----------------------------
     // The GPU streams (the uploaded h, the attention output, xb, xbf) are one

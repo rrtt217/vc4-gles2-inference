@@ -71,7 +71,6 @@ struct AttnConfig {
     bool rope_half = false;
     bool qk_norm = false;
     bool qkv_pair = false;  // qkv matvec writes two q16 rows per texel
-    bool qkv_row2 = false;  // substep A: selector cleanup lands in B
     // Every key is visible: a bidirectional pass (the encoder) or a
     // cross-attention.  Emitting nothing when it is true is what keeps every
     // decoder-only program's text byte-identical (gate/shader_hashes.sh).
