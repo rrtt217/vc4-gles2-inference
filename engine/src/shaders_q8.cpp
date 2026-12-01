@@ -267,8 +267,7 @@ string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow, bool row
 // the viewport at rows/2.  The gate quantisation (int16 of s*ws) and the final q16
 // rounding are the same operations the separate passes perform, so the output is
 // bit-identical.
-string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl, bool wrow, int hs,
-                              bool consume) {
+string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl, bool wrow, int hs) {
     need_shape("matvec_q8_pair_swiglu", rows, cols, 4);
     const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
     const int axw = x_texels(cols, xf);
@@ -288,39 +287,6 @@ string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl, bool wrow
     // packed output is byte-identical.  FFN_SW_INLINE=0 restores the generic
     // form in the same binary for an interleaved A/B.
     if (inl && xf == XFormat::I16_2) {
-        // RMS_CONSUME: the same fold as matvec_q8_pair_logits -- the raw
-        // residual plus inv(ss) and the norm's per-dim weight, so the rms_ffn
-        // normalise pass is not drawn.
-        if (consume) {
-            return head(xf) + HD + x_codec_glsl(rms_store_format()) + rms_store_alias_glsl() +
-                "float x_rms_w(vec2 c){return x_q16raw_at(c)/256.0;}\n" +
-                "uniform sampler2D W1,W2,X;uniform float ws1,ws2;" + WD +
-                "uniform sampler2D RS,RW;uniform float eps;" +
-                kDec16A + kDec16B + qz_sl() +
-                "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
-                "int r1=min(r0+1," + to_string(rows - 1) + ");" + SP +
-                "float ss=0.0;for(int p=0;p<32;p++){"
-                "ss+=S_LD(texture2D(RS,vec2((float(p)+0.5)/32.0,0.5)));}"
-                "float iv=inversesqrt(ss/float(" + to_string(cols) + ")+eps);"
-                "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
-                "for(int q=0;q<" + COLS4 + ";q++){"
-                "vec2 ua=vec2((float(2*q)+0.5)/float(" + AXW + "),0.5);"
-                "vec2 ub=vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5);"
-                "vec4 xa=texture2D(X,ua);vec4 xb=texture2D(X,ub);"
-                "vec4 wa=texture2D(RW,ua);vec4 wb=texture2D(RW,ub);"
-                "float a0=dA(xa)*iv*x_rms_w(wa.rg),a1=dB(xa)*iv*x_rms_w(wa.ba),"
-                "a2=dA(xb)*iv*x_rms_w(wb.rg),a3=dB(xb)*iv*x_rms_w(wb.ba);"
-                "vec4 c=texture2D(W1," + WR0 + ");vec4 w=c*255.0-128.0;"
-                "s10+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
-                "c=texture2D(W2," + WR0 + ");w=c*255.0-128.0;"
-                "s20+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
-                "c=texture2D(W1," + WR1 + ");w=c*255.0-128.0;"
-                "s11+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
-                "c=texture2D(W2," + WR1 + ");w=c*255.0-128.0;"
-                "s21+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;}"
-                "float v1=(r0+1<" + to_string(rows) + ")?sl(qz(s11*" + A11 + "),qz(s21*" + A21 + ")):0.0;"
-                "gl_FragColor=x_st2(sl(qz(s10*" + A10 + "),qz(s20*" + A20 + "))" + HM + ",v1" + HM + ");}";
-        }
         return head(xf) + HD + "uniform sampler2D W1,W2,X;uniform float ws1,ws2;" + WD +
                kDec16A + kDec16B
                + qz_sl() +

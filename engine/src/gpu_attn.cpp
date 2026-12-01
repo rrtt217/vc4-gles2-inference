@@ -332,15 +332,6 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
             // The prefill batch plane holds one position a row, so it keeps
             // the shipped kernel and viewport even while qkv_target_ is row2.
             const bool row2 = &dst == &qkv_target_ && dst.h == 2;
-            // RMS_CONSUME: the activation plane is the raw residual and the
-            // coefficient (inv(ss) and the norm weight) is applied in this
-            // kernel, so there is no normalised xb to read.
-            const bool consume = rms_w_pending_ != 0;
-            if (consume && !(qkv.type == WeightType::INT8 && act_fmt_ == XFormat::I16_2)) {
-                cerr << "RMS_CONSUME: the qkv kernel has no consume form for this "
-                        "weight/activation format\n";
-                exit(2);
-            }
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
@@ -355,14 +346,12 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                     k = key64(k, (uint64_t)(uint32_t)act_fmt_);
                     k = key64(k, (uint64_t)wr);
                     k = key64(k, (uint64_t)row2);
-                    k = key64(k, (uint64_t)consume);
                     p = x_prog_cached(k,
                         [&]{ return "xqkvp_" + to_string(qkv.rows) + "_" +
                                     to_string(qkv.cols) + "_" + x_format_name(act_fmt_) +
-                                    (wr ? "_wr" : "") + (row2 ? "_r2" : "") +
-                                    (consume ? "_rc" : ""); },
+                                    (wr ? "_wr" : "") + (row2 ? "_r2" : ""); },
                         [&]{ return matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr, row2,
-                                                          consume); });
+                                                          false); });
                 }
             }
             bind_fbo(dst.fbo);
@@ -372,11 +361,6 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
             bind_tex(1, x); set_sampler(p, "X", 1);
             uniform1f(uloc(p, "ws"), qkv.scale);
             if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
-            if (consume) {
-                bind_tex(3, rms_partial_.tex); set_sampler(p, "RS", 3);
-                bind_tex(4, rms_w_pending_); set_sampler(p, "RW", 4);
-                uniform1f(uloc(p, "eps"), rms_eps_);
-            }
             setup_attrib(p);
             draw_tri();
         } else {
