@@ -171,6 +171,26 @@ struct Emit {
                "c=texture2D(W2," + w1 + ");w=" + dec + ";" +
                acc("s21", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
     }
+    string body_pair_swiglu_lowreg(int k) const {
+        const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
+        const string Q = q(k);
+        const string X0 = "vec2((float(2*" + Q + ")+0.5)/float(" + AXW + "),0.5)";
+        const string X1 = "vec2((float(2*" + Q + "+1)+0.5)/float(" + AXW + "),0.5)";
+        // x0/x1 stay as vec4, but only two decoded activation floats are live
+        // at a time; one weight vec4 is live and is reused for the two halves
+        // (and for the gate/up planes in turn).  The decode is repeated once
+        // per weight vec4: that is the register/source trade.
+        auto half = [&](const char* wij, const string& row, const char* s) {
+            return std::string("{vec4 w=texture2D(") + wij + "," + row +
+                   ");w=w*255.0-128.0;" +
+                   "{vec4 x=texture2D(X," + X0 + ");float a0=dA(x),a1=dB(x);" +
+                   acc(s, k) + "+=w.x*a0+w.y*a1;}" +
+                   "{vec4 x=texture2D(X," + X1 + ");float a2=dA(x),a3=dB(x);" +
+                   acc(s, k) + "+=w.z*a2+w.w*a3;}}";
+        };
+        return half("W1", w0, "s10") + half("W2", w0, "s20") +
+               half("W1", w1, "s11") + half("W2", w1, "s21");
+    }
     string body_pair_swiglu4(int k) const {
         const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
         const string w2 = coord(k, "r2"), w3 = coord(k, "r3");
@@ -285,6 +305,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::PairLogits: return body_pair_logits(k);
             case KFamily::PairSwiglu:
+                if (s.lowreg) return body_pair_swiglu_lowreg(k);
                 return s.rows_per_frag == 4 ? body_pair_swiglu4(k) : body_pair_swiglu(k);
             case KFamily::PairFused: return body_pair_fused(k);
             case KFamily::Add: return body_add(k);
@@ -705,6 +726,12 @@ KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs) {
     s.hs = hs;
     s.rows_per_frag = 2;
     s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs) {
+    KMatvec s = kg_pair_swiglu(rows, cols, wrow, hs);
+    s.lowreg = true;
     return s;
 }
 

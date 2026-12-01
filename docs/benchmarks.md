@@ -491,6 +491,25 @@ What this leaves: at q8 the weight fetch is already the RGBA minimum of four per
 one lever that would halve it is a weight format with eight weights a texel
 (q4), which is a container and a quality decision, not a kernel change.
 
+### The FFN's stall does not come back with fewer registers
+
+The 876 NOPs in the pair-swish program are unhidden latency: the driver tries a
+two-thread compile and falls back to one (`vc4_program.c:2652-2667`), and a
+single-threaded shader can only cover a TMU fetch by emitting `qpu_NOP()` in
+the scheduler's scoreboard loop.  The fix would be to fit the two-thread
+register budget.  It does not fit: four source-level reductions, from two
+activation temporaries up to two accumulators with the rows processed in two
+passes, all stay at `sig_thread_switch=0` with the same peak register `r31`,
+and all keep the pairs bit-identical, so the arithmetic is right and the
+register plan is what fails.  Mesa reports the threaded failure silently, so
+this note cannot say whether it is the allocator or the top-level thread switch
+that rejects it; either way a source-level reduction does not reach it.
+
+So the FFN's 21 ms is the price of a two-row q16 kernel at the RGBA packing on
+this driver, not of the loop shape: strip does not touch it (the fetch count is
+unchanged), four rows makes it worse, the -128 fold is 19% and unstable, and
+the register diet does not buy a second thread.
+
 ### The fused jobs are worth 3-5%, and that is below this board's threshold
 
 `ATTN_FUSE` (attention 7 draws -> 6) and `FFN_MERGE` (two fused FFN kernels,

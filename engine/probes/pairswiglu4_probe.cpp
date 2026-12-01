@@ -22,6 +22,7 @@
 
 #include "kernel_gen.h"
 #include "shaders.h"
+#include "shaders_internal.h"
 #include "xformat.h"
 
 #include <GLES2/gl2.h>
@@ -35,6 +36,7 @@
 #include <vector>
 
 using std::string;
+using std::to_string;
 using std::vector;
 
 bool gpu_q4_shift() { return false; }
@@ -77,9 +79,38 @@ int main(int argc, char** argv) {
 
     const string r2 = kg_matvec(kg_pair_swiglu(rows, cols, false, 0));
     const string rf = kg_matvec(kg_pair_swiglu_fold(rows, cols, false, 0));
+    const string rl = kg_matvec(kg_pair_swiglu_lowreg(rows, cols, false, 0));
+    // Two accumulators only: one row per pass, two columns of activations at
+    // a time.  This is the harshest register cut; it re-fetches X once per
+    // row, so its fetch count is NOT the candidate we would ship.
+    auto col = [&](const char* row, const char* s0, const char* s1) {
+        return string("for(int q=0;q<") + to_string(cols / 4) + ";q++){" +
+               "{vec4 w=texture2D(W1,vec2((float(q)+0.5)/float(" + to_string(cols / 4) +
+               "),(float(" + row + ")+0.5)/float(" + to_string(rows) + ")));"
+               "w=w*255.0-128.0;"
+               "{vec4 x=texture2D(X,vec2((float(2*q)+0.5)/float(" + to_string(cols / 2) +
+               "),0.5));float a0=dA(x),a1=dB(x);" + s0 + "+=w.x*a0+w.y*a1;}"
+               "{vec4 x=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + to_string(cols / 2) +
+               "),0.5));float a2=dA(x),a3=dB(x);" + s0 + "+=w.z*a2+w.w*a3;}}"
+               "{vec4 w=texture2D(W2,vec2((float(q)+0.5)/float(" + to_string(cols / 4) +
+               "),(float(" + row + ")+0.5)/float(" + to_string(rows) + ")));"
+               "w=w*255.0-128.0;"
+               "{vec4 x=texture2D(X,vec2((float(2*q)+0.5)/float(" + to_string(cols / 2) +
+               "),0.5));float a0=dA(x),a1=dB(x);" + s1 + "+=w.x*a0+w.y*a1;}"
+               "{vec4 x=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + to_string(cols / 2) +
+               "),0.5));float a2=dA(x),a3=dB(x);" + s1 + "+=w.z*a2+w.w*a3;}}}";
+    };
+    string rl3 = head(XFormat::I16_2) + kDec16A + kDec16B + qz_sl() +
+        "uniform sampler2D W1,W2,X;uniform float ws1,ws2;"
+        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=min(r0+1," +
+        to_string(rows - 1) + ");float s0=0.0,s1=0.0;" +
+        col("r0", "s0", "s1") +
+        "float v0=sl(qz(s0*ws1),qz(s1*ws2));s0=0.0;s1=0.0;" +
+        col("r1", "s0", "s1") +
+        "float v1=sl(qz(s0*ws1),qz(s1*ws2));gl_FragColor=x_st2(v0,v1);}";
     const string r4 = kg_matvec(kg_pair_swiglu4(rows, cols, 0));
-    if (r2.empty() || rf.empty() || r4.empty()) { printf("kernel_gen emitted nothing\n"); return 1; }
-    printf("R2 text %zu B, RF text %zu B, R4 text %zu B\n", r2.size(), rf.size(), r4.size());
+    if (r2.empty() || rf.empty() || rl.empty() || r4.empty()) { printf("kernel_gen emitted nothing\n"); return 1; }
+    printf("R2 text %zu B, RF %zu B, RL %zu B, R4 %zu B\n", r2.size(), rf.size(), rl.size(), r4.size());
 
     mb_quad();
     vector<unsigned char> w1((size_t)(cols / 4) * rows * 4), w2 = w1;
@@ -94,10 +125,13 @@ int main(int argc, char** argv) {
     vector<unsigned char> xb = x_pack(xv, XFormat::I16_2);
     GLuint xt = mb_texture(x_texels(cols, XFormat::I16_2), 1, xb);
 
-    GLuint p2 = mb_program(r2), pf = mb_program(rf), p4 = mb_program(r4);
-    if (!p2 || !pf || !p4) return 1;
+    GLuint p2 = mb_program(r2), pf = mb_program(rf), pl = mb_program(rl), p4 = mb_program(r4);
+    GLuint pl3 = mb_program(rl3);
+    if (!p2 || !pf || !pl || !p4 || !pl3) return 1;
     MbTarget t2 = mb_target(rows / 2, 1);
     MbTarget tf = mb_target(rows / 2, 1);
+    MbTarget tl = mb_target(rows / 2, 1);
+    MbTarget tl3 = mb_target(rows / 2, 1);
     MbTarget t4 = mb_target(rows / 4, 1);
     const float ws = 1.0f / 1024.0f, uo = 4.0f;
     auto setup = [&](GLuint p) {
@@ -114,9 +148,11 @@ int main(int argc, char** argv) {
     };
     setup(p2); const double ms2 = mb_time(p2, {wt1, wt2, xt}, t2, t2.w, 1, 5, 3);
     setup(pf); const double msf = mb_time(pf, {wt1, wt2, xt}, tf, tf.w, 1, 5, 3);
+    setup(pl); const double msl = mb_time(pl, {wt1, wt2, xt}, tl, tl.w, 1, 5, 3);
     setup(p4); const double ms4 = mb_time(p4, {wt1, wt2, xt}, t4, t4.w, 1, 5, 3);
-    printf("timing: R2 %.3f ms, RF %.3f ms, R4 %.3f ms; R2/RF %.2fx, R2/R4 %.2fx\n",
-           ms2, msf, ms4, ms2 / msf, ms2 / ms4);
+    setup(pl3); const double msl3 = mb_time(pl3, {wt1, wt2, xt}, tl3, tl3.w, 1, 5, 3);
+    printf("timing: R2 %.3f ms, RF %.3f ms, RL %.3f ms, RL3 %.3f ms, R4 %.3f ms; R2/RL %.2fx, R2/RL3 %.2fx\n",
+           ms2, msf, msl, msl3, ms4, ms2 / msl, ms2 / msl3);
 
     if (perfcnt_enabled()) {
         PerfMon pm;
@@ -134,6 +170,18 @@ int main(int argc, char** argv) {
             glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
             PerfMon::Sample sf = pm.end();
             gpu_line("RF", pm, sf, msf);
+            setup(pl);
+            pm.begin();
+            glBindFramebuffer(GL_FRAMEBUFFER, tl.fbo); glViewport(0, 0, tl.w, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+            PerfMon::Sample sl = pm.end();
+            gpu_line("RL", pm, sl, msl);
+            setup(pl3);
+            pm.begin();
+            glBindFramebuffer(GL_FRAMEBUFFER, tl3.fbo); glViewport(0, 0, tl3.w, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+            PerfMon::Sample sl3 = pm.end();
+            gpu_line("RL3", pm, sl3, msl3);
             setup(p4);
             pm.begin();
             glBindFramebuffer(GL_FRAMEBUFFER, t4.fbo); glViewport(0, 0, t4.w, 1);
@@ -158,15 +206,19 @@ int main(int argc, char** argv) {
         const double den = std::fabs(a2) > 0.001 ? std::fabs(a2) : 0.001;
         max_rel = std::max(max_rel, ad / den);
     }
-    vector<unsigned char> qf = mb_read(tf);
-    int fold_abs = 0;
+    vector<unsigned char> qf = mb_read(tf), ql = mb_read(tl), ql3 = mb_read(tl3);
+    int fold_abs = 0, low_abs = 0, low3_abs = 0;
     for (int r = 0; r < n; ++r) {
         const int a = q16_raw(&q2[(size_t)(r / 2) * 4 + (r & 1) * 2]);
         const int b = q16_raw(&qf[(size_t)(r / 2) * 4 + (r & 1) * 2]);
+        const int c = q16_raw(&ql[(size_t)(r / 2) * 4 + (r & 1) * 2]);
+        const int d = q16_raw(&ql3[(size_t)(r / 2) * 4 + (r & 1) * 2]);
         fold_abs = std::max(fold_abs, std::abs(a - b));
+        low_abs = std::max(low_abs, std::abs(a - c));
+        low3_abs = std::max(low3_abs, std::abs(a - d));
     }
-    printf("pairs: rows=%d q16 range [%d,%d], max_abs=%.6f act, max_rel=%.3f, R2/RF max_abs=%d q16\n",
-           n, mn, mx, max_abs, max_rel, fold_abs);
+    printf("pairs: rows=%d q16 range [%d,%d], max_abs=%.6f act, max_rel=%.3f, R2/RF=%d, R2/RL=%d, R2/RL3=%d q16\n",
+           n, mn, mx, max_abs, max_rel, fold_abs, low_abs, low3_abs);
     printf("fetch/16w: R2 4 weight + 2 activation (6), R4 4 weight + 1 activation (5)\n");
     return 0;
 }

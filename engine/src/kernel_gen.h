@@ -74,6 +74,7 @@ struct KMatvec {
     bool wrow = false;              // the per-row scale plane
     bool bias = false;              // AddPair folds the bias plane into the row
     bool fold = false;              // PairSwiglu: fold the q8 -128 into one xsum term
+    bool lowreg = false;            // PairSwiglu: two activation temps, one weight vec4
     // The dA/dB form where the builder has that choice (PairSwiglu, Add,
     // AddPair, Q4Row).  False is registered fallback for those; the families
     // whose builder has no such choice ignore it.
@@ -95,6 +96,7 @@ struct KMatvec {
 KMatvec kg_pair_logits(int rows, int cols, bool wrow);
 KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs);
 KMatvec kg_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
+KMatvec kg_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
 KMatvec kg_pair_swiglu4(int rows, int cols, int hs);
 KMatvec kg_pair_fused(int rows, int cols, bool wrow);
 KMatvec kg_add(int rows, int cols, bool wrow);
