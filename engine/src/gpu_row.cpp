@@ -38,7 +38,7 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                 use_program(ps);
                 bind_tex(0, x); set_sampler(ps, "X", 0);
                 setup_attrib(ps);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
         }
         layer_finish("NF_LN");
         {
@@ -49,7 +49,7 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                 bind_tex(0, ln_partial_.tex); set_sampler(pr, "S", 0);
                 glUniform1f(uloc(pr, "eps"), eps);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
         }
         layer_finish("NF_LN");
         if (getenv("ENCDEC_DUMP")) {
@@ -92,7 +92,7 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
         bind_tex(2, w); set_sampler(pn, "W", 2);
         bind_tex(3, b); set_sampler(pn, "B", 3);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return batch ? batch->tex : out.tex;
 }
 
@@ -117,7 +117,7 @@ GLuint GPU::bias_add_f(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFo
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         ffn_sync();
         return out.tex;
 }
@@ -144,7 +144,7 @@ void GPU::ln_stats_batch(GLuint xbatch, int n){
         use_program(ps);
         bind_tex(0, xbatch); set_sampler(ps, "X", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         layer_finish("NF_LN");
         GLuint pr = x_prog("lnrdr_" + to_string(att_dim_) + "_" + to_string(att_seq_),
                            ln_stats_reduce_row(att_dim_, att_seq_));
@@ -154,7 +154,7 @@ void GPU::ln_stats_batch(GLuint xbatch, int n){
         bind_tex(0, ln_part_b_.tex); set_sampler(pr, "S", 0);
         glUniform1f(uloc(pr, "eps"), rms_eps_);
         setup_attrib(pr);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         layer_finish("NF_LN");
 }
 
@@ -175,7 +175,7 @@ GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out
         bind_tex(3, b); set_sampler(p, "B", 3);
         glUniform1f(uloc(p, "xr"), ((float)row + 0.5f) / (float)att_seq_);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return out.tex;
 }
 
@@ -191,7 +191,7 @@ GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return out.tex;
 }
 
@@ -209,7 +209,7 @@ GLuint GPU::act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat x
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return out.tex;
 }
 
@@ -224,7 +224,7 @@ GLuint GPU::act_swish(GLuint x, Target& out, int dim, XFormat f){
         use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return out.tex;
 }
 
@@ -249,7 +249,7 @@ GLuint GPU::bicross_act(GLuint q, GLuint x, int dim, int act, int half, Target& 
         bind_tex(1, x); set_sampler(p, "X", 1);
         (void)half;   // one draw fills both halves; the argument keeps the call sites symmetric
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         // Every other FFN kernel ends with this: the next draw reads the target
         // as a texture, and without the sync the gate matvec could sample the
         // pre-draw contents (all zeros on a fresh target, which is what made the
@@ -279,7 +279,7 @@ GLuint GPU::mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, Target& ou
         bind_tex(0, a); set_sampler(p, "A", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         return out.tex;
 }
 
@@ -300,7 +300,7 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
         glUniform1f(uloc(p, "ws"), up.scale);
         if (wr) { bind_tex(3, up.row_scale_tex); set_sampler(p, "WS", 3); }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         // The same finish as ffn_pair_swiglu_chunk: this is a fused FFN producer
         // and the down matvec samples it next.
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
@@ -310,6 +310,7 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
 }
 
 GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out, bool consume){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         const int aw = x_texels(att_dim_, act_fmt_);
         if (!consume && (out.tex == 0 || out.w != aw)) out = make_target(aw, 1);
         if (rms_stats_.tex == 0) rms_stats_ = make_target(1, 1);
@@ -322,7 +323,7 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out, bool consume){
         bind_tex(0, x);
         set_sampler(ps, "X", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (consume) {
             // RMS_CONSUME: the partial sums ARE the normalisation.  The row
             // stays raw and the consumer scales it; the weight rides in
@@ -346,7 +347,7 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out, bool consume){
             bind_tex(0, rms_partial_.tex);
             set_sampler(pr, "S", 0);
             setup_attrib(pr);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         layer_finish("NF_RMS");
         // RMS_DUMP=1: the two scalars every layer's normalisation divides by.
@@ -385,12 +386,13 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out, bool consume){
         bind_tex(2, fused_reduce ? rms_partial_.tex : rms_stats_.tex);
         set_sampler(pn, "S", 2);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         layer_finish("NF_RMS");
         return out.tex;
     }
 
 GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         const int aw = att_dim_;   // P2: one texel per value per position
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         if (rms_partial2_.tex == 0 || rms_partial2_.w != 64) rms_partial2_ = make_target(64, 1);
@@ -401,7 +403,7 @@ GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
         bind_tex(0, xa); set_sampler(ps, "XA", 0);
         bind_tex(1, xb); set_sampler(ps, "XB", 1);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         layer_finish("NF_RMS");
         // The split-reduce backend takes its total through rms_stats_reduce;
         // run the same 32-add loop for each position here, so the pair norm's
@@ -416,7 +418,7 @@ GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
                 use_program(pr);
                 bind_tex(0, rms_partial2_.tex); set_sampler(pr, "S", 0);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 layer_finish("NF_RMS");
         }
         GLuint pn = x_rms_norm_pair2(rms_eps_stated_, fused);
@@ -429,7 +431,7 @@ GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
         bind_tex(2, w); set_sampler(pn, "W", 2);
         bind_tex(3, fused ? rms_partial2_.tex : rms_stats2_.tex); set_sampler(pn, "S", 3);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         layer_finish("NF_RMS");
         return out.tex;
     }

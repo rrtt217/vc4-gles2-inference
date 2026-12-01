@@ -43,7 +43,7 @@ void GPU::check_program_runs(GLuint p, const string& key){
         glClear(GL_COLOR_BUFFER_BIT);
         use_program(p);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         glFinish();
         vector<uint8_t> b = read_bytes(probe_, 1, 1);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -315,10 +315,10 @@ void GPU::draw_row(GLuint prog, int w, int h){
             // unchanged.  Xe drives the wide draw in one piece (its own rounding).
             for (int x0 = 0; x0 < w; x0 += kDrawCap) {
                 glViewport(x0, 0, std::min(kDrawCap, w - x0), h);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
         } else {
             glViewport(0, 0, w, h);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
 }

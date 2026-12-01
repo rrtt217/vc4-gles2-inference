@@ -47,7 +47,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             glUniform1f(uloc(p, "ws"), w13.scale);
             if (wr) { bind_tex(2, w13.row_scale_tex); set_sampler(p, "WS", 2); }
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
             GLuint ps = x_swiglu_pair(hidden, hs);
             bind_fbo(ffn_h_a_.fbo);
             glViewport(0, 0, aw, 1);
@@ -55,7 +55,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             bind_tex(0, ffn_pair_a_.tex);
             set_sampler(ps, "A", 0);
             setup_attrib(ps);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
             if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
             else layer_finish("NF_FFN");
             ffn_sync();
@@ -67,6 +67,7 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
 
 GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                               GLuint x, int n1, int n2, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int aw = x_texels(n1 + n2, ffn_fmt_);
         if (ffn_hm_.tex == 0 || ffn_hm_.w != aw) ffn_hm_ = make_target(aw, 1);
         std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
@@ -86,7 +87,7 @@ GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, co
         glUniform1f(uloc(p, "ws1b"), w1b.scale);
         glUniform1f(uloc(p, "ws2b"), w3b.scale);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -95,6 +96,7 @@ GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, co
 
 void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint residual,
                             Target& out, XFormat xf){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         const int rw = (w2a.rows + 1) / 2;
         if (out.tex == 0 || out.w != rw) out = make_target(rw, 1);
         std::string key = "xq8am_" + to_string(w2a.rows) + "_" + to_string(w2a.cols) + "_" +
@@ -111,7 +113,7 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         glUniform1f(uloc(p, "wsa"), w2a.scale);
         glUniform1f(uloc(p, "wsb"), w2b.scale);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_MAT");
         ffn_sync();
@@ -119,6 +121,7 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
 
 void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         static const bool pair_env = !(env_zero("FFN_PAIR"));
         // The paired shader assumes int8 weights; q4/i16 keep the old path.
         // It also assumes the *q16 pair* hidden layout: `matvec_i4_pair` and
@@ -202,7 +205,7 @@ GLuint GPU::swiglu_2row(Target& src, int hidden, Target& out, int hs){
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -219,7 +222,7 @@ GLuint GPU::swiglu_split(Target& a, Target& b){
         bind_tex(0, a.tex); set_sampler(p, "A", 0);
         bind_tex(1, b.tex); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -235,7 +238,7 @@ GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -243,6 +246,7 @@ GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int aw = x_texels(rows, ffn_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
@@ -277,7 +281,7 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
             // call is what retires this weight (materialise sets it back to 0).
         }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -285,6 +289,7 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         if (out.tex == 0 || out.w != rows) out = make_target(rows, 1);
         GLuint p = x_q8_gate2(rows, w1.cols);
         bind_fbo(out.fbo);
@@ -298,7 +303,7 @@ GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int 
         for (int x0 = 0; x0 < rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, rows - x0);
             glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -307,6 +312,7 @@ GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int 
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, int rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         if (out.tex == 0 || out.w != rows) out = make_target(rows, 1);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
         // The weight half is the table's answer, the adapter names the text:
@@ -348,7 +354,7 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
         for (int x0 = 0; x0 < rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, rows - x0);
             glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -389,7 +395,7 @@ GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, T
             }
         }
         setup_attrib(pp);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
 
         GLuint ps = x_swiglu_pair(hidden, hs);
@@ -399,7 +405,7 @@ GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, T
         bind_tex(0, pair_buf.tex);
         set_sampler(ps, "A", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -429,7 +435,7 @@ void GPU::matvec_pair_to_row(const Mat& m, GLuint x, Target& out, int row){
         for (int x0 = 0; x0 < tw; x0 += kDrawCap) {
                 const int w = min(kDrawCap, tw - x0);
                 glViewport(x0, row, w, 1);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
         }
         layer_finish("NF_MAT");
 }
@@ -445,7 +451,7 @@ GLuint GPU::swiglu_pair2row(Target& src, int hidden, Target& out, int hs){
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();
@@ -493,7 +499,7 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
         glUniform1f(uloc(p, "ps1"), w1.q4_param_scale);
         glUniform1f(uloc(p, "ps2"), w3.q4_param_scale);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();

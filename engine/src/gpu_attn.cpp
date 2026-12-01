@@ -298,6 +298,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
     }
 
 void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
             const bool wr = qkv.has_row_scale();
             const int pairs = (qkv.rows + 1) / 2;
@@ -338,7 +339,7 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                 glUniform1f(uloc(p, "eps"), rms_eps_);
             }
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         } else {
             matvec_to_row(qkv, x, dst, row);
         }
@@ -421,12 +422,13 @@ void GPU::kv_write_batch(int layer, int n){
                 set_sampler(p, "KN", u_kn < 0 ? 1 : u_kn);
         }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
 GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                             GLuint kv, bool stage_kv){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (qkv_target_.tex == 0 || kv_cache_.empty()) return 0;
         // Per-pass attribution: the block is five dependent draws and the whole
         // thing used to be one number in the profile.
@@ -539,7 +541,7 @@ void GPU::kv_vscale(int layer, int pos){
         bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
         set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -570,7 +572,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 bind_tex(0, qkv_target_.tex);
                 set_sampler(pq, "R", 0);
                 setup_attrib(pq);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 att_finish();
             };
             go();
@@ -621,7 +623,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 }
                 if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 att_finish();
             };
             go_qrot();
@@ -659,7 +661,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 glUniform1f(uloc(p, "pos"), (float)pos);
                 glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
                 setup_attrib(p);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
             att_finish();
         };
@@ -679,7 +681,7 @@ void GPU::att_stats(int pos){
                 set_sampler(p0, "S", 0);
                 glUniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 att_finish();
                 return;
         }
@@ -709,7 +711,7 @@ void GPU::att_stats(int pos){
                 }
                 glUniform1f(uloc(p, "pos"), (float)pos);
                 setup_attrib(p);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
             att_finish();
         };
@@ -802,7 +804,7 @@ void GPU::att_probs(int pos){
         set_sampler(p, "ST", 1);
         glUniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
     }
 
@@ -825,7 +827,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 }
                 glUniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 att_finish();
                 return;
         }
@@ -853,7 +855,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
             }
             glUniform1f(uloc(p, "pos"), (float)pos);
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         att_finish();
         att_v_fold();
@@ -916,7 +918,7 @@ void GPU::att_v_fold(){
                 }
                 glUniform1f(uloc(fp, "VW"), (float)att_out_.w);
                 setup_attrib(fp);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
                 att_finish();
         }
 }
@@ -982,7 +984,7 @@ void GPU::kv_rope_write(int layer, int pos){
         // segment.
         if (!att_rope_none_) glUniform1f(uloc(p, "pos"), (float)seg_off(pos));
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
     }
 
@@ -1021,7 +1023,7 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
             bind_tex(0, qkv_target_.tex);
             set_sampler(pq, "R", 0);
             setup_attrib(pq);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
             att_finish();
         }
         GLuint pr = x_qrot();
@@ -1046,7 +1048,7 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         }
         if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
         setup_attrib(pr);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -1113,7 +1115,7 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                 const int w = std::min(std::max(1, strip), m.rows - x0);
                 glViewport(x0, 0, w, n);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
         }
         layer_finish("NF_MAT");
 }
@@ -1138,7 +1140,7 @@ void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuin
         glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
         glUniform1f(uloc(p, "NB"), (float)att_seq_);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
 }
 
 // One half of one row of the cross plane.  The viewport is where the values go --
@@ -1159,7 +1161,7 @@ void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
         if (bias) { bind_tex(1, bias); set_sampler(p, "BS", 1); }
         glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
 }
 
 void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
@@ -1180,7 +1182,7 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
         if (att_causal_) glUniform1f(uloc(p, "pos"), (float)pos0);
         glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -1199,7 +1201,7 @@ void GPU::att_stats_row(int pos, int b, int n){
         glUniform1f(uloc(p, "pos"), (float)pos);
         glUniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -1220,7 +1222,7 @@ void GPU::att_stats_batch(int pos, int n){
         set_sampler(p, "S", 0);
         glUniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -1249,7 +1251,7 @@ void GPU::att_v_batch(int layer, int pos, int n){
         }
         glUniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }
 
@@ -1276,6 +1278,6 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         glUniform1f(uloc(p, "pos"), (float)pos);
         glUniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         att_finish();
 }

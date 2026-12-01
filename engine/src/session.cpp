@@ -2146,6 +2146,54 @@ vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_l
 }
 
 vector<float> Session::step(int token, int pos, bool want_logits){
+        // PROFILE_CPU: one line a step with the split this measurement exists
+        // for -- how much of the wall went into issuing the draws (inside
+        // glDrawArrays) and how much into the family scopes around them.  The
+        // destructor runs on every return path, so no path is missed.
+        struct StepProf {
+                GPU& g; Clock::time_point t0; long d0; unsigned long long n0; int pos;
+                unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS];
+                long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS];
+                StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
+                        n0(gg.cpu_draw_ns_), pos(p) {
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                s0[c] = gg.cpu_cat_scope_ns_[c];
+                                cd0[c] = gg.cpu_cat_draw_ns_[c];
+                                cc0[c] = gg.cpu_cat_draws_[c];
+                                cl0[c] = gg.cpu_cat_calls_[c];
+                        }
+                }
+                ~StepProf() {
+                        if (!g.cpu_prof()) return;
+                        const auto now = Clock::now();
+                        const double wall = elapsed_ms(t0, now);
+                        const long d = (long)g.draws() - d0;
+                        const unsigned long long n = g.cpu_draw_ns_ - n0;
+                        unsigned long long s = 0;
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                const unsigned long long ds = g.cpu_cat_scope_ns_[c] - s0[c];
+                                s += ds;
+                                g.cpu_step_scope_ns_[c] += ds;
+                                g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
+                                g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
+                                g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
+                        }
+                        ++g.cpu_prof_steps_;
+                        g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);
+                        g.cpu_step_draw_ns_ += n;
+                        g.cpu_step_draws_ += d;
+                        // The per-step counters are for the report; the calls
+                        // accumulator is per category over the whole run, so
+                        // the step table reads it from the cumulative one.
+                        cerr << "PROFILE_CPU pos=" << pos
+                             << " wall=" << wall << "ms"
+                             << " draw=" << (double)n / 1e6 << "ms"
+                             << " submit=" << (double)s / 1e6 << "ms"
+                             << " draws=" << d
+                             << " per_draw=" << (d ? (double)n / (double)d / 1e3 : 0.0) << "us"
+                             << "\n";
+                }
+        } sp(gpu_, pos);
         // RWKV-7 runs its own loop.  There is no attention block to fuse and no
         // KV row to write per position, so the position only matters to the
         // caller's context limit; the block's history is the per-head state.

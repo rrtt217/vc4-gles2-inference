@@ -25,6 +25,7 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
     }
 
 void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
+        CpuScope cs(this, CPU_LOGITS);   // PROFILE_CPU
         const int rows = (int)tiles.size();
         if (logits_pair_ok(tiles)) {
             if (logits_target_.tex == 0 || logits_target_.h != rows || logits_target_.w != kLogitsGridPacked)
@@ -42,7 +43,7 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
                 setup_attrib(p);
                 glViewport(0, i, (m.rows + 1) / 2, 1);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
             return;
         }
@@ -93,7 +94,7 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
                 glUniform1f(uloc(p, "tr"), (float)i);
                 glUniform1f(uloc(p, "nr"), (float)rows);
                 setup_attrib(p);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
             if (needs_finish()) { glFlush(); glFinish(); }
             vector<uint8_t> raw = read_bytes(candidate_target_, out_w, rows);
@@ -134,7 +135,7 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
             glUniform1f(uloc(p, "nr"), (float)rows);
             glUniform1f(uloc(p, "invt"), 1.0f / max(0.0001f, temp));
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         vector<uint8_t> raw = read_bytes(candidate_target_, out_w, rows);
@@ -296,7 +297,7 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
             glUniform1f(uloc(p, "tr"), (float)i);
             glUniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("stage1");
@@ -334,7 +335,7 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
             set_sampler(p, "L", 0);
             glUniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("group");
@@ -349,7 +350,7 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
             set_sampler(p, "L", 0);
             glUniform1f(uloc(p, "nr"), (float)rows);
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (needs_finish()) { glFlush(); glFinish(); }
         lap("final");
@@ -403,6 +404,7 @@ int GPU::logits_argmax_from(const vector<Mat>& tiles, GLuint x){
     }
 
 void GPU::logits_pass_only(const vector<Mat>& tiles, GLuint x){
+        CpuScope cs(this, CPU_LOGITS);   // PROFILE_CPU
         logits_pass(tiles, x);
     }
 

@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-172 switches: 30 permanent, 128 probe, 14 retired; 16 legacy spellings are translated.
+173 switches: 30 permanent, 129 probe, 14 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -146,6 +146,7 @@ same table with what *this* environment resolved to).
 | `LOGITS_PERFCNT` | `=1` | with PERFCNT, the logits pass's own counters (its wall time cannot separate work from waiting) |
 | `PAIR_PROFILE` | value | the same for the two-position prefill pair |
 | `PERFCNT` | `=1` | with LAYER_PROFILE or DUP_PROFILE, add the V3D hardware counters to each mark (gpu/exec/idle/quads) |
+| `PROFILE_CPU` | `=1` | per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls |
 | `READBACK_TIME` | value | the per-token logits finish/read-back time |
 | `RWKV_CHUNK_TEST` | value | sweep the RWKV channel-mix cut (probe: it moves the numbers) |
 | `RWKV_PROFILE` | `=1` | the RWKV paths' per-phase timing |

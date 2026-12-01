@@ -591,11 +591,11 @@ GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint k
             const int rps = kDrawCap / hs;
             for (int y0 = 0; y0 < ROWS; y0 += rps) {
                 glViewport(0, y0, hs, std::min(rps, ROWS - y0));
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
             }
         } else {
             glViewport(0, 0, hs, ROWS);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         // out: dot the updated state with r.
         GLuint po = x_prog("rwkv_wkv_out_" + shape, ::rwkv_wkv_out(H, hs));

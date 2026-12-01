@@ -183,7 +183,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                                 const int w = std::min(std::max(1, strip), m.rows - x0);
                                 glViewport(x0, yn, w, b1 - b);
-                                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                                tri();
                         }
                         b = b1;
                 }

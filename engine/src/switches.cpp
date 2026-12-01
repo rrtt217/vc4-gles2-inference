@@ -92,6 +92,8 @@ static const SwitchDef kSwitches[] = {
      "draws per decoded token"},
     {"SYNCCOUNT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
      "host <-> GPU synchronisations per decoded token"},
+    {"PROFILE_CPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls"},
     {"LAYER_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "per-pass marks inside a layer"},
     {"PERFCNT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,

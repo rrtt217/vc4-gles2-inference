@@ -605,6 +605,41 @@ private:
     GLint uloc(GLuint prog, const char* name);
     void draw_tri();
     long draws_ = 0;
+    // ---- PROFILE_CPU ------------------------------------------------------
+    // Where a token's CPU time goes.  tri() is the one draw entry: it issues
+    // exactly the glDrawArrays(GL_TRIANGLES,0,3) + draws_ the call sites had,
+    // and only adds clock reads when the switch is on.  A CpuScope brackets a
+    // family entry so the time inside it (bind + uniform + attrib + draw) is
+    // attributed to matvec / attn / ffn / rms / logits / other.
+public:
+    enum CpuCat { CPU_MATVEC = 0, CPU_ATTN, CPU_FFN, CPU_RMS, CPU_LOGITS, CPU_OTHER, CPU_CATS };
+    static unsigned long long cpu_ns_now();
+    bool cpu_prof() const;
+    void tri();
+    void cpu_prof_report() const;
+    struct CpuScope {
+        CpuScope(GPU* g_, int c_);
+        ~CpuScope();
+        GPU* g; int c; int prev; unsigned long long t0;
+    };
+    long cpu_cat_ = CPU_OTHER;
+    unsigned long long cpu_draw_ns_ = 0;       // time inside glDrawArrays
+    long cpu_prof_draws_ = 0;
+    unsigned long long cpu_cat_scope_ns_[CPU_CATS] = {};
+    unsigned long long cpu_cat_draw_ns_[CPU_CATS] = {};
+    long cpu_cat_draws_[CPU_CATS] = {};
+    long cpu_cat_calls_[CPU_CATS] = {};
+    int cpu_scope_depth_ = 0;
+    // Only the step() deltas are reported: the startup draws (bias uploads,
+    // the CLI prefix-cache build) are not part of a token.
+    long cpu_prof_steps_ = 0;
+    unsigned long long cpu_step_wall_ns_ = 0;
+    unsigned long long cpu_step_draw_ns_ = 0;
+    long cpu_step_draws_ = 0;
+    unsigned long long cpu_step_scope_ns_[CPU_CATS] = {};
+    long cpu_step_scope_calls_[CPU_CATS] = {};
+    unsigned long long cpu_step_cat_draw_ns_[CPU_CATS] = {};
+    long cpu_step_cat_draws_[CPU_CATS] = {};
     long syncs_ = 0;
     void note_sync() { ++syncs_; }
     GLint aloc(GLuint prog, const char* name);

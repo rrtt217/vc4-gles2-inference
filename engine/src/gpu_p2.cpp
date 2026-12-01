@@ -9,6 +9,7 @@
 #include <string>
 
 void GPU::matvec_p2(const Mat& m, GLuint xp2, Target& out){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (out.tex == 0 || out.w != m.rows) out = make_target(m.rows, 1);
         const bool wr = m.has_row_scale();
         // No q4 kernel on this entry (the pair loop's w2 always adds); a loud
@@ -25,7 +26,7 @@ void GPU::matvec_p2(const Mat& m, GLuint xp2, Target& out){
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
             glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -33,6 +34,7 @@ void GPU::matvec_p2(const Mat& m, GLuint xp2, Target& out){
     }
 
 void GPU::matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (out.tex == 0 || out.w != m.rows) out = make_target(m.rows, 1);
         const bool wr = m.has_row_scale();
         GLuint p = 0;
@@ -66,7 +68,7 @@ void GPU::matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out){
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
             glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -74,6 +76,7 @@ void GPU::matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out){
     }
 
 void GPU::matvec_p2_add(const Mat& m, GLuint xp2, GLuint ra, GLuint rb, Target& out){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (out.tex == 0 || out.w != m.rows) out = make_target(m.rows, 1);
         const bool wr = m.has_row_scale();
         GLuint p = 0;
@@ -108,7 +111,7 @@ void GPU::matvec_p2_add(const Mat& m, GLuint xp2, GLuint ra, GLuint rb, Target& 
         for (int x0 = 0; x0 < m.rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, m.rows - x0);
             glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
@@ -126,7 +129,7 @@ void GPU::p2_split(GLuint xp2, Target& out, int which){
         bind_tex(0, xp2); set_sampler(p, "X", 0);
         glUniform1f(uloc(p, "which"), (float)which);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        tri();
         if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
         else layer_finish("NF_FFN");
         ffn_sync();

@@ -62,6 +62,80 @@ GLint GPU::aloc(GLuint prog, const char* name) {
     }
 
 
+// ---- PROFILE_CPU ----------------------------------------------------------
+// The switch is latching on purpose: a token that reads it once costs one
+// getenv, and nothing else in the file may change a GL call because of it.
+bool GPU::cpu_prof() const {
+        static const bool on = env_flag("PROFILE_CPU");
+        return on;
+}
+
+unsigned long long GPU::cpu_ns_now() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+GPU::CpuScope::CpuScope(GPU* g_, int c_)
+    : g(g_), c(c_), prev(g_->cpu_cat_), t0(cpu_ns_now()) {
+        g->cpu_cat_ = c;
+        ++g->cpu_cat_calls_[c];
+        ++g->cpu_scope_depth_;
+}
+
+GPU::CpuScope::~CpuScope() {
+        // Only the outermost scope books time: a family that calls another
+        // scope (attention_block -> att_qkv_draw_to) would otherwise be counted
+        // twice and the table's total could exceed the wall clock.
+        if (--g->cpu_scope_depth_ == 0) g->cpu_cat_scope_ns_[c] += cpu_ns_now() - t0;
+        g->cpu_cat_ = prev;
+}
+
+void GPU::tri() {
+        if (!cpu_prof()) {
+                // The shipped path, byte for byte.
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                ++draws_;
+                return;
+        }
+        const unsigned long long t0 = cpu_ns_now();
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++draws_;
+        const unsigned long long d = cpu_ns_now() - t0;
+        cpu_draw_ns_ += d;
+        ++cpu_prof_draws_;
+        cpu_cat_draw_ns_[cpu_cat_] += d;
+        ++cpu_cat_draws_[cpu_cat_];
+}
+
+void GPU::cpu_prof_report() const {
+        const double per_token = cpu_prof_steps_ > 0 ? (double)cpu_prof_steps_ : 1.0;
+        const double wall_ms = (double)cpu_step_wall_ns_ / 1e6 / per_token;
+        const double draw_ms = (double)cpu_step_draw_ns_ / 1e6 / per_token;
+        const long draws = cpu_step_draws_;
+        double scope_total = 0.0;
+        for (int c = 0; c < CPU_CATS; ++c) scope_total += (double)cpu_step_scope_ns_[c] / 1e6 / per_token;
+        cerr << "PROFILE_CPU steps=" << cpu_prof_steps_
+             << " wall=" << wall_ms << "ms"
+             << " submit=" << scope_total << "ms"
+             << " draw=" << draw_ms << "ms"
+             << " draws=" << draws
+             << " draws_per_step=" << (cpu_prof_steps_ ? (double)draws / per_token : 0.0)
+             << " per_draw=" << (draws ? (double)cpu_step_draw_ns_ / (double)draws / 1e3 : 0.0) << "us\n";
+        static const char* names[CPU_CATS] = {"matvec", "attn", "ffn", "rms", "logits", "other"};
+        for (int c = 0; c < CPU_CATS; ++c) {
+                const double scope_ms = (double)cpu_step_scope_ns_[c] / 1e6 / per_token;
+                const long d = cpu_step_cat_draws_[c];
+                const double draw_c = (double)cpu_step_cat_draw_ns_[c] / 1e6 / per_token;
+                cerr << "PROF_CPU " << names[c]
+                     << " calls=" << cpu_step_scope_calls_[c]
+                     << " draws=" << d
+                     << " scope=" << scope_ms << "ms/step"
+                     << " draw=" << draw_c << "ms/step"
+                     << " per_draw=" << (d ? (double)cpu_step_cat_draw_ns_[c] / (double)d / 1e3 : 0.0) << "us\n";
+        }
+}
+
 void GPU::reset_format_plan(){
         res_pack_ = false;
         act_fmt_ = XFormat::I16_2;

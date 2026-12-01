@@ -302,7 +302,9 @@ int main(int argc, char** argv) {
     // run that looks constrained and quietly is not.
     if (!chat.seed_constraint()) return 2;
 
-    if (app.opt.chat) return chat.repl();
-    return chat.complete();
-    return 0;
+    // PROFILE_CPU: the per-family table, printed once at the end of the run.
+    // The chat paths return through here so the report is not lost.
+    int rc = app.opt.chat ? chat.repl() : chat.complete();
+    if (app.gpu.cpu_prof()) app.gpu.cpu_prof_report();
+    return rc;
 }

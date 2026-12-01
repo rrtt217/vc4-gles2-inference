@@ -23,6 +23,7 @@ void GPU::matvec_to(const Mat& m, GLuint x, Target& out){
     }
 
 void GPU::matvec_to_row(const Mat& m, GLuint x, Target& out, int row){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (out.tex == 0 || out.w != m.rows || out.h <= row) out = make_target(m.rows, row + 1);
         draw(m, x, out, row);
         layer_finish("NF_MAT");
@@ -30,12 +31,14 @@ void GPU::matvec_to_row(const Mat& m, GLuint x, Target& out, int row){
     }
 
 vector<float> GPU::matvec_from(const Mat& m, GLuint x){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         Target& t = target_for(m.rows);
         draw(m, x, t);
         return read_proj(t, m.rows, 1);
     }
 
 void GPU::matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         matvec_add_bias_rf(m, x, residual, 0, out, xf, res_fmt_);
 }
 
@@ -74,7 +77,7 @@ void GPU::matvec_add_rf_xrow(const Mat& m, GLuint x, int xrow, GLuint residual,
         for (int x0 = 0; x0 < m.rows; x0 += strip) {
                 const int w = std::min(strip, m.rows - x0);
                 glViewport(x0, 0, w, 1);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                tri();
         }
         layer_finish("NF_MAT");
 }
@@ -83,6 +86,7 @@ void GPU::matvec_add_rf_xrow(const Mat& m, GLuint x, int xrow, GLuint residual,
 // carry the arm (the q8 row-pair one).  Zero is the shipped form, unchanged.
 void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bias,
                              Target& out, XFormat xf, XFormat rf, int out_row){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add", m.type, xf);
         const bool pair = res_pack_ && (m.type == WeightType::INT8 ||
                                         m.type == WeightType::T3);
@@ -165,7 +169,7 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
         for (int x0 = 0; x0 < ow; x0 += strip) {
             int w = min(strip, ow - x0);
             glViewport(x0, out_row, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
         layer_finish("NF_MAT");
     }
@@ -287,6 +291,6 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
         for (int x0 = 0; x0 < m.rows; x0 += strip) {
             int w = min(strip, m.rows - x0);
             glViewport(x0, row, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            tri();
         }
     }
