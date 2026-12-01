@@ -509,9 +509,7 @@ on VC4 and on Xe alike, with zero deviation.  The numbers came from the
 probe's own fragment index (`floor(gl_FragCoord.x + 0.5)`), so the encoding is
 sound and the VC4 failure was in the prototype's path, not in the format.  A
 guard that refused 8-bit activations on the board was written on the strength
-of the bad reading and removed; what remains open is whether the shipped ACT8
-path is also affected, which the plane dump in the prototype can answer and
-this note does not.
+of the bad reading and removed; Whether the shipped ACT8 path is sound on the board was then answered without the prototype: `ACT=i8` reads PPL 267.3512 against the default 271.4925 at SEQ 768 with coherent text, so eight-bit activations work on VC4 and the 93878 was the deleted prototype's own bug, not the format's.
 
 ### The strip does not transfer from the probe to the engine
 

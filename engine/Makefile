@@ -232,6 +232,15 @@ probes/matvec_probe: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.c
 probes/matvec_probe_pi: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 
+probes/i8fmt_probe: probes/i8fmt_probe.cpp
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+
+# I8_4's byte<->float round trip: is the int8 activation format the same on
+# VC4 as on Xe?  It is not (2026-12-01): the store rounds where Xe truncates
+# and the sample comes back one step high above the 128 offset.
+probes/i8fmt_probe_pi: probes/i8fmt_probe.cpp | check-cross
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/texsize_probe: probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
 
