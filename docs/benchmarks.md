@@ -463,6 +463,34 @@ The spread is about +-20% a pair with the board's other work running, so the
 token-level effect of this lever is below this machine's noise floor.  `ROW2`
 stays off; the pass-level 1.53x is the claim that survives.
 
+### Where a 189 ms token goes, and the two levers that did not move it
+
+The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
+LAYER_PROFILE=1 PERFCNT=1`) close the token to four buckets:
+
+```text
+wall 189.4 = exec 109.1 + idle 15.5 + (frag - exec) 41.1 + other 23.7
+```
+
+`exec` is the QPU issuing valid instructions, `idle` is the GPU with nothing to
+do, `frag - exec` is the QPU shading fragments without issuing (fetch and delay
+slots, `nop=876` in the pair-swish kernel), and `other` is a 0.10 to 0.13 ms job
+tax a draw (probed directly: `probes/jobcost_probe`, 0.39 ms a job at 24 to 48
+fragment widths, 0.10 to 0.13 at engine widths) plus the three forced syncs.
+
+Two levers were then tried against the 41 ms of stall, and neither moved the
+kernel that carries the most of it:
+
+| lever | result |
+|---|---|
+| strip the column loop, K=2 | matvec frag-minus-exec 10.15 -> 5.18 ms and logits 1.72 -> 0.90, the total 41.1 -> 37.4, the token -8.1 ms median over six pairs at 192.3 -> 184.7 minimum, and the shader stays threaded with no spill.  The FFN does not move: its per-16-weight fetches are already four weights and two activations, and `quads` is unchanged at K=2, so the strip buys instructions but not stalls there |
+| four rows a fragment, u8 output | 1.92x **slower** in the pair-swish kernel (`probes/pairswiglu4_probe`): the activation fetches go 2 -> 1 per 16 weights but the fragment then runs eight weight fetches and eight accumulators serially in a single-threaded program (`sig_thread_switch=0`, `spill=0`), so frag-minus-exec reads 4.40 against 1.23 ms |
+
+What this leaves: at q8 the weight fetch is already the RGBA minimum of four per
+16 weights, so the FFN's stall is the price of the format, not of the loop.  The
+one lever that would halve it is a weight format with eight weights a texel
+(q4), which is a container and a quality decision, not a kernel change.
+
 ### The fused jobs are worth 3-5%, and that is below this board's threshold
 
 `ATTN_FUSE` (attention 7 draws -> 6) and `FFN_MERGE` (two fused FFN kernels,

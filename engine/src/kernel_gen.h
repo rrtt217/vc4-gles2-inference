@@ -51,6 +51,7 @@ enum class KOutPack : uint8_t {
     Q16Pair,     // enc16 pair, .rgba = row 2t then row 2t+1
     PairFused,   // raw q16 pair for rows r and r+rows of a W13 plane
     SwigluPair,  // x_st2(sl(qz(gate)), v1) with the optional HIDSCALE fold
+    SwigluU8,    // four swiglu rows, one u8 a row, one RGBA8 texel
     AddQ16,      // x_q16enc_at of (q16 matvec + q16 residual)
     AddRes,      // YST1Q/xs1 of (q16 matvec + residual) for the add families
     Proj,        // x_projenc(q16), the i24/f32 projection store
@@ -92,6 +93,7 @@ struct KMatvec {
 // untouched gets the K=1 text the hand-written builder emits.
 KMatvec kg_pair_logits(int rows, int cols, bool wrow);
 KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs);
+KMatvec kg_pair_swiglu4(int rows, int cols, int hs);
 KMatvec kg_pair_fused(int rows, int cols, bool wrow);
 KMatvec kg_add(int rows, int cols, bool wrow);
 KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
