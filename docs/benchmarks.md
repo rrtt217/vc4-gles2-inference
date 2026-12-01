@@ -513,6 +513,37 @@ this driver, not of the loop shape: strip does not touch it (the fetch count is
 unchanged), four rows makes it worse, the -128 fold is 19% and unstable, and
 the register diet does not buy a second thread.
 
+### The two-thread route is closed by its own test
+
+Every program of a token was disassembled (`VC4_DEBUG=qpu`, 20 blocks) with a
+linear liveness pass over the add/mul slots.  Three programs compile
+two-threaded (`xqr`, `xq8p2a2`, `xp2sp`, peak 14, 14 and 4 registers) and
+thirteen are single-threaded; six of those are within three registers of the
+16-register window (`xsc` 17, `xrms2s` 17, `xq8p2a` 17, `xv` 18, the two
+logits kernels 19) and the rest are 5 to 17 over (`xq8ps` 23, `xkv` 27,
+`xrmss` 33).
+
+Two things then closed the route rather than opening it:
+
+- **The static NOP ratio does not separate the two.**  The two-threaded
+  programs carry 82.3%, 82.6% and 84.2% NOPs; the single-threaded ones carry
+  82.0% to 91.2%.  A NOP belongs to one thread's instruction stream, so
+  `nop x time` prices nothing and the earlier "up to 10 ms" estimate is
+  retired.
+- **No positive dynamic evidence appeared.**  For the same family
+  (`DUP_PROFILE=1 ATTN_DUP=rope,v`, 352 draws an arm) the two-threaded rope
+  kernel spends 1.63 ns of fragment time a fragment against the single-threaded
+  value kernel's 0.92, so if anything the other way; the two are different
+  passes, which is why this is not a clean A/B either.
+
+The clean A/B was attempted and could not be built: a uniform value is an
+operand on this ISA and does not occupy a vector register, so twenty live
+uniforms do not push a shader over the 16-register window
+(`probes/thread_ab_probe.cpp`: every pressure variant still compiled with one
+thread switch).  With no way to force the fallback in user space, and no
+positive measurement, the route stops here; the levers that survive the night
+are the strip and the attention key.
+
 ### The fused jobs are worth 3-5%, and that is below this board's threshold
 
 `ATTN_FUSE` (attention 7 draws -> 6) and `FFN_MERGE` (two fused FFN kernels,
