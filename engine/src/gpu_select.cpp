@@ -17,7 +17,7 @@
 // the default path and every shader digest stay byte-identical.
 static int mv_strip_k() {
     static const int k = [] {
-        const int v = env_int("MV_LOOP_STRIP", 1);
+        const int v = env_int("MV_LOOP_STRIP", 2);
         return v < 1 ? 1 : (v > 4 ? 4 : v);
     }();
     return k;

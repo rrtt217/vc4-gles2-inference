@@ -137,7 +137,7 @@ static const SwitchDef kSwitches[] = {
     {"RMS_CONSUME", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
      "dense decode: drop the rmsnormalise pass and let the qkv / FFN gate matvec apply inv(ss) and the norm weight (16 -> 14 draws a layer); changes the rounding, off is the shipped two-draw norm"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
-     "column iterations merged per loop step in the generated matvec (1 = shipped)"},
+     "column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text)"},
     {"ROW2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
      "put the q8 paired qkv target two rows deep with an interleaved pair index (t = 2x+y); off is the shipped one-row target, text byte for byte"},
 

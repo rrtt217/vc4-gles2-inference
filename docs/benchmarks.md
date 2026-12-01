@@ -555,9 +555,54 @@ The PPL agrees to 0.003%, so the transform emits a correct kernel; the wall
 time is 19% worse.  The probe's 1.47x came from hiding fetch latency, and the
 engine already hides it: its fragment shaders run threaded on the QPU and 135
 draws are in flight, so the extra chains only cost registers and instruction
-cache.  The switch defaults to 1, and this is why -- a probe that isolates one
-term can price it, but only the engine can say whether that term is still on
-the critical path.
+cache.  K=1 was the default until 2026-12-01; K=2 is now the default because the
+engine-side A/B below paid for it: it reassociates the column sum into two
+accumulator chains.
+
+### The K=2 default
+
+On 2026-12-01 this is a pure reassociation, not a logic change: q8 PPL moves +1.02% on the
+Pi because the q16 rail classification changes (the Pi q8 greedy string becomes
+the Xe q8 string), while q4's format pin moves only 0.004%.  The acceptance
+decision was to take the 1% PPL for the token win; the per-machine pins live in
+`AGENTS.local.md` and `engine/scripts/regression.sh` records the event.
+
+| machine | model | SEQ | K=1 | K=2 | drift |
+|---|---|---:|---:|---:|---:|
+| Pi | q8 | 256 | 276.9686 | 279.7950 | +1.020% |
+| Pi | q4 | 512 | 326.8056 | 326.7931 | -0.004% |
+| Xe | q8 | 768 | 270.3170 | 270.9168 | +0.222% |
+| Xe | q4 | 768 | 326.1483 | 326.1483 | 0.000% |
+
+Greedy, canonical prompt `--gen 20 --greedy`:
+
+| machine | model | K=1 | K=2 |
+|---|---|---|---|
+| Pi | q8 | 我是MiniMind，一个由jingyaogong | 我是一个AI助手，我的存在是为了提供帮助和信息。 |
+| Pi | q4 | 我是MiniMind，一个高效的小参数AI模型，专注于 | 我是MiniMind，一个高效的小参数AI模型，专注于提供精准、 |
+| Xe | q8 | 我是一个AI助手，我的存在是为了提供帮助和信息。 | same |
+| Xe | q4 | 我是MiniMind，一个高效的小参数AI模型，专注于 | 我是MiniMind，一个高效的小参数AI模型，专注于提供精准、 |
+
+End-to-end on the Pi (same binary family, K=1 vs K=2, `IGNORE_EOS=1 --gen 256`):
+six paired runs give a median **-8.588 ms/token** (K1 min 192.501, K2 min
+183.724); real wall (no LAYER_PROFILE) is 190.428 -> 184.865 ms/step, -5.563 ms
+(-2.92%).  The token win is the 4% that bought the 1% PPL.
+
+The FFN did not move: K=2 lowers matvec/logits frag-exec (-48.9%/-47.8%) but
+FFN frag-exec goes +8.6% because both FFN draws are `x_q8_pair_swiglu` chunks,
+and its pair body is single-threaded.  The default-2 decision is therefore about
+the matvec/logits/token total, not the FFN stall.
+
+**Gate blind spot recorded here.**  `gate/shader_hashes.sh` runs
+`--dump-shaders`, which calls the shipped builders; it never calls `mv_gen`,
+so the K=2 generated text is invisible to the 204-program digest table.  The
+gate therefore stays at 204 programs / 10877 bytes both before and after the
+default changes -- a green shader gate does not cover the generator's output.
+Minimal fixes, not implemented here:
+1. add a K=2/K=4 sha256 assertion in `test_kernel_gen` for each strip family
+   (the generator's text is testable without a GL context), or
+2. make `--dump-shaders` run the same `x_*`/`mv_gen` path for the strip
+   variants and store those digests in a second golden table.
 
 ### The weight stream
 

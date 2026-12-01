@@ -62,6 +62,14 @@
 #   run does not refuse RWKV_GPU; it records the loop it used in the manifest so
 #   a result is not misread as covering the other one.
 #
+# 2026-12-01 MV_LOOP_STRIP=2 default rebaseline (pure reassociation; pins live
+# in AGENTS.local.md): Pi q8 PPL 276.9686 -> 279.7950 (+1.020%), Pi q8 string
+# is now the Xe string; Xe q8 PPL 270.3170 -> 270.9168 (+0.222%); Pi q4
+# 326.8056 -> 326.7931 (-0.004%).  q8 rail classification changed; q4 format
+# pin is effectively unchanged.  The values (Pi): Q8_EXPECT='我是一个AI助手，
+# 我的存在是为了提供帮助和信息。' PPL_EXPECT=279.7950 Q4_PPL_EXPECT=326.7931;
+# Xe: PPL_EXPECT=270.9168.  Machine pins are applied from AGENTS.local.md.
+#
 # Env:
 #   SYS          system prompt to pin (default: You are a helpful assistant.)
 #   Q8_EXPECT    expected q8 prefix; empty = print only
