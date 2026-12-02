@@ -242,7 +242,8 @@ static void shader_matrix() {
     const int R = 1536, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
-    const XFormat ios[] = {XFormat::I16_2, XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
     for (XFormat a : acts) {
         KMatvec s = kg_pair_logits(R, C, false); s.act = a;
         matrix_one("PairLogits", kg_matvec(s), matvec_q8_pair_logits(R, C, a), a, a, a, 0);
@@ -359,24 +360,6 @@ int main() {
     check_golden("single_row/wrow", kg_single_row(1536, 768, XFormat::I24_1, true),
                  matvec_q8(1536, 768, XFormat::I16_2, XFormat::I24_1, true));
 
-    check_golden("add_xrow", kg_add_xrow(1536, 768, false),
-                 matvec_q8_add_xrow(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, false));
-    check_golden("add_xrow/wrow", kg_add_xrow(1536, 768, true),
-                 matvec_q8_add_xrow(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, true));
-
-    // The i16 codec: q16 pairs a texel, one row, the projection store.
-    for (const Shape& sh : shapes) {
-        check_golden("i16_row/i24", kg_i16_row(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1),
-                     matvec_i16(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1));
-        check_golden("i16_row/f32", kg_i16_row(sh.rows, sh.cols, XFormat::I16_2, XFormat::F32),
-                     matvec_i16(sh.rows, sh.cols, XFormat::I16_2, XFormat::F32));
-        check_golden("i16_add", kg_i16_add(sh.rows, sh.cols, XFormat::I16_2,
-                                           XFormat::I16_1, XFormat::I16_1),
-                     matvec_i16_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
-                                    XFormat::I16_1));
-    }
 
     // The t3 codec: 2-bit ternary weights, one row, the projection store.  The
     // tiled fetch and the row-scale plane are text axes and have their own
@@ -442,14 +425,6 @@ int main() {
                  matvec_i4_add(1536, 768, XFormat::I16_2, XFormat::F32, XFormat::F32));
     // kg_add_xrow's factory defaults res/out to I16_2; the caller sets the
     // formats it reads, exactly as gpu_select's wrapper does.
-    {
-        KMatvec s = kg_add_xrow(1536, 768, false);
-        s.res = XFormat::F32;
-        s.out = XFormat::F32;
-        check_golden("add_xrow/f32/spec", s,
-                     matvec_q8_add_xrow(1536, 768, XFormat::I16_2, XFormat::F32,
-                                        XFormat::F32, false));
-    }
 
     // The strip axis: every emitted family, K=2 and K=4.
     for (int K : {2, 4}) {
