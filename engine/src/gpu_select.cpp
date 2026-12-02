@@ -28,8 +28,11 @@ static int mv_strip_k() {
 // owns no environment.  It rewrites only the four q8 families' inline I16_2
 // bodies, so it is a no-op on every other format; the program key carries it
 // when on (the cache hashes the text too), and the default path is untouched.
+// On since 2026-12-02: -8.4 ms a token (paired median, 6 of 6 pairs), for a
+// +0.82% q8 PPL reassociation on the laptop and -1.29% on the board.  MV_LEAN=0
+// restores the shipped body.
 static bool mv_lean() {
-    static const bool v = env_flag("MV_LEAN");
+    static const bool v = !env_zero("MV_LEAN");
     return v;
 }
 

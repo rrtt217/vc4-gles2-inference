@@ -98,10 +98,10 @@ vector<Case> cases() {
     add(v, "matvec_q8_pair_2432x768_i16_2", [] { return matvec_q8_pair(2432, 768, I16_2); });
     add(v, "matvec_q8_pair_2432x768_i8_4", [] { return matvec_q8_pair(2432, 768, I8_4); });
     add(v, "matvec_q8_pair_logits_6400x768_i16_2", [] {
-        KMatvec s = kg_pair_logits(6400, 768, false); s.strip = 1; return kg_matvec(s);
+        KMatvec s = kg_pair_logits(6400, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
     add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl", [] {
-        KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.strip = 1; return kg_matvec(s);
+        KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
     add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_gen", [] {
         KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.inline_decode = false; s.strip = 1;
@@ -116,7 +116,7 @@ vector<Case> cases() {
     add(v, "p2_split_768_i16_1", [] { return p2_split(768, I16_1); });
     add(v, "p2_split_768_i16_2", [] { return p2_split(768, I16_2); });
     add(v, "matvec_q8_pair_fused_2432x768_i16_2", [] {
-        KMatvec s = kg_pair_fused(2432, 768, false); s.strip = 1; return kg_matvec(s);
+        KMatvec s = kg_pair_fused(2432, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
     add(v, "matvec_q8_add_768x768_i16_2_i16_1", [] {
         KMatvec s = kg_add(768, 768, false); s.act=I16_2; s.strip=1; return kg_matvec(s);
@@ -125,7 +125,7 @@ vector<Case> cases() {
         KMatvec s = kg_add(768, 768, false); s.act=I8_4; s.strip=1; return kg_matvec(s);
     });
     add(v, "matvec_q8_add_pair_768x768_i16_2_inl", [] {
-        KMatvec s = kg_add_pair(768, 768, false, false); s.strip = 1; return kg_matvec(s);
+        KMatvec s = kg_add_pair(768, 768, false, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
     add(v, "matvec_q8_add_pair_768x768_i16_2_gen", [] {
         KMatvec s = kg_add_pair(768, 768, false, false); s.inline_decode = false; s.strip = 1;
