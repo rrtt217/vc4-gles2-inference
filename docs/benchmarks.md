@@ -463,6 +463,30 @@ The spread is about +-20% a pair with the board's other work running, so the
 token-level effect of this lever is below this machine's noise floor.  `ROW2`
 stays off; the pass-level 1.53x is the claim that survives.
 
+### An indirect uniform read is not cheaper than a fetch and a q16 decode
+
+The design record proposed raw f32 for the small vectors -- the rope table, the
+qk-norm scale -- on the grounds that a uniform read is one instruction with no
+TMU latency and no format conversion.  Mesa does reach that path
+(`vc4_program.c:97 indirect_uniform_load`), so the question was only whether it
+is cheap.  `probes/uniform_indirect_probe` reads eight values a fragment twice
+over: once from a uniform array at a dynamic index, once from a texture with the
+engine's q16 decode, at 1024 fragments and four table sizes.
+
+| N | board U | board T | U/T | laptop U/T |
+|---:|---:|---:|---:|---:|
+| 16 | 0.1124 ms | 0.1256 | **1.12x** | 1.12x |
+| 32 | 0.1144 | 0.1176 | **1.03x** | 1.56x |
+| 64 | 0.1124 | 0.1198 | **1.07x** | 1.49x |
+| 128 | 0.1126 | 0.1192 | **1.06x** | 1.31x |
+
+On the board the uniform read is 3 to 12% faster, which is the same order as the
+draw's own overhead and well under the noise of anything this project measures
+end to end; on the laptop it looks like 1.3 to 1.6x, which is the third time a
+laptop gain has failed to transfer.  So the small-vector half of the numerics
+plan is closed: it would buy a few percent of the attention passes at most, and
+the rope table is not where a token goes.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
