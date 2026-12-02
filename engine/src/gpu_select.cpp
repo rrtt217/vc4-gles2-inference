@@ -362,8 +362,7 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
                           (res_fmt_ == XFormat::I16_2
                                ? std::string()
                                : std::string("_") + x_format_name(res_fmt_));
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){

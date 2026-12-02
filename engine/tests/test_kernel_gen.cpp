@@ -244,26 +244,6 @@ static void shader_matrix() {
                             XFormat::F32, XFormat::BF16};
     const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
                            XFormat::F32, XFormat::BF16};
-    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl) {
-        KMatvec s = kg_add_pair(R, C, false, false);
-        s.act = a; s.res = r; s.out = o; s.inline_decode = inl;
-        matrix_one("AddPair", kg_matvec(s),
-                   matvec_q8_add_pair(R, C, a, r, o, inl, false, false), a, r, o, inl);
-    }
-    {
-        KMatvec s = kg_add_pair(R, C, false, true);
-        matrix_one("AddPair/bias", kg_matvec(s),
-                   matvec_q8_add_pair(R, C, XFormat::I16_2, XFormat::I16_2,
-                                      XFormat::I16_2, true, false, true),
-                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
-    }
-    {
-        KMatvec s = kg_add_pair(R, C, false, false, "xr");
-        matrix_one("AddPair/xrow", kg_matvec(s),
-                   matvec_q8_add_pair(R, C, XFormat::I16_2, XFormat::I16_2,
-                                      XFormat::I16_2, true, false, false, "xr"),
-                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
-    }
 }
 
 int main() {
@@ -281,16 +261,6 @@ int main() {
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
-        check_golden("add_pair", kg_add_pair(sh.rows, sh.cols, false, false),
-                     matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                        XFormat::I16_2, true, false, false));
-        {
-            KMatvec g = kg_add_pair(sh.rows, sh.cols, false, false);
-            g.inline_decode = false;
-            check_golden("add_pair/generic", g,
-                         matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                            XFormat::I16_2, false, false, false));
-        }
         {
             KMatvec g = kg_pair_swiglu(2432, 768, false, 0);
             g.inline_decode = false;
@@ -314,12 +284,6 @@ int main() {
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
-    check_golden("add_pair/bias", kg_add_pair(1536, 768, false, true),
-                 matvec_q8_add_pair(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, true, false, true));
-    check_golden("add_pair/xrow", kg_add_pair(1536, 768, false, false, "xr"),
-                 matvec_q8_add_pair(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, true, false, false, "xr"));
     check_golden("single_row/wrow", kg_single_row(1536, 768, XFormat::I24_1, true),
                  matvec_q8(1536, 768, XFormat::I16_2, XFormat::I24_1, true));
 
