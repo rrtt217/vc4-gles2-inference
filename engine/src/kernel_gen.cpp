@@ -233,6 +233,15 @@ struct Emit {
     string body_pair_fused(int k) const {
         const string Q = q(k);
         const string rows2 = to_string(2 * s.rows);
+        if (s.act != XFormat::I16_2)
+            return "vec4 c1=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
+                   "(float(r)+0.5)/float(" + rows2 + ")));"
+                   "vec4 c2=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
+                   "(float(r+" + ROWS + ")+0.5)/float(" + rows2 + ")));"
+                   "vec4 w1=c1*255.0-128.0;vec4 w2=c2*255.0-128.0;"
+                   "vec4 x=X4Q(X," + Q + "*4," + AXW + ".0);" +
+                   acc("s1", k) + "+=w1.x*x.x+w1.y*x.y+w1.z*x.z+w1.w*x.w;" +
+                   acc("s2", k) + "+=w2.x*x.x+w2.y*x.y+w2.z*x.z+w2.w*x.w;";
         return act_named(k, "0.5") +
                "vec4 c1=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
                "(float(r)+0.5)/float(" + rows2 + ")));"
@@ -458,6 +467,9 @@ struct Emit {
                                : "") +
                        (s.inline_decode ? kDec16A + kDec16B : std::string()) + qz_sl();
             case KFamily::PairFused:
+                if (s.act != XFormat::I16_2)
+                    return head(s.act) + "uniform sampler2D W,X;uniform float ws;" +
+                           (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "");
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" +
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
                        kDec16A + kDec16B + kEnc16Mul;
@@ -591,6 +603,8 @@ struct Emit {
             }
             case KFamily::PairFused: {
                 const string SC1 = s.wrow ? "s.x" : "ws", SC2 = s.wrow ? "s.y" : "ws";
+                if (s.act != XFormat::I16_2)
+                    return "gl_FragColor=x_st2q(s1*" + SC1 + ",s2*" + SC2 + ");}";
                 return "vec2 p1=enc16(s1," + SC1 + "),p2=enc16(s2," + SC2 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
@@ -688,7 +702,7 @@ bool kg_supported(const KMatvec& s) {
                    s.pack == KOutPack::SwigluPair && !s.bias && s.hs >= 0 && s.hs <= 5 &&
                    s.xrow == "0.5" && !s.lowreg && !s.fold;
         case KFamily::PairFused:
-            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+            return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
                    s.pack == KOutPack::PairFused && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5" && s.inline_decode;
