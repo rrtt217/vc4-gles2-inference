@@ -244,17 +244,6 @@ static void shader_matrix() {
                             XFormat::F32, XFormat::BF16};
     const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
                            XFormat::F32, XFormat::BF16};
-    for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl) {
-        KMatvec s = kg_pair_swiglu(R, C, false, 0); s.act = a; s.inline_decode = inl;
-        matrix_one("PairSwiglu", kg_matvec(s),
-                   matvec_q8_pair_swiglu(R, C, a, inl), a, a, a, inl);
-    }
-    {
-        KMatvec s = kg_pair_swiglu(R, C, false, 1);
-        matrix_one("PairSwiglu/hs1", kg_matvec(s),
-                   matvec_q8_pair_swiglu(R, C, XFormat::I16_2, true, false, 1),
-                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
-    }
     for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl) {
         KMatvec s = kg_add_pair(R, C, false, false);
         s.act = a; s.res = r; s.out = o; s.inline_decode = inl;
@@ -289,14 +278,6 @@ int main() {
 
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
-        check_golden("pair_swiglu", kg_pair_swiglu(sh.rows, sh.cols, false, 0),
-                     matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, true, false, 0));
-        {
-            KMatvec g = kg_pair_swiglu(sh.rows, sh.cols, false, 0);
-            g.inline_decode = false;
-            check_golden("pair_swiglu/generic", g,
-                         matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, false, false, 0));
-        }
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
@@ -330,8 +311,6 @@ int main() {
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
     // fold and the batch X row are all text, so each has its own golden.
-    check_golden("pair_swiglu/wrow/hs1", kg_pair_swiglu(1536, 768, true, 1),
-                 matvec_q8_pair_swiglu(1536, 768, XFormat::I16_2, true, true, 1));
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));

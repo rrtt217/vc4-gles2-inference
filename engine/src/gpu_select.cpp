@@ -150,8 +150,7 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         std::string key = "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
                           (hs ? "_h" + to_string(hs) : "");
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
