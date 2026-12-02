@@ -40,6 +40,15 @@ static void kg_trace(const KMatvec& s, const std::string& key, bool ok) {
             (int)s.inline_decode, s.xrow.c_str(), ok ? "ok" : "unsupported");
 }
 
+static std::string mv_gen_hard(const KMatvec& s, std::string& key) {
+    const std::string gen = kg_matvec(s);
+    if (gen.empty()) {
+        fprintf(stderr, "kernel_gen: unsupported spec for %s\n", key.c_str());
+        abort();
+    }
+    if (s.strip > 1) key += "_k" + std::to_string(s.strip);
+    return gen;
+}
 // The generated body, or the shipped one when the emitter does not know the
 // spec.  It never substitutes another kernel: an empty result is a fallback.
 static std::string mv_gen(const KMatvec& s, std::string& key, const std::string& shipped) {
@@ -226,7 +235,7 @@ GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
         s.strip = mv_strip_k();
         std::string key = "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key, matvec_q8_pair_fused(rows, cols, act_fmt_, wrow)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_i4_pair(int rows, int cols){

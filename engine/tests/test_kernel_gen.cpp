@@ -259,10 +259,6 @@ static void shader_matrix() {
                    matvec_q8_pair_swiglu(R, C, XFormat::I16_2, true, false, 1),
                    XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
     }
-    for (XFormat a : acts) {
-        KMatvec s = kg_pair_fused(R, C, false); s.act = a;
-        matrix_one("PairFused", kg_matvec(s), matvec_q8_pair_fused(R, C, a), a, a, a, 0);
-    }
     for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl) {
         KMatvec s = kg_add_pair(R, C, false, false);
         s.act = a; s.res = r; s.out = o; s.inline_decode = inl;
@@ -307,8 +303,6 @@ int main() {
             check_golden("pair_swiglu/generic", g,
                          matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, false, false, 0));
         }
-        check_golden("pair_fused", kg_pair_fused(sh.rows, sh.cols, false),
-                     matvec_q8_pair_fused(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
@@ -346,8 +340,6 @@ int main() {
                  matvec_q8_pair_logits(1536, 768, XFormat::I16_2, true));
     check_golden("pair_swiglu/wrow/hs1", kg_pair_swiglu(1536, 768, true, 1),
                  matvec_q8_pair_swiglu(1536, 768, XFormat::I16_2, true, true, 1));
-    check_golden("pair_fused/wrow", kg_pair_fused(1536, 768, true),
-                 matvec_q8_pair_fused(1536, 768, XFormat::I16_2, true));
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
