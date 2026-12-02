@@ -488,12 +488,22 @@ number:
 
 Per fragment that is 6.26 ns against 7.8 to 8.1, and the QPU dump says where it
 comes from: the uniform arm is **74 to 80 instructions**, the texture arm **96 to
-103**, for the same eight reads and the same eight adds.  Mesa lowers the
-dynamic index honestly -- `itof`/`ftoi` on the pixel coordinate, `and` to the
-array mask, `shl`, `max` and `min` against the uniform count, then the indirect
-read -- so each read costs about two instructions plus that clamp, against a
-fetch plus a two-byte unpack plus two more arithmetic ops.  It is faster, and by
-about the amount the instruction counts differ.
+103**, for the same eight reads and the same eight adds.
+
+The dump also corrects a claim the design record makes.  An indirect uniform
+read on vc4 is **not** a QPU uniform-file access: every one of the eight reads
+disassembles to `add tmu0_s` then `load_tmu0` then two `nop`s and a `mov` --
+Mesa services the dynamic index out of the uniform area **through the TMU**, with
+the same three-cycle wait a texture fetch has.  So the saving is the payload, not
+the latency: one 32-bit word instead of a texel plus a two-byte q16 unpack plus
+two more arithmetic ops.
+
+Per read that is four ALU instructions of address work -- `and` against the array
+mask, `add` for the loop offset, `shl 4` because a uniform slot is sixteen bytes,
+and the `max`/`min` clamp Mesa emits in `vc4_program.c:103-104` because a GLSL
+out-of-range uniform index is undefined -- then the address, the TMU load, its
+wait and the move.  Eight of those, plus one `itof`/`ftoi` pair for the pixel
+coordinate, is the 74.
 
 What that is worth in the engine is small and bounded: the rope table and the
 qk-norm scale are read once or twice per fragment inside kernels of one to two
