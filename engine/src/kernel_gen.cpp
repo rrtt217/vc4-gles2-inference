@@ -167,7 +167,7 @@ struct Emit {
         const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
         const string dec = s.fold ? "c*255.0" : "c*255.0-128.0";
         const string xs = s.fold ? "xsum+=a0+a1+a2+a3;" : "";
-        if (!s.inline_decode) {
+        if (!s.inline_decode || s.act != XFormat::I16_2) {
             // Generic X4Q form: the two texel fetches are macro arguments.
             return "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
                    "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
@@ -459,6 +459,14 @@ struct Emit {
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
                        kDec16A + kDec16B + kEnc16Mul;
             case KFamily::PairSwiglu:
+                if (!s.inline_decode || s.act != XFormat::I16_2)
+                    return head(s.act) + hid_scale_def(s.hs) +
+                           "uniform sampler2D W1,W2,X;uniform float ws1,ws2;" +
+                           (s.rows_per_frag == 4 ? "uniform float uo;" : "") +
+                           (s.wrow ? wrow_scale(s.rows, "WS1", "wsr1", "ws1") +
+                                     wrow_scale(s.rows, "WS2", "wsr2", "ws2")
+                                   : "") +
+                           (s.act != XFormat::I16_2 ? std::string() : std::string()) + qz_sl();
                 return head(s.act) + hid_scale_def(s.hs) +
                        "uniform sampler2D W1,W2,X;uniform float ws1,ws2;" +
                        (s.rows_per_frag == 4 ? "uniform float uo;" : "") +
@@ -697,7 +705,7 @@ bool kg_supported(const KMatvec& s) {
                        s.cols % 4 == 0 && s.rows >= 4 && s.rows % 4 == 0 &&
                        s.pack == KOutPack::SwigluU8 && !s.wrow && !s.bias && s.hs >= 0 &&
                        s.hs <= 5 && s.xrow == "0.5" && s.inline_decode;
-            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+            return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows_per_frag == 2 &&
                    s.pack == KOutPack::SwigluPair && !s.bias && s.hs >= 0 && s.hs <= 5 &&
                    s.xrow == "0.5" && !s.lowreg && !s.fold;

@@ -252,6 +252,12 @@ static void shader_matrix() {
         matrix_one("PairSwiglu", kg_matvec(s),
                    matvec_q8_pair_swiglu(R, C, a, inl), a, a, a, inl);
     }
+    {
+        KMatvec s = kg_pair_swiglu(R, C, false, 1);
+        matrix_one("PairSwiglu/hs1", kg_matvec(s),
+                   matvec_q8_pair_swiglu(R, C, XFormat::I16_2, true, false, 1),
+                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
+    }
     for (XFormat a : acts) {
         KMatvec s = kg_pair_fused(R, C, false); s.act = a;
         matrix_one("PairFused", kg_matvec(s), matvec_q8_pair_fused(R, C, a), a, a, a, 0);
