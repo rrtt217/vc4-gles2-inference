@@ -24,10 +24,27 @@ static int mv_strip_k() {
     return k;
 }
 
+// KG_TRACE: one line a spec, when the generator is asked for text.  It exists
+// to answer "which selectors are still live" without guessing from the source;
+// off by default and it never changes what is emitted.
+static void kg_trace(const KMatvec& s, const std::string& key, bool ok) {
+    static const bool on = [] {
+        const char* v = getenv("KG_TRACE");
+        return v && *v && strcmp(v, "0") != 0;
+    }();
+    if (!on) return;
+    fprintf(stderr, "KGSPEC key=%s family=%d weight=%d act=%d res=%d out=%d rows=%d cols=%d "
+                    "rows_per_frag=%d strip=%d wrow=%d bias=%d inl=%d xrow=%s gen=%s\n",
+            key.c_str(), (int)s.family, (int)s.weight, (int)s.act, (int)s.res, (int)s.out,
+            s.rows, s.cols, s.rows_per_frag, s.strip, (int)s.wrow, (int)s.bias,
+            (int)s.inline_decode, s.xrow.c_str(), ok ? "ok" : "unsupported");
+}
+
 // The generated body, or a hard failure.  The three builder-backed families
 // are retired, so an unsupported spec must not silently become another kernel.
 static std::string mv_gen_hard(const KMatvec& s, std::string& key) {
     const std::string gen = kg_matvec(s);
+    kg_trace(s, key, !gen.empty());
     if (gen.empty()) {
         fprintf(stderr, "kernel_gen: unsupported spec for %s (family %d, %dx%d, strip %d)\n",
                 key.c_str(), (int)s.family, s.rows, s.cols, s.strip);

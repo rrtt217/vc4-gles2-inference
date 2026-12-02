@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-173 switches: 30 permanent, 127 probe, 16 retired; 16 legacy spellings are translated.
+174 switches: 30 permanent, 128 probe, 16 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -178,6 +178,7 @@ same table with what *this* environment resolved to).
 | `GLSL_DUMP` | value | write every program this run builds to <dir>/<key>.glsl: the seed for a kernel experiment |
 | `GLSL_OVERRIDE` | value | compile <file> for <key>, one or more <key>=<file>[,<key>=<file>...]; a key that never builds is named at exit |
 | `HIDDEN_DUMP` | value | the same for the layer output on the GPU path (GPU_LAYER 0 vs 1) |
+| `KG_TRACE` | `=1` | print the KMatvec spec of every kernel the generator is asked for (one KGSPEC line each) |
 | `LOGITS_OUT` | value | float32 logits after prefill, for cmp_logits.py |
 | `MATVEC_DUP` | value | replay one weight-matrix pass per layer (wo,ffn,w2 or all); dup_env() |
 | `MMCF_DEBUG` | value | per-tensor detail while walking the container table |

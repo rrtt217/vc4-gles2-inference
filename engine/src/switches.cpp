@@ -70,6 +70,8 @@ static const SwitchDef kSwitches[] = {
      "with the greedy fast path, print the chunk winners"},
     {"SHADER_SRC", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "print the GLSL of every program whose key contains the substring"},
+    {"KG_TRACE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Dump,
+     "print the KMatvec spec of every kernel the generator is asked for (one KGSPEC line each)"},
     {"GLSL_DUMP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "write every program this run builds to <dir>/<key>.glsl: the seed for a kernel experiment"},
     {"GLSL_OVERRIDE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
