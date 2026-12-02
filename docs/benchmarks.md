@@ -463,29 +463,43 @@ The spread is about +-20% a pair with the board's other work running, so the
 token-level effect of this lever is below this machine's noise floor.  `ROW2`
 stays off; the pass-level 1.53x is the claim that survives.
 
-### An indirect uniform read is not cheaper than a fetch and a q16 decode
+### An indirect uniform read is 1.25x a fetch plus a q16 decode, and the first probe said otherwise
 
 The design record proposed raw f32 for the small vectors -- the rope table, the
 qk-norm scale -- on the grounds that a uniform read is one instruction with no
 TMU latency and no format conversion.  Mesa does reach that path
-(`vc4_program.c:97 indirect_uniform_load`), so the question was only whether it
-is cheap.  `probes/uniform_indirect_probe` reads eight values a fragment twice
+(`vc4_program.c:97 indirect_uniform_load`), so the question was only what it
+costs.  `probes/uniform_indirect_probe` reads eight values a fragment twice
 over: once from a uniform array at a dynamic index, once from a texture with the
-engine's q16 decode, at 1024 fragments and four table sizes.
+engine's q16 decode.
 
-| N | board U | board T | U/T | laptop U/T |
-|---:|---:|---:|---:|---:|
-| 16 | 0.1124 ms | 0.1256 | **1.12x** | 1.12x |
-| 32 | 0.1144 | 0.1176 | **1.03x** | 1.56x |
-| 64 | 0.1124 | 0.1198 | **1.07x** | 1.49x |
-| 128 | 0.1126 | 0.1192 | **1.06x** | 1.31x |
+The first run used a 1024x1 target and reported a 3-to-12% difference, which was
+read as a wash.  That reading was wrong: a 1024-fragment target is sixteen tiles
+64 pixels wide, so the draw's own setup dominated and the per-fragment work
+never filled the QPUs.  Filling it (1024x256 = 262144 fragments) gives the real
+number:
 
-On the board the uniform read is 3 to 12% faster, which is the same order as the
-draw's own overhead and well under the noise of anything this project measures
-end to end; on the laptop it looks like 1.3 to 1.6x, which is the third time a
-laptop gain has failed to transfer.  So the small-vector half of the numerics
-plan is closed: it would buy a few percent of the attention passes at most, and
-the rope table is not where a token goes.
+| N | board U | board T | U/T |
+|---:|---:|---:|---:|
+| 16 | 1.7116 ms | 2.1329 | **1.25x** |
+| 32 | 1.6452 | 2.0243 | **1.23x** |
+| 64 | 1.6456 | 2.0495 | **1.25x** |
+| 128 | 1.6420 | 2.0603 | **1.25x** |
+
+Per fragment that is 6.26 ns against 7.8 to 8.1, and the QPU dump says where it
+comes from: the uniform arm is **74 to 80 instructions**, the texture arm **96 to
+103**, for the same eight reads and the same eight adds.  Mesa lowers the
+dynamic index honestly -- `itof`/`ftoi` on the pixel coordinate, `and` to the
+array mask, `shl`, `max` and `min` against the uniform count, then the indirect
+read -- so each read costs about two instructions plus that clamp, against a
+fetch plus a two-byte unpack plus two more arithmetic ops.  It is faster, and by
+about the amount the instruction counts differ.
+
+What that is worth in the engine is small and bounded: the rope table and the
+qk-norm scale are read once or twice per fragment inside kernels of one to two
+hundred instructions, so the saving is roughly three instructions a read, which
+is 1 to 3% of an attention pass and under a percent of a token.  The idea is
+real; it is not a lever, and it does not change the 180-183 ms picture.
 
 ### Where a 189 ms token goes, and the two levers that did not move it
 
