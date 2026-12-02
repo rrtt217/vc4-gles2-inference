@@ -238,6 +238,26 @@ static void matrix_one(const char* name, const string& gen, const string& ship,
     printf("\n");
 }
 
+static void matrix_single_add() {
+    const int R = 768, C = 768;
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    for (XFormat a : acts) {
+        KMatvec s = kg_single_row(R, C, XFormat::I24_1, false); s.act = a;
+        matrix_one("SingleRow/i24", kg_matvec(s),
+                   matvec_q8(R, C, a, XFormat::I24_1, false), a, a, XFormat::I24_1, 0);
+        KMatvec f = kg_single_row(R, C, XFormat::F32, false); f.act = a;
+        matrix_one("SingleRow/f32", kg_matvec(f),
+                   matvec_q8(R, C, a, XFormat::F32, false), a, a, XFormat::F32, 0);
+    }
+    for (XFormat a : acts) {
+        KMatvec s = kg_add(R, C, false); s.act = a;
+        matrix_one("Add/i16_1", kg_matvec(s),
+                   matvec_q8_add(R, C, a, XFormat::I16_1, XFormat::I16_1, false),
+                   a, XFormat::I16_1, XFormat::I16_1, 0);
+    }
+}
+
 static void shader_matrix() {
     const int R = 1536, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
@@ -252,6 +272,7 @@ int main() {
     for (const char* e : {"Q4_NOMIN", "Q4_HFAST", "Q4_NOUNPACK", "Q4_BFAST", "Q4_MV4"})
         unsetenv(e);
     shader_matrix();
+    matrix_single_add();
 
     struct Shape { int rows, cols; };
     const Shape shapes[] = {{1536, 768}, {2432, 768}, {768, 2432}, {6400, 768}, {256, 128}};
