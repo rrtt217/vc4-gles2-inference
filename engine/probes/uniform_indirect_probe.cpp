@@ -80,7 +80,7 @@ static string arm_t(int n) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    int frags = 1024, iters = 5;
+    int frags = 262144, iters = 5;
     if (argc > 1) frags = atoi(argv[1]);
     if (argc > 2) iters = atoi(argv[2]);
 
@@ -123,8 +123,9 @@ int main(int argc, char** argv) {
                 glUniform1f(glGetUniformLocation(prog, "ws"), ws);
                 glUniform1i(glGetUniformLocation(prog, "X"), 0);
             }
-            MbTarget out = mb_target(frags, 1);
-            const double ms = mb_time(prog, {tex}, out, frags, 1, iters);
+            const int W = 1024, H = frags / W;
+            MbTarget out = mb_target(W, H);
+            const double ms = mb_time(prog, {tex}, out, W, H, iters);
             vector<unsigned char> px = mb_read(out);
             unsigned sum = 0;
             for (size_t k = 0; k < px.size(); k += 4) sum += px[k];
