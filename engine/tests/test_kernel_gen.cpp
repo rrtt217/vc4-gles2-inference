@@ -242,12 +242,6 @@ static void matrix_single_add() {
     const int R = 768, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
-    for (XFormat a : acts) {
-        KMatvec s = kg_add(R, C, false); s.act = a;
-        matrix_one("Add/i16_1", kg_matvec(s),
-                   matvec_q8_add(R, C, a, XFormat::I16_1, XFormat::I16_1, false),
-                   a, XFormat::I16_1, XFormat::I16_1, 0);
-    }
 }
 
 static void shader_matrix() {
@@ -271,9 +265,6 @@ int main() {
 
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
-        check_golden("add", kg_add(sh.rows, sh.cols, false),
-                     matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
-                                   XFormat::I16_1, false));
         {
             KMatvec g = kg_pair_swiglu(2432, 768, false, 0);
             g.inline_decode = false;
@@ -290,9 +281,6 @@ int main() {
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
     // fold and the batch X row are all text, so each has its own golden.
-    check_golden("add/wrow", kg_add(1536, 768, true),
-                 matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
-                               XFormat::I16_1, true));
 
 
     // The t3 codec: 2-bit ternary weights, one row, the projection store.  The
@@ -395,11 +383,6 @@ int main() {
         KMatvec s = kg_pair_logits(1536, 768, false);
         s.strip = 5;
         check_unsupported("pair_logits/strip does not divide", s);
-    }
-    {
-        KMatvec s = kg_add(1536, 768, false);
-        s.res = XFormat::I16_2;
-        check_unsupported("add/res=i16_2", s);
     }
     {
         KMatvec s = kg_add(1536, 768, false);

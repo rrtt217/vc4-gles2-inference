@@ -445,53 +445,6 @@ string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow) {
         "gl_FragColor=x_p2_stq(sa*" + SC + "+ra,sb*" + SC + "+rb);}";
 }
 
-string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of, bool wrow) {
-    need_shape("matvec_q8_add", rows, cols, 4);
-    const int axw = x_texels(cols, xf);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string SC = wrow ? "wsr(r)" : "ws";
-    if (xf == XFormat::I16_2 && rf == XFormat::I16_1 && of == XFormat::I16_1) {
-        // Inline form: VC4 compiles this noticeably faster than the generic
-        // helper-based version (the helper takes two texel fetches as arguments).
-        return "precision highp float;uniform sampler2D W,X,R;uniform float ws;" + WD +
-               kDec16A + kDec16B +
-               // `dr` was this kernel's own q16 decode with the pre-6234328
-               // rail; the raw form is xformat's now.
-               "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-               "for(int q=0;q<" + COLS4 + ";q++){"
-               "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-               "(float(r)+0.5)/float(" + ROWS + ")));"
-               "vec4 w=c*255.0-128.0;"
-               "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
-               "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
-               "s+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);}"
-               "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0);"
-               "vec4 rc=texture2D(R,vec2((float(r)+0.5)/float(" + ROWS + "),0.5));"
-               "float oq=v+x_q16raw_at(rc.rg);"
-               "gl_FragColor=vec4(x_q16enc_at(oq/256.0,256.0),0.0,1.0);}";
-    }
-    const string ST = (of == rf) ? std::string("YST1Q") : std::string("xs1");
-    return head(xf) + x_residual_glsl(rf) + (of == rf ? std::string() : x_store_glsl(of)) +
-        "uniform sampler2D W,X,R;uniform float ws;" + WD +
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-        "(float(r)+0.5)/float(" + ROWS + ")));"
-        "vec4 w=c*255.0-128.0;"
-        "vec4 x=X4Q(X,q*4," + AXW + ".0);"
-        "s+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
-        "float res=Y1Q(R,r," + to_string(x_texels(rows, rf)) + ".0);"
-        "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
-}
-
-// The matvec-add for one row of a batch context plane: X is read at the row
-// `xr` (a normalized coordinate) while the residual R stays this position's
-// one-row target.  The arithmetic and the single encode are matvec_q8_add's;
-// only X's row moves, which is what lets the v pass write one context plane
-// and the wo add read row b of it.  I16_2 X only (the v5 activation stream):
-// any other format returns an empty string and the caller keeps the serial
-// kernel.
 string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of, bool wrow) {
     if (xf != XFormat::I16_2) return string();
     need_shape("matvec_q8_add_xrow", rows, cols, 4);

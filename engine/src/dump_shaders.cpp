@@ -118,10 +118,12 @@ vector<Case> cases() {
     add(v, "matvec_q8_pair_fused_2432x768_i16_2", [] {
         KMatvec s = kg_pair_fused(2432, 768, false); s.strip = 1; return kg_matvec(s);
     });
-    add(v, "matvec_q8_add_768x768_i16_2_i16_1",
-        [] { return matvec_q8_add(768, 768, I16_2, I16_1, I16_1); });
-    add(v, "matvec_q8_add_768x768_i8_4_i16_1",
-        [] { return matvec_q8_add(768, 768, I8_4, I16_1, I16_1); });
+    add(v, "matvec_q8_add_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_add(768, 768, false); s.act=I16_2; s.strip=1; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_768x768_i8_4_i16_1", [] {
+        KMatvec s = kg_add(768, 768, false); s.act=I8_4; s.strip=1; return kg_matvec(s);
+    });
     add(v, "matvec_q8_add_pair_768x768_i16_2_inl", [] {
         KMatvec s = kg_add_pair(768, 768, false, false); s.strip = 1; return kg_matvec(s);
     });

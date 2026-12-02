@@ -313,7 +313,7 @@ GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         std::string key = "xq8a_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
                           x_format_name(res_fmt_) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key, matvec_q8_add(rows, cols, xf, rf, res_fmt_, wrow)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
