@@ -244,6 +244,21 @@ static void matrix_single_add() {
                             XFormat::F32, XFormat::BF16};
 }
 
+static void matrix_i16() {
+    const int R = 512, C = 512;
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    for (XFormat a : acts) {
+        KMatvec s = kg_i16_row(R, C, a, XFormat::I24_1);
+        matrix_one("I16Row", kg_matvec(s), matvec_i16(R, C, a, XFormat::I24_1),
+                   a, a, XFormat::I24_1, 0);
+        KMatvec t = kg_i16_add(R, C, a, XFormat::I16_1, XFormat::I16_1);
+        matrix_one("I16Add", kg_matvec(t),
+                   matvec_i16_add(R, C, a, XFormat::I16_1, XFormat::I16_1),
+                   a, XFormat::I16_1, XFormat::I16_1, 0);
+    }
+}
+
 static void shader_matrix() {
     const int R = 1536, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
@@ -259,6 +274,7 @@ int main() {
         unsetenv(e);
     shader_matrix();
     matrix_single_add();
+    matrix_i16();
 
     struct Shape { int rows, cols; };
     const Shape shapes[] = {{1536, 768}, {2432, 768}, {768, 2432}, {6400, 768}, {256, 128}};
