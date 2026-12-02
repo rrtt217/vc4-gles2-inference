@@ -498,6 +498,34 @@ the same three-cycle wait a texture fetch has.  So the saving is the payload, no
 the latency: one 32-bit word instead of a texel plus a two-byte q16 unpack plus
 two more arithmetic ops.
 
+The source says why it is the TMU and not the uniform file.  A QPU uniform
+read takes an *immediate* address, so it can only name a value the shader knows
+at compile time; a per-lane dynamic index needs an address computed at runtime,
+and the TMU is the only unit that fetches at a register address.  Mesa therefore
+binds constant buffer 0 as a block in memory (`vc4_uniforms.c:249` uploads it
+and hands the shader its address as `QUNIFORM_UBO0_ADDR`), writes the byte
+offset into the TMU's S coordinate register and reads the result back:
+
+    qir_ADD_dest(c, qir_reg(QFILE_TEX_S_DIRECT, 0), indirect_offset,
+                 qir_uniform(c, QUNIFORM_UBO0_ADDR, nir_intrinsic_base(intr)));
+    c->num_texture_samples++;
+    ntq_emit_thrsw(c);
+    return qir_TEX_RESULT(c);        /* vc4_program.c:96-118 */
+
+The clamps above it are the comment "Clamp to [0, array size).  Note that
+MIN/MAX are signed", and the `range - 4` is the last element's byte offset,
+which is why the stride is sixteen bytes (`shl 4`) and not four: a std140 array
+of floats pads each element to a vec4.  `ntq_emit_thrsw` then issues a thread
+switch after the fetch, but only when the fragment shader is threaded
+(`vc4_program.c:78-92`); the probe's shader was not, which is why the dump shows
+two `nop`s instead -- the latency simply waits.
+
+So on this hardware "put the small tables in a UBO" is not a cheaper memory at
+all: it is the same TMU, one fetch a read, and the only thing it saves is the
+q16 unpack.  The design record's premise -- a uniform read is one instruction
+with no memory latency -- is a desktop-GPU assumption, and it does not hold for
+VC4.
+
 Per read that is four ALU instructions of address work -- `and` against the array
 mask, `add` for the loop offset, `shl 4` because a uniform slot is sixteen bytes,
 and the `max`/`min` clamp Mesa emits in `vc4_program.c:103-104` because a GLSL
