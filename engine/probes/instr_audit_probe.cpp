@@ -48,6 +48,7 @@
 #include <vector>
 
 using std::string;
+using std::to_string;
 using std::vector;
 
 // shaders_q4.cpp asks the GPU whether its vertex shader can do integer ops;
@@ -133,6 +134,143 @@ static int fetches_per_step(const KMatvec& s) {
         default:
             return 1;
     }
+}
+
+// ---- probe-local variant texts ---------------------------------------------
+//
+// The shipped emitter is never touched.  A variant rewrites the text
+// kg_matvec() returns, in place, so the same binary measures the shipped body
+// and one variation of it back to back on the board.  Every rewrite says
+// whether it found its pattern: a variant whose text did not change is a
+// measurement of the shipped text and would be a lie if it were labelled.
+//
+// The one shape the variants are defined on is the shipped q8 pair_logits
+// body at XFormat::I16_2, which is the 124-instruction step this audit is
+// about.  Any other case is emitted unchanged and says so.
+static const char* g_variant = "";
+
+static bool repl(string& s, const string& from, const string& to) {
+    if (from.empty()) return false;
+    const size_t at = s.find(from);
+    if (at == string::npos) return false;
+    s.replace(at, from.size(), to);
+    return true;
+}
+static bool repl_all(string& s, const string& from, const string& to) {
+    if (from.empty()) return false;
+    bool any = false;
+    for (size_t at = s.find(from); at != string::npos; at = s.find(from, at + to.size())) {
+        s.replace(at, from.size(), to);
+        any = true;
+    }
+    return any;
+}
+
+// The step's two scales: 1/384 (one X texel, two q16 values) and 1/192
+// (one column step).  A variant rewrites the shipped text, so it has to spell
+// the coordinates the emitter spelled: at strip K the loop variable is
+// "(q*K+k)" and the body appears K times.
+static string fnum(double v) {
+    char b[40];
+    snprintf(b, sizeof b, "%.16g", v);
+    return string(b);
+}
+static string apply_variant(const KMatvec& s, string text) {
+    const string v = g_variant;
+    if (v.empty() || v == "shipped") return text;
+    if (s.family != KFamily::PairLogits || s.act != XFormat::I16_2) return text;
+    const string AXW = to_string(x_texels(s.cols, s.act));
+    const string COLS4 = to_string(s.cols / 4);
+    const string ROWS = to_string(s.rows);
+    const int K = s.strip < 1 ? 1 : s.strip;
+    const string wt0 = "(float(r0)+0.5)/float(" + ROWS + ")";
+    const string wt1 = "(float(r1)+0.5)/float(" + ROWS + ")";
+
+    const bool hoist = v == "hoist" || v == "strength" || v == "both";
+    const bool strength = v == "strength" || v == "both";
+    const bool fold = v == "foldzp" || v == "both";
+    const bool noflag = v == "noflag";
+    const bool whileq = v == "whileq";
+    if (!hoist && !fold && !noflag && !whileq) {
+        printf("VARIANT '%s' is not a variant this probe knows\n", v.c_str());
+        return text;
+    }
+
+    struct Sub { string from, to; bool all; };
+    vector<Sub> subs;
+    string decl, tail;
+    int want = 0;
+
+    for (int k = 0; k < K; ++k) {
+        const string Q = K == 1 ? string("q") : "(q*" + to_string(K) + "+" + to_string(k) + ")";
+        const string x1 = "vec2((float(2*" + Q + ")+0.5)/float(" + AXW + "),0.5)";
+        const string x2 = "vec2((float(2*" + Q + "+1)+0.5)/float(" + AXW + "),0.5)";
+        const string ws_ = "(float(" + Q + ")+0.5)/float(" + COLS4 + ")";
+        const string w0s = "vec2(" + ws_ + "," + wt0 + ")";
+        const string w1s = "vec2(" + ws_ + "," + wt1 + ")";
+        // step k of a strip iteration is column q*K+k, i.e. g + k/192
+        const double kofs = k * (1.0 / 192.0);
+        if (hoist) {
+            subs.push_back({w0s, strength ? "vec2(g+" + fnum(kofs + 0.5 / 192.0) + ",wt0)"
+                                          : "vec2(" + ws_ + ",wt0)", false});
+            subs.push_back({w1s, strength ? "vec2(g+" + fnum(kofs + 0.5 / 192.0) + ",wt1)"
+                                          : "vec2(" + ws_ + ",wt1)", false});
+            want += 2;
+        }
+        if (strength) {
+            subs.push_back({x1, "vec2(g+" + fnum(kofs + 0.5 / 384.0) + ",0.5)", false});
+            subs.push_back({x2, "vec2(g+" + fnum(kofs + 1.5 / 384.0) + ",0.5)", false});
+            want += 2;
+        }
+    }
+    if (hoist) decl += "float wt0=" + wt0 + ",wt1=" + wt1 + ";";
+    if (strength) {
+        decl = "float g=0.0;" + decl;
+        // g advances by K column steps an iteration
+        tail = "g+=" + fnum(K * (1.0 / 192.0)) + ";";
+    }
+    if (fold) {
+        subs.push_back({"c*255.0-128.0;", "c*255.0;", true});
+        subs.push_back({"float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);",
+                        "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);xsum+=a0+a1+a2+a3;", true});
+        subs.push_back({"vec2 p1=enc16(s0,", "vec2 p1=enc16(s0-128.0*xsum,", false});
+        subs.push_back({"p2=enc16(s1,", "p2=enc16(s1-128.0*xsum,", false});
+        decl = "float xsum=0.0;" + decl;
+        want += 4;  // the decode statement repeats per strip chain, counted once
+    }
+    if (noflag) {
+        // u is always an integer in [0,65535], so u -= 65536*floor((u+32768)/65536)
+        // is the same number without touching the ALU flags.
+        subs.push_back({"float u=c.x*65280.0+c.y*255.0;if(u>=32767.5)u-=65536.0;return u;",
+                        "float u=c.x*65280.0+c.y*255.0;"
+                        "u-=65536.0*floor((u+32768.0)/65536.0);return u;", false});
+        want += 1;
+    }
+    if (whileq) {
+        subs.push_back({"for(int q=0;q<" + to_string((s.cols / 4) / K) + ";q++){",
+                        "int q=0;while(q<" + to_string((s.cols / 4) / K) + "){", false});
+        tail = "q++;";
+        want += 1;
+    }
+
+    int did = 0;
+    for (const Sub& sub : subs) {
+        if (sub.all ? repl_all(text, sub.from, sub.to) : repl(text, sub.from, sub.to)) ++did;
+    }
+    if (!decl.empty()) did += repl(text, "for(int q=0;", decl + "for(int q=0;") ? 1 : 0;
+    if (!tail.empty()) {
+        // after the last accumulate, i.e. the last statement of the last strip
+        // chain -- the closing brace count differs with K, the statement does not
+        const string last = "w.w*a3;";
+        const size_t at = text.rfind(last);
+        if (at != string::npos) {
+            text.insert(at + last.size(), tail);
+            ++did;
+        }
+    }
+    printf("VARIANT %s K=%d %s (%d/%d rewrites matched)\n", v.c_str(), K,
+           did >= want ? "APPLIED" : "INCOMPLETE", did, want);
+    return text;
 }
 
 struct Case {
@@ -233,6 +371,13 @@ static vector<Case> make_cases(int strip, int rpf) {
         c.fetch = fetches_per_step(c.spec);
         c.frags = std::min((c.rows + c.rpf - 1) / c.rpf, kDrawCap);
         c.text = kg_matvec(c.spec);
+        if (g_variant && *g_variant && strcmp(g_variant, "shipped")) {
+            // The variant is a text rewrite of the shipped body: the spec, the
+            // store, the loop trip count and the fetch count are unchanged, so
+            // the parse table's exec/weight stays comparable.
+            c.text = apply_variant(c.spec, c.text);
+            c.name += string("/v=") + g_variant;
+        }
         v.push_back(c);
     };
     if (rpf > 0) {
@@ -537,6 +682,38 @@ static int run_dump(vector<Case>& cases, int only) {
     printf("END\n");
     return 0;
 }
+// The emitted text, one statement a line.  Nothing else can answer "what is
+// inside the loop?" -- the QPU listing is a schedule of it, and the emitter's
+// own source is assembled from four string builders.
+static void print_text(const string& t) {
+    int depth = 0;
+    for (size_t i = 0; i < t.size(); ++i) {
+        const char c = t[i];
+        putchar(c);
+        if (c == '{') ++depth;
+        if (c == '}') --depth;
+        if (c == ';' || c == '{' || c == '}') {
+            if (i + 1 < t.size() && t[i + 1] != '}') putchar('\n');
+            for (int d = 0; d < depth && c != '}'; ++d) putchar(' ');
+        }
+    }
+    putchar('\n');
+}
+
+static int run_text(vector<Case>& cases, int only) {
+    for (size_t i = 0; i < cases.size(); ++i) {
+        if (only >= 0 && (int)i != only) continue;
+        const Case& c = cases[i];
+        if (c.text.empty()) continue;
+        printf("TEXT %zu %s xfmt=%s rows=%d cols=%d strip=%d steps=%d fetch=%d\n",
+               i, c.name.c_str(), x_format_name(c.act), c.rows, c.cols, c.strip,
+               c.steps, c.fetch);
+        print_text(c.text);
+        printf("ENDTEXT %zu\n", i);
+    }
+    return 0;
+}
+
 // ---- the QPU listing -------------------------------------------------------
 
 // One MESA_SHADER_FRAGMENT prog block of a VC4_DEBUG=qpu log.  A line is
@@ -748,19 +925,22 @@ int main(int argc, char** argv) {
     int reps = 5, iters = 5, strip = 1, rpf = 0, only = -1;
     for (int i = 1; i < argc; ++i) {
         const string a = argv[i];
-        if (a == "time" || a == "dump" || a == "parse") mode = a;
+        if (a == "time" || a == "dump" || a == "parse" || a == "text") mode = a;
         else if (a == "--reps" && i + 1 < argc) reps = atoi(argv[++i]);
         else if (a == "--iters" && i + 1 < argc) iters = atoi(argv[++i]);
         else if (a == "--strip" && i + 1 < argc) strip = atoi(argv[++i]);
         else if (a == "--rpf" && i + 1 < argc) rpf = atoi(argv[++i]);
         else if (a == "--only" && i + 1 < argc) only = atoi(argv[++i]);
         else if (a == "--file" && i + 1 < argc) file = argv[++i];
-        else if (!a.empty() && a[0] != '-' && a != "time" && a != "dump" && a != "parse") {
+        else if (a == "--variant" && i + 1 < argc) g_variant = argv[++i];
+        else if (!a.empty() && a[0] != '-' && a != "time" && a != "dump" &&
+                 a != "parse" && a != "text") {
             file = a;  // "parse <log>"
             mode = "parse";
         } else {
-            printf("usage: %s [time|dump|parse] [--reps N] [--iters N] [--strip K] "
-                   "[--rpf N] [--only i] [--file log]\n", argv[0]);
+            printf("usage: %s [time|dump|parse|text] [--reps N] [--iters N] [--strip K] "
+                   "[--rpf N] [--only i] [--file log] "
+                   "[--variant shipped|hoist|strength|foldzp]\n", argv[0]);
             return 2;
         }
     }
@@ -808,6 +988,7 @@ int main(int argc, char** argv) {
     // The shipped table must be fully emitted; only a forced row count may be
     // refused, and it says so above.
     if (refused && rpf <= 0) return 1;
+    if (mode == "text") return run_text(cases, only);
     if (mode == "dump") return run_dump(cases, only);
     return run_time(cases, reps, iters, only);
 }

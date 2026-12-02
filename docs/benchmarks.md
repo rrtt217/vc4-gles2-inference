@@ -688,6 +688,51 @@ So the fourth lane is a fold, and the qkv projection has nothing to fold.  This
 closes the lane-amortisation family: the store is the ceiling on this path and
 the engine is at it.
 
+### The 124-instruction step, accounted, and the two rewrites that survive the strip (2026-12-02)
+
+Every instruction of the shipped `kg_pair_logits(1536,768)` loop body, assigned
+once (the per-index map is in `probes/instr_audit_notes.md`):
+
+| role | count |
+|---|---:|
+| loop bookkeeping (counter, 5 flag compares, 8 flag moves, 3 branches, 8 delay nops) | 30 |
+| fetch address arithmetic (5 itof, shl, adds, "+0.5", 5 divides, shuffles) | 25 |
+| weight unpack (q8 byte to float, `c*255-128`) | 16 |
+| the eight FMAs | 16 |
+| q16 activation decode (4 values, sign fixup and select) | 18 |
+| texture fetch (4 calls of 3 instructions) | 12 |
+| register-pressure moves and pass-throughs | 7 |
+
+Two corrections to the model: the eight FMAs are **16** instructions and that is
+the ISA floor (the add slot cannot read the mul slot's output, so no instruction
+pairs a multiply with its accumulate), and the parser was counting the vertex and
+coord programs into the fragment block, so its `exec` reads 31 high and the
+audit's `A=88` is really 57.
+
+**What can be removed, measured on the board.**  Probe-only text rewrites,
+one lock window a table, arms interleaved, best of five of five:
+
+| variant | instr/wt K=1 | ns/wt K=1 | wall K=1 | wall K=2 |
+|---|---:|---:|---:|---:|
+| shipped | 15.56 | 2.442 | — | — |
+| row coordinates hoisted | 14.44 | 2.248 | -8.0% | |
+| one running float for all three coordinates | 13.31 | 2.074 | **-15.1%** | **-0.9%** |
+| zero point folded into one activation sum | 14.94 | 2.233 | -8.6% | **-3.0%** |
+| both | 11.94 | **1.759** | **-28.0%** | **-8.8%** |
+| branchless decode | 17.81 | 2.636 | +7.9% | |
+| `for` rewritten as `while` | 15.56 | 2.443 | +0.04% | |
+
+This is the four-row lesson in a mild form: the coordinate win is a **K=1** win
+that the strip mostly eats (-15.1% becomes -0.9%), because at K=2 the second
+column overlaps the coordinate arithmetic.  The zero-point fold survives the
+strip and is worth more there (-3.0% alone, -8.8% combined) because it shortens
+the fetch-to-multiply dependency chain rather than the instruction count.  The
+running-float rewrite is **texel-exact** (drift 0.004 texel against a 0.5-texel
+margin, probe pixels byte-identical); the fold is a reassociation and still owes
+the PPL gate.  Branchless decode is closed: the predicated select costs 4.5
+instructions and a floor costs 9.  The 30-instruction loop tail is Mesa's
+lowering, not the GLSL form.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
