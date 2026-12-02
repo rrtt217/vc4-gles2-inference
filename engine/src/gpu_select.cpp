@@ -83,7 +83,7 @@ GLuint GPU::x_q8(int rows, int cols, bool wrow){
         std::string key = "xq8_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
                           (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key, matvec_q8(rows, cols, act_fmt_, proj_fmt_, wrow)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_t3(const Mat& m, bool wrow){

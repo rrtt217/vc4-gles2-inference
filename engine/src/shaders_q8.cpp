@@ -18,64 +18,6 @@ const string kEnc16Raw =
     "return vec2(hi/255.0,(v-hi*256.0)/255.0);}";
 }  // namespace
 
-string matvec_q8(int rows, int cols, XFormat xf, XFormat of, bool wrow) {
-    need_shape("matvec_q8", rows, cols, 4);
-    const int axw = x_texels(cols, xf);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string SC = wrow ? "wsr(r)" : "ws";
-    // VC4's shader compiler generates a slower loop when the activation decode
-    // goes through a helper that takes two texel fetches as arguments.  Emitting
-    // the fetches and the two scalar decoders inline is measurably faster, so
-    // the I16_2 fast path keeps the inline form.
-    if (xf == XFormat::I16_2) {
-        return "precision highp float;" + x_proj_glsl(of) +
-               "uniform sampler2D W,X;uniform float ws;" + WD +
-               kDec16A + kDec16B +
-               "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-               "for(int q=0;q<" + COLS4 + ";q++){"
-               "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-               "(float(r)+0.5)/float(" + ROWS + ")));"
-               "vec4 w=c*255.0-128.0;"
-               "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
-               "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
-               "s+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);}"
-               // q24, signed with the 2^23 bias -- the same encode as x_i24encq.  This
-               // used to add 65536 for a negative sum first (a copy of the unsigned q16
-               // packing), so every negative matvec output came back 256 too large: the
-               // LFM2 conv block, the only user of this non-pair q8 path, then read
-               // garbage from the second texel on (gated 55.98 against 0.07, 2026-11-12).
-               "gl_FragColor=x_projenc(s*" + SC + ");}";
-    }
-    return head(xf) + x_proj_glsl(of) +
-        "uniform sampler2D W,X;uniform float ws;" + WD +
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-        "(float(r)+0.5)/float(" + ROWS + ")));"
-        "vec4 w=c*255.0-128.0;"
-        "vec4 x=X4Q(X,q*4," + AXW + ".0);"
-        "s+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
-        "gl_FragColor=x_projenc(s*" + SC + ");}";
-}
-
-// The batched matvec: one draw for N inputs (RWKV-7 chunked prefill, P1).
-//
-// The single-token kernels read texel row 0 of X because their staging texture
-// is one row tall.  A chunked prefill uploads N inputs as N rows of one texture
-// and takes its row from gl_FragCoord.y; the viewport's y offset is absolute
-// (docs/engine-internals.md, "pixel centers"), so no extra uniform is needed.
-// Everything else is matvec_q8's text: the same weight fetch, the same
-// activation decode, the same loop order, the same q24 encode and the same
-// scale uniform.  Fragment (r, b) therefore computes exactly what matvec_q8
-// computes for row r of input b, bit for bit -- the host keeps the per-input
-// 2^k normalisation (Session::rwkv_mv's rule) and folds 2^k into the matrix
-// scale of its k group, so each draw sees one k and the arithmetic is the
-// single-token path's.
-//
-// The texture height is the uniform `xh` rather than a literal so one program
-// serves every batch size (a literal would link a program per N); sampling is
-// GL_NEAREST at a pixel center, so the row select cannot be off by a texel.
 string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wrow) {
     need_shape("matvec_q8_batch", rows, cols, 4);
     const string ROWS = to_string(rows), COLS4 = to_string(cols / 4);

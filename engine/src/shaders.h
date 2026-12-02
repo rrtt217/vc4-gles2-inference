@@ -195,7 +195,6 @@ std::string att_cross_kv(const AttnConfig& c, bool v_half, XFormat xf, bool bias
 std::string att_cross_kv_batch(const AttnConfig& c, bool v_half, XFormat xf, bool bias);
 std::string att_helpers(const AttnConfig& c);
 
-std::string matvec_q8(int rows, int cols, XFormat xf, XFormat of, bool wrow = false);
 // The 2-bit ternary body (dtype 7, --quant t3).  ESSL 3.00: the text carries a
 // `//T3` marker that link_program() keys on, exactly like the q4 nibble split's
 // "&15".  Sixteen weights a texel, four a byte, bit 0 magnitude and bit 1 sign.

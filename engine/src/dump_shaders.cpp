@@ -74,12 +74,12 @@ vector<Case> cases() {
 
     // --- q8 matvec family: the shapes the engine actually asks for
     // (qkv 1536, logits 6400, FFN 2432, hidden 768; cols = dim 768).
-    add(v, "matvec_q8_1536x768_i16_2", [] { return matvec_q8(1536, 768, I16_2, I24_1); });
+    add(v, "matvec_q8_1536x768_i16_2", [] { KMatvec s = kg_single_row(1536, 768, I24_1, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
     add(v, "matvec_q8_1536x768_i16_2_projf32",
-        [] { return matvec_q8(1536, 768, I16_2, XFormat::F32); });
-    add(v, "matvec_q8_6400x768_i16_2", [] { return matvec_q8(6400, 768, I16_2, I24_1); });
-    add(v, "matvec_q8_2432x768_i8_4", [] { return matvec_q8(2432, 768, I8_4, I24_1); });
-    add(v, "matvec_q8_2432x768_i16_1", [] { return matvec_q8(2432, 768, I16_1, I24_1); });
+        [] { KMatvec s = kg_single_row(1536, 768, XFormat::F32, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_6400x768_i16_2", [] { KMatvec s = kg_single_row(6400, 768, I24_1, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_2432x768_i8_4", [] { KMatvec s = kg_single_row(2432, 768, I24_1, false); s.act=I8_4; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_2432x768_i16_1", [] { KMatvec s = kg_single_row(2432, 768, I24_1, false); s.act=I16_1; s.strip=1; return kg_matvec(s); });
     // The chunked prefill's batched kernel (P1, task-13): matvec_q8's text with
     // the input row from gl_FragCoord.y.  Its own line in the golden file, so a
     // change to either kernel's arithmetic is visible in both.

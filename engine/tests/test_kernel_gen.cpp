@@ -243,14 +243,6 @@ static void matrix_single_add() {
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
     for (XFormat a : acts) {
-        KMatvec s = kg_single_row(R, C, XFormat::I24_1, false); s.act = a;
-        matrix_one("SingleRow/i24", kg_matvec(s),
-                   matvec_q8(R, C, a, XFormat::I24_1, false), a, a, XFormat::I24_1, 0);
-        KMatvec f = kg_single_row(R, C, XFormat::F32, false); f.act = a;
-        matrix_one("SingleRow/f32", kg_matvec(f),
-                   matvec_q8(R, C, a, XFormat::F32, false), a, a, XFormat::F32, 0);
-    }
-    for (XFormat a : acts) {
         KMatvec s = kg_add(R, C, false); s.act = a;
         matrix_one("Add/i16_1", kg_matvec(s),
                    matvec_q8_add(R, C, a, XFormat::I16_1, XFormat::I16_1, false),
@@ -294,10 +286,6 @@ int main() {
             g.strip = 1;
             check_gen_sha("add_pair/gen/768x768", kg_matvec(g), "f024035b29aecf794c3eb3b0c70f43813b3c4d4bbd1660ab230129e300fd4e38");
         }
-        check_golden("single_row/i24", kg_single_row(sh.rows, sh.cols, XFormat::I24_1, false),
-                     matvec_q8(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, false));
-        check_golden("single_row/f32", kg_single_row(sh.rows, sh.cols, XFormat::F32, false),
-                     matvec_q8(sh.rows, sh.cols, XFormat::I16_2, XFormat::F32, false));
     }
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
@@ -305,8 +293,6 @@ int main() {
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
-    check_golden("single_row/wrow", kg_single_row(1536, 768, XFormat::I24_1, true),
-                 matvec_q8(1536, 768, XFormat::I16_2, XFormat::I24_1, true));
 
 
     // The t3 codec: 2-bit ternary weights, one row, the projection store.  The
@@ -422,12 +408,6 @@ int main() {
     }
     // PairLogits and SingleRow's builders have no inline/generic choice; the
     // axis is ignored rather than refusing the spec.
-    {
-        KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false);
-        s.inline_decode = false;
-        check_golden("single_row/ignores inline axis", s,
-                     matvec_q8(1536, 768, XFormat::I16_2, XFormat::I24_1, false));
-    }
     {
         KMatvec s = kg_add(1536, 768, false);
         s.inline_decode = false;
