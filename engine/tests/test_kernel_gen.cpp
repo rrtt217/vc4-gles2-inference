@@ -244,10 +244,6 @@ static void shader_matrix() {
                             XFormat::F32, XFormat::BF16};
     const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
                            XFormat::F32, XFormat::BF16};
-    for (XFormat a : acts) {
-        KMatvec s = kg_pair_logits(R, C, false); s.act = a;
-        matrix_one("PairLogits", kg_matvec(s), matvec_q8_pair_logits(R, C, a), a, a, a, 0);
-    }
     for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl) {
         KMatvec s = kg_pair_swiglu(R, C, false, 0); s.act = a; s.inline_decode = inl;
         matrix_one("PairSwiglu", kg_matvec(s),
@@ -293,8 +289,6 @@ int main() {
 
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
-        check_golden("pair_logits", kg_pair_logits(sh.rows, sh.cols, false),
-                     matvec_q8_pair_logits(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("pair_swiglu", kg_pair_swiglu(sh.rows, sh.cols, false, 0),
                      matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, true, false, 0));
         {
@@ -336,8 +330,6 @@ int main() {
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
     // fold and the batch X row are all text, so each has its own golden.
-    check_golden("pair_logits/wrow", kg_pair_logits(1536, 768, true),
-                 matvec_q8_pair_logits(1536, 768, XFormat::I16_2, true));
     check_golden("pair_swiglu/wrow/hs1", kg_pair_swiglu(1536, 768, true, 1),
                  matvec_q8_pair_swiglu(1536, 768, XFormat::I16_2, true, true, 1));
     check_golden("add/wrow", kg_add(1536, 768, true),
@@ -466,12 +458,6 @@ int main() {
     }
     // PairLogits and SingleRow's builders have no inline/generic choice; the
     // axis is ignored rather than refusing the spec.
-    {
-        KMatvec s = kg_pair_logits(1536, 768, false);
-        s.inline_decode = false;
-        check_golden("pair_logits/ignores inline axis", s,
-                     matvec_q8_pair_logits(1536, 768, XFormat::I16_2, false));
-    }
     {
         KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false);
         s.inline_decode = false;

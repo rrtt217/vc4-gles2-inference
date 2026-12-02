@@ -239,7 +239,6 @@ std::string matvec_i4_gate2_p2_4x4(int rows, int cols);
 std::string matvec_i4_p2_add_4x4(int rows, int cols, XFormat rf);
 std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
-std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false);
 std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow = false);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
