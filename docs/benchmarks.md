@@ -539,6 +539,48 @@ hundred instructions, so the saving is roughly three instructions a read, which
 is 1 to 3% of an attention pass and under a percent of a token.  The idea is
 real; it is not a lever, and it does not change the 180-183 ms picture.
 
+### What a matvec actually costs: the audit of the instruction model (2026-12-02)
+
+`kg_matvec_budget()` was a planning number, `strip*14 + 6`, and the audit
+measured what the board executes instead.  Seven kernels, one draw each on the
+board at 300 MHz, best of five, QPU listings parsed from `VC4_DEBUG=qpu` with
+`probes/instr_audit_probe` (`time` / `dump` / `parse`):
+
+| kernel | formula | exec, K=1 | off by | ns/weight | both-slots-idle |
+|---|---:|---:|---:|---:|---:|
+| kg_pair_logits(1536,768) | 3840 | 23 896 | 6.22x | 2.46 | 5.7% |
+| kg_pair_swiglu(2432,768) | 3840 | 26 479 | 6.90x | 1.76 | 4.5% |
+| kg_add_pair(768,768) | 3840 | 23 723 | 6.18x | 2.66 | 5.7% |
+| kg_add_pair(768,1216) | 6080 | 37 499 | 6.17x | 2.62 | 5.7% |
+| kg_single_row(1536,768) | 3840 | 17 732 | 4.62x | 3.53 | 12.0% |
+| kg_i16_row(768,512) | 5120 | 22 854 | 4.46x | 6.57 | 10.1% |
+
+Three things fall out of it, and the first one matters more than the table.
+
+**The 2.2-versus-9.6 puzzle was a unit.**  A QPU instruction is four clocks.
+2.458 ns a weight at 300 MHz is 8.8 QPU clocks, which is 2.21 *issues* a weight
+-- and the formula's 2.5 issues a weight is 13% above that, not 4x.  The model
+was counting instructions and the measurement was counting clocks, and the
+coincidence that made it look wrong came from the lane waste: a one-row target
+issues each listed instruction for about seven fragments, so the per-fragment
+issue count (23 896/7 = 3 414) is close to the 3 840 the formula gave.
+
+**What the instructions are.**  Per four-column step the pair-logits body is 124
+instructions: 12 TMU, 102 ALU, 7 NOP, 3 branch.  The eight multiply-adds the
+step exists for are **6.5%** of it.  Thirty-one to 44% of all instructions read
+a uniform, and that is the q16 activation decode: a matvec on this engine is
+**decode-bound, not MAC-bound**, and that is the measured reason the
+"obvious" optimisations -- fewer fetches, better MAC scheduling, wider rows --
+kept measuring as nothing.
+
+**The corrected model is a table, not a formula.**  `exec = A + iterations * B`
+per (family, strip) reproduces all seven kernels at K=1 and at K=2 to under
+0.1%, and transfers across shape (add_pair's 768 and 1216 columns share
+A=107, B=123 exactly), while one body constant cannot: a four-column step is 124
+instructions for pair-logits and 92 for single-row.  Wall time is that count
+times 0.147-0.205 ns (mean 0.166), within 9% for every family but swiglu, which
+carries more TMU traffic.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
@@ -602,10 +644,14 @@ logits kernels 19) and the rest are 5 to 17 over (`xq8ps` 23, `xkv` 27,
 Two things then closed the route rather than opening it:
 
 - **The static NOP ratio does not separate the two.**  The two-threaded
-  programs carry 82.3%, 82.6% and 84.2% NOPs; the single-threaded ones carry
-  82.0% to 91.2%.  A NOP belongs to one thread's instruction stream, so
-  `nop x time` prices nothing and the earlier "up to 10 ms" estimate is
-  retired.
+  programs were counted at 82.3%, 82.6% and 84.2% NOPs and the single-threaded
+  ones at 82.0% to 91.2%.  That measurement turned out to be counting the wrong
+  thing: a vc4 disassembly line prints `nop nop, r0, r0` in the *add* slot
+  whenever only the multiply slot works, so "lines containing nop" is 80-90%
+  for any real shader.  The audit's both-slots-idle count is **4.5% to 12%**
+  (`instr_audit_notes.md`), which is what a NOP actually is.  The conclusion
+  stands on the register evidence above and on the dynamic A/B below, not on
+  this ratio, and the earlier "up to 10 ms" estimate stays retired.
 - **No positive dynamic evidence appeared.**  For the same family
   (`DUP_PROFILE=1 ATTN_DUP=rope,v`, 352 draws an arm) the two-threaded rope
   kernel spends 1.63 ns of fragment time a fragment against the single-threaded

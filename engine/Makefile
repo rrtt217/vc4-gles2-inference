@@ -355,6 +355,15 @@ probes/jobcost_probe: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
 probes/jobcost_probe_pi: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# The instruction audit: the seven matvec specs the runtime asks for, timed a
+# draw each, and (VC4_DEBUG=qpu) their QPU listings parsed into nop / alu / tmu
+# / uniform counts.  kernel_gen.cpp is linked for kg_matvec_budget, the hand
+# number the measurements are compared with.
+probes/instr_audit_probe: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/instr_audit_probe_pi: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 # The interleaved two-row target on the engine's own pair kernel text.
 probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
