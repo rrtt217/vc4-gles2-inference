@@ -600,3 +600,33 @@ Iris Xe, 15M I16: Top-K can be faster than full logits; measure on the target.
 ## Shader coverage survey (2026-12-02, Xe, 39 containers, --gen 2)
 
 KG_TRACE=1 over every models/**/*.mmcf: 49 de-duplicated specs, 0 unsupported. Only four selectors were requested: xq8ap (6 containers, 12 specs), xq8pl (18/47), xq8pl1 (8/10), xq8ps (3/7); all gen=ok. Six containers failed to load and the i16/q6 containers produced no KGSPEC, so "not requested" means "not observed in this campaign", not "unreachable". The remaining q8/t3/i16/i4 selectors (~320 lines) are candidates for the next deletion tiers; dump/test-only paths must be re-routed to kg_matvec before their builders go.
+
+## The builder deletion campaign (2026-12-02)
+
+Eight hand-written matvec builders left the tree once the generator could emit
+their text byte for byte: the four q8 families the runtime reaches
+(pair-fused, pair-logits, pair-swiglu, add-pair), then single-row and add, then
+the i16 pair. `shaders_q8.cpp` reads 473 lines against 898 at the start of the
+campaign, `shaders_i16.cpp` 8 against 41, and the digest table never moved for
+any of them: 204 programs, 10877 bytes.
+
+Two things made a deletion admissible, and both were paid for by earlier
+failures:
+
+- **the equivalence matrix** in `test_kernel_gen`: for every (family, act, res,
+  out, proj, inline) combination the builder is asked for, the generator's text
+  is compared byte for byte with the builder's.  `AddPair` alone is 252 rows;
+- **the dump digest**: its entries switch to the generator first, and
+  `make check` has to report the same 204 entries, which is what proves the
+  newly emitted I8_4 and I16_1 forms rather than merely suggesting them.
+
+The two failures that taught this were a hard abort on `ACT=i8` and a PPL of
+1.6e21 on `RES=bf16`, both from deleting before the formats were covered.  A
+run that refuses is a bug; a run that answers with garbage is worse.
+
+What is left is what no matrix covers yet: the t3 pair kernels (their pair
+write-back is a different epilogue), the q4 4x4 and pair variants (no generator
+families), the p2 and batch forms, and the q6 and merged kernels.  The t3 row
+selectors are already behind `mv_gen` but no container reaches them; the t3
+*container* the tree ships uses the pair path, which still calls its builder
+directly.
