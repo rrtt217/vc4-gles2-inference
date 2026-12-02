@@ -252,6 +252,11 @@ struct Emit {
                acc("s2", k) + "+=w2.x*a0+w2.y*a1+w2.z*a2+w2.w*a3;";
     }
     string body_add(int k) const {
+        if ((s.family == KFamily::SingleRow || s.family == KFamily::Add) &&
+            s.act != XFormat::I16_2)
+            return "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;"
+                   "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
+                   acc("s", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
         return "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;" +
                act_assign(k, "0.5") +
                acc("s", k) + "+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);";
@@ -483,6 +488,10 @@ struct Emit {
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
                        kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Add:
+                if (s.act != XFormat::I16_2)
+                    return head(s.act) + x_residual_glsl(s.res) +
+                           (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
+                           "uniform sampler2D W,X,R;uniform float ws;" + WD;
                 return "precision highp float;uniform sampler2D W,X,R;uniform float ws;" + WD +
                        kDec16A + kDec16B;
             case KFamily::AddXRow:
@@ -503,6 +512,9 @@ struct Emit {
                        (s.xrow == "0.5" ? "" : "uniform float xr;") + WD +
                        kDec16A + kDec16B + kEnc16Raw;
             case KFamily::SingleRow:
+                if (s.act != XFormat::I16_2)
+                    return head(s.act) + x_proj_glsl(s.proj) +
+                           "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;" + x_proj_glsl(s.proj) +
                        "uniform sampler2D W,X;uniform float ws;" + WD + kDec16A + kDec16B;
             case KFamily::I16Row:
@@ -625,6 +637,9 @@ struct Emit {
             }
             case KFamily::Add: {
                 const string SC = s.wrow ? "wsr(r)" : "ws";
+                if (s.act != XFormat::I16_2)
+                    return "float res=Y1Q(R,r," + to_string(x_texels(s.rows, s.res)) + ".0);"
+                           "gl_FragColor=YST1Q(s*" + SC + "+res);}";
                 return "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0);"
                        "vec4 rc=texture2D(R,vec2((float(r)+0.5)/float(" + ROWS + "),0.5));"
                        "float oq=v+x_q16raw_at(rc.rg);"
@@ -724,7 +739,7 @@ bool kg_supported(const KMatvec& s) {
                    s.pack == KOutPack::PairFused && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5" && s.inline_decode;
         case KFamily::Add:
-            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+            return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
                    s.pack == KOutPack::AddQ16 && s.res == XFormat::I16_1 &&
                    s.out == XFormat::I16_1 && !s.bias && s.hs == 0 && s.xrow == "0.5" &&
@@ -740,7 +755,7 @@ bool kg_supported(const KMatvec& s) {
                    s.pack == KOutPack::Q16Pair && s.hs == 0 && !s.wrow &&
                    (s.xrow == "0.5" || s.xrow == "xr");
         case KFamily::SingleRow:
-            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+            return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
                    s.pack == KOutPack::Proj && kg_proj_ok(s.proj) && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
