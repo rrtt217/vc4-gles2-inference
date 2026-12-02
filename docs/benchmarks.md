@@ -688,6 +688,21 @@ So the fourth lane is a fold, and the qkv projection has nothing to fold.  This
 closes the lane-amortisation family: the store is the ceiling on this path and
 the engine is at it.
 
+#### Instrument traps found while building the stage account (2026-12-02)
+
+Three ways to silently misread this board's counters:
+
+- `LOGITS_PERFCNT=1` prints nothing unless `PERFCNT=1` is also set, because
+  `GPU::pc_init()` returns before arming anything when the global counter is
+  off.  An arm that sets only the per-pass variable looks like "the logits stage
+  has no counters".
+- A `DUP_PROFILE` replay reads **cumulatively** (roughly double), because the
+  monitor cannot be re-armed while the parent region is open.
+- `LAYER_PROFILE`'s per-stage milliseconds are **not wall**: it puts a
+  `glFinish` at every mark, so the stages sum to 294-323 ms a token against a
+  real 184.  The frag/exec/idle counters are unaffected; use a `TIMING=1`-only
+  arm as the wall reference and apportion the round trip by draw count.
+
 ### The 124-instruction step, accounted, and the two rewrites that survive the strip (2026-12-02)
 
 Every instruction of the shipped `kg_pair_logits(1536,768)` loop body, assigned

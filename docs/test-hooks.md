@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-174 switches: 30 permanent, 128 probe, 16 retired; 16 legacy spellings are translated.
+175 switches: 30 permanent, 129 probe, 16 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -128,6 +128,7 @@ same table with what *this* environment resolved to).
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
 | `GPU_FFN` | value | force the FFN onto the GPU |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
+| `MV_LEAN` | `=1` | the generated q8 matvec body's two 2026-12-02 rewrites, off by default: one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
 | `RMS_CONSUME` | `=1` | 2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone |
