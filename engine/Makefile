@@ -334,6 +334,13 @@ probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surf
 probes/strip_probe_pi: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 
+# Uniform indirect read against a texture fetch plus a q16 decode: is the
+# design record's "raw f32 for the small vectors" one instruction or a fallback?
+probes/uniform_indirect_probe: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/uniform_indirect_probe_pi: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
 # The fixed cost of one GPU job: one wide target with K viewports against K
 # target/FBO pairs, with the same total fragment count and the same real text.
 probes/thread_ab_probe: probes/thread_ab_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
