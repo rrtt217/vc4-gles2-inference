@@ -630,3 +630,20 @@ families), the p2 and batch forms, and the q6 and merged kernels.  The t3 row
 selectors are already behind `mv_gen` but no container reaches them; the t3
 *container* the tree ships uses the pair path, which still calls its builder
 directly.
+
+### The t3 pair kernel, as far as it is understood (2026-12-02)
+
+The t3 family the board's own container reaches is `matvec_t3_pair`, and it is
+not a `T3Row` with a different epilogue: the pair is the weight bytes, not two
+spatial rows.  A fragment takes `t = gl_FragCoord.x`, fetches with
+`t3_fetch("float(g)","float(t)", nq, t3_th, t3_tiles)` where `nq = (cols+7)/8`
+is the eight-column group count, decodes `c.r/c.g` and `c.b/c.a` straight
+through `t3dec` (no `mix`), and writes `x_st2q(s0*SC0, s1*SC1)` with `ws` or
+`wsr2(2*t)` when the row scale is on.
+
+Its prelude is `"//T3\n" + head(xf) + precision int + t3_dec_def + x_pair2_glsl(xf)`,
+which is a different composition from `T3Row`'s `head + x_proj_glsl + t3_dec_def`.
+Every helper it needs already exists, and the tile geometry fits the existing
+`t3_th`/`t3_tiles` fields; what is missing is a `KFamily::T3Pair` emitter with its
+own four emission points, and the matrix rows to prove it byte for byte.  That
+is a dedicated round of work, not an edit to squeeze into the end of one.
