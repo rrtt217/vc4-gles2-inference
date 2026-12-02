@@ -405,7 +405,7 @@ string att_qnorm_scale(const AttnConfig& c) {
 // squares here removes one dependent draw from the dense decoder's attention
 // block.  The consumer re-applies the same 1/65536 quantisation the store used
 // (enc24s/dec24s), so the fused form is bit-identical to the two-draw one.
-static bool qknorm_inline_on() { static const bool on = env_flag("ATTN_FUSE"); return on; }
+static bool qknorm_inline_on() { static const bool on = !env_zero("ATTN_FUSE"); return on; }
 
 string att_qrot(const AttnConfig& c) {
     // Segmented: the rope plane for this position's segment, at the offset

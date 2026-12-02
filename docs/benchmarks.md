@@ -839,6 +839,39 @@ Reproduce: the same command with and without `MV_LEAN=1` (strip at its default
 2); `test_kernel_gen` pins the new text per (family, format, K) and holds the
 off path to the 204-program digest table.
 
+### ATTN_FUSE is now the shipped block: 8.8 ms for removing a chain link (2026-12-02)
+
+The stage account put 47.35 ms of the token in the round trip, and the draw
+probe decomposed it: 555 us of every draw is the submit that cannot start until
+the previous job retires (`vc4_predraw_check_textures` -> `vc4_job_submit` ->
+`DRM_IOCTL_VC4_SUBMIT_CL`), against 106 us for a framebuffer switch and 130 us
+for a program switch.  So a draw removed from the *chain* is worth about a
+millisecond, while a sibling merge is worth 0.3 -- and the cheapest chain link
+was already built and off: `ATTN_FUSE` folds the qk-norm scale into the
+rotated-Q pass, taking attention from seven draws a layer to six.
+
+Board, one binary, five interleaved rounds, `--gen 64`, medians: 183.7 ms
+without, **175.1 ms with** (paired median -8.8 ms).  The numerics improved
+rather than degraded: q8 PPL 270.9168 -> **270.2206**, q4 326.1483 -> 326.2876
+(+0.04%, the q4 path does not reach this kernel), and the greedy string is
+unchanged on the laptop.
+
+It is the default now (`switches.cpp` marks it permanent, `ATTN_FUSE=0`
+restores the two-draw block).  Two consequences recorded deliberately:
+
+- the digest table was **re-baselined** on the six `att_qrot` entries, which
+  grow 5923 to 6026 bytes because the fused body carries the scale; 204
+  programs, and the unfused `att_qrot` is no longer in the table -- it is
+  reachable only with `ATTN_FUSE=0` and is covered by the PPL pin instead;
+- the pins in AGENTS.local.md moved to 270.2206 / 326.2876.
+
+One trap on the way: the switch is read in two places (`gpu_attn.cpp` decides
+whether to draw the qknorm pass, `shaders_attn.cpp` decides what text the qrot
+pass carries).  Flipping only the first made the default path skip a draw whose
+scale the shader still assumed, and PPL went to 7673 -- a garbage number, not a
+crash.  Both reads now use `!env_zero(...)`, which is the pattern
+`common.h` documents for exactly this mistake.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1

@@ -53,7 +53,11 @@ struct AttnCoordScope {
 // scale in its own kernel), so the dense decoder can drop the draw and let
 // qrot compute the head's sum of squares.  The shader builder reads the same
 // switch (shaders_attn.cpp), so the text and the dispatch cannot disagree.
-static bool qknorm_inline_on() { static const bool on = env_flag("ATTN_FUSE"); return on; }
+// On since 2026-12-02: folding the scale into the rotated-Q pass removes a
+// link from the attention chain (7 draws -> 6), worth 8.8 ms a token, and the
+// scale has one consumer so the fold is a reassociation the PPL gate accepted
+// (q8 270.9168 -> 270.2206).  ATTN_FUSE=0 restores the two-draw block.
+static bool qknorm_inline_on() { static const bool on = !env_zero("ATTN_FUSE"); return on; }
 
 static bool attn_dup(const char* name){
     static const std::string env = getenv("ATTN_DUP") ? getenv("ATTN_DUP") : "";

@@ -12,7 +12,7 @@ cea31a4b5a95a1e3     404 attn_kv24/att_defs
 8382e8ba5a2f09a0    8550 attn_kv24/att_kv_rope
 4a76619c0c288285    5225 attn_kv24/att_prob
 9858947a6df9e748    5175 attn_kv24/att_qnorm_scale
-015e95d2b832b264    5923 attn_kv24/att_qrot
+9c3a3cdb4abaab87    6026 attn_kv24/att_qrot
 d9ec6737c3a062a0    5634 attn_kv24/att_score
 02e449a1de1d4f78    5439 attn_kv24/att_stats
 b5ba1cf4623cf9a3    9939 attn_kv24/att_v_i16_2
@@ -22,7 +22,7 @@ fa4fdf41ec71cfc6     403 attn_kv8_nostep_unpaired/att_defs
 f7be3cbea500213c    8445 attn_kv8_nostep_unpaired/att_kv_rope
 0334951728ade6a2    5224 attn_kv8_nostep_unpaired/att_prob
 ec02f98b8f92a666    5074 attn_kv8_nostep_unpaired/att_qnorm_scale
-138b208f8c8e3a8c    5822 attn_kv8_nostep_unpaired/att_qrot
+c036e1fe1c35b1cd    5925 attn_kv8_nostep_unpaired/att_qrot
 44329ae89f726959    5633 attn_kv8_nostep_unpaired/att_score
 84b4b3f71acfea77    5438 attn_kv8_nostep_unpaired/att_stats
 53d15ef294fdd934    9938 attn_kv8_nostep_unpaired/att_v_i16_2
@@ -32,7 +32,7 @@ fa534141ec74ac23     403 attn_q4_kv8_vstep/att_defs
 49766a8027bb68e2    8549 attn_q4_kv8_vstep/att_kv_rope
 330dad7024e29563    5224 attn_q4_kv8_vstep/att_prob
 6c81af4e00d18322    5174 attn_q4_kv8_vstep/att_qnorm_scale
-dc2e37cf410d8642    5922 attn_q4_kv8_vstep/att_qrot
+806eb9a277de2ed1    6025 attn_q4_kv8_vstep/att_qrot
 54cf250f85bec5de    5633 attn_q4_kv8_vstep/att_score
 0ea3efdf0894d61e    5438 attn_q4_kv8_vstep/att_stats
 56d28fd636e251a5   10172 attn_q4_kv8_vstep/att_v_i16_2
@@ -52,7 +52,7 @@ edd2ade51e016db9    5173 attn_q8_kv16_qkn0_ropehalf/att_vscale
 8f1902c3f8be1a28    8550 attn_q8_kv16_qkvpair/att_kv_rope
 2a11b379c69887ad    5225 attn_q8_kv16_qkvpair/att_prob
 f91138a5858b8400    5175 attn_q8_kv16_qkvpair/att_qnorm_scale
-07457d931d0612ec    5923 attn_q8_kv16_qkvpair/att_qrot
+2fc539ca5b8bce5f    6026 attn_q8_kv16_qkvpair/att_qrot
 901bc086a019a958    5634 attn_q8_kv16_qkvpair/att_score
 79468d4ac7800500    5439 attn_q8_kv16_qkvpair/att_stats
 6fa6ca1cc850f56b    9939 attn_q8_kv16_qkvpair/att_v_i16_2
@@ -62,7 +62,7 @@ f91138a5858b8400    5175 attn_q8_kv16_qkvpair/att_qnorm_scale
 df6b664143cb2f9c    8696 attn_q8_kv16_seg2/att_kv_rope
 448627401db39c21    5272 attn_q8_kv16_seg2/att_prob
 614165fdeb2c3544    5222 attn_q8_kv16_seg2/att_qnorm_scale
-3f54416b3058b3db    6052 attn_q8_kv16_seg2/att_qrot
+bb6bf5caddf50c16    6155 attn_q8_kv16_seg2/att_qrot
 3b219761b16a2c82    5729 attn_q8_kv16_seg2/att_score
 8a5b5cd449bbd565    5725 attn_q8_kv16_seg2/att_stats
 023bf95940620875   10143 attn_q8_kv16_seg2/att_v_i16_2
@@ -72,7 +72,7 @@ df6b664143cb2f9c    8696 attn_q8_kv16_seg2/att_kv_rope
 93eb29ee618ae4c9    8446 attn_q8_kv16_unpaired/att_kv_rope
 2a11b379c69887ad    5225 attn_q8_kv16_unpaired/att_prob
 cbbf74897c8b2809    5075 attn_q8_kv16_unpaired/att_qnorm_scale
-9daecfa09d5e063f    5823 attn_q8_kv16_unpaired/att_qrot
+45ea45fb1dd603f8    5926 attn_q8_kv16_unpaired/att_qrot
 901bc086a019a958    5634 attn_q8_kv16_unpaired/att_score
 79468d4ac7800500    5439 attn_q8_kv16_unpaired/att_stats
 6fa6ca1cc850f56b    9939 attn_q8_kv16_unpaired/att_v_i16_2
