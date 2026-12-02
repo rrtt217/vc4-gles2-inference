@@ -233,31 +233,11 @@ int main() {
 
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
-        check_golden("pair_logits", kg_pair_logits(sh.rows, sh.cols, false),
-                     matvec_q8_pair_logits(sh.rows, sh.cols, XFormat::I16_2, false));
-        check_golden("pair_swiglu", kg_pair_swiglu(sh.rows, sh.cols, false, 0),
-                     matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, true, false, 0));
-        {
-            KMatvec g = kg_pair_swiglu(sh.rows, sh.cols, false, 0);
-            g.inline_decode = false;
-            check_golden("pair_swiglu/generic", g,
-                         matvec_q8_pair_swiglu(sh.rows, sh.cols, XFormat::I16_2, false, false, 0));
-        }
         check_golden("pair_fused", kg_pair_fused(sh.rows, sh.cols, false),
                      matvec_q8_pair_fused(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
-        check_golden("add_pair", kg_add_pair(sh.rows, sh.cols, false, false),
-                     matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                        XFormat::I16_2, true, false, false));
-        {
-            KMatvec g = kg_add_pair(sh.rows, sh.cols, false, false);
-            g.inline_decode = false;
-            check_golden("add_pair/generic", g,
-                         matvec_q8_add_pair(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                            XFormat::I16_2, false, false, false));
-        }
         {
             KMatvec g = kg_pair_swiglu(2432, 768, false, 0);
             g.inline_decode = false;
@@ -278,21 +258,11 @@ int main() {
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
     // fold and the batch X row are all text, so each has its own golden.
-    check_golden("pair_logits/wrow", kg_pair_logits(1536, 768, true),
-                 matvec_q8_pair_logits(1536, 768, XFormat::I16_2, true));
-    check_golden("pair_swiglu/wrow/hs1", kg_pair_swiglu(1536, 768, true, 1),
-                 matvec_q8_pair_swiglu(1536, 768, XFormat::I16_2, true, true, 1));
     check_golden("pair_fused/wrow", kg_pair_fused(1536, 768, true),
                  matvec_q8_pair_fused(1536, 768, XFormat::I16_2, true));
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
-    check_golden("add_pair/bias", kg_add_pair(1536, 768, false, true),
-                 matvec_q8_add_pair(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, true, false, true));
-    check_golden("add_pair/xrow", kg_add_pair(1536, 768, false, false, "xr"),
-                 matvec_q8_add_pair(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                    XFormat::I16_2, true, false, false, "xr"));
     check_golden("single_row/wrow", kg_single_row(1536, 768, XFormat::I24_1, true),
                  matvec_q8(1536, 768, XFormat::I16_2, XFormat::I24_1, true));
 
@@ -446,12 +416,6 @@ int main() {
     }
     // PairLogits and SingleRow's builders have no inline/generic choice; the
     // axis is ignored rather than refusing the spec.
-    {
-        KMatvec s = kg_pair_logits(1536, 768, false);
-        s.inline_decode = false;
-        check_golden("pair_logits/ignores inline axis", s,
-                     matvec_q8_pair_logits(1536, 768, XFormat::I16_2, false));
-    }
     {
         KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false);
         s.inline_decode = false;

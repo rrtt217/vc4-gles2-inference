@@ -216,7 +216,6 @@ std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3
 // (row r, batch b) is matvec_q8's result for row r of input b.
 std::string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wrow = false);
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, bool wrow = false, int hs = 0);
 // FFN_MERGE: the two FFN chunks in one draw each (gate/up, and down+residual).
 std::string matvec_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat xf, int hs);
 std::string matvec_q8_add_pair_merged(int rows, int cols_half, XFormat xf, XFormat rf, XFormat of);
@@ -240,14 +239,10 @@ std::string matvec_i4_p2_add_4x4(int rows, int cols, XFormat rf);
 std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
 std::string matvec_q8_pair_fused(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false);
 std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow = false);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                                bool wrow = false);
-std::string matvec_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool inl = true, bool wrow = false, bool bias = false,
-                               const char* xrow = "0.5");
 std::string matvec_i16(int rows, int cols, XFormat xf, XFormat of);
 std::string matvec_i16_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
 std::string matvec_i4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);

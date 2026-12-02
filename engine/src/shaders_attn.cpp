@@ -20,11 +20,6 @@ namespace {
 // rows into one texel the reads become a half-width fetch plus a component
 // select; otherwise the original 24-bit fetch is emitted verbatim.
 //
-// ROW2 (c.qkv_row2): that pair plane is two rows deep and the pair index is
-// interleaved, so pair p lives at texel (p/2, p&1) instead of (p, 0).  The
-// arithmetic, the q16 decode and the component select are unchanged -- only
-// the address is re-derived, which is the whole consumer-side change the
-// layout needs.  False emits the shipped text byte for byte.
 string qkv_read(const AttnConfig& c, const char* tex, const char* macro,
                 const char* row = "0.5") {
     const string t(tex), m(macro), y(row);

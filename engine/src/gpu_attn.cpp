@@ -277,9 +277,6 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
         if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
             const bool wr = qkv.has_row_scale();
             const int pairs = (qkv.rows + 1) / 2;
-            // ROW2: only the single-position decode target is two rows deep.
-            // The prefill batch plane holds one position a row, so it keeps
-            // the shipped kernel and viewport even while qkv_target_ is row2.
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
@@ -436,10 +433,6 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         static const char* qkv_dump = getenv("QKV_DUMP");
         if (qkv_dump && layer < 8) {
             const char* d = qkv_dump;
-            // ROW2: qkv_values()/qkv_hash() read the shipped one-row layout.
-            // The two-row target is decoded here, in matrix-row order, so the
-            // two arms' dumps are the same lines in the same order; ROW2=0
-            // still goes through qkv_values() unchanged.
             if (atoi(d) >= 2 && pos < 2) {
                 const vector<int> v = qkv_values(qkv.rows);
                 cerr << "QKVV " << layer << " " << pos;
@@ -602,9 +595,6 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             for (int k = 0; k < att_nseg_; ++k) {
                 // Only the self-attention's projection is wider than dim/2;
                 // the cross one can reuse the shipped score text.
-                // ROW2 narrows the projection target to rows/4, which for
-                // kv_dim == dim/2 is dim/2: the height, not the width, says it
-                // is still the Q plane when the width no longer does.
                 const bool q_plane = q_direct && (
                                                   qkv_target_.w != att_dim_ / 2);
                 GLuint p;
