@@ -455,11 +455,6 @@ int main() {
 
     // A spec the emitter does not know is empty, not another kernel.
     {
-        KMatvec s = kg_pair_logits(1536, 768, false);
-        s.act = XFormat::I8_4;
-        check_unsupported("pair_logits/act=i8", s);
-    }
-    {
         KMatvec s = kg_pair_logits(1535, 768, false);
         check_unsupported("pair_logits/odd rows", s);
     }

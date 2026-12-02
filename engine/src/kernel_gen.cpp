@@ -151,6 +151,12 @@ struct Emit {
 
     string body_pair_logits(int k) const {
         const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
+        if (s.act != XFormat::I16_2)
+            return "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
+                   "vec4 c=texture2D(W," + w0 + ");vec4 w=c*255.0-128.0;" +
+                   acc("s0", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
+                   "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
+                   acc("s1", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
         return act_named(k, "0.5") +
                "vec4 c=texture2D(W," + w0 + ");vec4 w=c*255.0-128.0;" +
                acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
@@ -439,6 +445,8 @@ struct Emit {
         const string WD = s.wrow ? wrow_scale(s.rows) : "";
         switch (s.family) {
             case KFamily::PairLogits:
+                if (s.act != XFormat::I16_2)
+                    return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
                        kDec16A + kDec16B + kEnc16Mul;
             case KFamily::PairSwiglu:
@@ -555,6 +563,8 @@ struct Emit {
             case KFamily::PairLogits: {
                 const string SC0 = s.wrow ? "s.x" : "ws";
                 const string SC1 = s.wrow ? "s.y" : "ws";
+                if (s.act != XFormat::I16_2)
+                    return "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
                 return "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
@@ -663,7 +673,7 @@ bool kg_supported(const KMatvec& s) {
     if (steps <= 0 || steps % s.strip) return false;
     switch (s.family) {
         case KFamily::PairLogits:
-            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+            return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows % 2 == 0 &&
                    s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
