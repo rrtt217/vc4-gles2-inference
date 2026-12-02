@@ -40,25 +40,12 @@ static void kg_trace(const KMatvec& s, const std::string& key, bool ok) {
             (int)s.inline_decode, s.xrow.c_str(), ok ? "ok" : "unsupported");
 }
 
-// The generated body, or a hard failure.  The three builder-backed families
-// are retired, so an unsupported spec must not silently become another kernel.
-static std::string mv_gen_hard(const KMatvec& s, std::string& key) {
-    const std::string gen = kg_matvec(s);
-    kg_trace(s, key, !gen.empty());
-    if (gen.empty()) {
-        fprintf(stderr, "kernel_gen: unsupported spec for %s (family %d, %dx%d, strip %d)\n",
-                key.c_str(), (int)s.family, s.rows, s.cols, s.strip);
-        std::abort();
-    }
-    if (s.strip > 1) key += "_k" + std::to_string(s.strip);
-    return gen;
-}
-
 // The generated body, or the shipped one when the emitter does not know the
 // spec.  It never substitutes another kernel: an empty result is a fallback.
 static std::string mv_gen(const KMatvec& s, std::string& key, const std::string& shipped) {
     if (s.strip <= 1) return shipped;
     const std::string gen = kg_matvec(s);
+    kg_trace(s, key, !gen.empty());
     if (gen.empty()) return shipped;
     key += "_k" + std::to_string(s.strip);
     return gen;
@@ -154,7 +141,8 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         std::string key = "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
                           (hs ? "_h" + to_string(hs) : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_swiglu(rows, cols, act_fmt_, inl, wrow, hs)));
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
@@ -238,7 +226,7 @@ GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
         s.strip = mv_strip_k();
         std::string key = "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key, matvec_q8_pair_fused(rows, cols, act_fmt_, wrow)));
     }
 
 GLuint GPU::x_i4_pair(int rows, int cols){
@@ -342,7 +330,8 @@ GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
         std::string key = "xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
 }
 
 GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias){
@@ -365,7 +354,8 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
                           (res_fmt_ == XFormat::I16_2
                                ? std::string()
                                : std::string("_") + x_format_name(res_fmt_));
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_add_pair(rows, cols, xf, rf, res_fmt_, inl, wrow, bias)));
     }
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
@@ -679,7 +669,8 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
         s.strip = mv_strip_k();
         std::string key = "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_logits(rows, cols, act_fmt_, wrow)));
     }
 
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
@@ -688,7 +679,8 @@ GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
         s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
         std::string key = "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        return x_prog(key, mv_gen(s, key,
+                                  matvec_q8_pair_logits(rows, cols, act_fmt_, wrow)));
     }
 
 GLuint GPU::x_top2_fast_packed(int rows, int chunk){
