@@ -248,15 +248,6 @@ static void matrix_i16() {
     const int R = 512, C = 512;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
-    for (XFormat a : acts) {
-        KMatvec s = kg_i16_row(R, C, a, XFormat::I24_1);
-        matrix_one("I16Row", kg_matvec(s), matvec_i16(R, C, a, XFormat::I24_1),
-                   a, a, XFormat::I24_1, 0);
-        KMatvec t = kg_i16_add(R, C, a, XFormat::I16_1, XFormat::I16_1);
-        matrix_one("I16Add", kg_matvec(t),
-                   matvec_i16_add(R, C, a, XFormat::I16_1, XFormat::I16_1),
-                   a, XFormat::I16_1, XFormat::I16_1, 0);
-    }
 }
 
 static void shader_matrix() {
@@ -351,9 +342,6 @@ int main() {
 
     // The residual/store axis: a float32 store differs from the q16 add base,
     // so the store helper and the YST1Q/xs1 choice are text and get a golden.
-    check_golden("i16_add/f32", kg_i16_add(1536, 768, XFormat::I16_2, XFormat::F32,
-                                           XFormat::F32),
-                 matvec_i16_add(1536, 768, XFormat::I16_2, XFormat::F32, XFormat::F32));
     check_golden("t3_add/f32", kg_t3_add(1536, 768, XFormat::I16_2, XFormat::F32,
                                          XFormat::F32, false, 1536, 1),
                  matvec_t3_add(1536, 768, XFormat::I16_2, XFormat::F32, XFormat::F32,

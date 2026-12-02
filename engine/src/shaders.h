@@ -239,8 +239,6 @@ std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                                bool wrow = false);
-std::string matvec_i16(int rows, int cols, XFormat xf, XFormat of);
-std::string matvec_i16_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
 std::string matvec_i4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value

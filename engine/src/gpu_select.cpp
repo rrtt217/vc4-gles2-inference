@@ -390,7 +390,7 @@ GLuint GPU::x_i16(int rows, int cols){
         s.strip = mv_strip_k();
         std::string key = "xi16_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_);
-        return x_prog(key, mv_gen(s, key, matvec_i16(rows, cols, act_fmt_, proj_fmt_)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
@@ -399,7 +399,7 @@ GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
         std::string key = "xi16a_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
                           x_format_name(res_fmt_);
-        return x_prog(key, mv_gen(s, key, matvec_i16_add(rows, cols, xf, rf, res_fmt_)));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_i4(int rows, int cols, bool fmt4){

@@ -155,9 +155,9 @@ vector<Case> cases() {
         [] { return matvec_t3_p2_add_p2(1024, 1024, true, 512, 1); });
 
     // --- i16 weights (legacy precision, still loadable)
-    add(v, "matvec_i16_6400x768_i16_2", [] { return matvec_i16(6400, 768, I16_2, I24_1); });
+    add(v, "matvec_i16_6400x768_i16_2", [] { KMatvec s = kg_i16_row(6400, 768, I16_2, I24_1); s.strip=1; return kg_matvec(s); });
     add(v, "matvec_i16_add_1536x768_i16_2_i16_1",
-        [] { return matvec_i16_add(1536, 768, I16_2, I16_1, I16_1); });
+        [] { KMatvec s = kg_i16_add(1536, 768, I16_2, I16_1, I16_1); s.strip=1; return kg_matvec(s); });
 
     // --- q4
     add(v, "matvec_i4_6400x768_i16_2_inl", [] { return matvec_i4(6400, 768, I16_2, I24_1, true); });
