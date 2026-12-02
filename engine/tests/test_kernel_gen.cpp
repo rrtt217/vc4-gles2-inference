@@ -222,11 +222,54 @@ void check_unsupported(const char* name, const KMatvec& s) {
 
 }  // namespace
 
+static void matrix_one(const char* name, const string& gen, const string& ship,
+                        XFormat act, XFormat res, XFormat out, int inl) {
+    size_t i = 0;
+    while (i < gen.size() && i < ship.size() && gen[i] == ship[i]) ++i;
+    const bool same = gen == ship;
+    printf("MATRIX %-24s act=%-5s res=%-5s out=%-5s inl=%d same=%d size=%zu/%zu",
+           name, x_format_name(act), x_format_name(res), x_format_name(out), inl,
+           same ? 1 : 0, gen.size(), ship.size());
+    if (!same) {
+        printf(" first=%zu gen='%.24s' ship='%.24s'", i,
+               gen.empty() ? "<empty>" : gen.c_str() + i,
+               ship.empty() ? "<empty>" : ship.c_str() + i);
+    }
+    printf("\n");
+}
+
+static void shader_matrix() {
+    const int R = 1536, C = 768;
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::F32, XFormat::BF16};
+    for (XFormat a : acts) {
+        KMatvec s = kg_pair_logits(R, C, false); s.act = a;
+        matrix_one("PairLogits", kg_matvec(s), matvec_q8_pair_logits(R, C, a), a, a, a, 0);
+    }
+    for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl) {
+        KMatvec s = kg_pair_swiglu(R, C, false, 0); s.act = a; s.inline_decode = inl;
+        matrix_one("PairSwiglu", kg_matvec(s),
+                   matvec_q8_pair_swiglu(R, C, a, inl), a, a, a, inl);
+    }
+    for (XFormat a : acts) {
+        KMatvec s = kg_pair_fused(R, C, false); s.act = a;
+        matrix_one("PairFused", kg_matvec(s), matvec_q8_pair_fused(R, C, a), a, a, a, 0);
+    }
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl) {
+        KMatvec s = kg_add_pair(R, C, false, false);
+        s.act = a; s.res = r; s.out = o; s.inline_decode = inl;
+        matrix_one("AddPair", kg_matvec(s),
+                   matvec_q8_add_pair(R, C, a, r, o, inl, false, false), a, r, o, inl);
+    }
+}
+
 int main() {
     // The q4 builders read four pricing probes from the environment themselves;
     // the emitter only knows the shipped decode, so this golden runs unset.
     for (const char* e : {"Q4_NOMIN", "Q4_HFAST", "Q4_NOUNPACK", "Q4_BFAST", "Q4_MV4"})
         unsetenv(e);
+    shader_matrix();
 
     struct Shape { int rows, cols; };
     const Shape shapes[] = {{1536, 768}, {2432, 768}, {768, 2432}, {6400, 768}, {256, 128}};
