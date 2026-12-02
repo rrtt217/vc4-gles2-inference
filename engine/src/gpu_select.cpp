@@ -388,10 +388,11 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
         // The base's and the store's formats are both part of the key: this
         // kernel writes two rows into one texel, so a bf16 residual and a q16
         // one are different texts.
+        const char* fixv = getenv("Q4_ADD_FIX");
         const string key = string(fmt4 ? "xi4ap4_" : "xi4ap_") + to_string(rows) + "_" +
                            to_string(cols) + "_" + x_format_name(xf) + "_" +
                            x_format_name(rf) + "_" + x_format_name(res_fmt_) +
-                           (inl ? "" : "_gen");
+                           (inl ? "" : "_gen") + ((fixv && *fixv) ? string("_") + fixv : "");
         auto it = programs_.find(key);
         if (it != programs_.end()) return it->second;
         g_prog_key = key;
@@ -696,7 +697,21 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
         std::string key = "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
                           (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        // PROG_CACHE=1 (probe): a vocabulary head is one shape repeated over
+        // every tile (only the last tile is short), yet each call regenerates
+        // the full GLSL text and re-hashes it in x_prog.  The key names the
+        // text, so a hit is the same program object.  Off by default.
+        static const bool cache_on = env_flag("PROG_CACHE") &&
+                                     !env_set("GLSL_OVERRIDE") && !env_set("GLSL_DUMP");
+        std::string ckey = key;
+        if (s.strip > 1) ckey += "_k" + to_string(s.strip);   // mv_gen_hard's suffix
+        if (cache_on) {
+                auto c = prog_cache_.find(ckey);
+                if (c != prog_cache_.end()) return c->second;
+        }
+        GLuint p = x_prog(key, mv_gen_hard(s, key));
+        if (cache_on) prog_cache_[ckey] = p;
+        return p;
     }
 
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){

@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-175 switches: 32 permanent, 127 probe, 16 retired; 16 legacy spellings are translated.
+177 switches: 32 permanent, 129 probe, 16 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -148,6 +148,7 @@ same table with what *this* environment resolved to).
 | `PAIR_PROFILE` | value | the same for the two-position prefill pair |
 | `PERFCNT` | `=1` | with LAYER_PROFILE or DUP_PROFILE, add the V3D hardware counters to each mark (gpu/exec/idle/quads) |
 | `PROFILE_CPU` | `=1` | per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls |
+| `PROG_CACHE` | `=1` | cache the vocabulary pair-logits program by its builder key, so the tiles of one head stop regenerating and re-hashing the same GLSL text; off is the shipped path |
 | `READBACK_TIME` | value | the per-token logits finish/read-back time |
 | `RWKV_CHUNK_TEST` | value | sweep the RWKV channel-mix cut (probe: it moves the numbers) |
 | `RWKV_PROFILE` | `=1` | the RWKV paths' per-phase timing |
@@ -201,6 +202,7 @@ same table with what *this* environment resolved to).
 | Switch | Takes | What it moves |
 |---|---|---|
 | `Q4_SHIFT` | `0\|1` | Q4_SHIFT=0 forces the float nibble decode instead of the ESSL 3.00 shift |
+| `Q4_ADD_FIX` | `res\|drop\|pipe\|unif` | the q4 residual-add pair: res issues the epilogue residual fetch once at the top of the fragment (same arithmetic), pipe prefetches the next group's P pair, drop omits the residual fetch and add (a pricing arm, wrong output) |
 | `Q4_BFAST` | value | pricing arm: the fast block form of the q4 gate |
 | `Q4_FMT` | `rgba4\|0` | bind an INT4 matrix as GL_RGBA4 (dma-buf); Q4_FMT=0 keeps the packed view |
 | `Q4_GATE_NESTED` | value | restore the nested group-loop 4-bit FFN gate (pre-2026-11-16 default) |

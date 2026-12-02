@@ -609,6 +609,14 @@ private:
     EGLDisplay dpy_ = EGL_NO_DISPLAY;
     EGLContext ctx_ = EGL_NO_CONTEXT;
     unordered_map<string, GLuint> programs_;
+    // PROG_CACHE (probe, off by default): the fixed builders rebuild their
+    // GLSL text and re-hash it on every call, so the 42 vocabulary tiles of a
+    // 64402-row head generate the same program's text 42 times a token.  Keyed
+    // by the builder key -- which already carries rows, cols, activation
+    // format, strip and lean, and is therefore a pure function of the text --
+    // so a hit returns the program x_prog would have returned.  Bypassed when
+    // GLSL_OVERRIDE/GLSL_DUMP is set: those probes own what a key builds.
+    unordered_map<string, GLuint> prog_cache_;
     // The attention integer front: x_prog_cached() stores the same GLuint the
     // string-keyed cache would, keyed by the full input set (see key64()).
     unordered_map<uint64_t, GLuint> prog_u64_;

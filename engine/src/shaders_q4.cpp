@@ -237,16 +237,36 @@ string matvec_i4_add_pair_4x4(int rows, int cols, XFormat xf, XFormat rf, XForma
     const int texw = cols / 4;
     const int groups = (cols + 31) / 32;
         const string ROWS = to_string(rows), GROUPS = to_string(groups), TEXW = to_string(texw);
+    // Q4_ADD_FIX (probe, off by default): the q4 residual-add family is 37-40 %
+    // stalled in the fragment counters.  "res" issues the epilogue residual
+    // fetch once at the top of the fragment (loop-invariant, same arithmetic,
+    // same store) so its latency is covered by the group loop; "drop" is the
+    // pricing arm that omits the fetch and the add entirely (wrong output) and
+    // says how much of the stall is the residual path at all.
+    const char* fixv = getenv("Q4_ADD_FIX");
+    const bool hoist_res = fixv && (!std::strcmp(fixv, "res") || !std::strcmp(fixv, "all"));
+    const bool drop_res = fixv && !std::strcmp(fixv, "drop");
+    const bool pipe_p = fixv && !std::strcmp(fixv, "pipe");
+    const bool unif = fixv && !std::strcmp(fixv, "unif");
+    const string res_decl = "float res0=Y1Q(R,r0," + to_string(x_texels(rows, rf)) + ".0)," +
+                            "res1=Y1Q(R,r1," + to_string(x_texels(rows, rf)) + ".0);";
     return q4_head(xf, inl) + x_pair2_glsl(of) + x_residual_glsl(rf) +
         "uniform sampler2D W,P,X,R;uniform float ps;"
         "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;"
         "float s0=0.0,s1=0.0;"
         "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" + ROWS + ");"
-        "float itw=1.0/float(" + TEXW + ");"
-        "for(int g=0;g<" + GROUPS + ";g++){"
-        "vec4 pa=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v0r));"
-        "vec4 pb=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v1r));"
-        "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;"
+        "float itw=1.0/float(" + TEXW + ");" +
+        (unif ? "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;" : "") +
+        (hoist_res ? res_decl : "") +
+        (pipe_p ? "vec4 pa=texture2D(P,vec2(0.5/float(" + GROUPS + "),v0r)),"
+                  "pb=texture2D(P,vec2(0.5/float(" + GROUPS + "),v1r));"
+                  "for(int g=0;g<" + GROUPS + ";g++){"
+                  "float gn=(float(g)+1.5)/float(" + GROUPS + ");"
+                  "vec4 pa_n=texture2D(P,vec2(gn,v0r)),pb_n=texture2D(P,vec2(gn,v1r));"
+                : string("for(int g=0;g<" + GROUPS + ";g++){"
+                         "vec4 pa=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v0r));"
+                         "vec4 pb=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v1r));")) +
+        (unif ? "" : "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;") +
         "float sa=pa.r*u1s+pa.g*v1s,sb=pb.r*u1s+pb.g*v1s;"
         "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
         "float xsum=0.0,dota=0.0,dotb=0.0;"
@@ -256,10 +276,11 @@ string matvec_i4_add_pair_4x4(int rows, int cols, XFormat xf, XFormat rf, XForma
         "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));"
         "dota+=wq0.x*xa.x+wq0.y*xa.y+wq0.z*xa.z+wq0.w*xa.w+wq1.x*xb.x+wq1.y*xb.y+wq1.z*xb.z+wq1.w*xb.w;"
         "vec4 wr0=texture2D(W,vec2(c0,v1r)),wr1=texture2D(W,vec2(c1,v1r));"
-        "dotb+=wr0.x*xa.x+wr0.y*xa.y+wr0.z*xa.z+wr0.w*xa.w+wr1.x*xb.x+wr1.y*xb.y+wr1.z*xb.z+wr1.w*xb.w;}"
-        "s0+=sa*dota+ma*xsum;s1+=sb*dotb+mb*xsum;}"
-        "float res0=Y1Q(R,r0," + to_string(x_texels(rows, rf)) + ".0),""res1=Y1Q(R,r1," + to_string(x_texels(rows, rf)) + ".0);"
-        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
+        "dotb+=wr0.x*xa.x+wr0.y*xa.y+wr0.z*xa.z+wr0.w*xa.w+wr1.x*xb.x+wr1.y*xb.y+wr1.z*xb.z+wr1.w*xb.w;}" +
+        (pipe_p ? "s0+=sa*dota+ma*xsum;s1+=sb*dotb+mb*xsum;pa=pa_n;pb=pb_n;}"
+                 : "s0+=sa*dota+ma*xsum;s1+=sb*dotb+mb*xsum;}") +
+        (drop_res ? string() : (hoist_res ? string() : res_decl)) +
+        (drop_res ? "gl_FragColor=x_p2_stq(s0,s1);}" : "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}");
 }
 
 // q4 FFN gate, paired: one fragment computes w1[r] and w3[r], sharing the
