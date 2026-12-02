@@ -596,3 +596,7 @@ Pi Zero, 42M q8:
 | `TOPK=64` (now `--top-k 64 --top-k-candidates`) | ~350–428 ms/token |
 
 Iris Xe, 15M I16: Top-K can be faster than full logits; measure on the target.
+
+## Shader coverage survey (2026-12-02, Xe, 39 containers, --gen 2)
+
+KG_TRACE=1 over every models/**/*.mmcf: 49 de-duplicated specs, 0 unsupported. Only four selectors were requested: xq8ap (6 containers, 12 specs), xq8pl (18/47), xq8pl1 (8/10), xq8ps (3/7); all gen=ok. Six containers failed to load and the i16/q6 containers produced no KGSPEC, so "not requested" means "not observed in this campaign", not "unreachable". The remaining q8/t3/i16/i4 selectors (~320 lines) are candidates for the next deletion tiers; dump/test-only paths must be re-routed to kg_matvec before their builders go.

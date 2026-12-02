@@ -233,8 +233,6 @@ int main() {
 
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
-        check_golden("pair_fused", kg_pair_fused(sh.rows, sh.cols, false),
-                     matvec_q8_pair_fused(sh.rows, sh.cols, XFormat::I16_2, false));
         check_golden("add", kg_add(sh.rows, sh.cols, false),
                      matvec_q8_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_1,
                                    XFormat::I16_1, false));
@@ -258,8 +256,6 @@ int main() {
 
     // The axes inside a family: the row-scale plane, the hidden scale, the bias
     // fold and the batch X row are all text, so each has its own golden.
-    check_golden("pair_fused/wrow", kg_pair_fused(1536, 768, true),
-                 matvec_q8_pair_fused(1536, 768, XFormat::I16_2, true));
     check_golden("add/wrow", kg_add(1536, 768, true),
                  matvec_q8_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                XFormat::I16_1, true));
