@@ -872,6 +872,29 @@ scale the shader still assumed, and PPL went to 7673 -- a garbage number, not a
 crash.  Both reads now use `!env_zero(...)`, which is the pattern
 `common.h` documents for exactly this mistake.
 
+### The lean body ships too: 184.9 -> 167.9 ms on the board (2026-12-02)
+
+`MV_LEAN` (the row-coordinate hoist and the q8 zero-point fold) is on by
+default since 2026-12-02.  Board, `--gen 64`, the same canonical prompt, two
+runs after the fused attention block: **167.93 and 171.79 ms/token** against the
+184.87 the day started with, i.e. about **-9%** for the two flips together.
+
+The price is a reassociation, and it is paid where the rail is:
+
+| machine | q8 PPL | q4 PPL |
+|---|---:|---:|
+| laptop | 270.9168 -> **272.5036** (+0.59%) | 326.1483 -> 326.2876 |
+| board | 279.7950 -> **276.1908** (-1.29%, better) | 326.7931 -> 326.7886 |
+
+The board's q8 greedy string moves with its rail class, to
+`我是一个AI助手，没有自我意识，也没有身体…`, which is the same class the strip's
+reassociation produced in 2026-11-13 and is why the pin is PPL, not the string.
+
+The dump had to be pointed at the shipped body: the four inline q8 entries now
+set `s.lean = true` before `kg_matvec`, and the digest table was re-baselined,
+because otherwise the gate would have been pinning a text the runtime no longer
+compiles.  The non-lean body stays covered by `test_kernel_gen`'s own digests.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
