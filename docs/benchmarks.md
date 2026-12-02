@@ -659,6 +659,35 @@ measured grid-split +15% and a deeper body -2%), and the only four-row shape
 that wins writes u8, which is the `ACT=i8` stream at +8.8% token time and
 +4.19% PPL.  Decode amortisation is closed on the q16 path.
 
+### The qkv projection cannot take the gate's fourth lane (2026-12-02)
+
+The FFN gate's 1.79 ns a weight comes from four lanes: two rows of one texel times
+two weight planes, because gate and up **fold** -- `x_st2(sl(qz(gate)), v1)` puts
+both in one texel.  q, k and v are three independent projections of the same
+row, so lanes equal stored values and nothing folds.  A fragment stores one
+RGBA8 texel: two q16 values.  Four lanes of qkv would be eight bytes a fragment,
+i.e. a second colour attachment, and the GL path has one
+(`GL_MAX_DRAW_BUFFERS` = 1, `glDrawBuffers(2,...)` returns
+`GL_INVALID_OPERATION`).
+
+Interleaving `(q_i, k_i)` into one texel changes *which* two rows share a texel,
+not how many lanes a fragment amortises: still 768 fragments, two values each,
+two weight fetches -- exactly today's 2.46 ns a weight.  It also costs the
+consumers: `att_score`'s Q fetch and `att_kv_rope`'s K and V pairs each want
+their own adjacent pair in one texel and cannot both have it, so the KV write
+would go from one fetch to two.
+
+The only expressible four-lane qkv is `qkv_rows_probe`'s r4 (four rows in two
+texels, both grid halves running the loop): **+15%** per stored row, and its
+deeper-body variant is -2%, inside noise.  And `ROW2`, a different qkv
+interleave for lane fill, already showed the chain absorbs a pass-level win of
+this size: the qkv pass went 3.709 to 2.423 ms a layer (1.53x) and the token went
+**+5.5%**.
+
+So the fourth lane is a fold, and the qkv projection has nothing to fold.  This
+closes the lane-amortisation family: the store is the ceiling on this path and
+the engine is at it.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
