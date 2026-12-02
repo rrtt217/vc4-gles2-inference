@@ -470,6 +470,9 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
     // every other format's text contains, and the emitted text is the
     // numerics (gate/shader_hashes.txt), so it stays exactly as it was.
     return head(residual) + encs_glsl() + x_residual_glsl(residual) +
+           // An f32 store needs x_f32enc in scope; every other store format
+           // reaches the encoders through rms_store_glsl above.
+           (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
            (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
         "uniform sampler2D X,W,S;uniform float dummy;" + (use_eps_uniform ? "uniform float eps;" : string()) + body;
 }

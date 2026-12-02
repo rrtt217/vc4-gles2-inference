@@ -581,6 +581,51 @@ instructions for pair-logits and 92 for single-row.  Wall time is that count
 times 0.147-0.205 ns (mean 0.166), within 9% for every family but swiglu, which
 carries more TMU traffic.
 
+### The activation format axis is exhausted (2026-12-02)
+
+The audit said 31-44% of a matvec's instructions read a uniform and that is the
+activation decode, so the obvious next move is a cheaper activation format.  It
+does not work, and the measurements say why.  Board, five kernels, five formats,
+per fragment invocation, K=1:
+
+| kernel | I16_2 | I8_4 | I16_1 | F32 | BF16 |
+|---|---:|---:|---:|---:|---:|
+| pair_logits(1536,768) | 23 896 | 23 896 | 25 237 | 35 032 | 31 383 |
+| add_pair(768,768) | 23 723 | 23 459 | 26 340 | 37 668 | 32 866 |
+| add_pair(768,1216) | 37 499 | 37 011 | 41 572 | 59 508 | 51 906 |
+| pair_swiglu(2432,768) | 26 479 | 27 243 | 28 781 | 44 905 | 39 913 |
+| single_row(1536,768) | 17 732 | 17 732 | 22 149 | 33 477 | 29 636 |
+
+**The decode scales with the number of weight lanes, not with the format**, so a
+format switch substitutes arithmetic rather than deleting it: the region above
+the texture traffic and the FMAs stays 73-92% of the body in every one of the
+five representations.  The cheapest format is I8_4 and it moves instructions by
+-7.4% to +2.9% while being 1% to 8% *slower* per fragment on the board, and the
+wide ones cost +31% to +89%.  The control that makes this conclusive: I8_4
+quarters the activation plane and halves the activation fetches, and lands on
+the *same* instruction count as I16_2 (23 896 = 23 896, 17 732 = 17 732).
+
+End to end on q8 MiniMind3, the pins reproduce exactly (270.9168 / 326.1483),
+and then:
+
+| ACT | PPL (SEQ 768) | decode, Xe | decode, board |
+|---|---:|---:|---:|
+| default i16 | 270.9168 | 10.272 ms/token | 196.0 ms/token |
+| i8 | 282.2635 (+4.19%) | 8.867 (-13.7%) | 213.2 (+8.8%) |
+| bf16 | 275.1014 (+1.54%) | 11.463 (+11.6%) | — |
+| f32 | 272.5569 (+0.61%) | — | — |
+
+The cheap representation pays only on the Iris Xe, and it pays in speed for
+accuracy; on VC4 it is slower and less accurate.  q4 with ACT=i8 is refused by
+design ("qkv is q4, which cannot read x8_4").
+
+**A bug fell out of this**: `ACT=f32` did not run at all -- it died at startup
+with `no function with name 'x_f32enc'`, because `rms_norm` emitted
+`x_codec_glsl(BF16)` unconditionally and never the F32 encoder its own f32 body
+calls.  One line in `shaders_block.cpp` now emits it when `out == F32`; the
+digest table did not move (204 programs / 10 877 bytes), because no dumped entry
+uses that store format, and `ACT=f32` runs on both machines for the first time.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1

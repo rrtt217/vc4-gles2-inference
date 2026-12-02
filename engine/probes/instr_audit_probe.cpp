@@ -8,7 +8,9 @@
 // and the difference is what makes "obvious" optimisations measure as nothing.
 //
 // This probe measures the pair instead of arguing about it.  For each of the
-// seven kernel specs the runtime actually asks for it:
+// seven kernel shapes the runtime actually asks for -- and, for the five live
+// q8 families, at every activation format the ACT axis can name (I16_2, I8_4,
+// I16_1, F32, BF16) -- it:
 //
 //   time   runs one draw of the kernel's natural target size, best-of-N, and
 //          prints ms a draw, fragments, ns a fragment and the hand prediction;
@@ -83,22 +85,47 @@ static int body_steps(const KMatvec& s) {
     }
 }
 
-// Texture fetches one column step's GLSL makes.  The parser uses it to tell
-// how far the compiler unrolled a rolled loop: the body's fetch count divided
-// by this is the unroll factor.
+// The activation formats the ACT axis can name (engine/src/switches.cpp), in
+// the order the report reads them: the shipped default first.  Every one of
+// them is a q8 family's accepted input (weight_format.h's kActAll), so the
+// same kernel spec differs only in how it decodes X.
+static const XFormat kActs[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                                XFormat::F32, XFormat::BF16};
+static const int kActCount = (int)(sizeof(kActs) / sizeof(kActs[0]));
+
+// texture2D calls one X4Q -- four activations -- makes in a format.  The
+// q8 bodies fetch a step's activations through X4Q, except I16_2, whose pair
+// families read the same two texels by hand (2 calls too); either way the
+// parser divides the body's TMU count by this to recover the compiler's unroll
+// factor, so it has to be exact.
+static int x_fetch4(XFormat f) {
+    switch (f) {
+        case XFormat::I8_4:  return 1;  // one texel, four bytes
+        case XFormat::I16_2: return 2;  // two texels, two values each
+        case XFormat::BF16:  return 2;  // two texels, two values each
+        case XFormat::I16_1: return 4;  // one value a texel
+        case XFormat::F32:   return 4;  // one value a texel
+        default:             return 4;
+    }
+}
+
+// Texture fetches one column step's GLSL makes: the activation decode plus the
+// weight planes.  The parser uses it to tell how far the compiler unrolled a
+// rolled loop: the body's fetch count divided by this is the unroll factor.
 static int fetches_per_step(const KMatvec& s) {
+    const int xf = x_fetch4(s.act);
     switch (s.family) {
-        case KFamily::PairLogits:  // 2 X + 2 W
-        case KFamily::AddPair:     // 2 X + 2 W
-            return 4;
-        case KFamily::PairSwiglu:  // 2 X + 4 W (gate and up, two rows)
-            return 6;
-        case KFamily::PairFused:   // 2 X + 2 W
-            return 4;
-        case KFamily::SingleRow:   // 2 X + 1 W
-        case KFamily::Add:         // 2 X + 1 W
-            return 3;
-        case KFamily::I16Row:      // 1 X (X2Q fetches a pair) + 1 W
+        case KFamily::PairLogits:  // X + two weight rows
+        case KFamily::AddPair:     // X + two weight rows
+            return xf + 2;
+        case KFamily::PairSwiglu:  // X + gate and up, two rows each
+            return xf + 4;
+        case KFamily::PairFused:   // X + two weight rows
+            return xf + 2;
+        case KFamily::SingleRow:   // X + one weight row
+        case KFamily::Add:         // X + one weight row
+            return xf + 1;
+        case KFamily::I16Row:      // X2Q fetches a pair; act is always I16_2 here
         case KFamily::I16Add:
             return 2;
         default:
@@ -109,6 +136,7 @@ static int fetches_per_step(const KMatvec& s) {
 struct Case {
     string name;
     KMatvec spec;
+    XFormat act = XFormat::I16_2;  // the activation decode this case measures
     int rows = 0, cols = 0;
     int rpf = 1;       // rows a fragment
     int strip = 1;
@@ -119,10 +147,49 @@ struct Case {
     GLuint w1 = 0, w2 = 0, x = 0, r = 0;
 };
 
+// The five live q8 families, one factory per shape, with the activation
+// format as the caller's parameter.  A caller that sets only act gets the
+// shipped spec otherwise (res/out/proj stay the family's defaults).
+static KMatvec spec_pair_logits(XFormat a) {
+    KMatvec s = kg_pair_logits(1536, 768, false);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_pair_logits_6400(XFormat a) {
+    KMatvec s = kg_pair_logits(6400, 768, false);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_pair_swiglu(XFormat a) {
+    KMatvec s = kg_pair_swiglu(2432, 768, false, 0);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_add_pair_768(XFormat a) {
+    KMatvec s = kg_add_pair(768, 768, false, false);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_add_pair_1216(XFormat a) {
+    KMatvec s = kg_add_pair(768, 1216, false, false);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_single_row(XFormat a) {
+    KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false);
+    s.act = a;
+    return s;
+}
+static KMatvec spec_i16_row(XFormat a) {
+    (void)a;
+    return kg_i16_row(768, 512, XFormat::I16_2, XFormat::I24_1);
+}
+
 static vector<Case> make_cases(int strip) {
     vector<Case> v;
     auto finish = [&](Case c) {
         c.rpf = c.spec.rows_per_frag > 0 ? c.spec.rows_per_frag : 1;
+        c.act = c.spec.act;
         c.rows = c.spec.rows;
         c.cols = c.spec.cols;
         c.strip = strip;
@@ -133,51 +200,29 @@ static vector<Case> make_cases(int strip) {
         c.text = kg_matvec(c.spec);
         v.push_back(c);
     };
+    // A shape at every activation format the ACT axis offers, the default
+    // first.  The name carries the format so the parse table is self-labelling.
+    auto all_acts = [&](const char* name, KMatvec (*spec)(XFormat)) {
+        for (int a = 0; a < kActCount; ++a) {
+            Case c;
+            c.spec = spec(kActs[a]);
+            c.name = string(name) + "/" + x_format_name(kActs[a]);
+            finish(c);
+        }
+    };
 
-    {
+    all_acts("kg_pair_logits(1536,768)", spec_pair_logits);
+    all_acts("kg_add_pair(768,768)", spec_add_pair_768);
+    all_acts("kg_add_pair(768,1216)", spec_add_pair_1216);
+    all_acts("kg_pair_swiglu(2432,768)", spec_pair_swiglu);
+    all_acts("kg_single_row(1536,768)", spec_single_row);
+    // Two shapes the audit measured that the format sweep does not cover, kept
+    // at the default format so the previous table stays comparable.
+    for (KMatvec (*spec)(XFormat) : {spec_pair_logits_6400, spec_i16_row}) {
         Case c;
-        c.name = "kg_pair_logits(1536,768)";
-        c.spec = kg_pair_logits(1536, 768, false);
-        c.spec.act = XFormat::I16_2;
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_pair_logits(6400,768)";
-        c.spec = kg_pair_logits(6400, 768, false);
-        c.spec.act = XFormat::I16_2;
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_pair_swiglu(2432,768)";
-        c.spec = kg_pair_swiglu(2432, 768, false, 0);
-        c.spec.act = XFormat::I16_2;
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_add_pair(768,768)";
-        c.spec = kg_add_pair(768, 768, false, false);
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_add_pair(768,1216)";
-        c.spec = kg_add_pair(768, 1216, false, false);
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_single_row(1536,768)";
-        c.spec = kg_single_row(1536, 768, XFormat::I24_1, false);
-        c.spec.act = XFormat::I16_2;
-        finish(c);
-    }
-    {
-        Case c;
-        c.name = "kg_i16_row(768,512)";
-        c.spec = kg_i16_row(768, 512, XFormat::I16_2, XFormat::I24_1);
+        c.spec = spec(XFormat::I16_2);
+        c.name = c.spec.rows == 6400 ? "kg_pair_logits(6400,768)/x16_2"
+                                     : "kg_i16_row(768,512)/x16_2";
         finish(c);
     }
     return v;
@@ -189,14 +234,18 @@ static vector<unsigned char> pattern(size_t n, unsigned seed) {
     return b;
 }
 
-// The activations and the residual the kernel reads: one signed vector each,
-// the engine's own q16-pair packing.
-static GLuint upload_x(int cols) {
+// The activation plane the kernel reads, in the format under test, with the
+// engine's own packing.  The width is x_texels(cols, f) because that is the
+// number the emitted text carries as its literal AXW; a wider or narrower
+// texture would make the decode read the wrong texels (and the wrong lanes).
+static GLuint upload_x(int cols, XFormat f) {
     vector<float> xv((size_t)cols);
     for (int i = 0; i < cols; ++i) xv[(size_t)i] = 0.9f * sinf((float)i * 0.37f);
-    return mb_texture(x_texels(cols, XFormat::I16_2), 1, x_pack(xv, XFormat::I16_2));
+    return mb_texture(x_texels(cols, f), 1, x_pack(xv, f));
 }
 
+// The residual a matvec adds into: the add pair's res/out stay at their
+// factory default (the packed q16 pair) whatever the activation format does.
 static GLuint upload_r(int rows) {
     vector<float> rv((size_t)rows);
     for (int i = 0; i < rows; ++i) rv[(size_t)i] = 0.25f * sinf((float)i * 0.11f);
@@ -219,7 +268,7 @@ static GLuint upload_w(const KMatvec& s) {
 static void prepare(Case& c) {
     c.w1 = upload_w(c.spec);
     if (c.spec.family == KFamily::PairSwiglu) c.w2 = upload_w(c.spec);
-    c.x = upload_x(c.cols);
+    c.x = upload_x(c.cols, c.act);
     if (c.spec.family == KFamily::AddPair || c.spec.family == KFamily::Add)
         c.r = upload_r(c.rows);
 }
@@ -306,8 +355,50 @@ static double time_program(GLuint prog, const Case* c, MbTarget& out, int vw, in
     return best;
 }
 
+// The engine's es3ify (gpu_prog.cpp): a bit-cast codec (F32, BF16) is ESSL
+// 3.00 only, and the engine adds the #version line, renames the removed
+// gl_FragColor and aliases texture2D whenever the text carries
+// uintBitsToFloat/floatBitsToUint.  Mirrored here so the probe compiles the
+// text the engine compiles, not a fallback of its own.
+static string es3ify(const string& src) {
+    string body = src;
+    for (size_t at = body.find("gl_FragColor"); at != string::npos;
+         at = body.find("gl_FragColor", at + 12))
+        body.replace(at, 12, "frag_color");
+    return "#version 300 es\nprecision highp float;\nout vec4 frag_color;\n"
+           "#define texture2D texture\n#define textureCube texture\n" + body;
+}
+
+// mb_program, but with the vertex stage upgraded to the fragment stage's
+// language: a program cannot link an ESSL 3.00 stage against an ESSL 1.00 one
+// ("all shaders must use same shading language version"), which is why the
+// engine's es3ify rewrites both.
+static GLuint build_es3_program(const string& fs) {
+    const string vs = "#version 300 es\n#define attribute in\n"
+                      "attribute vec2 p; void main(){gl_Position=vec4(p,0.,1.);}";
+    GLuint v = mb_compile(GL_VERTEX_SHADER, vs);
+    GLuint f = mb_compile(GL_FRAGMENT_SHADER, es3ify(fs));
+    if (!v || !f) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "p");
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[8192] = {0};
+        glGetProgramInfoLog(p, sizeof(log) - 1, nullptr, log);
+        printf("LINK FAIL: %s\n", log);
+        return 0;
+    }
+    return p;
+}
+
 static GLuint build_program(const Case& c) {
-    GLuint p = mb_program(c.text);
+    const bool es3 = c.text.find("uintBitsToFloat") != string::npos ||
+                     c.text.find("floatBitsToUint") != string::npos;
+    GLuint p = es3 ? build_es3_program(c.text) : mb_program(c.text);
     if (!p) {
         printf("PROGRAM FAIL %s\n", c.name.c_str());
         return 0;
@@ -347,9 +438,9 @@ static int run_time(vector<Case>& cases, int reps, int iters, int only) {
         glDeleteTextures(1, &eout.tex);
     }
 
-    printf("\n%-28s %5s %5s %6s %6s %9s %9s %10s %9s %8s %8s\n",
-           "kernel", "rows", "cols", "strip", "frags", "ms/draw", "ns/frag",
-           "instr_pred", "i/weight", "wplane", "loop");
+    printf("\n%-38s %-6s %5s %5s %6s %6s %9s %9s %10s %9s %8s %8s\n",
+           "kernel", "act", "rows", "cols", "strip", "frags", "ms/draw",
+           "ns/frag", "instr_pred", "i/weight", "wplane", "loop");
     for (size_t i = 0; i < cases.size(); ++i) {
         if (only >= 0 && (int)i != only) continue;
         Case& c = cases[i];
@@ -360,9 +451,10 @@ static int run_time(vector<Case>& cases, int reps, int iters, int only) {
         bind_case(c, prog);
         draw_once(c, prog, out);
         const double ms = time_program(prog, &c, out, c.frags, 1, iters, reps);
-        printf("TIME %-3zu %-24s rows=%-5d cols=%-4d strip=%d frags=%-5d ms=%.4f "
+        printf("TIME %-3zu %-38s xfmt=%-6s rows=%-5d cols=%-4d strip=%d frags=%-5d ms=%.4f "
                "ns_frag=%.1f instr_pred=%-5d wpf=%d wplane=%d capped=%d net_ns_frag=%.1f ",
-               i, c.name.c_str(), c.rows, c.cols, c.strip, c.frags, ms,
+               i, c.name.c_str(), x_format_name(c.act), c.rows, c.cols, c.strip,
+               c.frags, ms,
                ms * 1e6 / c.frags, instr_predicted(c), weights_per_frag(c),
                plane_height(c.rows), c.rows > g_max_tex ? 1 : 0,
                (ms - empty_ms) * 1e6 / c.frags);
@@ -382,10 +474,10 @@ static int run_dump(vector<Case>& cases, int only) {
         if (only >= 0 && (int)i != only) continue;
         Case& c = cases[i];
         // The marker is what "parse" joins a MESA_SHADER_FRAGMENT block to.
-        printf("KERNEL %zu %s rows=%d cols=%d strip=%d steps=%d frags=%d wpf=%d "
-               "fetch=%d wplane=%d\n",
-               i, c.name.c_str(), c.rows, c.cols, c.strip, c.steps, c.frags,
-               weights_per_frag(c), c.fetch, plane_height(c.rows));
+        printf("KERNEL %zu %s xfmt=%s rows=%d cols=%d strip=%d steps=%d frags=%d "
+               "wpf=%d fetch=%d wplane=%d\n",
+               i, c.name.c_str(), x_format_name(c.act), c.rows, c.cols, c.strip,
+               c.steps, c.frags, weights_per_frag(c), c.fetch, plane_height(c.rows));
         GLuint prog = build_program(c);
         if (!prog) continue;
         MbTarget out = mb_target(c.frags, 1);
@@ -417,7 +509,7 @@ struct Block {
 
 struct Mark {
     int idx = -1;
-    string name;
+    string name, act;
     int rows = 0, cols = 0, strip = 1, steps = 0, frags = 0, wpf = 0, fetch = 0;
 };
 
@@ -429,6 +521,15 @@ static int kv_int(const string& line, const char* key) {
     const string k = string(key) + "=";
     const size_t p = line.find(k);
     return p == string::npos ? -1 : atoi(line.c_str() + p + k.size());
+}
+
+static string kv_str(const string& line, const char* key) {
+    const string k = string(key) + "=";
+    const size_t p = line.find(k);
+    if (p == string::npos) return string();
+    size_t e = p + k.size(), q = e;
+    while (q < line.size() && line[q] != ' ') ++q;
+    return line.substr(e, q - e);
 }
 
 // A branch's operand is a byte offset relative to the next instruction (8
@@ -491,6 +592,7 @@ static int run_parse(const string& path) {
             Mark m;
             char name[256] = {0};
             if (sscanf(line.c_str(), "KERNEL %d %255s", &m.idx, name) == 2) m.name = name;
+            m.act = kv_str(line, "xfmt");
             m.rows = kv_int(line, "rows");
             m.cols = kv_int(line, "cols");
             m.strip = kv_int(line, "strip");
@@ -520,9 +622,9 @@ static int run_parse(const string& path) {
     if (marks.size() != blocks.size())
         printf("WARN: marker/block counts differ; pairing by order, the tail is unpairable\n");
 
-    printf("\n%-3s %-24s %6s %6s %6s %7s %7s %6s %7s %7s %7s %7s\n",
-           "i", "kernel", "total", "loop", "body", "iters", "unroll", "exec",
-           "nop", "tmu", "alu", "uni");
+    printf("\n%-3s %-38s %-6s %6s %6s %6s %7s %7s %6s %7s %7s %7s %7s\n",
+           "i", "kernel", "act", "total", "loop", "body", "iters", "unroll",
+           "exec", "nop", "tmu", "alu", "uni");
     for (size_t i = 0; i < blocks.size() && i < marks.size(); ++i) {
         const Block& b = blocks[i];
         const Mark& m = marks[i];
@@ -574,9 +676,9 @@ static int run_parse(const string& path) {
         } else {
             count(0, n - 1, 1);
         }
-        printf("%-3zu %-24s %6d %6ld %6ld %7ld %7ld %6ld %7ld %7ld %7ld %7ld\n", i,
-               m.name.c_str(), n, loop_at >= 0 ? 1L : 0L, body, iters, unroll, exec,
-               nops, tmus, alus, unis);
+        printf("%-3zu %-38s %-6s %6d %6ld %6ld %7ld %7ld %6ld %7ld %7ld %7ld %7ld\n", i,
+               m.name.c_str(), m.act.c_str(), n, loop_at >= 0 ? 1L : 0L, body, iters,
+               unroll, exec, nops, tmus, alus, unis);
         printf("    exec/frag=%ld instr/weight=%.4f nop_share=%.3f tmu_share=%.3f "
                "uni_share=%.3f",
                exec, m.wpf > 0 ? (double)exec / m.wpf : 0.0,
@@ -620,14 +722,24 @@ int main(int argc, char** argv) {
 
     if (mode == "parse") return run_parse(file);
 
-    EglSurfaceless e = egl_surfaceless_init(2);
+    // F32 and BF16 decode with a bit-cast, which is ESSL 3.00.  vc4 does not
+    // advertise ES3 on its own, so offer the driver the same Mesa override the
+    // engine does (gpu_gl.cpp) and ask for an ES3 context, falling back to ES2;
+    // every other format's text is ESSL 1.00 and the context version alone is
+    // measured not to move its code.
+    setenv("MESA_GLES_VERSION_OVERRIDE", "3.0", 0);
+    setenv("MESA_GLSL_VERSION_OVERRIDE", "300", 0);
+    EglSurfaceless e = egl_surfaceless_init(3);
+    if (!e.ok()) e = egl_surfaceless_init(2);
     if (!e.ok()) return 1;
     GLint max_tex = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
     g_max_tex = max_tex > 0 ? max_tex : 2048;
-    printf("== instr_audit_probe ==\nmode %s\nrenderer %s\nversion %s\nmax texture %d\n",
+    printf("== instr_audit_probe ==\nmode %s\nrenderer %s\nversion %s\nglsl %s\n"
+           "max texture %d\n",
            mode.c_str(), (const char*)glGetString(GL_RENDERER),
-           (const char*)glGetString(GL_VERSION), g_max_tex);
+           (const char*)glGetString(GL_VERSION),
+           (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION), g_max_tex);
     mb_quad();
 
     vector<Case> cases = make_cases(strip);
