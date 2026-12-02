@@ -85,6 +85,37 @@ static const char* strip_sha_want(const char* name, int k) {
     return nullptr;
 }
 
+// The lean rewrite (MV_LEAN) is a NEW text, so it cannot be a golden against a
+// builder the deletion campaign removed.  It is pinned per (family, format, K)
+// instead -- one digest a row -- and a byte change fails the test the same way a
+// strip byte does.  The OFF path is the kStripSha table above plus
+// gate/shader_hashes.txt (204 programs / 10877 bytes): lean defaults to false,
+// so both of those stay untouched, which is the other half of this gate.
+struct LeanSha { const char* name; int k; const char* hex; };
+// Filled by the test's own output; see the comment above sha256_hex().
+static const LeanSha kLeanSha[] = {
+    {"pair_logits/1536x768", 1, "c7578d112cb081aa1f5a4040ab112e43ff2edd76f47131c22ed8cf7686024819"},
+    {"pair_logits/1536x768", 2, "7118371d582909d2b96a96502f12172f71797f7ef33324628736eda72fde0289"},
+    {"pair_logits/1536x768", 4, "0d0da4f3709bc6116b68d514a54778a95b74633ed24f029b4ea007b3590f156f"},
+    {"pair_logits/6400x768", 2, "203ea37234f1d0d2e6ae4a44acff0c19608317ef3e7c2431a7cf0f67920443d5"},
+    {"pair_swiglu/2432x768", 1, "32dc40c52c3252b808348617c0aac63aa8bb03a6c2cdb059ecd4cff79dabea87"},
+    {"pair_swiglu/2432x768", 2, "abb5073920b193cfb55dc2cb56869a49edf7b3434127e2ab53a030b412921b2e"},
+    {"pair_swiglu/2432x768", 4, "6f7ef51e042bc4a416bc814857285bd5554de50701f120c3656be726414e9263"},
+    {"pair_fused/2432x768", 1, "73081bf021de480fbc41ba5c3ac20b7351b7abd8f55a6714ead0655046a00d93"},
+    {"pair_fused/2432x768", 2, "2fa79a0f050164586288bbabd2ef1aa634f0a04085c9a7e5b46a1d2855eba2ba"},
+    {"pair_fused/2432x768", 4, "b715cbd9ac52d49fd1826b75254c3d473de2e4f7c265ddac5b3d02116ba38e14"},
+    {"add_pair/768x768", 1, "ca005f8ca5f3bc5faa751bc56810cf1cae4868a75b09b16e1a17957dcca58e5b"},
+    {"add_pair/768x768", 2, "6adb95b1c75bed8abf256075147705b3f2c1c2e06fe4317db407f4299ba736fb"},
+    {"add_pair/768x768", 4, "fa0ecf5456f9b298a48de5a36ba8c441823ea40489a744c527c668b4449d3af1"},
+    {"add_pair/768x1216", 2, "bf49e20715e8c03c9ea5c583c808635fb8b04a700ddd98f7a50283f0e95ba897"},
+};
+
+static const char* lean_sha_want(const char* name, int k) {
+    for (const LeanSha& e : kLeanSha)
+        if (e.k == k && string(e.name) == name) return e.hex;
+    return nullptr;
+}
+
 static string sha256_hex(const string& s) {
     uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
                      0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
@@ -211,6 +242,39 @@ void check_strip(const char* name, KMatvec s, const char* acc0, int nacc, int st
     if (text.find(string(acc0) + "_0") == string::npos)
         checks::fail(__FILE__, __LINE__, string(name) + ": the first chain is not suffixed");
     printf("ok    %s K=%d: %zu bytes, %d chains\n", name, K, text.size(), nacc * K);
+}
+
+// The lean text, pinned per (family, format, K).  The emitted GLSL must also
+// carry the texel-exactness assertion that licenses the coordinate rewrite:
+// without that line the "same fetch" claim is not in the numerics record.
+void check_lean(const char* name, KMatvec s, int K) {
+    s.strip = K;
+    s.lean = true;
+    const string text = kg_matvec(s);
+    if (text.empty()) {
+        checks::fail(__FILE__, __LINE__, string(name) + ": lean emitted nothing");
+        return;
+    }
+    if (text.find("// lean: C=q*K+k") == string::npos ||
+        text.find("0.5-texel margin") == string::npos) {
+        checks::fail(__FILE__, __LINE__,
+                     string(name) + ": the lean text does not state the texel-exact assertion");
+        return;
+    }
+    const string hash = sha256_hex(text);
+    const char* want = lean_sha_want(name, K);
+    if (!want || !*want) {
+        printf("LEANSHA %s K=%d %s\n", name, K, hash.c_str());
+        fflush(stdout);
+        checks::fail(__FILE__, __LINE__, string(name) + ": no lean sha256 pinned");
+        return;
+    }
+    if (hash != want) {
+        checks::fail(__FILE__, __LINE__, string(name) + " K=" + to_string(K) +
+                     ": lean sha256 " + hash + " != " + want);
+        return;
+    }
+    printf("ok    %s K=%d: lean, %zu bytes\n", name, K, text.size());
 }
 
 void check_unsupported(const char* name, const KMatvec& s) {
@@ -372,6 +436,49 @@ int main() {
                                         true, false), "s", 1, 24, K);
         check_strip("q4_add", kg_q4_add(1536, 768, XFormat::I16_2, XFormat::I16_2,
                                         XFormat::I16_2, false), "s", 1, 24, K);
+    }
+
+    // The lean axis: the four q8 families the runtime reaches, at the three
+    // strip values, plus the two shapes the runtime uses (1536/6400-row logits,
+    // 768- and 1216-column add-pair).  A byte change to the rewrite moves a row.
+    for (int K : {1, 2, 4}) {
+        check_lean("pair_logits/1536x768", kg_pair_logits(1536, 768, false), K);
+        check_lean("pair_swiglu/2432x768", kg_pair_swiglu(2432, 768, false, 0), K);
+        check_lean("pair_fused/2432x768", kg_pair_fused(2432, 768, false), K);
+        check_lean("add_pair/768x768", kg_add_pair(768, 768, false, false), K);
+    }
+    check_lean("pair_logits/6400x768", kg_pair_logits(6400, 768, false), 2);
+    check_lean("add_pair/768x1216", kg_add_pair(768, 1216, false, false), 2);
+
+    // The rewrite is confined to the inline I16_2 body.  On the formats it was
+    // not measured on, a lean spec must be the shipped text byte for byte, so
+    // the switch cannot silently move an unmeasured path (ACT=i8, the generic
+    // X4Q body, the u8 four-row swiglu, the q4/i16/t3 codecs).
+    {
+        struct NoOp { const char* name; KMatvec spec; };
+        const NoOp no_ops[] = {
+            {"pair_logits/act=i8", [] { KMatvec s = kg_pair_logits(1536, 768, false);
+                                        s.act = XFormat::I8_4; return s; }()},
+            {"pair_fused/act=i8", [] { KMatvec s = kg_pair_fused(2432, 768, false);
+                                       s.act = XFormat::I8_4; return s; }()},
+            {"add_pair/res=i16_1", [] { KMatvec s = kg_add_pair(768, 768, false, false);
+                                        s.res = XFormat::I16_1; s.out = XFormat::I16_1; return s; }()},
+            {"pair_swiglu/generic", [] { KMatvec s = kg_pair_swiglu(2432, 768, false, 0);
+                                         s.inline_decode = false; return s; }()},
+            {"pair_swiglu4/u8", [] { KMatvec s = kg_pair_swiglu4(2432, 768, 0); return s; }()},
+        };
+        for (const NoOp& n : no_ops) {
+            KMatvec s = n.spec;
+            s.strip = 2;
+            const string ship = kg_matvec(s);
+            s.lean = true;
+            const string lean = kg_matvec(s);
+            if (ship.empty() || lean != ship)
+                checks::fail(__FILE__, __LINE__, string(n.name) +
+                             ": lean must be a no-op on this format");
+            else
+                printf("ok    %s: lean is the shipped text\n", n.name);
+        }
     }
 
     // A spec the emitter does not know is empty, not another kernel.

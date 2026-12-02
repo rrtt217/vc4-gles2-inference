@@ -139,6 +139,44 @@ numbers could not: `waiting-TMU` is 0.4% of fragment cycles on the act1/texel
 arm and 7.7% on fast decode, which is a kernel that has traded a decode for a
 stall.
 
+**The draw's cost is the wait for the previous job, not the state change
+(`probes/draw_terms_probe`, 2026-12-02).**  One thing changed at a time around
+otherwise identical draws (1216 fragments, 8 draws a chain, best of five,
+median), on the board:
+
+| what changes around the draw | ms/draw |
+|---|---:|
+| nothing: one job, one program | 0.043 |
+| a uniform write a draw | 0.081 |
+| a program switch a draw | 0.173 |
+| a new FBO a draw (new job, full state re-emit), CPU runs ahead | 0.149 |
+| FBO + program + uniform (the engine's per-draw state) | 0.241 |
+| a `glFlush` a draw | 0.598 |
+| a `glFinish` a draw | 0.634 |
+| a draw that samples what the previous job wrote | 0.679 |
+
+The FBO switch is 0.106 and the program switch 0.130; the submit that has to
+wait for the previous job is 0.555 of the 0.679, so **the dependency is the
+draw's cost and the state change is a fifth of it** -- which is why 47.35 ms of
+the token is GPU-idle while the CPU is submitting.  The Mesa path is
+`vc4_state.c`'s `vc4->job = NULL` on a framebuffer change, `vc4_job.c`'s
+`vc4_get_job()` reusing a job for the same FBO (and `vc4->dirty = ~0` when it
+has to make a new one), against `vc4_draw.c`'s predraw
+`vc4_flush_jobs_writing_resource()` and one `DRM_IOCTL_VC4_SUBMIT_CL` a job:
+the wait is in the submit, so a merge removes a submit and a state re-emit.
+
+**What one removed job is worth, measured as a merge (`draw_terms_probe`,
+2026-12-02).**  The same probe renders independent stages as N jobs and as N
+viewports of one job, with the consumer that reads them, eight groups deep:
+a pair 14.92 against 12.63 ms for 24 draws (24 against 16 jobs), **0.29 ms a
+removed job**; five logits-like stages 24.36 against 14.46 (0.31 a job).  Where
+the stage has real fragment work the two are equal (17.94 against 18.05 for 608
+fragments with an ALU loop in them), so a merge buys only the exposed submit.
+The engine's own merges agree: `ATTN_FUSE` (8 jobs a token) is **-8.6 ms**
+median over five interleaved pairs, `FFN_MERGE` (16) **+1.0** -- its merged
+kernel costs what the jobs save -- and both together **-7.3**, against 183.7 for
+the chunked path (`--gen 64`, MiniMind3 q8, `GPU_LAYER=1 KV=q16 SEQ=768`).
+
 **The FFN's two chunk pairs become two draws (`FFN_MERGE`, 2026-11-30).**  The
 chunked FFN already fuses gate+swiglu per chunk, but the two chunks are two
 draws and the two down halves are two more.  The merge binds the four chunk
@@ -747,6 +785,59 @@ margin, probe pixels byte-identical); the fold is a reassociation and still owes
 the PPL gate.  Branchless decode is closed: the predicated select costs 4.5
 instructions and a floor costs 9.  The 30-instruction loop tail is Mesa's
 lowering, not the GLSL form.
+
+### The two rewrites in the engine, end to end (2026-12-02)
+
+The probe's `both` text is now the emitter's, behind `MV_LEAN` (probe switch,
+default off, so the strip K=2 path and every shader digest are untouched).  It
+rewrites the inline I16_2 body of the four q8 families the runtime reaches --
+PairLogits, AddPair, PairSwiglu, PairFused -- and only those: the generic X4Q
+forms, the u8 four-row swiglu, the lowreg form and the q4/i16/t3 codecs keep
+the shipped text byte for byte.  The coordinate rewrite is asserted texel-exact
+at emit time (`kernel_gen.cpp` simulates the running float in binary32 over
+every loop iteration and the emitted text carries the drift; above 0.5 texel it
+refuses to emit), so it changes no fetch.  The zero-point fold is the
+reassociation and owes the PPL gate.
+
+Board, one binary, one discarded warm-up then six pairs of best-of-five
+interleaved arms, `IGNORE_EOS=1 --gen 256`, canonical prompt, the whole
+sequence in one lock window:
+
+| pair | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| OFF best | 184.583 | 182.524 | 183.778 | 184.334 | 183.495 | 183.079 |
+| ON best | 175.829 | 177.495 | 174.912 | 176.373 | 174.658 | 176.368 |
+| ON - OFF | -8.754 | -5.029 | -8.866 | -7.961 | -8.837 | -6.711 |
+
+Paired median **-8.358 ms/token (-4.46%)**, 6 of 6 pairs negative; minimum over
+the 30 runs 182.524 -> 174.658 ms (-7.866 ms, -4.31%), arm-to-arm medians
+-7.110 ms.  That is the size the strip K=2 lever paid with (-8.588 ms median)
+and close to the probe's prediction (-8.8% of a 109 ms matvec is -9.6 ms), so
+the rewrites are not absorbed: they move the token.
+
+The PPL move is a reassociation's, and it is not a regression.  Board (q8
+SEQ=256, q4 SEQ=512, the machine's own pins): q8 279.7950 -> **276.1908
+(-1.29%, a gain)**, q4 326.7931 -> 326.7886 (the q4 path does not reach these
+families, so this is the format pin's noise).  Iris Xe (SEQ=768): q8 270.9168
+-> **273.1459 (+0.82%)**, q4 326.1483 unchanged.  The board's q8 greedy string
+flips back to the retired `我是一个AI助手，没有自我意识` rail class, which is
+the same chaotic tripwire the strip flipped; PPL decided, and neither machine
+lost quality.  The switch stays default-off: the default path and its pins are
+untouched, and the lever is available for the next round.
+
+**The cost trap that made the first engine arm 3.3x slower.**  The ON arm read
+612 ms/token before the fix.  The GPU counters said the rewrite was *cheaper*
+(w2's exec 106.7 -> 86.7 and attn's 100.2 -> 78.6 ms over a two-token profile)
+while the stage walls
+tripled: the engine rebuilds a program's text once per draw, and the emit-time
+drift simulation is ~576 `snprintf`/`strtof` a text, which on the ARM1176 is
+milliseconds.  `kernel_gen.cpp` caches the simulation and its note per
+(cols4, K, iters); the ON arm then reads 174.7-180.6 ms.  A text emitter on this
+board is a hot path, and a per-text check has to be paid once.
+
+Reproduce: the same command with and without `MV_LEAN=1` (strip at its default
+2); `test_kernel_gen` pins the new text per (family, format, K) and holds the
+off path to the 204-program digest table.
 
 ### Where a 189 ms token goes, and the two levers that did not move it
 

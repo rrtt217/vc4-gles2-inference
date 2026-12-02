@@ -74,6 +74,17 @@ struct KMatvec {
     bool wrow = false;              // the per-row scale plane
     bool bias = false;              // AddPair folds the bias plane into the row
     bool fold = false;              // PairSwiglu: fold the q8 -128 into one xsum term
+    // The 2026-12-02 audit's two loop-body rewrites, one flag (MV_LEAN):
+    //   strength: the column coordinate becomes one running float g advanced
+    //     by K/COLS4 a loop step, with the row coordinates hoisted out.  It is
+    //     texel-exact -- it fetches the same texels -- and kernel_gen asserts
+    //     that at emit time (drift < 0.5 texel of the shipped expression);
+    //   zfold: the q8 -128 zero point leaves the weight unpack and becomes one
+    //     128*sum(activation) term in the epilogue.  That is a reassociation
+    //     of the column sum, so it is a numerics change and needs the PPL gate.
+    // Only the four inline I16_2 q8 bodies the runtime runs are rewritten; any
+    // other format keeps the shipped text, so the flag is a no-op there.
+    bool lean = false;              // the running-float coordinate + the -128 fold, both
     bool lowreg = false;            // PairSwiglu: two activation temps, one weight vec4
     // The dA/dB form where the builder has that choice (PairSwiglu, Add,
     // AddPair, Q4Row).  False is registered fallback for those; the families

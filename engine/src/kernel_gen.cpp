@@ -2,12 +2,115 @@
 
 #include "shaders_internal.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 using std::string;
 using std::to_string;
 
 namespace {
+
+// The probe's spelling of a coordinate constant (`%.16g`), so the emitted body
+// and probes/instr_audit_probe's text mode agree byte for byte.  A double here
+// and a GLSL float there: the drift that matters is the one the shader's
+// binary32 add makes, and lean_worst_drift() models exactly that.
+string fnum(double v) {
+    char b[40];
+    snprintf(b, sizeof b, "%.16g", v);
+    return string(b);
+}
+
+// ---------------------------------------------------------------------------
+// The lean coordinate, asserted texel-exact at emit time.
+//
+// The shipped coordinate of strip step k in loop iteration q is
+//
+//     W: (float(q*K+k)+0.5)/COLS4      X: (float(2*(q*K+k))+0.5)/AXW
+//                                          (float(2*(q*K+k)+1)+0.5)/AXW
+//
+// The lean form hoists the row coordinate out of the loop and replaces the
+// column arithmetic with one running float g, advanced by K/COLS4 a step, plus
+// a per-strip literal: g + (k+0.5)/COLS4, g + k/COLS4 + 0.5/AXW and
+// g + k/COLS4 + 1.5/AXW.  The same texel is fetched iff the running value stays
+// within 0.5 texel of the shipped expression's, so that is what this check
+// asserts for every iteration the loop can make, in binary32, with the same
+// decimal literals the text carries.  The probe measured the 768-column drift
+// at 0.004 texel; the bound is a check, not a claim, and the emitted text
+// records the number this run asserted.
+float lean_literal(double v) { return strtof(fnum(v).c_str(), nullptr); }
+
+double lean_worst_drift(int cols4, int K, int iters);
+
+// The engine builds a program's text once per draw (the getter calls
+// kg_matvec before x_prog's cache lookup), so this simulation must not run per
+// call: on the board it is ~576 snprintf/strtof per text and it cost 3.3x the
+// token when the rewrite first landed (the GPU cycles went *down*; the CPU text
+// build was the regression).  The answer is a property of (cols4, K, iters), so
+// cache it -- and the emitted note with it, because that is what the text
+// carries.
+struct LeanNote {
+    int c4, k, iters;
+    bool ok;
+    string text;
+};
+LeanNote g_lean_notes[16];
+int g_lean_n = 0;
+
+const LeanNote& lean_note(int cols4, int K, int iters) {
+    for (int i = 0; i < g_lean_n; ++i) {
+        const LeanNote& e = g_lean_notes[i];
+        if (e.c4 == cols4 && e.k == K && e.iters == iters) return e;
+    }
+    LeanNote& e = g_lean_notes[g_lean_n < 16 ? g_lean_n++ : 15];
+    e.c4 = cols4;
+    e.k = K;
+    e.iters = iters;
+    e.ok = true;
+    double drift = lean_worst_drift(cols4, K, iters);
+    if (drift >= 0.5) {
+        fprintf(stderr, "kernel_gen: the lean coordinate drifts %.4f texel on a "
+                        "%d-column body with K=%d (limit 0.5); refusing to emit it\n",
+                drift, cols4 * 4, K);
+        e.ok = false;
+    }
+    char num[32];
+    snprintf(num, sizeof num, "%.4f", drift);
+    e.text = "// lean: C=q*K+k -> g+(k+0.5)/COLS4; g advances K/COLS4 a step, "
+             "drift " + string(num) + " texel\n"
+             "// of the 0.5-texel margin, so every fetch below is the shipped "
+             "texel.  The q8\n// -128 zero point is one -128*xsum in the "
+             "epilogue (a reassociation).\n";
+    return e;
+}
+
+double lean_worst_drift(int cols4, int K, int iters) {
+    const float adv = lean_literal((double)K / cols4);
+    const double axw = 2.0 * cols4;
+    float g = 0.0f;
+    double worst = 0.0;
+    for (int q = 0; q < iters; ++q) {
+        for (int k = 0; k < K; ++k) {
+            const double C = (double)(q * K + k);
+            const float wc = lean_literal((double)k / cols4 + 0.5 / cols4);
+            const float x1 = lean_literal((double)k / cols4 + 0.5 / axw);
+            const float x2 = lean_literal((double)k / cols4 + 1.5 / axw);
+            const double gd = (double)g;
+            // The shipped expressions, in the same units: W is (C+0.5)/COLS4,
+            // X is (2C+0.5)/AXW and (2C+1.5)/AXW with AXW = 2*COLS4.  The
+            // drift is divided by that coordinate's texel size.
+            const double dw = std::fabs((gd + wc) - (C + 0.5) / cols4) * cols4;
+            const double d1 = std::fabs((gd + x1) - (2.0 * C + 0.5) / axw) * axw;
+            const double d2 = std::fabs((gd + x2) - (2.0 * C + 1.5) / axw) * axw;
+            if (dw > worst) worst = dw;
+            if (d1 > worst) worst = d1;
+            if (d2 > worst) worst = d2;
+        }
+        g += adv;
+    }
+    return worst;
+}
 
 // The q16 pair writers, byte for byte the strings shaders_q8.cpp uses.  They
 // live in that TU's anonymous namespace, so a generated body that needs the
@@ -82,6 +185,82 @@ struct Emit {
         }
     }
 
+    // ---- the lean body (MV_LEAN) ------------------------------------------
+    // Only the four inline I16_2 q8 bodies the board runs are rewritten; the
+    // generic X4Q forms, the u8 swiglu and the lowreg form keep the shipped
+    // text, so the flag is a no-op there and the PPL gate sees one change.
+    bool lean_body() const {
+        if (!s.lean || s.act != XFormat::I16_2 || !s.inline_decode) return false;
+        switch (s.family) {
+            case KFamily::PairLogits:
+            case KFamily::PairFused:
+                return true;
+            case KFamily::AddPair:
+                return s.res == XFormat::I16_2 && s.out == XFormat::I16_2;
+            case KFamily::PairSwiglu:
+                return s.rows_per_frag == 2 && !s.lowreg;
+            default:
+                return false;
+        }
+    }
+    // The q8 -128 fold: PairSwiglu already owns a `fold` field from the
+    // pairswiglu4 probe, so lean shares its machinery rather than adding a
+    // second spelling of the same epilogue.
+    bool fold_on() const { return s.fold || lean_body(); }
+
+    // W: g + (k+0.5)/COLS4; X: g + k/COLS4 + 0.5/AXW and + 1.5/AXW.  The
+    // constants are the probe's `%.16g` spellings.
+    string lean_coord(int k, const char* row) const {
+        const double c4 = s.cols / 4;
+        return string("vec2(g+") + fnum((double)k / c4 + 0.5 / c4) + "," + row + ")";
+    }
+    string act_named_lean(int k, const char* line) const {
+        const double c4 = s.cols / 4, axw = 2.0 * c4;
+        string out = "vec4 xa=texture2D(X,vec2(g+";
+        out += fnum((double)k / c4 + 0.5 / axw);
+        out += "," + string(line) + "));vec4 xb=texture2D(X,vec2(g+";
+        out += fnum((double)k / c4 + 1.5 / axw);
+        out += "," + string(line) + "));";
+        out += "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);";
+        return out;
+    }
+    // The row coordinate, exactly as the shipped coord() spells its second
+    // component; hoisted out of the loop when lean.
+    string row_coord(const string& row) const {
+        return "(float(" + row + ")+0.5)/float(" + ROWS + ")";
+    }
+    string row_coord2(const string& row) const {
+        return "(float(" + row + ")+0.5)/float(" + to_string(2 * s.rows) + ")";
+    }
+    // The lean declarations and the texel-exactness assertion.  The check is a
+    // hard one: a spec whose running float could cross into another texel must
+    // not be emitted, because the rewrite's whole licence is "same fetch".
+    string lean_decls() const {
+        if (!lean_body()) return string();
+        const LeanNote& note = lean_note(s.cols / 4, K, steps() / K);
+        if (!note.ok) abort();  // the message is printed by lean_note()
+        string out = note.text;
+        if (s.family != KFamily::PairSwiglu) out += "float xsum=0.0;";
+        out += "float g=0.0;";
+        switch (s.family) {
+            case KFamily::PairLogits:
+            case KFamily::PairSwiglu:
+                out += "float wt0=" + row_coord("r0") + ",wt1=" + row_coord("r1") + ";";
+                break;
+            case KFamily::AddPair:
+                out += "float wt0=" + row_coord("r0") + ",wt1=" +
+                       row_coord("min(r1," + to_string(s.rows - 1) + ")") + ";";
+                break;
+            case KFamily::PairFused:
+                out += "float wt0=" + row_coord2("r") + ",wt1=" +
+                       row_coord2("r+" + ROWS) + ";";
+                break;
+            default:
+                break;
+        }
+        return out;
+    }
+
     // K = 1 keeps the shipped spelling; a strip wraps the loop index in
     // parentheses so the body's arithmetic stays on the logical column.
     string q(int k) const {
@@ -150,6 +329,13 @@ struct Emit {
     }
 
     string body_pair_logits(int k) const {
+        if (lean_body()) {
+            return act_named_lean(k, "0.5") + "xsum+=a0+a1+a2+a3;"
+                   "vec4 c=texture2D(W," + lean_coord(k, "wt0") + ");vec4 w=c*255.0;" +
+                   acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+                   "c=texture2D(W," + lean_coord(k, "wt1") + ");w=c*255.0;" +
+                   acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
+        }
         const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
         if (s.act != XFormat::I16_2)
             return "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
@@ -164,11 +350,12 @@ struct Emit {
                acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
     }
     string body_pair_swiglu(int k) const {
-        const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
-        const string dec = s.fold ? "c*255.0" : "c*255.0-128.0";
-        const string xs = s.fold ? "xsum+=a0+a1+a2+a3;" : "";
+        const bool lb = lean_body();
+        const string dec = fold_on() ? "c*255.0" : "c*255.0-128.0";
+        const string xs = fold_on() ? "xsum+=a0+a1+a2+a3;" : "";
         if (!s.inline_decode || s.act != XFormat::I16_2) {
             // Generic X4Q form: the two texel fetches are macro arguments.
+            const string w0 = coord(k, "r0"), w1 = coord(k, "r1");
             return "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
                    "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
                    acc("s10", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
@@ -179,7 +366,9 @@ struct Emit {
                    "c=texture2D(W2," + w1 + ");w=" + dec + ";" +
                    acc("s21", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
         }
-        return act_named(k, "0.5") + xs +
+        const string w0 = lb ? lean_coord(k, "wt0") : coord(k, "r0");
+        const string w1 = lb ? lean_coord(k, "wt1") : coord(k, "r1");
+        return (lb ? act_named_lean(k, "0.5") : act_named(k, "0.5")) + xs +
                "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
                acc("s10", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
                "c=texture2D(W2," + w0 + ");w=" + dec + ";" +
@@ -233,6 +422,14 @@ struct Emit {
     string body_pair_fused(int k) const {
         const string Q = q(k);
         const string rows2 = to_string(2 * s.rows);
+        if (lean_body()) {
+            return act_named_lean(k, "0.5") + "xsum+=a0+a1+a2+a3;"
+                   "vec4 c1=texture2D(W," + lean_coord(k, "wt0") + ");"
+                   "vec4 c2=texture2D(W," + lean_coord(k, "wt1") + ");"
+                   "vec4 w1=c1*255.0;vec4 w2=c2*255.0;" +
+                   acc("s1", k) + "+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;" +
+                   acc("s2", k) + "+=w2.x*a0+w2.y*a1+w2.z*a2+w2.w*a3;";
+        }
         if (s.act != XFormat::I16_2)
             return "vec4 c1=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
                    "(float(r)+0.5)/float(" + rows2 + ")));"
@@ -268,8 +465,10 @@ struct Emit {
                acc("s", k) + "+=w.x*p0.x+w.y*p0.y+w.z*p1.x+w.w*p1.y;";
     }
     string body_add_pair(int k) const {
-        const string w0 = coord(k, "r0");
-        const string w1 = coord(k, "min(r1," + to_string(s.rows - 1) + ")");
+        const bool lb = lean_body();
+        const string w0 = lb ? lean_coord(k, "wt0") : coord(k, "r0");
+        const string w1 = lb ? lean_coord(k, "wt1")
+                             : coord(k, "min(r1," + to_string(s.rows - 1) + ")");
         if (!s.inline_decode || s.act != XFormat::I16_2 || s.res != XFormat::I16_2 || s.out != XFormat::I16_2) {
             return "vec4 c0=texture2D(W," + w0 + ");" +
                    "vec4 c1=texture2D(W," + w1 + ");" +
@@ -279,10 +478,13 @@ struct Emit {
                    acc("s0", k) + "+=w0.x*x.x+w0.y*x.y+w0.z*x.z+w0.w*x.w;" +
                    acc("s1", k) + "+=w1.x*x.x+w1.y*x.y+w1.z*x.z+w1.w*x.w;";
         }
+        const string dec = lb ? "c0*255.0;vec4 w1=c1*255.0;"
+                              : "c0*255.0-128.0;vec4 w1=c1*255.0-128.0;";
         return "vec4 c0=texture2D(W," + w0 + ");" +
                "vec4 c1=texture2D(W," + w1 + ");" +
-               "vec4 w0=c0*255.0-128.0;vec4 w1=c1*255.0-128.0;" +
-               act_named(k, s.xrow.c_str()) +
+               "vec4 w0=" + dec +
+               (lb ? act_named_lean(k, s.xrow.c_str()) + "xsum+=a0+a1+a2+a3;"
+                   : act_named(k, s.xrow.c_str())) +
                acc("s0", k) + "+=w0.x*a0+w0.y*a1+w0.z*a2+w0.w*a3;" +
                acc("s1", k) + "+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;";
     }
@@ -371,6 +573,9 @@ struct Emit {
             out += body(k);
             if (K > 1) out += "}";
         }
+        // The running coordinate advances once a loop step, after the K strip
+        // chains; K=1 advances it after the one body, exactly as the probe did.
+        if (lean_body()) out += "g+=" + fnum((double)K / (s.cols / 4)) + ";";
         out += "}";
         return out;
     }
@@ -388,6 +593,7 @@ struct Emit {
             }
             out += ";";
         }
+        out += lean_decls();
         return out;
     }
 
@@ -558,7 +764,7 @@ struct Emit {
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
                        (s.wrow ? "vec2 s1=wsr12(r0),s2=wsr22(r0);" : "") +
-                       (s.fold ? "float xsum=0.0;" : "");
+                       (fold_on() ? "float xsum=0.0;" : "");
             case KFamily::PairFused:
                 return string("void main(){int r=int(gl_FragCoord.x);") +
                        (s.wrow ? "vec2 s=wsr2(r);" : "");
@@ -604,6 +810,10 @@ struct Emit {
                 const string SC1 = s.wrow ? "s.y" : "ws";
                 if (s.act != XFormat::I16_2)
                     return "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
+                if (lean_body())
+                    return "vec2 p1=enc16(s0-128.0*xsum," + SC0 + "),"
+                           "p2=enc16(s1-128.0*xsum," + SC1 + ");"
+                           "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
@@ -618,11 +828,11 @@ struct Emit {
                 const string A10 = s.wrow ? "s1.x" : "ws1", A20 = s.wrow ? "s2.x" : "ws2";
                 const string A11 = s.wrow ? "s1.y" : "ws1", A21 = s.wrow ? "s2.y" : "ws2";
                 const string HM = hid_scale_mul(s.hs);
-                const string B = s.fold ? "128.0*xsum" : "";
-                const string Q10 = s.fold ? "(s10-" + B + ")*" + A10 : "s10*" + A10;
-                const string Q20 = s.fold ? "(s20-" + B + ")*" + A20 : "s20*" + A20;
-                const string Q11 = s.fold ? "(s11-" + B + ")*" + A11 : "s11*" + A11;
-                const string Q21 = s.fold ? "(s21-" + B + ")*" + A21 : "s21*" + A21;
+                const string B = fold_on() ? "128.0*xsum" : "";
+                const string Q10 = fold_on() ? "(s10-" + B + ")*" + A10 : "s10*" + A10;
+                const string Q20 = fold_on() ? "(s20-" + B + ")*" + A20 : "s20*" + A20;
+                const string Q11 = fold_on() ? "(s11-" + B + ")*" + A11 : "s11*" + A11;
+                const string Q21 = fold_on() ? "(s21-" + B + ")*" + A21 : "s21*" + A21;
                 return "float v1=(r0+1<" + ROWS + ")?sl(qz(" + Q11 + "),qz(" + Q21 +
                        ")):0.0;"
                        "gl_FragColor=x_st2(sl(qz(" + Q10 + "),qz(" + Q20 + "))" + HM +
@@ -632,6 +842,10 @@ struct Emit {
                 const string SC1 = s.wrow ? "s.x" : "ws", SC2 = s.wrow ? "s.y" : "ws";
                 if (s.act != XFormat::I16_2)
                     return "gl_FragColor=x_st2q(s1*" + SC1 + ",s2*" + SC2 + ");}";
+                if (lean_body())
+                    return "vec2 p1=enc16(s1-128.0*xsum," + SC1 + "),"
+                           "p2=enc16(s2-128.0*xsum," + SC2 + ");"
+                           "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s1," + SC1 + "),p2=enc16(s2," + SC2 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
@@ -657,6 +871,10 @@ struct Emit {
                 }
                 const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
                 const string B0 = s.bias ? "+b0" : "", B1 = s.bias ? "+b1" : "";
+                if (lean_body())
+                    return "vec2 p1=enc16((s0-128.0*xsum)*" + SC0 + "+res0" + B0 + "),"
+                           "p2=enc16((s1-128.0*xsum)*" + SC1 + "+res1" + B1 + ");"
+                           "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s0*" + SC0 + "+res0" + B0 + "),"
                        "p2=enc16(s1*" + SC1 + "+res1" + B1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";

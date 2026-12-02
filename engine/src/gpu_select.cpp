@@ -24,6 +24,15 @@ static int mv_strip_k() {
     return k;
 }
 
+// MV_LEAN is read here for the same reason: kernel_gen is a text emitter and
+// owns no environment.  It rewrites only the four q8 families' inline I16_2
+// bodies, so it is a no-op on every other format; the program key carries it
+// when on (the cache hashes the text too), and the default path is untouched.
+static bool mv_lean() {
+    static const bool v = env_flag("MV_LEAN");
+    return v;
+}
+
 // KG_TRACE: one line a spec, when the generator is asked for text.  It exists
 // to answer "which selectors are still live" without guessing from the source;
 // off by default and it never changes what is emitted.
@@ -147,9 +156,10 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         s.act = act_fmt_;
         s.inline_decode = inl;
         s.strip = mv_strip_k();
+        s.lean = mv_lean();
         std::string key = "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
-                          (hs ? "_h" + to_string(hs) : "");
+                          (hs ? "_h" + to_string(hs) : "") + (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 
@@ -232,8 +242,10 @@ GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
         KMatvec s = kg_pair_fused(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = mv_strip_k();
+        s.lean = mv_lean();
         std::string key = "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 
@@ -335,9 +347,10 @@ GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
         s.res = res_fmt_;
         s.out = res_fmt_;
         s.strip = mv_strip_k();
+        s.lean = mv_lean();
         std::string key = "xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
-                          (wrow ? "_wr" : "");
+                          (wrow ? "_wr" : "") + (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen(s, key,
                                   matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
 }
@@ -356,12 +369,14 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
         s.out = res_fmt_;
         s.inline_decode = inl;
         s.strip = mv_strip_k();
+        s.lean = mv_lean();
         std::string key = "xq8ap_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
                           (wrow ? "_wr" : "") + (bias ? "_b" : "") +
                           (res_fmt_ == XFormat::I16_2
                                ? std::string()
-                               : std::string("_") + x_format_name(res_fmt_));
+                               : std::string("_") + x_format_name(res_fmt_)) +
+                          (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 
@@ -674,8 +689,10 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
         KMatvec s = kg_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = mv_strip_k();
+        s.lean = mv_lean();
         std::string key = "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 
@@ -683,8 +700,10 @@ GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
         KMatvec s = kg_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
+        s.lean = mv_lean();
         std::string key = "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "");
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 

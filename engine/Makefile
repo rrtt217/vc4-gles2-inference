@@ -308,6 +308,14 @@ probes/vc4_draw_drop_probe: probes/vc4_draw_drop_probe.cpp probes/egl_surfaceles
 probes/vc4_draw_drop_probe_pi: probes/vc4_draw_drop_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Which of the terms around a draw costs what (FBO switch, program switch,
+# uniform write, dependency), and what a merge of independent stages into one
+# job saves.  The engine's 1.25 ms a draw is this probe's decomposition.
+probes/draw_terms_probe: probes/draw_terms_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/draw_terms_probe_pi: probes/draw_terms_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)

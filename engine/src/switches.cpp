@@ -140,6 +140,8 @@ static const SwitchDef kSwitches[] = {
      "2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
      "column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text)"},
+    {"MV_LEAN", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "the generated q8 matvec body's two 2026-12-02 rewrites, off by default: one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only"},
     {"ROW2", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Place,
      "2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%)"},
 
