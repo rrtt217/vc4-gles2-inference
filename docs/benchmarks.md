@@ -626,6 +626,39 @@ calls.  One line in `shaders_block.cpp` now emits it when `out == F32`; the
 digest table did not move (204 programs / 10 877 bytes), because no dumped entry
 uses that store format, and `ACT=f32` runs on both machines for the first time.
 
+### Four weight rows a fragment: the decode amortises, the wall time does not (2026-12-02)
+
+`probes/instr_audit_probe --rpf N` forces the rows a fragment.  Three of the
+four q8 shapes have no 4-row body at all: `kg_supported()` pins PairLogits and
+AddPair to two rows and the projection store to one, because a fragment stores
+one RGBA8 texel -- two q16 values -- and the GL path has one colour attachment.
+The emitter's only 4-row store is PairSwiglu's u8, four rows a texel.
+
+Board, 300 MHz, best of five, K=1, the clean within-family A/B:
+
+| swiglu(1216,768) | lanes | instr/weight | ns/weight |
+|---|---:|---:|---:|
+| two rows a fragment | 4 | 8.62 | **1.79** |
+| four rows a fragment | 8 | 6.78 | **3.47** |
+
+The step is `58 + 19.75 * lanes`, so the shared activation pair is 42% of the
+four-lane body and 27% of the eight-lane one, and roughly 4.94 instructions a
+weight are per-lane and never merge.  The draw issues 21% fewer instructions
+(16.10 M to 12.66 M) and takes 1.94x longer: a listed instruction costs 0.512 ns
+at eight lanes against 0.208 at four, which is VC4's TMU stall.  On Iris Xe the
+same pair is flat (0.198 against 0.200 ns a weight), so the shape is sound and
+the cost is the board's; strip does not rescue it (K=2 removes 15% of the
+instructions and 0.0 ms).
+
+**The lever is lanes, not rows, and the engine already pulls it.**  A q16 store
+lets a fragment amortise over at most four lanes -- two rows of one texel times
+two weight planes -- and that is exactly the FFN gate: 1.79 ns a weight against
+pair-logits' 2.45, a 27% advantage from having a second plane to fill.  Beyond
+four lanes the store blocks it (one texel; the 2026-11-21 `qkv_rows_probe`
+measured grid-split +15% and a deeper body -2%), and the only four-row shape
+that wins writes u8, which is the `ACT=i8` stream at +8.8% token time and
++4.19% PPL.  Decode amortisation is closed on the q16 path.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1

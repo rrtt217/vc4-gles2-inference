@@ -119,7 +119,9 @@ static int fetches_per_step(const KMatvec& s) {
         case KFamily::AddPair:     // X + two weight rows
             return xf + 2;
         case KFamily::PairSwiglu:  // X + gate and up, two rows each
-            return xf + 4;
+            // Four rows a fragment is one activation pair and eight weight
+            // rows: gate and up at r0..r3 (body_pair_swiglu4).
+            return s.rows_per_frag == 4 ? xf + 8 : xf + 4;
         case KFamily::PairFused:   // X + two weight rows
             return xf + 2;
         case KFamily::SingleRow:   // X + one weight row
@@ -185,7 +187,40 @@ static KMatvec spec_i16_row(XFormat a) {
     return kg_i16_row(768, 512, XFormat::I16_2, XFormat::I24_1);
 }
 
-static vector<Case> make_cases(int strip) {
+// The rows-a-fragment arms: the four shapes the audit table names, with the
+// row count as the variable, plus the pair-swish shape at the height the
+// runtime actually runs it on this board (the FFN hidden split, 1216 rows).
+// This is the one structural lever that could cut the per-weight work: one
+// decoded activation pair serving four weight rows instead of two.
+//
+// kg_supported() is the arbiter of which of them exist.  A fragment stores one
+// RGBA8 texel (= two q16 values) and the GL path has one colour attachment, so
+// a q16 family's four rows have nowhere to go and the emitter refuses the spec;
+// the one 4-row store it has is PairSwiglu's SwigluU8 (one u8 a row, four rows
+// a texel).  A refused arm is printed, never silently dropped.
+struct RpfArm {
+    const char* name;
+    KMatvec spec;
+};
+static vector<RpfArm> rpf_arms(int rpf) {
+    vector<RpfArm> a;
+    {   KMatvec s = kg_pair_logits(1536, 768, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_pair_logits(1536,768)", s}); }
+    {   KMatvec s = kg_add_pair(768, 768, false, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_add_pair(768,768)", s}); }
+    {   KMatvec s = kg_add_pair(768, 1216, false, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_add_pair(768,1216)", s}); }
+    {   KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_single_row(1536,768)", s}); }
+    // The control pair at one shape: 2 rows (q16 pair out, shipped) and 4 rows
+    // (u8 out, the emitter's only 4-row store).
+    a.push_back({"kg_pair_swiglu(1216,768)", kg_pair_swiglu(1216, 768, false, 0)});
+    if (rpf == 4)
+        a.push_back({"kg_pair_swiglu4(1216,768)", kg_pair_swiglu4(1216, 768, 0)});
+    return a;
+}
+
+static vector<Case> make_cases(int strip, int rpf) {
     vector<Case> v;
     auto finish = [&](Case c) {
         c.rpf = c.spec.rows_per_frag > 0 ? c.spec.rows_per_frag : 1;
@@ -200,6 +235,16 @@ static vector<Case> make_cases(int strip) {
         c.text = kg_matvec(c.spec);
         v.push_back(c);
     };
+    if (rpf > 0) {
+        for (const RpfArm& arm : rpf_arms(rpf)) {
+            Case c;
+            c.spec = arm.spec;
+            c.spec.strip = strip;
+            c.name = string(arm.name) + " rpf=" + std::to_string(c.spec.rows_per_frag);
+            finish(c);
+        }
+        return v;
+    }
     // A shape at every activation format the ACT axis offers, the default
     // first.  The name carries the format so the parse table is self-labelling.
     auto all_acts = [&](const char* name, KMatvec (*spec)(XFormat)) {
@@ -444,6 +489,7 @@ static int run_time(vector<Case>& cases, int reps, int iters, int only) {
     for (size_t i = 0; i < cases.size(); ++i) {
         if (only >= 0 && (int)i != only) continue;
         Case& c = cases[i];
+        if (c.text.empty()) continue;  // refused by kg_supported, reported in main
         GLuint prog = build_program(c);
         if (!prog) continue;
         MbTarget out = mb_target(c.frags, 1);
@@ -473,6 +519,7 @@ static int run_dump(vector<Case>& cases, int only) {
     for (size_t i = 0; i < cases.size(); ++i) {
         if (only >= 0 && (int)i != only) continue;
         Case& c = cases[i];
+        if (c.text.empty()) continue;  // refused by kg_supported, reported in main
         // The marker is what "parse" joins a MESA_SHADER_FRAGMENT block to.
         printf("KERNEL %zu %s xfmt=%s rows=%d cols=%d strip=%d steps=%d frags=%d "
                "wpf=%d fetch=%d wplane=%d\n",
@@ -698,13 +745,14 @@ static int run_parse(const string& path) {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     string mode = "time", file;
-    int reps = 5, iters = 5, strip = 1, only = -1;
+    int reps = 5, iters = 5, strip = 1, rpf = 0, only = -1;
     for (int i = 1; i < argc; ++i) {
         const string a = argv[i];
         if (a == "time" || a == "dump" || a == "parse") mode = a;
         else if (a == "--reps" && i + 1 < argc) reps = atoi(argv[++i]);
         else if (a == "--iters" && i + 1 < argc) iters = atoi(argv[++i]);
         else if (a == "--strip" && i + 1 < argc) strip = atoi(argv[++i]);
+        else if (a == "--rpf" && i + 1 < argc) rpf = atoi(argv[++i]);
         else if (a == "--only" && i + 1 < argc) only = atoi(argv[++i]);
         else if (a == "--file" && i + 1 < argc) file = argv[++i];
         else if (!a.empty() && a[0] != '-' && a != "time" && a != "dump" && a != "parse") {
@@ -712,7 +760,7 @@ int main(int argc, char** argv) {
             mode = "parse";
         } else {
             printf("usage: %s [time|dump|parse] [--reps N] [--iters N] [--strip K] "
-                   "[--only i] [--file log]\n", argv[0]);
+                   "[--rpf N] [--only i] [--file log]\n", argv[0]);
             return 2;
         }
     }
@@ -742,15 +790,24 @@ int main(int argc, char** argv) {
            (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION), g_max_tex);
     mb_quad();
 
-    vector<Case> cases = make_cases(strip);
-    printf("spec %zu kernels, strip %d\n", cases.size(), strip);
+    vector<Case> cases = make_cases(strip, rpf);
+    string arms = rpf > 0 ? " rows-a-fragment " + std::to_string(rpf) : string();
+    printf("spec %zu kernels, strip %d%s\n", cases.size(), strip, arms.c_str());
+    int refused = 0;
     for (Case& c : cases) {
         if (c.text.empty()) {
-            printf("EMPTY TEXT for %s (kg_supported refused the spec)\n", c.name.c_str());
-            return 1;
+            // A forced row count that the emitter has no store for.  That is a
+            // result, not a bad caller: report it and measure the rest.
+            printf("REFUSED %s (kg_supported: no store for this rows-a-fragment; "
+                   "kg_matvec returned an empty text)\n", c.name.c_str());
+            ++refused;
+            continue;
         }
         prepare(c);
     }
+    // The shipped table must be fully emitted; only a forced row count may be
+    // refused, and it says so above.
+    if (refused && rpf <= 0) return 1;
     if (mode == "dump") return run_dump(cases, only);
     return run_time(cases, reps, iters, only);
 }
