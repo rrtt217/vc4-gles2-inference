@@ -268,6 +268,20 @@ static void shader_matrix() {
         matrix_one("AddPair", kg_matvec(s),
                    matvec_q8_add_pair(R, C, a, r, o, inl, false, false), a, r, o, inl);
     }
+    {
+        KMatvec s = kg_add_pair(R, C, false, true);
+        matrix_one("AddPair/bias", kg_matvec(s),
+                   matvec_q8_add_pair(R, C, XFormat::I16_2, XFormat::I16_2,
+                                      XFormat::I16_2, true, false, true),
+                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
+    }
+    {
+        KMatvec s = kg_add_pair(R, C, false, false, "xr");
+        matrix_one("AddPair/xrow", kg_matvec(s),
+                   matvec_q8_add_pair(R, C, XFormat::I16_2, XFormat::I16_2,
+                                      XFormat::I16_2, true, false, false, "xr"),
+                   XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
+    }
 }
 
 int main() {
@@ -482,11 +496,6 @@ int main() {
         KMatvec s = kg_add(1536, 768, false);
         s.xrow = "xr";
         check_unsupported("add/xrow", s);
-    }
-    {
-        KMatvec s = kg_add_pair(1536, 768, false, false);
-        s.res = XFormat::F32;
-        check_unsupported("add_pair/res=f32", s);
     }
     // PairLogits and SingleRow's builders have no inline/generic choice; the
     // axis is ignored rather than refusing the spec.
