@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-177 switches: 32 permanent, 125 probe, 20 retired; 16 legacy spellings are translated.
+178 switches: 33 permanent, 125 probe, 20 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -106,7 +106,7 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `BICROSS_FUSE` | `=1` | the BiCrossGate FFN's gate store folded into the up matvec (default on); BICROSS_FUSE=0 restores the mul2 pass |
 | `FFN_FLUSH` | `=1` | flush policy after the FFN (FFN_FLUSH=0 keeps the default) |
-| `FFN_FUSE` | `=1` | the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path |
+| `FFN_FUSE` | `=1` | the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path.  For INT4 that path exists only in the packed view (Q4_FMT=0): a 4-bit matrix refuses rather than read the wrong texture layout |
 | `FFN_MERGE` | `=1` | dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the kernels keep the chunked path's rounding, off is the shipped chunked FFN |
 | `FFN_PAIR` | `=1` | two output rows per FFN fragment (default on); FFN_PAIR=0 disables |
 | `FFN_SW_INLINE` | value | FFN_SW_INLINE=0 restores the generic X4Q activation decode in the swiglu |
@@ -201,6 +201,7 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
+| `Q4_LEAN` <br><sub>`1`</sub> | `=1` | the q4 4x4 bodies' coordinate hoist: a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port, and off is the shipped builder's text byte for byte |
 | `Q4_SHIFT` | `0\|1` | Q4_SHIFT=0 forces the float nibble decode instead of the ESSL 3.00 shift |
 | `Q4_BFAST` | value | pricing arm: the fast block form of the q4 gate |
 | `Q4_FMT` | `rgba4\|0` | bind an INT4 matrix as GL_RGBA4 (dma-buf); Q4_FMT=0 keeps the packed view |

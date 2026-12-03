@@ -33,6 +33,7 @@
 //        ./instr_audit_probe parse dump.txt
 #include "egl_surfaceless.h"
 #include "matvec_bench.h"
+#include "perfcnt.h"
 
 #include "kernel_gen.h"
 #include "xformat.h"
@@ -40,13 +41,16 @@
 #include <GLES2/gl2.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+using std::pair;
 using std::string;
 using std::to_string;
 using std::vector;
@@ -80,7 +84,11 @@ static int body_steps(const KMatvec& s) {
             return (s.cols + 7) / 8;
         case KFamily::Q4Row:
         case KFamily::Q4Add:
+        case KFamily::Q4Row4:
+        case KFamily::Q4AddPair4:
             return (s.cols + 31) / 32;
+        case KFamily::Q4PairSwiglu4:
+            return s.cols / 8;
         default:
             return s.cols / 4;
     }
@@ -110,6 +118,13 @@ static int x_fetch4(XFormat f) {
     }
 }
 
+// The q4 4x4 bodies fetch the activation through q4_act(): its inline I16_2
+// form is four texture2D calls a step (eight values), the generic form is the
+// format's own X4Q count.
+static int q4_xf(const KMatvec& s) {
+    return (s.inline_decode && s.act == XFormat::I16_2) ? 4 : x_fetch4(s.act);
+}
+
 // Texture fetches one column step's GLSL makes: the activation decode plus the
 // weight planes.  The parser uses it to tell how far the compiler unrolled a
 // rolled loop: the body's fetch count divided by this is the unroll factor.
@@ -128,6 +143,17 @@ static int fetches_per_step(const KMatvec& s) {
         case KFamily::SingleRow:   // X + one weight row
         case KFamily::Add:         // X + one weight row
             return xf + 1;
+        // The q4 4x4 bodies, one 32-column group a step: a group plane fetch
+        // (P/P1/P2) plus an inner loop of four eight-weight steps.  Counted
+        // statically, as the parser needs it to recover the compiler's unroll.
+        // The inline I16_2 decoder fetches four texels a step (q4_act), not
+        // X4Q's two, so the q4 count is its own.
+        case KFamily::Q4Row4:      // P + 4 * (four X texels + two W texels)
+            return 1 + 4 * (q4_xf(s) + 2);
+        case KFamily::Q4AddPair4:  // two P rows + 4 * (four X + four W)
+            return 2 + 4 * (q4_xf(s) + 4);
+        case KFamily::Q4PairSwiglu4:  // four X + four W rows, four P at a group edge
+            return 4 + q4_xf(s) + 8;
         case KFamily::I16Row:      // X2Q fetches a pair; act is always I16_2 here
         case KFamily::I16Add:
             return 2;
@@ -148,6 +174,9 @@ static int fetches_per_step(const KMatvec& s) {
 // body at XFormat::I16_2, which is the 124-instruction step this audit is
 // about.  Any other case is emitted unchanged and says so.
 static const char* g_variant = "";
+// --lean drives the q4 4x4 families with the Q4_LEAN coordinate hoist, so the
+// probe can price it and dump its QPU listing without an engine build.
+static bool g_q4_lean = false;
 
 static bool repl(string& s, const string& from, const string& to) {
     if (from.empty()) return false;
@@ -284,8 +313,59 @@ struct Case {
     int fetch = 0;     // texture fetches a step
     int frags = 0;     // fragments in the one draw (capped)
     string text;
-    GLuint w1 = 0, w2 = 0, x = 0, r = 0;
+    GLuint w1 = 0, w2 = 0, x = 0, r = 0, p1 = 0, p2 = 0;
 };
+
+// The q4 4x4 (Q4_FMT=rgba4) weight plane: four 4-bit weights in one 16-bit
+// texel, so the texture is cols/4 texels wide and RGBA4.  The engine's upload
+// reverses the nibbles; the probe only needs the format, so a deterministic
+// 16-bit pattern is enough and the reversal is applied for consistency.
+static GLuint mb_texture_rgba4(int w, int h, const vector<unsigned char>& bytes) {
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+                 GL_UNSIGNED_SHORT_4_4_4_4, bytes.data());
+    return t;
+}
+
+static GLuint upload_w4(const KMatvec& s) {
+    const int tw = s.cols / 4;  // four nibbles a texel
+    const int h = plane_height(s.rows);
+    vector<unsigned char> b((size_t)tw * h * 2);
+    for (size_t i = 0; i < (size_t)tw * h; ++i) {
+        uint16_t v = (uint16_t)((i * 0x9e37u + 0x1234u) & 0xffffu);
+        // The engine's make_q4_texture reverses the nibbles: RGBA4 samples the
+        // four weights in .wzyx order, so the upload pre-reverses them.
+        v = (uint16_t)(((v & 0x000F) << 12) | ((v & 0x00F0) << 4) |
+                       ((v & 0x0F00) >> 4) | ((v & 0xF000) >> 12));
+        b[i * 2 + 0] = (unsigned char)(v & 255);
+        b[i * 2 + 1] = (unsigned char)(v >> 8);
+    }
+    return mb_texture_rgba4(tw, h, b);
+}
+
+// The q4 group plane: one texel a 32-column group, scale and min as two raw
+// i16.  The values do not matter for time or listing; the layout does.
+static GLuint upload_p(int groups, int rows) {
+    vector<unsigned char> d((size_t)groups * rows * 4, 0);
+    for (size_t i = 0; i < (size_t)groups * rows; ++i) {
+        d[i * 4 + 0] = 0x10;  // scale high byte (4096)
+        d[i * 4 + 1] = 0x00;  // scale low byte
+        d[i * 4 + 2] = 0x00;  // min high
+        d[i * 4 + 3] = 0x00;  // min low
+    }
+    return mb_texture(groups, rows, d);
+}
+
+static bool q4_4x4(const KMatvec& s) {
+    return s.family == KFamily::Q4Row4 || s.family == KFamily::Q4AddPair4 ||
+           s.family == KFamily::Q4PairSwiglu4;
+}
 
 // The five live q8 families, one factory per shape, with the activation
 // format as the caller's parameter.  A caller that sets only act gets the
@@ -358,7 +438,8 @@ static vector<RpfArm> rpf_arms(int rpf) {
     return a;
 }
 
-static vector<Case> make_cases(int strip, int rpf) {
+// families: 0 = every case, 1 = the q8 table only, 2 = the q4 table only.
+static vector<Case> make_cases(int strip, int rpf, int families) {
     vector<Case> v;
     auto finish = [&](Case c) {
         c.rpf = c.spec.rows_per_frag > 0 ? c.spec.rows_per_frag : 1;
@@ -401,19 +482,44 @@ static vector<Case> make_cases(int strip, int rpf) {
         }
     };
 
-    all_acts("kg_pair_logits(1536,768)", spec_pair_logits);
-    all_acts("kg_add_pair(768,768)", spec_add_pair_768);
-    all_acts("kg_add_pair(768,1216)", spec_add_pair_1216);
-    all_acts("kg_pair_swiglu(2432,768)", spec_pair_swiglu);
-    all_acts("kg_single_row(1536,768)", spec_single_row);
-    // Two shapes the audit measured that the format sweep does not cover, kept
-    // at the default format so the previous table stays comparable.
-    for (KMatvec (*spec)(XFormat) : {spec_pair_logits_6400, spec_i16_row}) {
-        Case c;
-        c.spec = spec(XFormat::I16_2);
-        c.name = c.spec.rows == 6400 ? "kg_pair_logits(6400,768)/x16_2"
-                                     : "kg_i16_row(768,512)/x16_2";
-        finish(c);
+    if (families != 2) {
+        all_acts("kg_pair_logits(1536,768)", spec_pair_logits);
+        all_acts("kg_add_pair(768,768)", spec_add_pair_768);
+        all_acts("kg_add_pair(768,1216)", spec_add_pair_1216);
+        all_acts("kg_pair_swiglu(2432,768)", spec_pair_swiglu);
+        all_acts("kg_single_row(1536,768)", spec_single_row);
+        // Two shapes the audit measured that the format sweep does not cover,
+        // kept at the default format so the previous table stays comparable.
+        for (KMatvec (*spec)(XFormat) : {spec_pair_logits_6400, spec_i16_row}) {
+            Case c;
+            c.spec = spec(XFormat::I16_2);
+            c.name = c.spec.rows == 6400 ? "kg_pair_logits(6400,768)/x16_2"
+                                         : "kg_i16_row(768,512)/x16_2";
+            finish(c);
+        }
+    }
+    // The three live q4 4x4 families (Q4_FMT=rgba4), at the shapes the engine
+    // draws on the board: qkv 1536x768 one row a fragment, wo 768x768 and w2
+    // 768x1216 two rows, the fused gate chunk 1216x768 two rows.  The strip is
+    // the axis this probe was extended for: K=1 against K=2 on the same shapes.
+    if (families != 1) {
+        auto q4case = [&](const char* name, KMatvec s) {
+            Case c;
+            s.q4_lean = g_q4_lean;
+            c.spec = s;
+            c.name = name + string(g_q4_lean ? "/lean" : "");
+            finish(c);
+        };
+        q4case("kg_q4_row4(1536,768)",
+               kg_q4_row4(1536, 768, XFormat::I16_2, XFormat::I24_1, true));
+        q4case("kg_q4_add_pair4(768,768)",
+               kg_q4_add_pair4(768, 768, XFormat::I16_2, XFormat::I16_2,
+                               XFormat::I16_2, true));
+        q4case("kg_q4_add_pair4(768,1216)",
+               kg_q4_add_pair4(768, 1216, XFormat::I16_2, XFormat::I16_2,
+                               XFormat::I16_2, true));
+        q4case("kg_q4_pair_swiglu4(1216,768)",
+               kg_q4_pair_swiglu4(1216, 768, XFormat::I16_2, true, 0));
     }
     return v;
 }
@@ -456,11 +562,20 @@ static GLuint upload_w(const KMatvec& s) {
 }
 
 static void prepare(Case& c) {
-    c.w1 = upload_w(c.spec);
-    if (c.spec.family == KFamily::PairSwiglu) c.w2 = upload_w(c.spec);
+    const bool q4 = q4_4x4(c.spec);
+    c.w1 = q4 ? upload_w4(c.spec) : upload_w(c.spec);
+    if (c.spec.family == KFamily::PairSwiglu ||
+        c.spec.family == KFamily::Q4PairSwiglu4)
+        c.w2 = q4 ? upload_w4(c.spec) : upload_w(c.spec);
     c.x = upload_x(c.cols, c.act);
-    if (c.spec.family == KFamily::AddPair || c.spec.family == KFamily::Add)
+    if (c.spec.family == KFamily::AddPair || c.spec.family == KFamily::Add ||
+        c.spec.family == KFamily::Q4AddPair4)
         c.r = upload_r(c.rows);
+    if (q4) {
+        const int groups = (c.cols + 31) / 32;
+        c.p1 = upload_p(groups, c.rows);
+        if (c.spec.family == KFamily::Q4PairSwiglu4) c.p2 = upload_p(groups, c.rows);
+    }
 }
 
 // One sampler a unit, assigned per family; a uniform location of -1 is a name
@@ -479,6 +594,8 @@ static void bind_case(const Case& c, GLuint prog) {
     set1f(prog, "ws1", 1.0f / 1024.0f);
     set1f(prog, "ws2", 1.0f / 1024.0f);
     set1f(prog, "ps", 1.0f);
+    set1f(prog, "ps1", 1.0f);
+    set1f(prog, "ps2", 1.0f);
     set1f(prog, "uo", 1.0f);
     set1f(prog, "xr", 0.0f);
     auto unit = [&](int u, GLuint tex, const char* a, const char* b) {
@@ -487,7 +604,22 @@ static void bind_case(const Case& c, GLuint prog) {
         set1i(prog, a, u);
         if (b) set1i(prog, b, u);
     };
-    if (c.spec.family == KFamily::PairSwiglu) {
+    if (c.spec.family == KFamily::Q4PairSwiglu4) {
+        unit(0, c.w1, "W1", nullptr);
+        unit(1, c.w2, "W2", nullptr);
+        unit(2, c.x, "X", nullptr);
+        unit(3, c.p1, "P1", nullptr);
+        unit(4, c.p2, "P2", nullptr);
+    } else if (c.spec.family == KFamily::Q4AddPair4) {
+        unit(0, c.w1, "W", nullptr);
+        unit(1, c.x, "X", nullptr);
+        unit(2, c.r, "R", nullptr);
+        unit(3, c.p1, "P", nullptr);
+    } else if (c.spec.family == KFamily::Q4Row4) {
+        unit(0, c.w1, "W", nullptr);
+        unit(1, c.x, "X", nullptr);
+        unit(2, c.p1, "P", nullptr);
+    } else if (c.spec.family == KFamily::PairSwiglu) {
         unit(0, c.w1, "W1", nullptr);
         unit(1, c.w2, "W2", nullptr);
         unit(2, c.x, "X", nullptr);
@@ -514,7 +646,8 @@ static bool drew_something(MbTarget& t) {
     return !(orv == 0 || andv == 0xff);
 }
 static int weights_per_frag(const Case& c) {
-    const int planes = c.spec.family == KFamily::PairSwiglu ? 2 : 1;
+    const int planes = (c.spec.family == KFamily::PairSwiglu ||
+                        c.spec.family == KFamily::Q4PairSwiglu4) ? 2 : 1;
     return c.rpf * c.cols * planes;
 }
 
@@ -615,6 +748,19 @@ static int instr_predicted(const Case& c) {
 }
 
 static int run_time(vector<Case>& cases, int reps, int iters, int only) {
+    // PERFCNT=1 adds the board's GPU counters to every timed row: frag is the
+    // fragment-shading cycles, exec the cycles issuing a valid instruction,
+    // idle the cycles with nothing to issue, so stall = frag - exec - idle is
+    // the time the QPU spent shaded-but-not-issuing (a dependency or a fetch),
+    // and quads is the texture quads the draw processed.  Same counters, same
+    // probe as the wall column, so K=1 and K=2 are one binary apart.
+    const bool pc_want = perfcnt_enabled();
+    PerfMon pm;
+    const bool pc = pc_want && !pm.missing() &&
+                    pm.pick({"clk-cycles-fragment-shading", "executing-valid-instr",
+                             "idle-clk-cycles", "text-quads-processed",
+                             "instr-cache-miss", "waiting-TMU", "waiting-scoreboard",
+                             "text-cache-miss"});
     // The empty draw: one fixed-cost datum for the whole table.  It is a
     // different program, so it is only timed here, never dumped.
     const string empty_src = "precision highp float;void main(){gl_FragColor=vec4(0.5);}";
@@ -651,6 +797,43 @@ static int run_time(vector<Case>& cases, int reps, int iters, int only) {
                (ms - empty_ms) * 1e6 / c.frags);
         drew_something(out);
         printf("\n");
+        if (pc) {
+            // The same draws again under the monitor.  readback happens after,
+            // so the region carries only the draw.
+            pm.begin();
+            glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+            glViewport(0, 0, c.frags, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            for (int i = 1; i < iters; ++i) glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFinish();
+            PerfMon::Sample s = pm.end();
+            long long frag = 0, exec = 0, idle = 0, quads = 0;
+            long long icmiss = 0, wtmu = 0, wsb = 0, tmiss = 0;
+            bool have = s.value.size() == pm.picked_count();
+            for (size_t k = 0; have && k < pm.picked_count(); ++k) {
+                const string& n = pm.picked_name(k);
+                long long v = (long long)s.value[k];
+                if (n.find("clk-cycles-fragment-shading") != string::npos) frag = v;
+                else if (n.find("executing-valid-instr") != string::npos) exec = v;
+                else if (n.find("idle-clk-cycles") != string::npos) idle = v;
+                else if (n.find("text-quads-processed") != string::npos) quads = v;
+                else if (n.find("instr-cache-miss") != string::npos) icmiss = v;
+                else if (n.find("waiting-TMU") != string::npos) wtmu = v;
+                else if (n.find("waiting-scoreboard") != string::npos) wsb = v;
+                else if (n.find("text-cache-miss") != string::npos) tmiss = v;
+            }
+            if (have) {
+                const double to = 1.0 / (pm.qpus() * PERFCNT_CLOCK_MHZ * 1000.0) / iters;
+                const double cnt = 1.0 / iters;
+                printf("PERF %-3zu %-38s strip=%d frag=%.4f exec=%.4f idle=%.4f "
+                       "stall=%.4f wtmu=%.4f wsb=%.4f icmiss=%lld tmiss=%lld "
+                       "quads=%lld\n",
+                       i, c.name.c_str(), c.strip, (double)frag * to, (double)exec * to,
+                       (double)idle * to, (double)(frag - exec - idle) * to,
+                       (double)wtmu * to, (double)wsb * to, (long long)(icmiss * cnt),
+                       (long long)(tmiss * cnt), (long long)(quads / iters));
+            }
+        }
         glDeleteFramebuffers(1, &out.fbo);
         glDeleteTextures(1, &out.tex);
         glDeleteProgram(prog);
@@ -796,6 +979,165 @@ static void classify(Insn& in, long index) {
     in.alu = !in.nop && !in.tmu;
 }
 
+// ---- register pressure -----------------------------------------------------
+//
+// A linear liveness pass over a program's listed instruction stream.  Each
+// add/mul slot is read as "opcode dst, src...": the first operand is written,
+// the rest are read, and a slot whose destination is the literal nop writes
+// nothing (the result is discarded, the reads still count).  A register is a
+// (file, number) slot -- raN/rbN are the two files and a plain rN is file A --
+// because the listing prints rN where the file is irrelevant to Mesa.  The
+// derived numbers are:
+//
+//   peak   slots live at the same time (the straight-line schedule)
+//   peak16 slots live at once with a register number >= 16, the half a
+//          two-threaded compile cannot use for thread 0
+//   moves  mov dst,src between two different registers: what a register-
+//          pressure shuffle looks like in this disassembly
+//   vpm    vpm_read / vpm writes: the only memory the QPU can spill through
+struct LiveStat {
+    int peak = 0;       // A/B slots live at once, of 64
+    int peak16 = 0;     // of those, the ones in the r16-r31 half
+    int moves = 0;      // mov between two different registers
+    int vpm = 0;        // vpm_read / vpm writes (the only spill space)
+    int threaded = 0;   // sig_thread_switch signals in the program
+};
+
+static bool reg_token(const string& s, size_t i, char& bank, int& num) {
+    if (s[i] != 'r') return false;
+    if (i > 0 && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_')) return false;
+    size_t p = i + 1;
+    bank = 'A';
+    if (p < s.size() && (s[p] == 'a' || s[p] == 'b')) { bank = (char)toupper(s[p]); ++p; }
+    const size_t d0 = p;
+    while (p < s.size() && isdigit((unsigned char)s[p])) ++p;
+    if (p == d0) return false;
+    num = atoi(s.c_str() + d0);
+    return true;
+}
+
+static void slot_regs(const string& slot, vector<std::pair<char, int>>& out,
+                      vector<std::pair<char, int>>& defs) {
+    // opcode dst, src...
+    string s = slot;
+    for (;;) {
+        const size_t sp = s.find(' ');
+        if (sp == string::npos) break;
+        const string tok = s.substr(0, sp);
+        if (starts_with(tok, "sig_") || starts_with(tok, "load_tmu"))
+            s = s.substr(sp + 1);
+        else
+            break;
+    }
+    // Operands: the opcode is the first word, everything after it is a comma
+    // separated list (the cube/imm operands carry no top-level commas).
+    const size_t sp = s.find(' ');
+    if (sp == string::npos) return;
+    const string op = s.substr(0, sp);
+    if (starts_with(op, "nop") || starts_with(op, "branch")) return;
+    vector<string> args;
+    string rest = s.substr(sp + 1);
+    size_t at = 0;
+    while (at <= rest.size()) {
+        const size_t comma = rest.find(',', at);
+        args.push_back(rest.substr(at, comma == string::npos ? string::npos : comma - at));
+        if (comma == string::npos) break;
+        at = comma + 1;
+    }
+    auto scan = [&](const string& a, vector<std::pair<char, int>>& v) {
+        for (size_t i = 0; i < a.size(); ++i) {
+            char bank;
+            int num;
+            if (!reg_token(a, i, bank, num)) continue;
+            v.push_back({bank, num});
+            break;  // one register an operand
+        }
+    };
+    const bool write_dst = !args.empty() && !starts_with(args[0], "nop") &&
+                           !starts_with(op, "load_imm");
+    if (!args.empty() && starts_with(op, "load_imm")) {
+        scan(args[0], defs);
+        return;
+    }
+    if (!write_dst) {
+        for (const string& a : args) scan(a, out);
+        return;
+    }
+    scan(args[0], defs);
+    for (size_t i = 1; i < args.size(); ++i) scan(args[i], out);
+}
+
+// A bitmask over the 64 registers: A0-A31 in bits 0..31, B0-B31 in 32..63.
+// Plain rN is file A (the listing prints rN where Mesa does not care about the
+// file); raN/rbN name the file explicitly.
+static uint64_t reg_bit(const pair<char, int>& r) {
+    return (uint64_t)1 << ((r.first == 'A' ? 0 : 32) + (r.second & 31));
+}
+
+static LiveStat liveness(const Block& b) {
+    LiveStat st;
+    const int n = (int)b.ins.size();
+    vector<uint64_t> uses((size_t)n, 0), defs((size_t)n, 0);
+    for (int k = 0; k < n; ++k) {
+        const string& t = b.ins[k].text;
+        if (t.find("vpm") != string::npos) ++st.vpm;
+        if (t.find("sig_thread_switch") != string::npos) ++st.threaded;
+        vector<pair<char, int>> d, u;
+        size_t at = 0;
+        while (at <= t.size()) {
+            const size_t semi = t.find(" ; ", at);
+            const string slot = t.substr(at, semi == string::npos ? string::npos : semi - at);
+            const size_t sp = slot.find(' ');
+            const string op = sp == string::npos ? slot : slot.substr(0, sp);
+            if (op.rfind("mov", 0) == 0 && slot.find("vpm") == string::npos) {
+                // A pure register move.  Counted only when both ends are
+                // registers; the move to VPM/TMU is not a register shuffle.
+                vector<pair<char, int>> md, mu;
+                slot_regs(slot, mu, md);
+                if (md.size() == 1 && mu.size() == 1 && md[0] != mu[0])
+                    ++st.moves;
+            }
+            slot_regs(slot, u, d);
+            if (semi == string::npos) break;
+            at = semi + 3;
+        }
+        for (const auto& r : d) defs[(size_t)k] |= reg_bit(r);
+        for (const auto& r : u) uses[(size_t)k] |= reg_bit(r);
+    }
+    // Block liveness to a fixed point.  The successor of a branch is its target
+    // and the next instruction (every listed branch is conditional -- the
+    // disassembler prints "branch.all_zc" / "branch.any_zs"); every other
+    // instruction falls through.  A linear pass is not enough here: it counts
+    // loop-body temporaries as live after the loop and peaks at the epilogue.
+    vector<uint64_t> lin((size_t)n, 0), lout((size_t)n, 0);
+    for (int it = 0; it < 1000; ++it) {
+        bool changed = false;
+        for (int i = n - 1; i >= 0; --i) {
+            uint64_t o = 0;
+            if (b.ins[(size_t)i].branch && b.ins[(size_t)i].target >= 0 &&
+                b.ins[(size_t)i].target < n)
+                o |= lin[(size_t)b.ins[(size_t)i].target];
+            if (i + 1 < n) o |= lin[(size_t)(i + 1)];
+            const uint64_t inn = uses[(size_t)i] | (o & ~defs[(size_t)i]);
+            if (o != lout[(size_t)i] || inn != lin[(size_t)i]) {
+                lout[(size_t)i] = o;
+                lin[(size_t)i] = inn;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    for (int i = 0; i < n; ++i) {
+        const int all = __builtin_popcountll(lout[(size_t)i]);
+        const uint64_t hi = ((lout[(size_t)i] >> 16) & 0xffffu) |
+                            ((lout[(size_t)i] >> 48) & 0xffffu);
+        const int h = __builtin_popcountll(hi);
+        if (all > st.peak) st.peak = all;
+        if (h > st.peak16) st.peak16 = h;
+    }
+    return st;
+}
+
 static int run_parse(const string& path) {
     FILE* f = fopen(path.c_str(), "r");
     if (!f) {
@@ -912,6 +1254,10 @@ static int run_parse(const string& path) {
         if (loop_target >= 0)
             printf(" loop=[%ld..%ld] of %d", loop_target, loop_at, n);
         printf("\n");
+        const LiveStat ls = liveness(b);
+        printf("    live_peak=%d live_peak16=%d reg_moves=%d vpm_ops=%d "
+               "thread_switches=%d\n",
+               ls.peak, ls.peak16, ls.moves, ls.vpm, ls.threaded);
     }
     printf("\nexec is one fragment invocation's instruction count: a rolled loop's body\n"
            "times its trip count (steps/strip, divided by the compiler's unroll factor,\n"
@@ -922,7 +1268,7 @@ static int run_parse(const string& path) {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     string mode = "time", file;
-    int reps = 5, iters = 5, strip = 1, rpf = 0, only = -1;
+    int reps = 5, iters = 5, strip = 1, rpf = 0, only = -1, families = 0;
     for (int i = 1; i < argc; ++i) {
         const string a = argv[i];
         if (a == "time" || a == "dump" || a == "parse" || a == "text") mode = a;
@@ -930,6 +1276,9 @@ int main(int argc, char** argv) {
         else if (a == "--iters" && i + 1 < argc) iters = atoi(argv[++i]);
         else if (a == "--strip" && i + 1 < argc) strip = atoi(argv[++i]);
         else if (a == "--rpf" && i + 1 < argc) rpf = atoi(argv[++i]);
+        else if (a == "--lean") g_q4_lean = true;
+        else if (a == "--q8") families = 1;   // the q8 table only
+        else if (a == "--q4") families = 2;   // the q4 4x4 table only
         else if (a == "--only" && i + 1 < argc) only = atoi(argv[++i]);
         else if (a == "--file" && i + 1 < argc) file = argv[++i];
         else if (a == "--variant" && i + 1 < argc) g_variant = argv[++i];
@@ -939,7 +1288,7 @@ int main(int argc, char** argv) {
             mode = "parse";
         } else {
             printf("usage: %s [time|dump|parse|text] [--reps N] [--iters N] [--strip K] "
-                   "[--rpf N] [--only i] [--file log] "
+                   "[--rpf N] [--q8|--q4] [--only i] [--file log] "
                    "[--variant shipped|hoist|strength|foldzp]\n", argv[0]);
             return 2;
         }
@@ -970,9 +1319,10 @@ int main(int argc, char** argv) {
            (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION), g_max_tex);
     mb_quad();
 
-    vector<Case> cases = make_cases(strip, rpf);
+    vector<Case> cases = make_cases(strip, rpf, families);
     string arms = rpf > 0 ? " rows-a-fragment " + std::to_string(rpf) : string();
-    printf("spec %zu kernels, strip %d%s\n", cases.size(), strip, arms.c_str());
+    const char* fam = families == 1 ? " q8" : families == 2 ? " q4" : " all";
+    printf("spec %zu kernels, strip %d%s%s\n", cases.size(), strip, arms.c_str(), fam);
     int refused = 0;
     for (Case& c : cases) {
         if (c.text.empty()) {

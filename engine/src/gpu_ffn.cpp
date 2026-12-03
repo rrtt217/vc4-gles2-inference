@@ -422,10 +422,26 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
 
 // Paired gate matvec + swiglu for one FFN chunk.
 GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, Target& pair_buf, Target& out, int hs){
+        const bool i4 = (w1.type == WeightType::INT4);
+        // The two-pass q4 gate is the packed-nibble matvec_i4_pair, which reads
+        // cols/8 RGBA8 texels; the default Q4_FMT=rgba4 view uploads cols/4
+        // RGBA4 texels, so FFN_FUSE=0 on a 4-bit matrix used to answer with the
+        // wrong layout: PPL 29854.5577 against 327.7156 on the packed view
+        // (2026-12-03, MiniMind3 q4).  Refuse rather than answer with garbage;
+        // FFN_FUSE=0 keeps its q8 arm, and the q4 two-pass path exists only
+        // with Q4_FMT=0.  The fused 4x4 gate is the default and the only q4
+        // gate kernel on the board.
+        if (i4 && w1.fmt4) {
+                fprintf(stderr, "FFN_FUSE=0 has no q4 gate kernel for the 4-bit "
+                                "view (the packed matvec_i4_pair reads another "
+                                "texture layout); set Q4_FMT=0 to A/B the q4 "
+                                "two-pass path.  Refusing instead of answering "
+                                "with the wrong layout.\n");
+                abort();
+        }
         if (pair_buf.tex == 0 || pair_buf.w != hidden) pair_buf = make_target(hidden, 1);
         const int aw = x_texels(hidden, ffn_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
-        const bool i4 = (w1.type == WeightType::INT4);
         const bool wr = !i4 && w1.has_row_scale() && w3.has_row_scale();
         GLuint pp = i4 ? x_i4_pair(hidden, w1.cols) : x_q8_pair(hidden, w1.cols, wr);
         bind_fbo(pair_buf.fbo);

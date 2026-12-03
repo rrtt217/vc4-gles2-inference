@@ -434,6 +434,65 @@ static void matrix_q4() {
                rows, moved, h.c_str());
 }
 
+// The q4 lean coordinate hoist (Q4_LEAN).  It has no builder to compare
+// against, so the matrix is structural: every (family, act, res, out, inline)
+// combination is emitted, the combinations the switch does not reach (anything
+// but inline I16_2) must be byte-identical to the shipped text, and the ones it
+// does reach must carry the texel-exactness note.  The whole set is hashed into
+// one pin so a byte anywhere fails.
+static void matrix_q4_lean() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    const XFormat projs[] = {XFormat::I24_1, XFormat::F32};
+    string pinned;
+    int lean_rows = 0, rows = 0;
+    auto pin = [&](const char* name, KMatvec s) {
+        ++rows;
+        const string off = kg_matvec(s);
+        s.q4_lean = true;
+        const string on = kg_matvec(s);
+        const bool reached = s.act == XFormat::I16_2 && s.inline_decode;
+        if (reached) {
+            ++lean_rows;
+            if (on.find("// q4 lean:") == string::npos ||
+                on.find("0.5-texel margin") == string::npos)
+                checks::fail(__FILE__, __LINE__,
+                             string(name) + ": the q4 lean text has no texel-exact note");
+            if (on == off)
+                checks::fail(__FILE__, __LINE__, string(name) + ": Q4_LEAN emitted the shipped text");
+        } else if (on != off) {
+            checks::fail(__FILE__, __LINE__,
+                         string(name) + ": Q4_LEAN changed a body it does not reach");
+        }
+        pinned += name;
+        pinned += ':';
+        pinned += on;
+        pinned += '\n';
+    };
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl)
+        pin("Q4AddPair4/768x1216", kg_q4_add_pair4(768, 1216, a, r, o, inl != 0));
+    for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl) {
+        pin("Q4PairSwiglu4/1216x768", kg_q4_pair_swiglu4(1216, 768, a, inl != 0, 0));
+        pin("Q4PairSwiglu4/2432x768", kg_q4_pair_swiglu4(2432, 768, a, inl != 0, 0));
+    }
+    for (XFormat a : acts) for (XFormat o : projs) for (int inl = 0; inl < 2; ++inl)
+        pin("Q4Row4/1536x768", kg_q4_row4(1536, 768, a, o, inl != 0));
+    for (int K = 1; K <= 2; ++K) {
+        KMatvec s = kg_q4_row4(1536, 768, XFormat::I16_2, XFormat::I24_1, true);
+        s.strip = K;
+        pin(K == 1 ? "Q4Row4/K1" : "Q4Row4/K2", s);
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "1fb3a4ca19e6e9a89450b43849a0190d9f6e416b6afc0c9b305f258e745637b1";
+    if (h != want) {
+        printf("Q4LEANSHA rows=%d lean_rows=%d %s\n", rows, lean_rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q4 lean matrix pin is stale: " + h);
+    }
+    printf("ok    q4 lean matrix: %d rows, %d lean, %s\n", rows, lean_rows, h.c_str());
+}
+
 static void matrix_i16() {
     const int R = 512, C = 512;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
@@ -461,6 +520,7 @@ int main() {
     matrix_single_add();
     matrix_i16();
     matrix_q4();
+    matrix_q4_lean();
 
     struct Shape { int rows, cols; };
     const Shape shapes[] = {{1536, 768}, {2432, 768}, {768, 2432}, {6400, 768}, {256, 128}};

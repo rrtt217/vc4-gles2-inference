@@ -208,7 +208,7 @@ static const SwitchDef kSwitches[] = {
     {"FFN_SYNC", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "sync after the FFN's draws"},
     {"FFN_FUSE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
-     "the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path"},
+     "the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path.  For INT4 that path exists only in the packed view (Q4_FMT=0): a 4-bit matrix refuses rather than read the wrong texture layout"},
     {"FFN_PAIR", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "two output rows per FFN fragment (default on); FFN_PAIR=0 disables"},
     {"QKV_PAIR", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Act,
@@ -246,6 +246,8 @@ static const SwitchDef kSwitches[] = {
      "inline the q4 group decode into the kernel body"},
     {"Q4_MV4", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "the four-output q4 matvec form"},
+    {"Q4_LEAN", "1", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Q4,
+     "the q4 4x4 bodies' coordinate hoist: a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port, and off is the shipped builder's text byte for byte"},
     {"Q4_NOUNPACK", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "pricing arm: constant scale/min instead of the group plane (wrong weights)"},
 

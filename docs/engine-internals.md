@@ -687,9 +687,44 @@ deleted: `shaders_q4.cpp` reads **633 lines against 896**.  Four pricing probes
 retired with them (`Q4_QKV_FLAT`, `Q4_ADD_FIX`, `Q4_GATE_NESTED`, `Q4_NOMIN`),
 each with its measured reason in the switch row.
 
-**The strip is not a q4 win.**  K=2 on MiniMind3 q4 reads 264.80 against 173.54
-ms a token (+52%) and PPL 328.3090 against 326.8016, so it stays at K=1 for the
-q4 families even though one of the three (the gate) is a numerically exact pure
-unroll.  The lean body has no q4 form: its q8 rewrite is a coordinate hoist
-*plus* the -128 zero-point fold, and the q4 group-scale plane has no zero point,
-so only the hoist half would port -- a code change, not a switch.
+**The strip is a q4 instruction-cache loss.**  K=2 keeps the same TMU
+instructions a weight and the same texture quads, but it doubles each 4x4 loop
+body (2.3-5.1 KB -> 5.5-10.0 KB) past the VideoCore IV slice's 4 KB shared
+instruction cache.  Board, one probe binary, best of five a kernel, PERFCNT:
+on the two bodies that fit at K=1 (qkv 3.5 KB, gate 2.3 KB) the instruction
+cache misses go 91-132 -> 49,260-54,901 a draw and the stall (frag - exec -
+idle) 0.14-0.65 -> 1.41-3.69 ms; the add pair is already over 4 KB at K=1
+(5.1 KB, 22.9-36.0k misses, 0.79-1.22 ms stall), so K=2 only doubles the
+per-iteration misses and its stall rises 1.6-1.7x.  exec stays flat on the add
+pair and rises 13-21% on qkv and the gate (extra register-file moves: peak
+liveness 40-56 of 64 A/B slots against 28-43 at K=1), so nothing was removed
+that would pay for the stalls.  End to end on MiniMind3 q4 that is 173.54 ->
+264.80 ms a token (+52%) and PPL 326.8016 -> 328.3090, and it is why q4 stays
+at K=1 even though the gate is a numerically exact pure unroll.  q8 does not
+pay it: its strip bodies are 1.1-1.9 KB, inside the cache, which is why the
+same transform wins there.
+
+**What stays outside the generator.**  The packed-nibble pair
+(`matvec_i4_pair`, the two-pass FFN gate) is reached only with `Q4_FMT=0`;
+with the shipped 4-bit view `FFN_FUSE=0` used to run it against the wrong
+texture layout and answered PPL 29854.5577 against 327.7156 on the packed view,
+so that arm now refuses instead of answering with garbage, and `FFN_FUSE`
+keeps its q8 arm.  The P2 q4 trio is an Xe prefill path only (`pair_ok()`
+refuses INT4 when `needs_finish()`), and it is worth keeping there: on the
+laptop the paired warm prefill is 0.800 s against 1.012 s serial (median of
+three interleaved `PREFILL_REPEAT=4` pairs, 183-token prompt, q4), so the
+three builders stay and the digest table already pins their text.
+
+**The q4 lean body is the coordinate half, and it is worth 10%.**  Q4_LEAN
+(off by default) ports the running-float coordinate rewrite to the three 4x4
+families; the group plane has no zero point, so the q8 -128 fold has no q4
+form.  The emitter simulates the binary32 recurrence and refuses above 0.5
+texel (drift 0.0000 on every shape), so the emitted fetches are the shipped
+ones, and both PPL pins are exact on both machines (Xe 326.2876, board
+326.7886, q8's 276.1908 unchanged).  Board, five interleaved pairs,
+IGNORE_EOS=1 --gen 256, the canonical prompt: **183.753 -> 164.701 ms a token
+median (-19.05 ms, -10.4%)**, minimum 183.661 -> 164.364, all five pairs
+negative.  The switch stays off for now: the default path and the digest table
+are untouched, and test_kernel_gen pins the whole lean matrix (292 rows, 31 of
+them reached; every row the switch does not reach must be byte-identical to the
+shipped text).

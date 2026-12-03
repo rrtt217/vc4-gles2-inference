@@ -112,6 +112,90 @@ double lean_worst_drift(int cols4, int K, int iters) {
     return worst;
 }
 
+// The q4 4x4 coordinate hoist (Q4_LEAN, off by default).  Same licence as the
+// q8 lean: the emitted coordinate is compared with the shipped expression in
+// binary32, and the two must land in the same texel.  The q4 group plane has
+// no zero point, so this is the coordinate half only.
+struct LeanQ4Note {
+    int cols, step, k, iters;
+    bool ok;
+    string text;
+};
+LeanQ4Note g_lean_q4[16];
+int g_lean_q4_n = 0;
+
+// step: the columns one loop step covers (32 for the group families, 8 for the
+// flat gate); have_t: the step has an inner four-way loop (row/add pair) or is
+// flat (the gate).  X advances xadv texels and W wadv texels a step.
+double lean_q4_drift(int cols, int step, bool have_t, int K, int iters) {
+    const int c4 = cols / 4;
+    const int axw = cols / 2;  // I16_2: two activations a texel
+    const int wadv = step / 4;
+    const int xadv = step / 2;
+    const float itw = lean_literal(1.0 / c4);
+    const float ix = lean_literal(1.0 / axw);
+    const float wmul = lean_literal((double)wadv / c4);
+    const float w0 = lean_literal(0.5 / c4);
+    const float xmul = lean_literal((double)xadv / axw);
+    const float x0 = lean_literal(0.5 / axw);
+    double worst = 0.0;
+    for (int q = 0; q < iters; ++q) {
+        for (int k = 0; k < K; ++k) {
+            const int Q = q * K + k;
+            const float gq = (float)Q;  // exact: Q < 2^24
+            volatile float wq = gq * wmul + w0;
+            volatile float xq = gq * xmul + x0;
+            for (int t = 0; t < (have_t ? 4 : 1); ++t) {
+                // W: c0 and c1; the shipped form is (float(ix)+0.5)*itw
+                for (int u = 0; u < 2; ++u) {
+                    const int idx = Q * wadv + (have_t ? t * 2 : 0) + u;
+                    volatile float ship = ((float)idx + 0.5f) * itw;
+                    volatile float em = wq + (have_t ? (float)(t * 2) : 0.0f) * itw +
+                                        (u ? itw : 0.0f);
+                    const double d = std::fabs((double)em - (double)ship) * c4;
+                    if (d > worst) worst = d;
+                }
+                // X: four texels a step; the shipped form is (float(ix)+0.5)/axw
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = Q * xadv + (have_t ? t * 4 : 0) + j;
+                    volatile float ship = ((float)idx + 0.5f) / (float)axw;
+                    volatile float em = xq + (float)((have_t ? t * 4 : 0) + j) * ix;
+                    const double d = std::fabs((double)em - (double)ship) * axw;
+                    if (d > worst) worst = d;
+                }
+            }
+        }
+    }
+    return worst;
+}
+
+const LeanQ4Note& lean_note_q4(int cols, int step, bool have_t, int K, int iters) {
+    for (int i = 0; i < g_lean_q4_n; ++i) {
+        const LeanQ4Note& e = g_lean_q4[i];
+        if (e.cols == cols && e.step == step && e.k == K && e.iters == iters) return e;
+    }
+    LeanQ4Note& e = g_lean_q4[g_lean_q4_n < 16 ? g_lean_q4_n++ : 15];
+    e.cols = cols;
+    e.step = step;
+    e.k = K;
+    e.iters = iters;
+    e.ok = true;
+    const double drift = lean_q4_drift(cols, step, have_t, K, iters);
+    if (drift >= 0.5) {
+        fprintf(stderr, "kernel_gen: the q4 lean coordinate drifts %.4f texel on a "
+                        "%d-column body with K=%d (limit 0.5); refusing to emit it\n",
+                drift, cols, K);
+        e.ok = false;
+    }
+    char num[32];
+    snprintf(num, sizeof num, "%.4f", drift);
+    e.text = "// q4 lean: W=(Q*wadv+o+0.5)/COLS4 and X=(Q*xadv+o+0.5)/AXW "
+             "hoisted to a running G;\n// drift " + string(num) +
+             " texel of the 0.5-texel margin, so every fetch is the shipped "
+             "texel.\n";
+    return e;
+}
+
 // The q16 pair writers, byte for byte the strings shaders_q8.cpp uses.  They
 // live in that TU's anonymous namespace, so a generated body that needs the
 // same text has to carry its own copy; the golden test is what keeps the two
@@ -657,6 +741,143 @@ struct Emit {
                acc("s", k) + "+=sc*d+mn*xsum;";
     }
 
+    // ---- the q4 lean body (Q4_LEAN) ---------------------------------------
+    // Only the three 4x4 families' inline I16_2 bodies, and only when the
+    // caller asks: the shipped text is byte-identical without it, so the
+    // digest table and the matrix pin do not move by default.  The group
+    // plane has no zero point, so only the coordinate half exists here.
+    bool lean_q4_body() const {
+        if (!s.q4_lean || s.act != XFormat::I16_2 || !s.inline_decode) return false;
+        switch (s.family) {
+            case KFamily::Q4Row4:
+            case KFamily::Q4AddPair4:
+            case KFamily::Q4PairSwiglu4:
+                return true;
+            default:
+                return false;
+        }
+    }
+    string q4_lean_decls() const {
+        if (!lean_q4_body()) return string();
+        const bool flat = s.family == KFamily::Q4PairSwiglu4;
+        const LeanQ4Note& note = lean_note_q4(s.cols, flat ? 8 : 32, !flat, K, steps() / K);
+        if (!note.ok) abort();  // the message is printed by lean_note_q4()
+        string out = note.text;
+        out += "float G=0.0;";
+        out += "float q4ix=" + fnum(1.0 / x_texels(s.cols, s.act)) + ";";
+        return out;
+    }
+    // The four activation texels of one eight-column step, from the hoisted
+    // coordinate.  Identical dA/dB decode to q4_act's inline form.
+    string q4_lean_act(const char* idx) const {
+        const string I = string(idx);
+        return "vec4 t0=texture2D(X,vec2(xq+float(" + I + "*4+0)*q4ix,0.5));"
+               "vec4 t1=texture2D(X,vec2(xq+float(" + I + "*4+1)*q4ix,0.5));"
+               "vec4 t2=texture2D(X,vec2(xq+float(" + I + "*4+2)*q4ix,0.5));"
+               "vec4 t3=texture2D(X,vec2(xq+float(" + I + "*4+3)*q4ix,0.5));"
+               "float a0=dA(t0),a1=dB(t0),a2=dA(t1),a3=dB(t1),"
+               "a4=dA(t2),a5=dB(t2),a6=dA(t3),a7=dB(t3);"
+               "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
+    }
+    string q4_lean_act_at() const {
+        // The flat gate has no inner step loop: its four texels are j=0..3.
+        return "vec4 t0=texture2D(X,vec2(xq+float(0)*q4ix,0.5));"
+               "vec4 t1=texture2D(X,vec2(xq+float(1)*q4ix,0.5));"
+               "vec4 t2=texture2D(X,vec2(xq+float(2)*q4ix,0.5));"
+               "vec4 t3=texture2D(X,vec2(xq+float(3)*q4ix,0.5));"
+               "float a0=dA(t0),a1=dB(t0),a2=dA(t1),a3=dB(t1),"
+               "a4=dA(t2),a5=dB(t2),a6=dA(t3),a7=dB(t3);"
+               "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
+    }
+    string body_q4_row4_lean(int k) const {
+        const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
+        const string GROUPS = to_string(steps());
+        const string c4 = to_string(s.cols / 4);
+        const string axw = to_string(x_texels(s.cols, s.act));
+        const string DOT = "w0.x*xa.x+w0.y*xa.y+w0.z*xa.z+w0.w*xa.w+"
+                           "w1.x*xb.x+w1.y*xb.y+w1.z*xb.z+w1.w*xb.w";
+        return "float gq=" + GQ + ";"
+               "vec4 p=texture2D(P,vec2((gq+0.5)/float(" + GROUPS + "),vr));"
+               "float u=65280.0*15.0*ps,v=255.0*15.0*ps;"
+               "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
+               "float xsum=0.0,d=0.0;"
+               "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
+               ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
+               fnum(0.5 / x_texels(s.cols, s.act)) + ";"
+               "for(int t=0;t<4;t++){" + q4_lean_act("t") +
+               "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
+               "float c0=wq+float(t*2)*itw,c1=c0+itw;"
+               "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
+               "d+=" + DOT + ";}" +
+               acc("s", k) + "+=sc*d+mn*xsum;";
+    }
+    string body_q4_add_pair4_lean(int k) const {
+        const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
+        const string GROUPS = to_string(steps());
+        const auto D8 = [](const char* d, const char* w0, const char* w1) {
+            const string a(w0), c(w1);
+            return string(d) + "+=" + a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" +
+                   a + ".w*xa.w+" + c + ".x*xb.x+" + c + ".y*xb.y+" + c + ".z*xb.z+" +
+                   c + ".w*xb.w;";
+        };
+        return "float gq=" + GQ + ";"
+               "vec4 pa=texture2D(P,vec2((gq+0.5)/float(" + GROUPS + "),v0r));"
+               "vec4 pb=texture2D(P,vec2((gq+0.5)/float(" + GROUPS + "),v1r));"
+               "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;"
+               "float sa=pa.r*u1s+pa.g*v1s,sb=pb.r*u1s+pb.g*v1s;"
+               "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
+               "float xsum=0.0,dota=0.0,dotb=0.0;"
+               "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
+               ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
+               fnum(0.5 / x_texels(s.cols, s.act)) + ";"
+               "for(int q=0;q<4;q++){" + q4_lean_act("q") +
+               "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
+               "float c0=wq+float(q*2)*itw,c1=c0+itw;"
+               "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));" +
+               D8("dota", "wq0", "wq1") +
+               "vec4 wr0=texture2D(W,vec2(c0,v1r)),wr1=texture2D(W,vec2(c1,v1r));" +
+               D8("dotb", "wr0", "wr1") + "}" +
+               acc("s0", k) + "+=sa*dota+ma*xsum;" +
+               acc("s1", k) + "+=sb*dotb+mb*xsum;";
+    }
+    string body_q4_pair_swiglu4_lean(int k) const {
+        const string Q = q(k);
+        const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
+        const string GROUPS = to_string((s.cols + 31) / 32);
+        const auto DOT8 = [](const char* w0, const char* w1) {
+            const string a(w0), b(w1);
+            return a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" + a + ".w*xa.w+" +
+                   b + ".x*xb.x+" + b + ".y*xb.y+" + b + ".z*xb.z+" + b + ".w*xb.w";
+        };
+        return "float gq=" + GQ + ";"
+               "float wq=gq*" + fnum(2.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
+               ",xq=gq*" + fnum(4.0 / x_texels(s.cols, s.act)) + "+" +
+               fnum(0.5 / x_texels(s.cols, s.act)) + ";"
+               "int g=" + Q + "/4;"
+               "if(" + Q + "-g*4==0){"
+               "d1=0.0;d2=0.0;e1=0.0;e2=0.0;xsum=0.0;"
+               "float gp=(float(g)+0.5)/float(" + GROUPS + ");"
+               "vec4 q1=texture2D(P1,vec2(gp,v0r)),q2=texture2D(P2,vec2(gp,v0r));"
+               "vec4 p1=texture2D(P1,vec2(gp,v1r)),p2=texture2D(P2,vec2(gp,v1r));"
+               "sa1=q1.r*u1s+q1.g*v1s;sa2=q2.r*u2s+q2.g*v2s;"
+               "sb1=p1.r*u1s+p1.g*v1s;sb2=p2.r*u2s+p2.g*v2s;"
+               "ma1=x_i16raw(q1.ba)*ps1;ma2=x_i16raw(q2.ba)*ps2;"
+               "mb1=x_i16raw(p1.ba)*ps1;mb2=x_i16raw(p2.ba)*ps2;}" +
+               q4_lean_act_at() +
+               "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
+               "vec4 wt0=texture2D(W1,vec2(wq,v0r)),wt1=texture2D(W1,vec2(wq+itw,v0r));"
+               "d1+=" + DOT8("wt0", "wt1") + ";"
+               "vec4 wt2=texture2D(W2,vec2(wq,v0r)),wt3=texture2D(W2,vec2(wq+itw,v0r));"
+               "d2+=" + DOT8("wt2", "wt3") + ";"
+               "vec4 wt4=texture2D(W1,vec2(wq,v1r)),wt5=texture2D(W1,vec2(wq+itw,v1r));"
+               "e1+=" + DOT8("wt4", "wt5") + ";"
+               "vec4 wt6=texture2D(W2,vec2(wq,v1r)),wt7=texture2D(W2,vec2(wq+itw,v1r));"
+               "e2+=" + DOT8("wt6", "wt7") + ";"
+               "if(" + Q + "-g*4==3){"
+               "s10+=sa1*d1+ma1*xsum;s20+=sa2*d2+ma2*xsum;"
+               "s11+=sb1*e1+mb1*xsum;s21+=sb2*e2+mb2*xsum;}";
+    }
+
     string body(int k) const {
         switch (s.family) {
             case KFamily::PairLogits: return body_pair_logits(k);
@@ -674,9 +895,12 @@ struct Emit {
             case KFamily::T3Add: return body_t3(k);
             case KFamily::Q4Row: return body_q4_row(k);
             case KFamily::Q4Add: return body_q4_add(k);
-            case KFamily::Q4AddPair4: return body_q4_add_pair4(k);
-            case KFamily::Q4PairSwiglu4: return body_q4_pair_swiglu4(k);
-            case KFamily::Q4Row4: return body_q4_row4(k);
+            case KFamily::Q4AddPair4:
+                return lean_q4_body() ? body_q4_add_pair4_lean(k) : body_q4_add_pair4(k);
+            case KFamily::Q4PairSwiglu4:
+                return lean_q4_body() ? body_q4_pair_swiglu4_lean(k) : body_q4_pair_swiglu4(k);
+            case KFamily::Q4Row4:
+                return lean_q4_body() ? body_q4_row4_lean(k) : body_q4_row4(k);
         }
         return string();
     }
@@ -692,15 +916,20 @@ struct Emit {
         // The running coordinate advances once a loop step, after the K strip
         // chains; K=1 advances it after the one body, exactly as the probe did.
         if (lean_body()) out += "g+=" + fnum((double)K / (s.cols / 4)) + ";";
+        // ESSL 1.00 has no implicit int-to-float: the advance is a float literal.
+        if (lean_q4_body()) out += "G+=" + to_string(K) + ".0;";
         out += "}";
         return out;
     }
 
     string decls() const {
-        if (s.family == KFamily::Q4PairSwiglu4)
-            return "float sa1=0.0,ma1=0.0,sa2=0.0,ma2=0.0,sb1=0.0,mb1=0.0,sb2=0.0,mb2=0.0;"
-                   "float d1=0.0,d2=0.0,e1=0.0,e2=0.0,xsum=0.0;"
-                   "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;";
+        if (s.family == KFamily::Q4PairSwiglu4) {
+            string out = "float sa1=0.0,ma1=0.0,sa2=0.0,ma2=0.0,sb1=0.0,mb1=0.0,sb2=0.0,mb2=0.0;"
+                         "float d1=0.0,d2=0.0,e1=0.0,e2=0.0,xsum=0.0;"
+                         "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;";
+            out += q4_lean_decls();
+            return out;
+        }
         const char* const* a = accs();
         const int n = nacc();
         string out;
@@ -720,6 +949,7 @@ struct Emit {
             out += "float vr=(float(r)+0.5)/float(" + ROWS + "),itw=1.0/float(" +
                    to_string(s.cols / 4) + ");";
         out += lean_decls();
+        out += q4_lean_decls();
         return out;
     }
 
