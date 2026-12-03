@@ -54,6 +54,7 @@ static void kg_trace(const KMatvec& s, const std::string& key, bool ok) {
 
 static std::string mv_gen_hard(const KMatvec& s, std::string& key) {
     const std::string gen = kg_matvec(s);
+    kg_trace(s, key, !gen.empty());
     if (gen.empty()) {
         fprintf(stderr, "kernel_gen: unsupported spec for %s\n", key.c_str());
         abort();
@@ -70,15 +71,6 @@ static std::string mv_gen(const KMatvec& s, std::string& key, const std::string&
     if (gen.empty()) return shipped;
     key += "_k" + std::to_string(s.strip);
     return gen;
-}
-
-// The packed-nibble builders read Q4_HFAST/Q4_NOUNPACK/Q4_BFAST themselves
-// (shaders_q4.cpp); the emitter only knows the shipped decode, so a set probe
-// keeps the shipped builder instead of generating text that would disagree.
-static bool mv_q4_probe_free() {
-    static const bool v = !getenv("Q4_HFAST") && !getenv("Q4_NOUNPACK") &&
-                          !getenv("Q4_BFAST");
-    return v;
 }
 
 // The shipped 4x4 (Q4_FMT=rgba4) bodies are the generator's since 2026-12-03:
@@ -305,16 +297,11 @@ GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
     }
 
 GLuint GPU::x_i4_pair(int rows, int cols){
-        const string key = "xi4p_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_);
-        auto it = programs_.find(key);
-        if (it != programs_.end()) return it->second;
-        g_prog_key = key;
-        // This site builds a program without x_prog's text hash, so the two
-        // runtime GLSL switches have to be asked here too (glsl_io.h).
-        const string text = glsl_text(key, matvec_i4_pair(rows, cols, act_fmt_));
-        GLuint p = link_program(text);
-        programs_[key] = p;
-        return p;
+        // The packed-nibble pair gate (Q4_FMT=0), the generator's since
+        // 2026-12-03: K=1 is the retired builder's text byte for byte.
+        const string key = "xi4p_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                           x_format_name(act_fmt_);
+        return x_prog(key, mv_q4_gen(kg_q4_pair(rows, cols, act_fmt_, gpu_q4_shift()), key));
     }
 
 GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
@@ -326,8 +313,10 @@ GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
                 KMatvec s = kg_q4_pair_swiglu4(rows, cols, act_fmt_, inl, hs);
                 return x_prog(key, mv_q4_gen(s, key));
         }
-        return x_prog("xi4ps_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) + tail,
-                      matvec_i4_pair_swiglu(rows, cols, act_fmt_, inl, hs));
+        std::string key = "xi4ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + tail;
+        return x_prog(key, mv_q4_gen(kg_q4_pair_swiglu(rows, cols, act_fmt_, inl, hs,
+                                                       gpu_q4_shift()), key));
     }
 
 GLuint GPU::x_t3_pair(const Mat& m, bool wrow){
@@ -453,7 +442,10 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
         if (it != programs_.end()) return it->second;
         g_prog_key = key;
         string src;
-        if (!fmt4) src = matvec_i4_add_pair(rows, cols, xf, rf, res_fmt_, inl);
+        if (!fmt4) {
+                KMatvec s = kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, gpu_q4_shift());
+                src = mv_q4_gen(s, key);
+        }
         else {
                 KMatvec s = kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl);
                 src = mv_q4_gen(s, key);
@@ -490,12 +482,9 @@ GLuint GPU::x_i4(int rows, int cols, bool fmt4){
                 KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
                 return x_prog(key, mv_q4_gen(s, key));
         }
-        const string shipped = matvec_i4(rows, cols, act_fmt_, proj_fmt_, inl);
-        if (!mv_q4_probe_free())
-                return x_prog(key, shipped);
         KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, gpu_q4_shift());
         s.strip = mv_strip_k();
-        return x_prog(key, mv_gen(s, key, shipped));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
@@ -504,12 +493,9 @@ GLuint GPU::x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
                            x_format_name(rf) + "_" + x_format_name(res_fmt_);
         if (fmt4)
                 return x_prog(key, matvec_i4_add_4x4(rows, cols, xf, rf, res_fmt_));
-        const string shipped = matvec_i4_add(rows, cols, xf, rf, res_fmt_);
-        if (!mv_q4_probe_free())
-                return x_prog(key, shipped);
         KMatvec s = kg_q4_add(rows, cols, xf, rf, res_fmt_, gpu_q4_shift());
         s.strip = mv_strip_k();
-        return x_prog(key, mv_gen(s, key, shipped));
+        return x_prog(key, mv_gen_hard(s, key));
     }
 
 GLuint GPU::x_swiglu_pair(int hidden, int hs){

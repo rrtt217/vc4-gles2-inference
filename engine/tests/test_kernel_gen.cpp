@@ -346,23 +346,6 @@ void check_unsupported(const char* name, const KMatvec& s) {
 
 }  // namespace
 
-static bool matrix_one(const char* name, const string& gen, const string& ship,
-                        XFormat act, XFormat res, XFormat out, int inl) {
-    size_t i = 0;
-    while (i < gen.size() && i < ship.size() && gen[i] == ship[i]) ++i;
-    const bool same = gen == ship;
-    printf("MATRIX %-24s act=%-5s res=%-5s out=%-5s inl=%d same=%d size=%zu/%zu",
-           name, x_format_name(act), x_format_name(res), x_format_name(out), inl,
-           same ? 1 : 0, gen.size(), ship.size());
-    if (!same) {
-        printf(" first=%zu gen='%.24s' ship='%.24s'", i,
-               gen.empty() ? "<empty>" : gen.c_str() + i,
-               ship.empty() ? "<empty>" : ship.c_str() + i);
-    }
-    printf("\n");
-    return same;
-}
-
 static void matrix_single_add() {
     const int R = 768, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
@@ -398,6 +381,65 @@ static void matrix_q8_batch() {
         checks::fail(__FILE__, __LINE__, "q8 batch matrix pin is stale: " + h);
     }
     printf("ok    q8 batch matrix: %d rows, %s\n", rows, h.c_str());
+}
+
+// The packed-nibble q4 families (Q4_FMT=0).  The row and add are already the
+// generator's (Q4Row/Q4Add, compared below against their builders); the pair,
+// the fused pair-swiglu and the add-pair are new here.  Every axis the builders
+// take is compared byte for byte: act, the residual/out pair, inline decode and
+// both nibble-decode spellings (Q4_SHIFT), plus the hidden scale for the gate.
+static void matrix_q4_packed() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    struct QShape { int rows, cols; };
+    const QShape shapes[] = {{1216, 768}, {2432, 768}, {1536, 768}};
+    string pinned;
+    int rows = 0;
+    auto pin = [&](const char* name, const KMatvec& s) {
+        ++rows;
+        pinned += name;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    };
+    for (int sh = 0; sh < 2; ++sh) {
+        const bool bs = sh != 0;
+        for (XFormat a : acts) for (const QShape& q : shapes)
+            pin("Q4Pair", kg_q4_pair(q.rows, q.cols, a, bs));
+        for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl)
+            for (int hs = 0; hs <= 1; ++hs)
+                pin("Q4PairSwiglu", kg_q4_pair_swiglu(1216, 768, a, inl != 0, hs, bs));
+        for (XFormat a : acts) {
+            pin("Q4PairSwiglu/hs", kg_q4_pair_swiglu(2432, 768, a, true, 5, bs));
+            for (XFormat r : ios) for (XFormat o : ios)
+                pin("Q4AddPair", kg_q4_add_pair(768, 768, a, r, o, true, bs));
+            pin("Q4AddPair/gen", kg_q4_add_pair(768, 1216, a, XFormat::I16_2,
+                                                XFormat::I16_2, false, bs));
+        }
+    }
+    // The row and add families, whose builders this pin replaced: every shape
+    // the old goldens used, both decode spellings, both activation forms and
+    // the full store grid for the add.
+    for (int sh = 0; sh < 2; ++sh) {
+        const bool bs = sh != 0;
+        for (XFormat a : acts) for (const QShape& q : shapes)
+            for (int inl = 0; inl < 2; ++inl)
+                pin("Q4Row", kg_q4_row(q.rows, q.cols, a, XFormat::I24_1, inl != 0, bs));
+        for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios)
+            pin("Q4Add", kg_q4_add(768, 768, a, r, o, bs));
+        for (const QShape& q : shapes)
+            pin("Q4Add/shape", kg_q4_add(q.rows, q.cols, XFormat::I16_2, XFormat::I16_2,
+                                         XFormat::I16_2, bs));
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "e16a8c210343fa65e862b5bee953c2638c7afb0f75e9dcf6976e6a862ed4aa76";
+    if (h != want) {
+        printf("Q4PACKEDSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "packed q4 matrix pin is stale: " + h);
+    }
+    printf("ok    q4 packed matrix: %d rows, %s\n", rows, h.c_str());
 }
 
 // The q4 two-position (P2) trio is the generator's: Xe prefill only.  One
@@ -543,21 +585,9 @@ static void matrix_t3_pair() {
 // with no builder left to compare against, the sweep's whole output is hashed
 // into one constant instead.  Every act x res x out x inline combination is
 // still generated, so a byte anywhere still fails the test.
+// The GL_RGBA4 weight view (Q4_FMT=rgba4, the default q4 path): its three
+// families are the generator's, and this is the pin over every combination.
 static void matrix_q4() {
-    int rows = 0, bad = 0;
-    auto row = [&](const char* name, const string& gen, const string& ship,
-                   XFormat act, XFormat res, XFormat out, int inl) {
-        ++rows;
-        if (!matrix_one(name, gen, ship, act, res, out, inl)) ++bad;
-    };
-    row("Q4Row", kg_matvec(kg_q4_row(1536, 768, XFormat::I16_2, XFormat::I24_1, true, false)),
-        matvec_i4(1536, 768, XFormat::I16_2, XFormat::I24_1, true),
-        XFormat::I16_2, XFormat::I16_2, XFormat::I24_1, 1);
-    row("Q4Add", kg_matvec(kg_q4_add(1536, 768, XFormat::I16_2, XFormat::I16_2,
-                                     XFormat::I16_2, false)),
-        matvec_i4_add(1536, 768, XFormat::I16_2, XFormat::I16_2, XFormat::I16_2),
-        XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
-
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
     const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
@@ -593,12 +623,7 @@ static void matrix_q4() {
         printf("Q4MATRIXSHA %d rows %s\n", moved, h.c_str());
         checks::fail(__FILE__, __LINE__, "q4 matrix pin is stale: " + h);
     }
-    if (bad)
-        checks::fail(__FILE__, __LINE__, to_string(bad) + " of " + to_string(rows) +
-                                          " builder rows are not byte-identical");
-    else
-        printf("ok    q4 matrix: %d builder rows identical, %d pinned rows, %s\n",
-               rows, moved, h.c_str());
+    printf("ok    q4 4x4 matrix: %d pinned rows, %s\n", moved, h.c_str());
 }
 
 // The q4 lean coordinate hoist (Q4_LEAN).  It has no builder to compare
@@ -689,6 +714,7 @@ int main() {
     matrix_q8_batch();
     matrix_q8_merged();
     matrix_q4_p2();
+    matrix_q4_packed();
     matrix_t3_pair();
     matrix_q4();
     matrix_q4_lean();
@@ -741,30 +767,9 @@ int main() {
                                XFormat::I16_1, false, 768, 2));
 
     // The q4 codec: packed nibbles.  Both nibble decode spellings (the float
-    // byte path and the ES3 bitwise split) and both activation forms have a
-    // golden against the shipped builder.
-    for (const Shape& sh : shapes) {
-        g_q4_shift = false;
-        check_golden("q4_row/inline", kg_q4_row(sh.rows, sh.cols, XFormat::I16_2,
-                                                XFormat::I24_1, true, false),
-                     matvec_i4(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, true));
-        check_golden("q4_row/generic", kg_q4_row(sh.rows, sh.cols, XFormat::I16_2,
-                                                 XFormat::I24_1, false, false),
-                     matvec_i4(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, false));
-        check_golden("q4_add", kg_q4_add(sh.rows, sh.cols, XFormat::I16_2,
-                                         XFormat::I16_2, XFormat::I16_2, false),
-                     matvec_i4_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                   XFormat::I16_2));
-        g_q4_shift = true;
-        check_golden("q4_row/shift", kg_q4_row(sh.rows, sh.cols, XFormat::I16_2,
-                                               XFormat::I24_1, true, true),
-                     matvec_i4(sh.rows, sh.cols, XFormat::I16_2, XFormat::I24_1, true));
-        check_golden("q4_add/shift", kg_q4_add(sh.rows, sh.cols, XFormat::I16_2,
-                                               XFormat::I16_2, XFormat::I16_2, true),
-                     matvec_i4_add(sh.rows, sh.cols, XFormat::I16_2, XFormat::I16_2,
-                                   XFormat::I16_2));
-        g_q4_shift = false;
-    }
+    // byte path and the ES3 bitwise split), both activation forms, the store
+    // axis and every shape are pinned in matrix_q4_packed, where the builders
+    // used to be the reference.
 
     // The residual/store axis: a float32 store differs from the q16 add base,
     // so the store helper and the YST1Q/xs1 choice are text and get a golden.
@@ -772,9 +777,8 @@ int main() {
                                          XFormat::F32, false, 1536, 1),
                  matvec_t3_add(1536, 768, XFormat::I16_2, XFormat::F32, XFormat::F32,
                                false, 1536, 1));
-    check_golden("q4_add/f32", kg_q4_add(1536, 768, XFormat::I16_2, XFormat::F32,
-                                         XFormat::F32, false),
-                 matvec_i4_add(1536, 768, XFormat::I16_2, XFormat::F32, XFormat::F32));
+    // q4's store axis is in matrix_q4_packed's pin (the builder it compared
+    // against is gone).
     // kg_add_xrow's factory defaults res/out to I16_2; the caller sets the
     // formats it reads, exactly as gpu_select's wrapper does.
 

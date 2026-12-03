@@ -229,24 +229,13 @@ std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
 std::string p2_split(int rows, XFormat rf);
 std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                                bool wrow = false);
-std::string matvec_i4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.
 std::string matvec_q6(int rows, int cols, XFormat xf, XFormat of, bool wrow);
-std::string matvec_i4_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
-std::string matvec_i4_4x4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);
+// Q4_FMT=rgba4's single-row residual add (reached with RES=unpacked).  The
+// other 4x4 builders are the generator's now.
 std::string matvec_i4_add_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
-std::string matvec_i4_pair(int rows, int cols, XFormat xf);
-std::string matvec_i4_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, int hs = 0);
-// Q4_FMT=rgba4: the same gate with the weights bound as 4-bit texels, four per
-// texel and zero decode.  A separate builder so the packed text (and its
-// shader hash) cannot move.
-std::string matvec_i4_pair_swiglu_4x4(int rows, int cols, XFormat xf, bool inl = true, int hs = 0);
-std::string matvec_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool inl = true);
-std::string matvec_i4_add_pair_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                                   bool inl = true);
 
 // `hs` is the container's per-layer FFN-hidden scale exponent (metadata key
 // 15): the hidden is written as value * 2^-hs so it fits the q16 activation

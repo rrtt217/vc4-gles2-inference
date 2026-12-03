@@ -625,9 +625,9 @@ The two failures that taught this were a hard abort on `ACT=i8` and a PPL of
 1.6e21 on `RES=bf16`, both from deleting before the formats were covered.  A
 run that refuses is a bug; a run that answers with garbage is worse.
 
-What is left is what no matrix covers yet: the packed-nibble q4 pair/row/add
-(`Q4_FMT=0`, which also carries the two-pass q4 FFN gate) and the q6 family.
-The t3 row selectors are already behind `mv_gen` but no container reaches them.
+What is left is the q6 family and the q8 probe/two-position shapes (`gate2`,
+`p2`, `p2_add`, `add_xrow`, and the BiCross `ffn_mulgate`).  The t3 row selectors
+are already behind `mv_gen` but no container reaches them.
 
 ### The t3 pair families join (2026-12-03)
 
@@ -717,6 +717,38 @@ The pair prefill's numerics are unchanged: MiniMind3 q4 on Xe reads PPL
 families during a prefill (21/22/23, 224/112/112 specs on a two-token prompt),
 so the path is reached rather than merely spelled.
 
+### The packed-nibble q4 families join (2026-12-03)
+
+The five families `Q4_FMT=0` runs -- the row (`matvec_i4`), the single-row add,
+the FFN gate pair (`matvec_i4_pair`), its fused swiglu twin and the two-row add
+-- were the last q4 builders.  They are the packed stream: eight weights a texel
+and the nibble unpack in the body, so a family carries the `q4_taps` decode as
+text (both spellings, the float floor chain and the ES3 bitwise split) and the
+fused gate keeps the tree-summed group order the VC4 sum-order probe required.
+`test_kernel_gen` compared 656 rows byte for byte before the builders were
+retired -- act, the residual/out grid, the inline decode, both decode spellings,
+the hidden scale and the shapes -- and the sweep is one pin now.
+
+The digest table did not move: **207 programs / 11080 bytes**, including the
+`q4shift0/` and `q4shift1/` pairs.  That is worth stating because the dump forces
+the driver's nibble-decode query both ways; the generator entries ask
+`gpu_q4_shift()` rather than a literal, so the table still pins both texts and a
+future driver change cannot quietly unpin one.
+
+That retired four pricing arms with their last consumers: `Q4_HFAST`,
+`Q4_NOUNPACK`, `Q4_BFAST` and `Q4_MV4` are `Retired` rows with the reason;
+`Q4_W2_FLAT` stays because the 4x4 single-row add (the one q4 builder left, and
+not a matvec family the generator owns) still reads it.
+
+The arm's numbers, Xe at SEQ=768 on MiniMind3 q4: `Q4_FMT=0` **327.7156** (nll
+5.7921) with `FFN_FUSE` on and off, and the greedy answer unchanged -- a
+pristine 0c9c4ff binary reads the same 327.7156 and the same string.  The
+default path's pins held in the same run: q4 **326.2876**, q8 **272.5036** and
+`我是一个AI助手，我的存在是为了提供帮助和信息。`.  `KG_TRACE` names all five on a short
+run: Q4Row 248, Q4PairSwiglu 496 and Q4AddPair 2 with the shipped axes; Q4Pair
+496 with `FFN_FUSE=0`; Q4Add 744 with `RES=i16_1` (the packed add is the
+unpacked residual's arm).
+
 ## The q4 block joins the generator (2026-12-03)
 
 The 4-bit cells were the last large part of the engine that neither the emitter
@@ -772,12 +804,13 @@ at K=1 even though the gate is a numerically exact pure unroll.  q8 does not
 pay it: its strip bodies are 1.1-1.9 KB, inside the cache, which is why the
 same transform wins there.
 
-**What is still outside.**  The packed-nibble pair
-(`matvec_i4_pair`, the two-pass FFN gate) is reached only with `Q4_FMT=0`;
-with the shipped 4-bit view `FFN_FUSE=0` used to run it against the wrong
-texture layout and answered PPL 29854.5577 against 327.7156 on the packed view,
-so that arm now refuses instead of answering with garbage, and `FFN_FUSE`
-keeps its q8 arm.  The P2 q4 trio is an Xe prefill path only (`pair_ok()`
+**The packed-nibble arm.**  `Q4_FMT=0` runs the nibble-unpack families
+(`matvec_i4`, `matvec_i4_add`, `matvec_i4_pair`, `matvec_i4_pair_swiglu`,
+`matvec_i4_add_pair`); they are the generator's since 2026-12-03, at K=1 for the
+pair forms and at the same `MV_LOOP_STRIP` text as before for the row and the
+add.  With the shipped 4-bit view `FFN_FUSE=0` used to run the packed pair
+against the wrong texture layout and answered PPL 29854.5577 against 327.7156 on
+the packed view, so that arm still refuses instead of answering with garbage.  The P2 q4 trio is an Xe prefill path only (`pair_ok()`
 refuses INT4 when `needs_finish()`), and it is worth keeping there: on the
 laptop the paired warm prefill is 0.800 s against 1.012 s serial (median of
 three interleaved `PREFILL_REPEAT=4` pairs, 183-token prompt, q4).  It is the

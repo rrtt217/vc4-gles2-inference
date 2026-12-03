@@ -178,20 +178,30 @@ vector<Case> cases() {
         [] { KMatvec s = kg_i16_add(1536, 768, I16_2, I16_1, I16_1); s.strip=1; return kg_matvec(s); });
 
     // --- q4
-    add(v, "matvec_i4_6400x768_i16_2_inl", [] { return matvec_i4(6400, 768, I16_2, I24_1, true); });
-    add(v, "matvec_i4_6400x768_i16_2_gen", [] { return matvec_i4(6400, 768, I16_2, I24_1, false); });
-    add(v, "matvec_i4_add_768x768_i16_2_i16_1",
-        [] { return matvec_i4_add(768, 768, I16_2, I16_1, I16_1); });
-    add(v, "matvec_i4_pair_2432x768_i16_2",
-        [] { return matvec_i4_pair(2432, 768, I16_2); });
-    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_inl",
-        [] { return matvec_i4_pair_swiglu(2432, 768, I16_2, true); });
-    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_gen",
-        [] { return matvec_i4_pair_swiglu(2432, 768, I16_2, false); });
-    add(v, "matvec_i4_add_pair_768x768_i16_2_inl",
-        [] { return matvec_i4_add_pair(768, 768, I16_2, I16_2, I16_2, true); });
-    add(v, "matvec_i4_add_pair_768x768_i16_2_gen",
-        [] { return matvec_i4_add_pair(768, 768, I16_2, I16_2, I16_2, false); });
+    add(v, "matvec_i4_6400x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_row(6400, 768, I16_2, I24_1, true, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_6400x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_row(6400, 768, I16_2, I24_1, false, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_q4_add(768, 768, I16_2, I16_1, I16_1, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_2432x768_i16_2", [] {
+        KMatvec s = kg_q4_pair(2432, 768, I16_2, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_pair_swiglu(2432, 768, I16_2, true, 0, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_pair_swiglu(2432, 768, I16_2, false, 0, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_pair_768x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_add_pair(768, 768, I16_2, I16_2, I16_2, true, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_pair_768x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_add_pair(768, 768, I16_2, I16_2, I16_2, false, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
     // The q4 two-position family (4-bit view only), the same shapes as q8's.
     add(v, "matvec_i4_gate2_p2_2432x768",
         [] { KMatvec s = kg_q4_p2_gate(2432, 768); s.strip = 1; return kg_matvec(s); });

@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-178 switches: 33 permanent, 125 probe, 20 retired; 16 legacy spellings are translated.
+178 switches: 33 permanent, 121 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -203,13 +203,13 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `Q4_LEAN` <br><sub>`1`</sub> | `=1` | the q4 4x4 bodies' coordinate hoist: a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port, and off is the shipped builder's text byte for byte |
 | `Q4_SHIFT` | `0\|1` | Q4_SHIFT=0 forces the float nibble decode instead of the ESSL 3.00 shift |
-| `Q4_BFAST` | value | pricing arm: the fast block form of the q4 gate |
+| `Q4_BFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the four byte floors, which the generator now owns |
 | `Q4_FMT` | `rgba4\|0` | bind an INT4 matrix as GL_RGBA4 (dma-buf); Q4_FMT=0 keeps the packed view |
-| `Q4_HFAST` | value | pricing arm: the fast half form of the q4 gate |
+| `Q4_HFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it built the high nibble from the texel, and the generator spells only the shipped byte decode |
 | `Q4_IMPORT_CHECK` | value | after the first imported q4 surface, verify texel (0,0) end to end |
 | `Q4_INLINE` | value | inline the q4 group decode into the kernel body |
-| `Q4_MV4` | value | the four-output q4 matvec form |
-| `Q4_NOUNPACK` | value | pricing arm: constant scale/min instead of the group plane (wrong weights) |
+| `Q4_MV4` | value | 2026-12-03 retired with the packed-nibble q4 builders: it selected the vec4 tap form of matvec_i4_pair_swiglu, and the generator owns that body now (spelled only as it shipped) |
+| `Q4_NOUNPACK` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the nibble unpack with a constant scale, and the generator spells only the shipped decode |
 | `Q4_SCOPE` | `all\|attn\|ffn` | which parts Q4_WEIGHTS converts |
 | `Q4_SHIFT_NO_MESA` | value | skip the MESA ES 3.00 version override that Q4_SHIFT needs |
 | `Q4_SHIFT_VERBOSE` | value | report the q4 decode choice at startup |

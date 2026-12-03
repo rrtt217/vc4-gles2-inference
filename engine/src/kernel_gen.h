@@ -51,9 +51,13 @@ enum class KFamily : uint8_t {
     // (kg_supported refuses strip > 1) and the emitter spells the whole main.
     Q8PairSwigluMerged,  // both FFN gate/up chunk pairs, one draw
     Q8AddPairMerged,     // both down-projection chunks + the residual, one draw
-    // q4
+    // q4, the packed-nibble stream (Q4_FMT=0): eight weights a texel, the
+    // nibble unpack in the body.
     Q4Row,       // one row, packed nibbles, projection store
     Q4Add,       // one row, packed nibbles, residual add
+    Q4Pair,      // one row, two weight planes a fragment (the FFN gate)
+    Q4PairSwiglu,   // two rows, gate(W1)/up(W2) + swiglu in one draw
+    Q4AddPair,   // two rows, packed residual add
     // q4, the GL_RGBA4 weight view (Q4_FMT=rgba4, the default path).  A texel
     // is four 4-bit weights of one row, so a fragment's fetch is two texels an
     // eight-weight step and the sampler does the decode; the group scale plane
@@ -165,6 +169,10 @@ KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool
 KMatvec kg_q4_add_pair4(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl);
 KMatvec kg_q4_pair_swiglu4(int rows, int cols, XFormat act, bool inl, int hs);
 KMatvec kg_q4_row4(int rows, int cols, XFormat act, XFormat of, bool inl);
+KMatvec kg_q4_pair(int rows, int cols, XFormat act, bool q4_shift);
+KMatvec kg_q4_pair_swiglu(int rows, int cols, XFormat act, bool inl, int hs, bool q4_shift);
+KMatvec kg_q4_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl,
+                       bool q4_shift);
 KMatvec kg_q4_p2_gate(int rows, int cols);
 KMatvec kg_q4_p2_add(int rows, int cols, XFormat rf);
 KMatvec kg_q4_p2_add_p2(int rows, int cols);
