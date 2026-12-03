@@ -586,11 +586,11 @@ board at 300 MHz, best of five, QPU listings parsed from `VC4_DEBUG=qpu` with
 
 | kernel | formula | exec, K=1 | off by | ns/weight | both-slots-idle |
 |---|---:|---:|---:|---:|---:|
-| kg_pair_logits(1536,768) | 3840 | 23 896 | 6.22x | 2.46 | 5.7% |
-| kg_pair_swiglu(2432,768) | 3840 | 26 479 | 6.90x | 1.76 | 4.5% |
-| kg_add_pair(768,768) | 3840 | 23 723 | 6.18x | 2.66 | 5.7% |
-| kg_add_pair(768,1216) | 6080 | 37 499 | 6.17x | 2.62 | 5.7% |
-| kg_single_row(1536,768) | 3840 | 17 732 | 4.62x | 3.53 | 12.0% |
+| kg_q8_pair_logits(1536,768) | 3840 | 23 896 | 6.22x | 2.46 | 5.7% |
+| kg_q8_pair_swiglu(2432,768) | 3840 | 26 479 | 6.90x | 1.76 | 4.5% |
+| kg_q8_add_pair(768,768) | 3840 | 23 723 | 6.18x | 2.66 | 5.7% |
+| kg_q8_add_pair(768,1216) | 6080 | 37 499 | 6.17x | 2.62 | 5.7% |
+| kg_q8_single_row(1536,768) | 3840 | 17 732 | 4.62x | 3.53 | 12.0% |
 | kg_i16_row(768,512) | 5120 | 22 854 | 4.46x | 6.57 | 10.1% |
 
 Three things fall out of it, and the first one matters more than the table.
@@ -743,7 +743,7 @@ Three ways to silently misread this board's counters:
 
 ### The 124-instruction step, accounted, and the two rewrites that survive the strip (2026-12-02)
 
-Every instruction of the shipped `kg_pair_logits(1536,768)` loop body, assigned
+Every instruction of the shipped `kg_q8_pair_logits(1536,768)` loop body, assigned
 once (the per-index map is in `probes/instr_audit_notes.md`):
 
 | role | count |

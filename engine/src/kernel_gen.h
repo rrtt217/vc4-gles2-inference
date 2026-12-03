@@ -149,18 +149,18 @@ struct KMatvec {
 
 // The shipped axes, one factory a family.  A caller that leaves the spec
 // untouched gets the K=1 text the hand-written builder emits.
-KMatvec kg_pair_logits(int rows, int cols, bool wrow);
-KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs);
-KMatvec kg_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
-KMatvec kg_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
-KMatvec kg_pair_swiglu4(int rows, int cols, int hs);
-KMatvec kg_pair_fused(int rows, int cols, bool wrow);
-KMatvec kg_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs);
-KMatvec kg_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of);
-KMatvec kg_add(int rows, int cols, bool wrow);
-KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
-KMatvec kg_add_xrow(int rows, int cols, bool wrow);
-KMatvec kg_single_row(int rows, int cols, XFormat proj, bool wrow);
+KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow);
+KMatvec kg_q8_pair_swiglu(int rows, int cols, bool wrow, int hs);
+KMatvec kg_q8_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
+KMatvec kg_q8_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
+KMatvec kg_q8_pair_swiglu4(int rows, int cols, int hs);
+KMatvec kg_q8_pair_fused(int rows, int cols, bool wrow);
+KMatvec kg_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs);
+KMatvec kg_q8_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of);
+KMatvec kg_q8_add(int rows, int cols, bool wrow);
+KMatvec kg_q8_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
+KMatvec kg_q8_add_xrow(int rows, int cols, bool wrow);
+KMatvec kg_q8_single_row(int rows, int cols, XFormat proj, bool wrow);
 KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 

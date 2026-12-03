@@ -77,9 +77,9 @@ int main(int argc, char** argv) {
     printf("== pairswiglu4_probe ==\nrenderer %s\n%dx%d, uo=4 (activation +/-0.125), ws=1/1024\n",
            (const char*)glGetString(GL_RENDERER), rows, cols);
 
-    const string r2 = kg_matvec(kg_pair_swiglu(rows, cols, false, 0));
-    const string rf = kg_matvec(kg_pair_swiglu_fold(rows, cols, false, 0));
-    const string rl = kg_matvec(kg_pair_swiglu_lowreg(rows, cols, false, 0));
+    const string r2 = kg_matvec(kg_q8_pair_swiglu(rows, cols, false, 0));
+    const string rf = kg_matvec(kg_q8_pair_swiglu_fold(rows, cols, false, 0));
+    const string rl = kg_matvec(kg_q8_pair_swiglu_lowreg(rows, cols, false, 0));
     // Two accumulators only: one row per pass, two columns of activations at
     // a time.  This is the harshest register cut; it re-fetches X once per
     // row, so its fetch count is NOT the candidate we would ship.
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
         "float v0=sl(qz(s0*ws1),qz(s1*ws2));s0=0.0;s1=0.0;" +
         col("r1", "s0", "s1") +
         "float v1=sl(qz(s0*ws1),qz(s1*ws2));gl_FragColor=x_st2(v0,v1);}";
-    const string r4 = kg_matvec(kg_pair_swiglu4(rows, cols, 0));
+    const string r4 = kg_matvec(kg_q8_pair_swiglu4(rows, cols, 0));
     if (r2.empty() || rf.empty() || rl.empty() || r4.empty()) { printf("kernel_gen emitted nothing\n"); return 1; }
     printf("R2 text %zu B, RF %zu B, RL %zu B, R4 %zu B\n", r2.size(), rf.size(), rl.size(), r4.size());
 

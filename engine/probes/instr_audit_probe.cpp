@@ -371,32 +371,32 @@ static bool q4_4x4(const KMatvec& s) {
 // format as the caller's parameter.  A caller that sets only act gets the
 // shipped spec otherwise (res/out/proj stay the family's defaults).
 static KMatvec spec_pair_logits(XFormat a) {
-    KMatvec s = kg_pair_logits(1536, 768, false);
+    KMatvec s = kg_q8_pair_logits(1536, 768, false);
     s.act = a;
     return s;
 }
 static KMatvec spec_pair_logits_6400(XFormat a) {
-    KMatvec s = kg_pair_logits(6400, 768, false);
+    KMatvec s = kg_q8_pair_logits(6400, 768, false);
     s.act = a;
     return s;
 }
 static KMatvec spec_pair_swiglu(XFormat a) {
-    KMatvec s = kg_pair_swiglu(2432, 768, false, 0);
+    KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0);
     s.act = a;
     return s;
 }
 static KMatvec spec_add_pair_768(XFormat a) {
-    KMatvec s = kg_add_pair(768, 768, false, false);
+    KMatvec s = kg_q8_add_pair(768, 768, false, false);
     s.act = a;
     return s;
 }
 static KMatvec spec_add_pair_1216(XFormat a) {
-    KMatvec s = kg_add_pair(768, 1216, false, false);
+    KMatvec s = kg_q8_add_pair(768, 1216, false, false);
     s.act = a;
     return s;
 }
 static KMatvec spec_single_row(XFormat a) {
-    KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false);
+    KMatvec s = kg_q8_single_row(1536, 768, XFormat::I24_1, false);
     s.act = a;
     return s;
 }
@@ -422,19 +422,19 @@ struct RpfArm {
 };
 static vector<RpfArm> rpf_arms(int rpf) {
     vector<RpfArm> a;
-    {   KMatvec s = kg_pair_logits(1536, 768, false); s.rows_per_frag = rpf;
-        a.push_back({"kg_pair_logits(1536,768)", s}); }
-    {   KMatvec s = kg_add_pair(768, 768, false, false); s.rows_per_frag = rpf;
-        a.push_back({"kg_add_pair(768,768)", s}); }
-    {   KMatvec s = kg_add_pair(768, 1216, false, false); s.rows_per_frag = rpf;
-        a.push_back({"kg_add_pair(768,1216)", s}); }
-    {   KMatvec s = kg_single_row(1536, 768, XFormat::I24_1, false); s.rows_per_frag = rpf;
-        a.push_back({"kg_single_row(1536,768)", s}); }
+    {   KMatvec s = kg_q8_pair_logits(1536, 768, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_q8_pair_logits(1536,768)", s}); }
+    {   KMatvec s = kg_q8_add_pair(768, 768, false, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_q8_add_pair(768,768)", s}); }
+    {   KMatvec s = kg_q8_add_pair(768, 1216, false, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_q8_add_pair(768,1216)", s}); }
+    {   KMatvec s = kg_q8_single_row(1536, 768, XFormat::I24_1, false); s.rows_per_frag = rpf;
+        a.push_back({"kg_q8_single_row(1536,768)", s}); }
     // The control pair at one shape: 2 rows (q16 pair out, shipped) and 4 rows
     // (u8 out, the emitter's only 4-row store).
-    a.push_back({"kg_pair_swiglu(1216,768)", kg_pair_swiglu(1216, 768, false, 0)});
+    a.push_back({"kg_q8_pair_swiglu(1216,768)", kg_q8_pair_swiglu(1216, 768, false, 0)});
     if (rpf == 4)
-        a.push_back({"kg_pair_swiglu4(1216,768)", kg_pair_swiglu4(1216, 768, 0)});
+        a.push_back({"kg_q8_pair_swiglu4(1216,768)", kg_q8_pair_swiglu4(1216, 768, 0)});
     return a;
 }
 
@@ -483,17 +483,17 @@ static vector<Case> make_cases(int strip, int rpf, int families) {
     };
 
     if (families != 2) {
-        all_acts("kg_pair_logits(1536,768)", spec_pair_logits);
-        all_acts("kg_add_pair(768,768)", spec_add_pair_768);
-        all_acts("kg_add_pair(768,1216)", spec_add_pair_1216);
-        all_acts("kg_pair_swiglu(2432,768)", spec_pair_swiglu);
-        all_acts("kg_single_row(1536,768)", spec_single_row);
+        all_acts("kg_q8_pair_logits(1536,768)", spec_pair_logits);
+        all_acts("kg_q8_add_pair(768,768)", spec_add_pair_768);
+        all_acts("kg_q8_add_pair(768,1216)", spec_add_pair_1216);
+        all_acts("kg_q8_pair_swiglu(2432,768)", spec_pair_swiglu);
+        all_acts("kg_q8_single_row(1536,768)", spec_single_row);
         // Two shapes the audit measured that the format sweep does not cover,
         // kept at the default format so the previous table stays comparable.
         for (KMatvec (*spec)(XFormat) : {spec_pair_logits_6400, spec_i16_row}) {
             Case c;
             c.spec = spec(XFormat::I16_2);
-            c.name = c.spec.rows == 6400 ? "kg_pair_logits(6400,768)/x16_2"
+            c.name = c.spec.rows == 6400 ? "kg_q8_pair_logits(6400,768)/x16_2"
                                          : "kg_i16_row(768,512)/x16_2";
             finish(c);
         }

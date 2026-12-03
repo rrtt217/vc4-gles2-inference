@@ -2102,7 +2102,7 @@ bool kg_supported(const KMatvec& s) {
 
 }  // namespace
 
-KMatvec kg_pair_logits(int rows, int cols, bool wrow) {
+KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8PairLogits;
     s.rows = rows;
@@ -2126,7 +2126,7 @@ KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wr
     return s;
 }
 
-KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs) {
+KMatvec kg_q8_pair_swiglu(int rows, int cols, bool wrow, int hs) {
     KMatvec s;
     s.family = KFamily::Q8PairSwiglu;
     s.rows = rows;
@@ -2138,19 +2138,19 @@ KMatvec kg_pair_swiglu(int rows, int cols, bool wrow, int hs) {
     return s;
 }
 
-KMatvec kg_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs) {
-    KMatvec s = kg_pair_swiglu(rows, cols, wrow, hs);
+KMatvec kg_q8_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs) {
+    KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
     s.lowreg = true;
     return s;
 }
 
-KMatvec kg_pair_swiglu_fold(int rows, int cols, bool wrow, int hs) {
-    KMatvec s = kg_pair_swiglu(rows, cols, wrow, hs);
+KMatvec kg_q8_pair_swiglu_fold(int rows, int cols, bool wrow, int hs) {
+    KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
     s.fold = true;
     return s;
 }
 
-KMatvec kg_pair_swiglu4(int rows, int cols, int hs) {
+KMatvec kg_q8_pair_swiglu4(int rows, int cols, int hs) {
     KMatvec s;
     s.family = KFamily::Q8PairSwiglu;
     s.rows = rows;
@@ -2161,7 +2161,7 @@ KMatvec kg_pair_swiglu4(int rows, int cols, int hs) {
     return s;
 }
 
-KMatvec kg_pair_fused(int rows, int cols, bool wrow) {
+KMatvec kg_q8_pair_fused(int rows, int cols, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8PairFused;
     s.rows = rows;
@@ -2172,7 +2172,7 @@ KMatvec kg_pair_fused(int rows, int cols, bool wrow) {
     return s;
 }
 
-KMatvec kg_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs) {
+KMatvec kg_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs) {
     KMatvec s;
     s.family = KFamily::Q8PairSwigluMerged;
     s.rows = n1;
@@ -2185,7 +2185,7 @@ KMatvec kg_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs) {
     return s;
 }
 
-KMatvec kg_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of) {
+KMatvec kg_q8_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of) {
     KMatvec s;
     s.family = KFamily::Q8AddPairMerged;
     s.rows = rows;
@@ -2198,7 +2198,7 @@ KMatvec kg_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XF
     return s;
 }
 
-KMatvec kg_add(int rows, int cols, bool wrow) {
+KMatvec kg_q8_add(int rows, int cols, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8Add;
     s.rows = rows;
@@ -2211,7 +2211,7 @@ KMatvec kg_add(int rows, int cols, bool wrow) {
     return s;
 }
 
-KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow) {
+KMatvec kg_q8_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow) {
     KMatvec s;
     s.family = KFamily::Q8AddPair;
     s.rows = rows;
@@ -2226,7 +2226,7 @@ KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow) 
     return s;
 }
 
-KMatvec kg_add_xrow(int rows, int cols, bool wrow) {
+KMatvec kg_q8_add_xrow(int rows, int cols, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8AddXRow;
     s.rows = rows;
@@ -2238,7 +2238,7 @@ KMatvec kg_add_xrow(int rows, int cols, bool wrow) {
     return s;
 }
 
-KMatvec kg_single_row(int rows, int cols, XFormat proj, bool wrow) {
+KMatvec kg_q8_single_row(int rows, int cols, XFormat proj, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8SingleRow;
     s.rows = rows;

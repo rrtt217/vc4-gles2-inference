@@ -367,7 +367,7 @@ static void matrix_q8_pair_logits() {
     string pinned;
     int rows = 0;
     for (const LShape& sh : shapes) for (XFormat a : acts) for (int wr = 0; wr < 2; ++wr) {
-        KMatvec s = kg_pair_logits(sh.rows, sh.cols, wr != 0);
+        KMatvec s = kg_q8_pair_logits(sh.rows, sh.cols, wr != 0);
         s.act = a;
         ++rows;
         char sub[32];
@@ -410,7 +410,7 @@ static void matrix_q8_add_pair() {
     };
     for (const PShape& sh : shapes) for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl)
         for (int wr = 0; wr < 2; ++wr) for (int b = 0; b < 2; ++b) {
-            KMatvec s = kg_add_pair(sh.rows, sh.cols, wr != 0, b != 0);
+            KMatvec s = kg_q8_add_pair(sh.rows, sh.cols, wr != 0, b != 0);
             s.act = a;
             s.res = XFormat::I16_2;
             s.out = XFormat::I16_2;
@@ -422,7 +422,7 @@ static void matrix_q8_add_pair() {
     // The base/store grid (the generic arm) at one shape, both row-scale forms.
     for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios)
         for (int wr = 0; wr < 2; ++wr) {
-            KMatvec s = kg_add_pair(768, 768, wr != 0, false);
+            KMatvec s = kg_q8_add_pair(768, 768, wr != 0, false);
             s.act = a;
             s.res = r;
             s.out = o;
@@ -438,7 +438,7 @@ static void matrix_q8_add_pair() {
     // exactly that one byte.  The generator's spelling is the shipped one and
     // must not move for cosmetics.
     for (int wr = 0; wr < 2; ++wr) for (int inl = 0; inl < 2; ++inl) {
-        KMatvec s = kg_add_pair(768, 768, wr != 0, false, "xr");
+        KMatvec s = kg_q8_add_pair(768, 768, wr != 0, false, "xr");
         s.act = XFormat::I16_2;
         s.res = XFormat::I16_2;
         s.out = XFormat::I16_2;
@@ -476,7 +476,7 @@ static void matrix_q8_add() {
     };
     for (const AShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
         for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr) {
-            KMatvec s = kg_add(sh.rows, sh.cols, wr != 0);
+            KMatvec s = kg_q8_add(sh.rows, sh.cols, wr != 0);
             s.act = a;
             s.res = r;
             s.out = o;
@@ -532,7 +532,7 @@ static void matrix_q8_add_xrow() {
     int rows = 0;
     for (const XShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
         for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr) {
-            KMatvec s = kg_add_xrow(sh.rows, sh.cols, wr != 0);
+            KMatvec s = kg_q8_add_xrow(sh.rows, sh.cols, wr != 0);
             s.act = a;
             s.res = r;
             s.out = o;
@@ -783,20 +783,20 @@ static void matrix_q8_merged() {
         pinned += '\n';
     };
     for (XFormat a : acts) for (int hs = 0; hs <= 5; ++hs)
-        pin("Q8PairSwigluMerged/1216x1216x768", kg_pair_swiglu_merged(1216, 1216, 768, a, hs));
+        pin("Q8PairSwigluMerged/1216x1216x768", kg_q8_pair_swiglu_merged(1216, 1216, 768, a, hs));
     for (XFormat a : acts) for (int hs = 0; hs <= 1; ++hs)
-        pin("Q8PairSwigluMerged/1024x1408x1024", kg_pair_swiglu_merged(1024, 1408, 1024, a, hs));
-    pin("Q8PairSwigluMerged/8x0x768", kg_pair_swiglu_merged(8, 0, 768, XFormat::I16_2, 0));
+        pin("Q8PairSwigluMerged/1024x1408x1024", kg_q8_pair_swiglu_merged(1024, 1408, 1024, a, hs));
+    pin("Q8PairSwigluMerged/8x0x768", kg_q8_pair_swiglu_merged(8, 0, 768, XFormat::I16_2, 0));
     struct MShape { int rows, cols_half; };
     const MShape mshapes[] = {{768, 1216}, {768, 768}, {1280, 1024}, {64, 64}};
     for (const MShape& sh : mshapes)
-        pin("Q8AddPairMerged", kg_add_pair_merged(sh.rows, sh.cols_half, XFormat::I16_2,
+        pin("Q8AddPairMerged", kg_q8_add_pair_merged(sh.rows, sh.cols_half, XFormat::I16_2,
                                                   XFormat::I16_2, XFormat::I16_2));
     int refused = 0;
     for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) {
         if (a == XFormat::I16_2 && r == XFormat::I16_2 && o == XFormat::I16_2) continue;
         ++refused;
-        if (!kg_matvec(kg_add_pair_merged(768, 1216, a, r, o)).empty())
+        if (!kg_matvec(kg_q8_add_pair_merged(768, 1216, a, r, o)).empty())
             checks::fail(__FILE__, __LINE__,
                          string("Q8AddPairMerged/refused: the ") + x_format_name(a) + "/" +
                              x_format_name(r) + "/" + x_format_name(o) +
@@ -1000,13 +1000,13 @@ int main() {
     // The four q8 families, K=1: byte for byte the shipped builder.
     for (const Shape& sh : shapes) {
         {
-            KMatvec g = kg_pair_swiglu(2432, 768, false, 0);
+            KMatvec g = kg_q8_pair_swiglu(2432, 768, false, 0);
             g.inline_decode = false;
             g.strip = 1;
             check_gen_sha("pair_swiglu/gen/2432x768", kg_matvec(g), "97df100cf1d51b499768dedfcd3dc71b7c79fe91e0b1e68d69dfad12ce70325a");
         }
         {
-            KMatvec g = kg_add_pair(768, 768, false, false);
+            KMatvec g = kg_q8_add_pair(768, 768, false, false);
             g.inline_decode = false;
             g.strip = 1;
             check_gen_sha("add_pair/gen/768x768", kg_matvec(g), "f024035b29aecf794c3eb3b0c70f43813b3c4d4bbd1660ab230129e300fd4e38");
@@ -1054,18 +1054,18 @@ int main() {
                                false, 1536, 1));
     // q4's store axis is in matrix_q4_packed's pin (the builder it compared
     // against is gone).
-    // kg_add_xrow's factory defaults res/out to I16_2; the caller sets the
+    // kg_q8_add_xrow's factory defaults res/out to I16_2; the caller sets the
     // formats it reads, exactly as gpu_select's wrapper does.
 
     // The strip axis: every emitted family, K=2 and K=4.
     for (int K : {2, 4}) {
-        check_strip("pair_logits", kg_pair_logits(1536, 768, false), "s0", 2, 192, K);
-        check_strip("pair_swiglu", kg_pair_swiglu(1536, 768, false, 0), "s10", 4, 192, K);
-        check_strip("pair_fused", kg_pair_fused(1536, 768, false), "s1", 2, 192, K);
-        check_strip("add", kg_add(1536, 768, false), "s", 1, 192, K);
-        check_strip("add_xrow", kg_add_xrow(1536, 768, false), "s", 1, 192, K);
-        check_strip("add_pair", kg_add_pair(1536, 768, false, false), "s0", 2, 192, K);
-        check_strip("single_row", kg_single_row(1536, 768, XFormat::I24_1, false), "s", 1, 192, K);
+        check_strip("pair_logits", kg_q8_pair_logits(1536, 768, false), "s0", 2, 192, K);
+        check_strip("pair_swiglu", kg_q8_pair_swiglu(1536, 768, false, 0), "s10", 4, 192, K);
+        check_strip("pair_fused", kg_q8_pair_fused(1536, 768, false), "s1", 2, 192, K);
+        check_strip("add", kg_q8_add(1536, 768, false), "s", 1, 192, K);
+        check_strip("add_xrow", kg_q8_add_xrow(1536, 768, false), "s", 1, 192, K);
+        check_strip("add_pair", kg_q8_add_pair(1536, 768, false, false), "s0", 2, 192, K);
+        check_strip("single_row", kg_q8_single_row(1536, 768, XFormat::I24_1, false), "s", 1, 192, K);
         check_strip("i16_row", kg_i16_row(1536, 768, XFormat::I16_2, XFormat::I24_1), "s", 1, 384, K);
         check_strip("i16_add", kg_i16_add(1536, 768, XFormat::I16_2, XFormat::I16_1,
                                           XFormat::I16_1), "s", 1, 384, K);
@@ -1107,13 +1107,13 @@ int main() {
     // strip values, plus the two shapes the runtime uses (1536/6400-row logits,
     // 768- and 1216-column add-pair).  A byte change to the rewrite moves a row.
     for (int K : {1, 2, 4}) {
-        check_lean("pair_logits/1536x768", kg_pair_logits(1536, 768, false), K);
-        check_lean("pair_swiglu/2432x768", kg_pair_swiglu(2432, 768, false, 0), K);
-        check_lean("pair_fused/2432x768", kg_pair_fused(2432, 768, false), K);
-        check_lean("add_pair/768x768", kg_add_pair(768, 768, false, false), K);
+        check_lean("pair_logits/1536x768", kg_q8_pair_logits(1536, 768, false), K);
+        check_lean("pair_swiglu/2432x768", kg_q8_pair_swiglu(2432, 768, false, 0), K);
+        check_lean("pair_fused/2432x768", kg_q8_pair_fused(2432, 768, false), K);
+        check_lean("add_pair/768x768", kg_q8_add_pair(768, 768, false, false), K);
     }
-    check_lean("pair_logits/6400x768", kg_pair_logits(6400, 768, false), 2);
-    check_lean("add_pair/768x1216", kg_add_pair(768, 1216, false, false), 2);
+    check_lean("pair_logits/6400x768", kg_q8_pair_logits(6400, 768, false), 2);
+    check_lean("add_pair/768x1216", kg_q8_add_pair(768, 1216, false, false), 2);
 
     // The rewrite is confined to the inline I16_2 body.  On the formats it was
     // not measured on, a lean spec must be the shipped text byte for byte, so
@@ -1122,15 +1122,15 @@ int main() {
     {
         struct NoOp { const char* name; KMatvec spec; };
         const NoOp no_ops[] = {
-            {"pair_logits/act=i8", [] { KMatvec s = kg_pair_logits(1536, 768, false);
+            {"pair_logits/act=i8", [] { KMatvec s = kg_q8_pair_logits(1536, 768, false);
                                         s.act = XFormat::I8_4; return s; }()},
-            {"pair_fused/act=i8", [] { KMatvec s = kg_pair_fused(2432, 768, false);
+            {"pair_fused/act=i8", [] { KMatvec s = kg_q8_pair_fused(2432, 768, false);
                                        s.act = XFormat::I8_4; return s; }()},
-            {"add_pair/res=i16_1", [] { KMatvec s = kg_add_pair(768, 768, false, false);
+            {"add_pair/res=i16_1", [] { KMatvec s = kg_q8_add_pair(768, 768, false, false);
                                         s.res = XFormat::I16_1; s.out = XFormat::I16_1; return s; }()},
-            {"pair_swiglu/generic", [] { KMatvec s = kg_pair_swiglu(2432, 768, false, 0);
+            {"pair_swiglu/generic", [] { KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0);
                                          s.inline_decode = false; return s; }()},
-            {"pair_swiglu4/u8", [] { KMatvec s = kg_pair_swiglu4(2432, 768, 0); return s; }()},
+            {"pair_swiglu4/u8", [] { KMatvec s = kg_q8_pair_swiglu4(2432, 768, 0); return s; }()},
         };
         for (const NoOp& n : no_ops) {
             KMatvec s = n.spec;
@@ -1150,33 +1150,33 @@ int main() {
     // counts are NOT one of those: they are legitimate logits tiles now (and
     // were before the gate started refusing them).
     {
-        KMatvec s = kg_pair_logits(1536, 770, false);
+        KMatvec s = kg_q8_pair_logits(1536, 770, false);
         check_unsupported("pair_logits/cols%4", s);
     }
     {
-        KMatvec s = kg_pair_logits(1536, 768, false);
+        KMatvec s = kg_q8_pair_logits(1536, 768, false);
         s.strip = 5;
         check_unsupported("pair_logits/strip does not divide", s);
     }
     {
-        KMatvec s = kg_add(1536, 768, false);
+        KMatvec s = kg_q8_add(1536, 768, false);
         s.xrow = "xr";
         check_unsupported("add/xrow", s);
     }
     // PairLogits and SingleRow's builders have no inline/generic choice; the
     // axis is ignored rather than refusing the spec.
     {
-        KMatvec s = kg_add(1536, 768, false);
+        KMatvec s = kg_q8_add(1536, 768, false);
         s.inline_decode = false;
         check_unsupported("add/generic decode", s);
     }
     {
-        KMatvec s = kg_add_xrow(1536, 768, false);
+        KMatvec s = kg_q8_add_xrow(1536, 768, false);
         s.res = XFormat::I8_4;
         check_unsupported("add_xrow/res=i8", s);
     }
     {
-        KMatvec s = kg_single_row(1536, 768, XFormat::I8_4, false);
+        KMatvec s = kg_q8_single_row(1536, 768, XFormat::I8_4, false);
         check_unsupported("single_row/proj=i8", s);
     }
     {

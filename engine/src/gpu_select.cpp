@@ -139,7 +139,7 @@ using std::string;
 using std::to_string;
 
 GLuint GPU::x_q8(int rows, int cols, bool wrow){
-        KMatvec s = kg_single_row(rows, cols, proj_fmt_, wrow);
+        KMatvec s = kg_q8_single_row(rows, cols, proj_fmt_, wrow);
         s.act = act_fmt_;
         s.strip = mv_strip_k();
         std::string key = "xq8_" + to_string(rows) + "_" + to_string(cols) + "_" +
@@ -205,7 +205,7 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         // interleaved on one binary.
         const char* v = getenv("FFN_SW_INLINE");
         const bool inl = !(v && strcmp(v, "0") == 0);
-        KMatvec s = kg_pair_swiglu(rows, cols, wrow, hs);
+        KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
         s.act = act_fmt_;
         s.inline_decode = inl;
         s.strip = mv_strip_k();
@@ -296,7 +296,7 @@ GLuint GPU::x_p2_split(int rows){
     }
 
 GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
-        KMatvec s = kg_pair_fused(rows, cols, wrow);
+        KMatvec s = kg_q8_pair_fused(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = mv_strip_k();
         s.lean = mv_lean();
@@ -376,7 +376,7 @@ GLuint GPU::x_t3_p2_add_p2(const Mat& m, bool wrow){
 
 GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         // `rf` is the base's format; the store is always the residual's.
-        KMatvec s = kg_add(rows, cols, wrow);
+        KMatvec s = kg_q8_add(rows, cols, wrow);
         s.act = xf;
         s.res = rf;
         s.out = res_fmt_;
@@ -388,7 +388,7 @@ GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
     }
 
 GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
-        KMatvec s = kg_add_xrow(rows, cols, wrow);
+        KMatvec s = kg_q8_add_xrow(rows, cols, wrow);
         s.act = xf;
         s.res = res_fmt_;
         s.out = res_fmt_;
@@ -400,7 +400,7 @@ GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
 }
 
 GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
-        KMatvec s = kg_add_pair(rows, cols, wrow, /*bias=*/false, "xr");
+        KMatvec s = kg_q8_add_pair(rows, cols, wrow, /*bias=*/false, "xr");
         s.act = xf;
         s.res = res_fmt_;
         s.out = res_fmt_;
@@ -423,7 +423,7 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
         const bool inl = !(v && strcmp(v, "0") == 0);
         // rf is the base's format and res_fmt_ the store's; both belong in the
         // key, and the fast path only applies when all three coincide.
-        KMatvec s = kg_add_pair(rows, cols, wrow, bias);
+        KMatvec s = kg_q8_add_pair(rows, cols, wrow, bias);
         s.act = xf;
         s.res = rf;
         s.out = res_fmt_;
@@ -749,7 +749,7 @@ GLuint GPU::x_top2(int rows, int chunk){
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
-        KMatvec s = kg_pair_logits(rows, cols, wrow);
+        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = mv_strip_k();
         s.lean = mv_lean();
@@ -774,7 +774,7 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
     }
 
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
-        KMatvec s = kg_pair_logits(rows, cols, wrow);
+        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;
         s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
         s.lean = mv_lean();
@@ -791,13 +791,13 @@ GLuint GPU::x_ffn_merged_swiglu(int n1, int n2, int cols, int hs){
         std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
                           to_string(cols) + "_" + x_format_name(ffn_fmt_) +
                           (hs ? "_h" + to_string(hs) : "");
-        return x_prog(key, mv_gen_k1(kg_pair_swiglu_merged(n1, n2, cols, ffn_fmt_, hs), key));
+        return x_prog(key, mv_gen_k1(kg_q8_pair_swiglu_merged(n1, n2, cols, ffn_fmt_, hs), key));
 }
 
 GLuint GPU::x_matvec_add_merged(int rows, int cols_half, XFormat xf){
         std::string key = "xq8am_" + to_string(rows) + "_" + to_string(cols_half) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_);
-        return x_prog(key, mv_gen_k1(kg_add_pair_merged(rows, cols_half, xf, res_fmt_,
+        return x_prog(key, mv_gen_k1(kg_q8_add_pair_merged(rows, cols_half, xf, res_fmt_,
                                                         res_fmt_), key));
 }
 
