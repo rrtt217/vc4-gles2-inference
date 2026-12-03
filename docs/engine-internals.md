@@ -798,6 +798,45 @@ What a container *can* prove: the default-residual OPUS-MT run, which takes the
 generator's pair-xrow form, is unchanged -- same 5 target ids
 (`5359 2 143 7581 25`) and `你好,你好吗?` on both binaries.
 
+### Three more deletion regressions, and the sweep that finds them (2026-12-03)
+
+The q8 Add fix showed the shape: a gate narrower than the builder it replaced,
+invisible because the digest table only pinned the forms the dump named.  A
+KG_TRACE sweep over every container (`spec_sweep.sh`: one token each, with and
+without `LOGITS_SPLIT`) found three more and none since:
+
+- **AddPair `wrow`.**  The gate required `!wrow` while the text had always
+  carried the row-scale plane, so feng q8 (448x448) and void1 q8r (640x640)
+  aborted.  The generic epilogue now spells `sc.x`/`sc.y` too; 334 matrix rows
+  cover act x the base/store grid x inline x row scale x bias, and the
+  context-row arm is compared with line breaks normalised (the retired builder
+  ended its X2R definition with a newline the generator dropped when the batch
+  prefill landed -- a whitespace-only difference, the generator's spelling kept).
+  feng q8: PPL **136.0485** (nll 4.9130, 257 tokens).
+- **PairLogits with an odd row count.**  The gate required even rows, but an odd
+  vocabulary tile is legitimate: the viewport is `(rows+1)/2` wide, the last
+  fragment writes row `rows-1` and a phantom row past the end, and the reader
+  stops at `rows` -- the builder emitted it.  void1's 259-row tile and
+  opus/minecraft's 489-row tile aborted; 40 matrix rows cover odd and even
+  shapes x act x row scale.  void1 q8: PPL **6.7557** (1263 tokens), void1 q8r
+  **6.5072**; OPUS-MT now runs *without* `LOGITS_SPLIT=1` and produces the same
+  five target ids (5359 2 143 7581 25) and the same `你好,你好吗?`.
+- **A strip above the step count.**  `MV_LOOP_STRIP=2` meets a 32-column q4
+  matrix (one 32-weight group) and no legal split exists.  The builder used to be
+  the fallback; family 5's deletion turned that into an abort and killed
+  `rwkv7-g1d-0.1b.q4.chat`.  The selector now clamps the strip to a divisor of
+  `kg_matvec_steps(s)` (K=1 for those shapes), which is the text the builder
+  supplied -- proven against the restored builders at cols 32 and 96 with both
+  nibble-decode spellings.  rwkv7 q4 chat: PPL **12.4711** (421 tokens).
+
+The digest table moved deliberately twice: **210 programs** for the row-scale
+add-pair entry and **211 / 11325 bytes** for the odd-row logits entry (the
+664-row packed pin also carries the 1- and 3-group shapes now).  The acceptance
+for this section is not the line count: the default sweep over every `.mmcf` in
+the store reports **zero** generator refusals, and the axis sweep (RES x ACT x
+FFN_HID x PROJ, plus `QKV_PAIR=0` and `Q4_FMT=0`, on seven representative
+containers) does too.
+
 ## The q4 block joins the generator (2026-12-03)
 
 The 4-bit cells were the last large part of the engine that neither the emitter

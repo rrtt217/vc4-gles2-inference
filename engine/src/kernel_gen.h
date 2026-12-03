@@ -196,6 +196,11 @@ KMatvec kg_q4_p2_add_p2(int rows, int cols);
 // not emitted families.
 std::string kg_matvec(const KMatvec& s);
 
+// The body's column steps at K=1.  A caller that owns the strip axis has to
+// pick a divisor of this before asking for text: the emitter refuses a strip
+// that does not divide the count rather than silently emitting another body.
+int kg_matvec_steps(const KMatvec& s);
+
 // The emitted body's instruction count per strip step, the number the audit
 // prints next to the measured exec cycles.  A planning aid for the pair-logits
 // shape, not a measurement.

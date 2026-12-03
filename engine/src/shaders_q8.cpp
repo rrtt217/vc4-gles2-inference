@@ -71,33 +71,6 @@ string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of, boo
 // and the wo add read row b of it.  I16_2 X only (the v5 activation stream):
 // any other format returns an empty string and the caller keeps the serial
 // kernel.
-string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of, bool wrow) {
-    if (xf != XFormat::I16_2) return string();
-    need_shape("matvec_q8_add_xrow", rows, cols, 4);
-    const int axw = x_texels(cols, xf);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string SC = wrow ? "wsr(r)" : "ws";
-    const string ST = (of == rf) ? std::string("YST1Q") : std::string("xs1");
-    return head(xf) + x_residual_glsl(rf) + (of == rf ? std::string() : x_store_glsl(of)) +
-        "uniform sampler2D W,X,R;uniform float ws;uniform float xr;" + WD +
-        "vec2 X2R(int b){return x_i16pairq(texture2D(X,vec2((float(b/2)+0.5)/float(" + AXW +
-        "),xr)));}"
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-        "(float(r)+0.5)/float(" + ROWS + ")));"
-        "vec4 w=c*255.0-128.0;"
-        "vec2 p0=X2R(q*4),p1=X2R(q*4+2);"
-        "s+=w.x*p0.x+w.y*p0.y+w.z*p1.x+w.w*p1.y;}"
-        "float res=Y1Q(R,r," + to_string(x_texels(rows, rf)) + ".0);"
-        "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
-}
-
-// `bias` folds a separate `bias_add` pass into this one.  The bias rides the
-// output row, so the two rows a fragment writes are two reads of the bias plane
-// and no extra draw is issued.  It is **not** byte-identical to a `bias_add`
-// after the matvec: the sum rounds once here and twice there, by up to 1/256.
 string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow) {
     need_shape("matvec_q8_pair", rows, cols, 4);
     const int axw = x_texels(cols, xf);

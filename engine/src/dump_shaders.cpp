@@ -104,6 +104,11 @@ vector<Case> cases() {
     add(v, "matvec_q8_pair_logits_6400x768_i16_2", [] {
         KMatvec s = kg_pair_logits(6400, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
+    // An odd vocabulary tile had no entry, and the gate refused the count, so
+    // the table could not see why void1/opus/minecraft died.  Count reads 211.
+    add(v, "matvec_q8_pair_logits_259x640_i16_2", [] {
+        KMatvec s = kg_pair_logits(259, 640, false); s.strip = 1; return kg_matvec(s);
+    });
     add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl", [] {
         KMatvec s = kg_pair_swiglu(2432, 768, false, 0); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
@@ -150,6 +155,12 @@ vector<Case> cases() {
     });
     add(v, "matvec_q8_add_pair_768x768_i16_2_gen", [] {
         KMatvec s = kg_add_pair(768, 768, false, false); s.inline_decode = false; s.strip = 1;
+        return kg_matvec(s);
+    });
+    // The row-scale form had no entry: its gate was false, so the table could
+    // not see the arm feng q8 and void1 q8r draw every layer.  Count reads 210.
+    add(v, "matvec_q8_add_pair_448x448_i16_2_wr", [] {
+        KMatvec s = kg_add_pair(448, 448, true, false); s.strip = 1;
         return kg_matvec(s);
     });
     // The FFN_MERGE families (probe switch, off by default) had no entry at all:

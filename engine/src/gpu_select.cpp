@@ -52,7 +52,17 @@ static void kg_trace(const KMatvec& s, const std::string& key, bool ok) {
             (int)s.inline_decode, s.xrow.c_str(), ok ? "ok" : "unsupported");
 }
 
-static std::string mv_gen_hard(const KMatvec& s, std::string& key) {
+static std::string mv_gen_hard(const KMatvec& s0, std::string& key) {
+    KMatvec s = s0;
+    // A strip must divide the body's step count or the emitter refuses the
+    // spec.  The shipped text for such a matrix is the K=1 body (its step count
+    // cannot be split), so the request is answered with 1 instead of aborting --
+    // a 32-column q4 projection is one group, and MV_LOOP_STRIP=2 used to kill
+    // the rwkv7 q4 container on it.
+    if (s.strip > 1) {
+        const int steps = kg_matvec_steps(s);
+        if (steps <= 0 || steps % s.strip) s.strip = 1;
+    }
     const std::string gen = kg_matvec(s);
     kg_trace(s, key, !gen.empty());
     if (gen.empty()) {

@@ -15,6 +15,7 @@
 #include "kernel_gen.h"
 #include "shaders.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -355,6 +356,106 @@ static void matrix_single_add() {
 static bool matrix_one(const char* name, const string& gen, const string& ship,
                        XFormat act, XFormat res, XFormat out, int inl);
 
+// The q8 pair-logits family: two vocabulary rows a fragment.  The vocabulary
+// tiles are not always even (void1 259, opus and minecraft 489), and the gate
+// required an even count, so those containers died on an unsupported spec.
+static void matrix_q8_pair_logits() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    struct LShape { int rows, cols; };
+    const LShape shapes[] = {{259, 640}, {489, 512}, {6400, 768}, {1536, 768}};
+    string pinned;
+    int rows = 0;
+    for (const LShape& sh : shapes) for (XFormat a : acts) for (int wr = 0; wr < 2; ++wr) {
+        KMatvec s = kg_pair_logits(sh.rows, sh.cols, wr != 0);
+        s.act = a;
+        ++rows;
+        char sub[32];
+        snprintf(sub, sizeof sub, "%d_%d_%d", sh.rows, sh.cols, wr);
+        pinned += "Q8PairLogits/";
+        pinned += sub;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "7777bd5d4112716265663f6b1addee616d55a23d9ff4b851f8e888de00d32417";
+    if (h != want) {
+        printf("Q8PAIRLOGITSSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "pair_logits matrix pin is stale: " + h);
+    }
+    printf("ok    q8 pair_logits matrix: %d rows, %s\n", rows, h.c_str());
+}
+
+// The q8 add-pair family.  Its wrow form was in the builder and gated out of
+// the generator, so feng q8 and void1 q8r (row-scaled w2) died; every axis is
+// compared here, including the row-scale plane and the two decode arms.
+static void matrix_q8_add_pair() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I24_1,
+                           XFormat::F32, XFormat::BF16};
+    struct PShape { int rows, cols; };
+    const PShape shapes[] = {{768, 768}, {448, 448}};
+    string pinned;
+    int rows = 0;
+    auto pin = [&](const char* name, const char* sub, const KMatvec& s) {
+        ++rows;
+        pinned += name;
+        pinned += '/';
+        pinned += sub;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    };
+    for (const PShape& sh : shapes) for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl)
+        for (int wr = 0; wr < 2; ++wr) for (int b = 0; b < 2; ++b) {
+            KMatvec s = kg_add_pair(sh.rows, sh.cols, wr != 0, b != 0);
+            s.act = a;
+            s.res = XFormat::I16_2;
+            s.out = XFormat::I16_2;
+            s.inline_decode = inl != 0;
+            char sub[64];
+            snprintf(sub, sizeof sub, "%d_%d_%d_%d", sh.rows, sh.cols, inl, b);
+            pin("Q8AddPair", sub, s);
+        }
+    // The base/store grid (the generic arm) at one shape, both row-scale forms.
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios)
+        for (int wr = 0; wr < 2; ++wr) {
+            KMatvec s = kg_add_pair(768, 768, wr != 0, false);
+            s.act = a;
+            s.res = r;
+            s.out = o;
+            s.inline_decode = false;
+            char sub[96];
+            snprintf(sub, sizeof sub, "gen_%d_%d_%d_%d", (int)a, (int)r, (int)o, wr);
+            pin("Q8AddPair", sub, s);
+        }
+    // The context-row arm the batch prefill uses, in both row-scale forms.  Its
+    // text is compared with line breaks normalised: the retired builder ended
+    // the X2R definition with a newline and the generator (which has spelled
+    // this arm since the batch prefill landed) does not, so the two differ by
+    // exactly that one byte.  The generator's spelling is the shipped one and
+    // must not move for cosmetics.
+    for (int wr = 0; wr < 2; ++wr) for (int inl = 0; inl < 2; ++inl) {
+        KMatvec s = kg_add_pair(768, 768, wr != 0, false, "xr");
+        s.act = XFormat::I16_2;
+        s.res = XFormat::I16_2;
+        s.out = XFormat::I16_2;
+        s.inline_decode = inl != 0;
+        char sub[32];
+        snprintf(sub, sizeof sub, "xr_%d_%d", wr, inl);
+        pin("Q8AddPair", sub, s);
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "0567371374dc5f60eac6df7c3b6ff38925161eecfe1f3f42a9a0705da67f3e9f";
+    if (h != want) {
+        printf("Q8ADDPAIRSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q8 add_pair matrix pin is stale: " + h);
+    }
+    printf("ok    q8 add_pair matrix: %d rows, %s\n", rows, h.c_str());
+}
+
 // The q8 add family.  The inline integer form is the (I16_2, I16_1, I16_1)
 // triple; every other residual-capable base/store pair is the builder's generic
 // arm.  The first q8 campaign only matrixed the inline triple and deleted the
@@ -496,6 +597,17 @@ static bool matrix_one(const char* name, const string& gen, const string& ship,
         printf(" first=%zu gen='%.24s' ship='%.24s'", i,
                gen.empty() ? "<empty>" : gen.c_str() + i,
                ship.empty() ? "<empty>" : ship.c_str() + i);
+        if (getenv("DUMP_MISMATCH")) {
+            static int n = 0;
+            char f1[64], f2[64];
+            snprintf(f1, sizeof f1, "/home/david/vc4-egl/engine/mm_gen%d.txt", n);
+            snprintf(f2, sizeof f2, "/home/david/vc4-egl/engine/mm_ship%d.txt", n);
+            ++n;
+            FILE* fg = fopen(f1, "w");
+            FILE* fs = fopen(f2, "w");
+            if (fg) { fwrite(gen.data(), 1, gen.size(), fg); fclose(fg); }
+            if (fs) { fwrite(ship.data(), 1, ship.size(), fs); fclose(fs); }
+        }
     }
     printf("\n");
     return same;
@@ -581,9 +693,17 @@ static void matrix_q4_packed() {
         for (const QShape& q : shapes)
             pin("Q4Add/shape", kg_q4_add(q.rows, q.cols, XFormat::I16_2, XFormat::I16_2,
                                          XFormat::I16_2, bs));
+        // The 1-group and 3-group shapes: a strip above the step count cannot
+        // split them, so the selector falls back to K=1 (matvec_q8_add-style
+        // clamp in mv_gen_hard) and this is that text.
+        for (int cols : {32, 96}) {
+            pin("Q4Row/small", kg_q4_row(768, cols, XFormat::I16_2, XFormat::I24_1, true, bs));
+            pin("Q4Add/small", kg_q4_add(768, cols, XFormat::I16_2, XFormat::I16_1,
+                                         XFormat::I16_1, bs));
+        }
     }
     const string h = sha256_hex(pinned);
-    const char* want = "e16a8c210343fa65e862b5bee953c2638c7afb0f75e9dcf6976e6a862ed4aa76";
+    const char* want = "4348d09d4cbb8371381a161f9cd9c42ecd10b79cecd93f5ccd55d5042a29c7d0";
     if (h != want) {
         printf("Q4PACKEDSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "packed q4 matrix pin is stale: " + h);
@@ -865,6 +985,8 @@ int main() {
     matrix_q8_mulgate();
     matrix_q8_add_xrow();
     matrix_q8_add();
+    matrix_q8_add_pair();
+    matrix_q8_pair_logits();
     matrix_q4_add4();
     matrix_q4_p2();
     matrix_q4_packed();
@@ -1024,11 +1146,9 @@ int main() {
         }
     }
 
-    // A spec the emitter does not know is empty, not another kernel.
-    {
-        KMatvec s = kg_pair_logits(1535, 768, false);
-        check_unsupported("pair_logits/odd rows", s);
-    }
+    // A spec the emitter does not know is empty, not another kernel.  Odd row
+    // counts are NOT one of those: they are legitimate logits tiles now (and
+    // were before the gate started refusing them).
     {
         KMatvec s = kg_pair_logits(1536, 770, false);
         check_unsupported("pair_logits/cols%4", s);

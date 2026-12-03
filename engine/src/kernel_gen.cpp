@@ -1570,8 +1570,13 @@ struct Emit {
             }
             case KFamily::AddPair: {
                 if (!s.inline_decode || s.act != XFormat::I16_2 || s.res != XFormat::I16_2 || s.out != XFormat::I16_2) {
+                    // The generic arm carries the row-scale plane too: the
+                    // builder's wrow form is sc.x/sc.y from wsr2(r0), and the
+                    // first campaign's gate dropped it (feng/void1 q8r died).
+                    const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
                     const string B0 = s.bias ? "+b0" : "", B1 = s.bias ? "+b1" : "";
-                    return "gl_FragColor=x_p2_stq(s0*ws+res0" + B0 + ",s1*ws+res1" + B1 + ");}";
+                    return "gl_FragColor=x_p2_stq(s0*" + SC0 + "+res0" + B0 + ",s1*" + SC1 +
+                           "+res1" + B1 + ");}";
                 }
                 const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
                 const string B0 = s.bias ? "+b0" : "", B1 = s.bias ? "+b1" : "";
@@ -1915,8 +1920,13 @@ bool kg_supported(const KMatvec& s) {
                    s.pack == KOutPack::SwigluPair && s.act == XFormat::I16_2 &&
                    kg_proj_ok(s.proj) && s.hs == 0 && !s.bias && s.xrow == "0.5";
         case KFamily::PairLogits:
+            // An odd row count is a legitimate logits tile: the last fragment
+            // writes row rows-1 and a phantom row past the end, exactly as the
+            // builder did (the viewport is (rows+1)/2 wide and the reader stops
+            // at rows).  Requiring an even count killed every container whose
+            // vocabulary tile is odd (void1 259, opus/minecraft 489).
             return s.weight == KWeightCodec::Q8 &&
-                   s.cols % 4 == 0 && s.rows >= 2 && s.rows % 2 == 0 &&
+                   s.cols % 4 == 0 && s.rows >= 2 &&
                    s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::PairSwiglu:
@@ -1951,7 +1961,7 @@ bool kg_supported(const KMatvec& s) {
         case KFamily::AddPair:
             return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows_per_frag == 2 &&
-                   s.pack == KOutPack::Q16Pair && s.hs == 0 && !s.wrow &&
+                   s.pack == KOutPack::Q16Pair && s.hs == 0 &&
                    (s.xrow == "0.5" || s.xrow == "xr");
         case KFamily::SingleRow:
             return s.weight == KWeightCodec::Q8 &&
@@ -2518,6 +2528,8 @@ KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool
     s.pack = KOutPack::AddRes;
     return s;
 }
+
+int kg_matvec_steps(const KMatvec& s) { return kg_steps(s); }
 
 std::string kg_matvec(const KMatvec& s) {
     if (!kg_supported(s)) return std::string();
