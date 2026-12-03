@@ -395,7 +395,10 @@ struct Emit {
             // their own emitters.  The case keeps the switch exhaustive (-Wswitch
             // is an error under warncheck).
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return kSingleAcc;
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return kSingleAcc;
         }
         return kAddAcc;
     }
@@ -424,7 +427,10 @@ struct Emit {
             // pure unroll and has no per-chain accumulator.
             case KFamily::Q4PairSwiglu4: return 0;
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return 0;   // never reaches Emit
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return 0;   // never reaches Emit
         }
         return 0;
     }
@@ -959,7 +965,10 @@ struct Emit {
                 return lean_q4_body() ? body_q4_row4_lean(k) : body_q4_row4(k);
             // Never reached: kg_matvec emits these families before Emit.
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return string();
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return string();
         }
         return string();
     }
@@ -1198,7 +1207,10 @@ struct Emit {
                 return q4_head() + x_proj_glsl(s.out) +
                        "uniform sampler2D W,P,X;uniform float ps;";
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return string();   // never reaches Emit
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return string();   // never reaches Emit
         }
         return string();
     }
@@ -1242,9 +1254,12 @@ struct Emit {
                        ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");"
                        "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
                        "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;";
-            // Never reached: the merged families' whole main is their emitter.
+            // Never reached: these families' whole main is their emitter.
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return string();
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return string();
             case KFamily::T3Row:
             case KFamily::T3Add:
                 return "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);";
@@ -1405,7 +1420,10 @@ struct Emit {
                        "gl_FragColor=x_st2(v0,v1);}";
             }
             case KFamily::Q8PairSwigluMerged:
-            case KFamily::Q8AddPairMerged: return string();   // never reaches Emit
+            case KFamily::Q8AddPairMerged:
+            case KFamily::Q4P2Gate:
+            case KFamily::Q4P2Add:
+            case KFamily::Q4P2AddP2: return string();   // never reaches Emit
         }
         return string();
     }
@@ -1505,6 +1523,126 @@ string emit_add_pair_merged(const KMatvec& s) {
         "float h1=clamp(floor(sa1*wsa+res1+0.5),-32768.0,32767.0);"
         "vec2 o1=enc16(sb0*wsb+h0),o2=enc16(sb1*wsb+h1);"
         "gl_FragColor=vec4(o1.x,o1.y,o2.x,o2.y);}";
+}
+
+// ---- the q4 two-position (P2) families -----------------------------------
+// Xe prefill only: pair_ok() refuses INT4 on a finish-per-draw backend.  One
+// fragment is one output row for both positions; the weight texels of that row
+// are fetched once and feed two activation decodes, and the P2 input holds one
+// value a texel per position (x_p2_a for A, x_p2_b for B), so every fetch is
+// decoded twice.  The per-(row, position) arithmetic is the serial kernel's in
+// the serial order, so the output q16 is what two single-position passes write.
+const char* kP2Q4Xs =
+    "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
+    "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
+
+string p2q4_act(const string& COLS) {
+    return "vec4 t0=texture2D(X,vec2((float(c)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t1=texture2D(X,vec2((float(c+1)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t2=texture2D(X,vec2((float(c+2)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t3=texture2D(X,vec2((float(c+3)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t4=texture2D(X,vec2((float(c+4)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t5=texture2D(X,vec2((float(c+5)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t6=texture2D(X,vec2((float(c+6)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 t7=texture2D(X,vec2((float(c+7)+0.5)/float(" + COLS + "),0.5));"
+           "vec4 xaA=vec4(x_p2_a(t0),x_p2_a(t1),x_p2_a(t2),x_p2_a(t3));"
+           "vec4 xbA=vec4(x_p2_a(t4),x_p2_a(t5),x_p2_a(t6),x_p2_a(t7));"
+           "vec4 xaB=vec4(x_p2_b(t0),x_p2_b(t1),x_p2_b(t2),x_p2_b(t3));"
+           "vec4 xbB=vec4(x_p2_b(t4),x_p2_b(t5),x_p2_b(t6),x_p2_b(t7));";
+}
+
+// The serial flat gate's operand order: weight lane times activation lane.
+string p2q4_dot(const char* wt0, const char* wt1, const char* xa, const char* xb) {
+    const string w0(wt0), w1(wt1), a(xa), b(xb);
+    return w0 + ".x*" + a + ".x+" + w0 + ".y*" + a + ".y+" +
+           w0 + ".z*" + a + ".z+" + w0 + ".w*" + a + ".w+" +
+           w1 + ".x*" + b + ".x+" + w1 + ".y*" + b + ".y+" +
+           w1 + ".z*" + b + ".z+" + w1 + ".w*" + b + ".w";
+}
+
+string emit_q4_p2_gate(const KMatvec& s) {
+    const string ROWS = to_string(s.rows), COLS = to_string(s.cols),
+                 GROUPS = to_string((s.cols + 31) / 32),
+                 TEXW = to_string(s.cols / 4);
+    return head(XFormat::I16_2) + x_pair2_glsl() +
+        "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" + qz_sl() +
+        "void main(){int r=int(gl_FragCoord.x);"
+        "float vr=(float(r)+0.5)/float(" + ROWS + ");"
+        "float itw=1.0/float(" + TEXW + ");"
+        "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
+        "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;"
+        "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
+        "for(int g=0;g<" + GROUPS + ";g++){"
+        "float gp=(float(g)+0.5)/float(" + GROUPS + ");"
+        "vec4 q1=texture2D(P1,vec2(gp,vr)),q2=texture2D(P2,vec2(gp,vr));"
+        "float sa1=q1.r*u1s+q1.g*v1s,sa2=q2.r*u2s+q2.g*v2s;"
+        "float ma1=x_i16raw(q1.ba)*ps1,ma2=x_i16raw(q2.ba)*ps2;"
+        "float xsumA=0.0,xsumB=0.0;"
+        "float dA1=0.0,dA2=0.0,dB1=0.0,dB2=0.0;"
+        "for(int q=0;q<4;q++){int c=g*32+q*8;" + p2q4_act(COLS) + kP2Q4Xs +
+        "float c0=(float(g*8+q*2)+0.5)*itw,c1=c0+itw;"
+        "vec4 wt0=texture2D(W1,vec2(c0,vr)),wt1=texture2D(W1,vec2(c1,vr));"
+        "vec4 wt2=texture2D(W2,vec2(c0,vr)),wt3=texture2D(W2,vec2(c1,vr));"
+        "dA1+=" + p2q4_dot("wt0", "wt1", "xaA", "xbA") + ";"
+        "dA2+=" + p2q4_dot("wt2", "wt3", "xaA", "xbA") + ";"
+        "dB1+=" + p2q4_dot("wt0", "wt1", "xaB", "xbB") + ";"
+        "dB2+=" + p2q4_dot("wt2", "wt3", "xaB", "xbB") + ";}"
+        "s10+=sa1*dA1+ma1*xsumA;s20+=sa2*dA2+ma2*xsumA;"
+        "s11+=sa1*dB1+ma1*xsumB;s21+=sa2*dB2+ma2*xsumB;}"
+        "gl_FragColor=x_p2_st(sl(qz(s10),qz(s20)),sl(qz(s11),qz(s21)));}";
+}
+
+string emit_q4_p2_add(const KMatvec& s) {
+    const string ROWS = to_string(s.rows), COLS = to_string(s.cols),
+                 GROUPS = to_string((s.cols + 31) / 32),
+                 TEXW = to_string(s.cols / 4),
+                 RW = to_string(x_texels(s.rows, s.res));
+    return head(XFormat::I16_2) + x_pair2_glsl(s.res) + x_residual_glsl(s.res) +
+        "uniform sampler2D W,P,X,RA,RB;uniform float ps;"
+        "void main(){int r=int(gl_FragCoord.x);"
+        "float vr=(float(r)+0.5)/float(" + ROWS + ");"
+        "float itw=1.0/float(" + TEXW + ");"
+        "float sA=0.0,sB=0.0;"
+        "for(int g=0;g<" + GROUPS + ";g++){"
+        "vec4 pa=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),vr));"
+        "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;"
+        "float sa=pa.r*u1s+pa.g*v1s;"
+        "float ma=x_i16raw(pa.ba)*ps;"
+        "float xsumA=0.0,xsumB=0.0,dotA=0.0,dotB=0.0;"
+        "for(int q=0;q<4;q++){int c=g*32+q*8;" + p2q4_act(COLS) + kP2Q4Xs +
+        "float c0=(float(g*8+q*2)+0.5)*itw,c1=c0+itw;"
+        "vec4 wt0=texture2D(W,vec2(c0,vr)),wt1=texture2D(W,vec2(c1,vr));"
+        "dotA+=" + p2q4_dot("wt0", "wt1", "xaA", "xbA") + ";"
+        "dotB+=" + p2q4_dot("wt0", "wt1", "xaB", "xbB") + ";}"
+        "sA+=sa*dotA+ma*xsumA;sB+=sa*dotB+ma*xsumB;}"
+        "float ra=Y1Q(RA,r," + RW + ".0),rb=Y1Q(RB,r," + RW + ".0);"
+        "gl_FragColor=x_p2_stq(sA+ra,sB+rb);}";
+}
+
+string emit_q4_p2_add_p2(const KMatvec& s) {
+    const string ROWS = to_string(s.rows), COLS = to_string(s.cols),
+                 GROUPS = to_string((s.cols + 31) / 32),
+                 TEXW = to_string(s.cols / 4);
+    return head(XFormat::I16_2) + x_pair2_glsl() +
+        "uniform sampler2D W,P,X,RA;uniform float ps;"
+        "void main(){int r=int(gl_FragCoord.x);"
+        "float vr=(float(r)+0.5)/float(" + ROWS + ");"
+        "float itw=1.0/float(" + TEXW + ");"
+        "float sA=0.0,sB=0.0;"
+        "for(int g=0;g<" + GROUPS + ";g++){"
+        "vec4 pa=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),vr));"
+        "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;"
+        "float sa=pa.r*u1s+pa.g*v1s;"
+        "float ma=x_i16raw(pa.ba)*ps;"
+        "float xsumA=0.0,xsumB=0.0,dotA=0.0,dotB=0.0;"
+        "for(int q=0;q<4;q++){int c=g*32+q*8;" + p2q4_act(COLS) + kP2Q4Xs +
+        "float c0=(float(g*8+q*2)+0.5)*itw,c1=c0+itw;"
+        "vec4 wt0=texture2D(W,vec2(c0,vr)),wt1=texture2D(W,vec2(c1,vr));"
+        "dotA+=" + p2q4_dot("wt0", "wt1", "xaA", "xbA") + ";"
+        "dotB+=" + p2q4_dot("wt0", "wt1", "xaB", "xbB") + ";}"
+        "sA+=sa*dotA+ma*xsumA;sB+=sa*dotB+ma*xsumB;}"
+        "vec4 rc=texture2D(RA,vec2((float(r)+0.5)/float(" + ROWS + "),0.5));"
+        "gl_FragColor=x_p2_stq(sA+x_p2_a(rc),sB+x_p2_b(rc));}";
 }
 
 // Column iterations in the untiled body, mirrored from Emit::steps().
@@ -1649,6 +1787,25 @@ bool kg_supported(const KMatvec& s) {
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
                    s.rows_per_frag == 1 && s.pack == KOutPack::AddRes &&
                    kg_residual_ok(s.res, s.out) && !s.wrow && !s.bias && s.hs == 0 &&
+                   s.xrow == "0.5";
+        case KFamily::Q4P2Gate:
+            return s.weight == KWeightCodec::Q4 && s.strip == 1 && s.cols % 32 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 1 && s.pack == KOutPack::SwigluPair &&
+                   s.act == XFormat::I16_2 && s.hs == 0 && !s.wrow && !s.bias &&
+                   s.xrow == "0.5";
+        case KFamily::Q4P2Add:
+            // One format axis: the builder takes rf and uses it for the pair
+            // layout, the residual decode and the store, so res and out are the
+            // same value by construction.
+            return s.weight == KWeightCodec::Q4 && s.strip == 1 && s.cols % 32 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 1 && s.pack == KOutPack::Q16Pair &&
+                   s.act == XFormat::I16_2 && s.res == s.out && !s.wrow && !s.bias &&
+                   s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q4P2AddP2:
+            return s.weight == KWeightCodec::Q4 && s.strip == 1 && s.cols % 32 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 1 && s.pack == KOutPack::Q16Pair &&
+                   s.act == XFormat::I16_2 && s.res == XFormat::I16_2 &&
+                   s.out == XFormat::I16_2 && !s.wrow && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5";
         case KFamily::Q4Row4:
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
@@ -1972,6 +2129,46 @@ KMatvec kg_q4_add_pair4(int rows, int cols, XFormat act, XFormat res, XFormat of
     return s;
 }
 
+KMatvec kg_q4_p2_gate(int rows, int cols) {
+    KMatvec s;
+    s.family = KFamily::Q4P2Gate;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = XFormat::I16_2;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_q4_p2_add(int rows, int cols, XFormat rf) {
+    KMatvec s;
+    s.family = KFamily::Q4P2Add;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = XFormat::I16_2;
+    s.res = rf;
+    s.out = rf;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q4_p2_add_p2(int rows, int cols) {
+    KMatvec s;
+    s.family = KFamily::Q4P2AddP2;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = XFormat::I16_2;
+    s.res = XFormat::I16_2;
+    s.out = XFormat::I16_2;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
 KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool q4_shift) {
     KMatvec s;
     s.family = KFamily::Q4Add;
@@ -1993,6 +2190,9 @@ std::string kg_matvec(const KMatvec& s) {
     // they do not go through Emit's body-a-step loop.
     if (s.family == KFamily::Q8PairSwigluMerged) return emit_pair_swiglu_merged(s);
     if (s.family == KFamily::Q8AddPairMerged) return emit_add_pair_merged(s);
+    if (s.family == KFamily::Q4P2Gate) return emit_q4_p2_gate(s);
+    if (s.family == KFamily::Q4P2Add) return emit_q4_p2_add(s);
+    if (s.family == KFamily::Q4P2AddP2) return emit_q4_p2_add_p2(s);
     const Emit e(s);
     return e.prelude() + e.prologue() + e.decls() + e.loop() + e.folds() + e.epilogue();
 }

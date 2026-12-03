@@ -121,6 +121,7 @@ static std::string mv_q4_gen(const KMatvec& s0, const std::string& key) {
     s.strip = 1;
     s.q4_lean = q4_lean();
     const std::string gen = kg_matvec(s);
+    kg_trace(s, key, !gen.empty());
     if (gen.empty()) {
         fprintf(stderr, "kernel_gen: unsupported q4 spec for %s\n", key.c_str());
         abort();
@@ -267,20 +268,24 @@ GLuint GPU::x_q8_p2_add(int rows, int cols, bool wrow){
 
 // The q4 half of the two-position family, 4-bit view only (the view pair_ok()
 // asks for).  Keyed like the q8 selectors: the shape, and the residual format
-// for the kernel that reads it.
+// for the kernel that reads it.  The generator's since 2026-12-03: mv_q4_gen
+// emits the same text at K=1 (the q4 path stays at K=1, docs/engine-internals.md)
+// and aborts on a spec it cannot spell.  pair_ok() gates the whole P2 scheme, so
+// these are Xe prefill only.
 GLuint GPU::x_i4_gate2_p2(int rows, int cols){
-        return x_prog("xi4g2p2_" + to_string(rows) + "_" + to_string(cols),
-                      ::matvec_i4_gate2_p2_4x4(rows, cols));
+        std::string key = "xi4g2p2_" + to_string(rows) + "_" + to_string(cols);
+        return x_prog(key, mv_q4_gen(kg_q4_p2_gate(rows, cols), key));
     }
 
 GLuint GPU::x_i4_p2_add_p2(int rows, int cols){
-        return x_prog("xi4p2a2_" + to_string(rows) + "_" + to_string(cols),
-                      ::matvec_i4_p2_add_p2_4x4(rows, cols));
+        std::string key = "xi4p2a2_" + to_string(rows) + "_" + to_string(cols);
+        return x_prog(key, mv_q4_gen(kg_q4_p2_add_p2(rows, cols), key));
     }
 
 GLuint GPU::x_i4_p2_add(int rows, int cols){
-        return x_prog("xi4p2a_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(res_fmt_),
-                      ::matvec_i4_p2_add_4x4(rows, cols, res_fmt_));
+        std::string key = "xi4p2a_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(res_fmt_);
+        return x_prog(key, mv_q4_gen(kg_q4_p2_add(rows, cols, res_fmt_), key));
     }
 
 GLuint GPU::x_p2_split(int rows){

@@ -194,11 +194,11 @@ vector<Case> cases() {
         [] { return matvec_i4_add_pair(768, 768, I16_2, I16_2, I16_2, false); });
     // The q4 two-position family (4-bit view only), the same shapes as q8's.
     add(v, "matvec_i4_gate2_p2_2432x768",
-        [] { return matvec_i4_gate2_p2_4x4(2432, 768); });
+        [] { KMatvec s = kg_q4_p2_gate(2432, 768); s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_i4_p2_add_768x768_i16_1",
-        [] { return matvec_i4_p2_add_4x4(768, 768, I16_1); });
+        [] { KMatvec s = kg_q4_p2_add(768, 768, I16_1); s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_i4_p2_add_p2_768x768",
-        [] { return matvec_i4_p2_add_p2_4x4(768, 768); });
+        [] { KMatvec s = kg_q4_p2_add_p2(768, 768); s.strip = 1; return kg_matvec(s); });
     // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path, from the
     // generator at K=1: the text is the shipped builders' byte for byte (the
     // matrix in test_kernel_gen), and the strip axis is the emitter's.

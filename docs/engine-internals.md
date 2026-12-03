@@ -625,10 +625,9 @@ The two failures that taught this were a hard abort on `ACT=i8` and a PPL of
 1.6e21 on `RES=bf16`, both from deleting before the formats were covered.  A
 run that refuses is a bug; a run that answers with garbage is worse.
 
-What is left is what no matrix covers yet: the q4 4x4 and pair variants (the
-packed-nibble families, no generator shapes), the p2 and batch forms, and the q6
-and merged kernels.  The t3 row selectors are already behind `mv_gen` but no
-container reaches them.
+What is left is what no matrix covers yet: the packed-nibble q4 pair/row/add
+(`Q4_FMT=0`, which also carries the two-pass q4 FFN gate) and the q6 family.
+The t3 row selectors are already behind `mv_gen` but no container reaches them.
 
 ### The t3 pair families join (2026-12-03)
 
@@ -694,6 +693,30 @@ the chunked path rather than bit-identical as its comment claimed.  `KG_TRACE`
 with the switch on names both families 24 times (one a layer) and neither with
 it off.
 
+### The q4 two-position trio joins (2026-12-03)
+
+The P2 prefill's three q4 kernels -- `matvec_i4_gate2_p2_4x4`,
+`matvec_i4_p2_add_4x4`, `matvec_i4_p2_add_p2_4x4` -- were the last ones the
+4x4 view's emitter did not own, and they are Xe prefill only: `pair_ok()`
+refuses INT4 on a finish-per-draw backend, so the board never draws them.  One
+fragment is one output row for both positions; the weight texels are fetched
+once and each is decoded against each position's activation, and the text is the
+serial kernel's per (row, position).  The emitter spells the whole main (the
+group loop with its inner four-step), so the family has no strip axis: a K > 1
+spec emits nothing, and the q4 selectors keep `mv_q4_gen`'s K=1.
+
+`test_kernel_gen` compared 22 rows byte for byte before the builders were
+retired -- rows/cols shapes for the gate and the p2 add, the w2 add's five
+residual/pair formats -- and the sweep is one pin now.  The three digest entries
+did not move, so the table stays at 207 programs / 11080 bytes.
+
+The pair prefill's numerics are unchanged: MiniMind3 q4 on Xe reads PPL
+**326.2876** at SEQ=768 with `PREFILL_PAIR=1` (the shipped default) and the same
+326.2876 with `PREFILL_PAIR=0`, and the greedy answer is the pinned
+`我是MiniMind，一个高效的小参数AI模型，专注于`.  `KG_TRACE` names all three
+families during a prefill (21/22/23, 224/112/112 specs on a two-token prompt),
+so the path is reached rather than merely spelled.
+
 ## The q4 block joins the generator (2026-12-03)
 
 The 4-bit cells were the last large part of the engine that neither the emitter
@@ -749,7 +772,7 @@ at K=1 even though the gate is a numerically exact pure unroll.  q8 does not
 pay it: its strip bodies are 1.1-1.9 KB, inside the cache, which is why the
 same transform wins there.
 
-**What stays outside the generator.**  The packed-nibble pair
+**What is still outside.**  The packed-nibble pair
 (`matvec_i4_pair`, the two-pass FFN gate) is reached only with `Q4_FMT=0`;
 with the shipped 4-bit view `FFN_FUSE=0` used to run it against the wrong
 texture layout and answered PPL 29854.5577 against 327.7156 on the packed view,
@@ -757,8 +780,9 @@ so that arm now refuses instead of answering with garbage, and `FFN_FUSE`
 keeps its q8 arm.  The P2 q4 trio is an Xe prefill path only (`pair_ok()`
 refuses INT4 when `needs_finish()`), and it is worth keeping there: on the
 laptop the paired warm prefill is 0.800 s against 1.012 s serial (median of
-three interleaved `PREFILL_REPEAT=4` pairs, 183-token prompt, q4), so the
-three builders stay and the digest table already pins their text.
+three interleaved `PREFILL_REPEAT=4` pairs, 183-token prompt, q4).  It is the
+generator's as well now -- 22 matrix rows, one pin, and the digest table's three
+entries unchanged.
 
 **The q4 lean body is the coordinate half, and it is worth 10%.**  Q4_LEAN
 (**on since 2026-12-03**, `=0` restores the shipped body) ports the

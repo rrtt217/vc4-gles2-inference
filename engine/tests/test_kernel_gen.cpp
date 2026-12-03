@@ -400,6 +400,56 @@ static void matrix_q8_batch() {
     printf("ok    q8 batch matrix: %d rows, %s\n", rows, h.c_str());
 }
 
+// The q4 two-position (P2) trio is the generator's: Xe prefill only.  One
+// texture axis each -- rows and cols for the gate and the p2 add, plus the
+// residual/pair format for the w2 add -- and every one was compared byte for
+// byte before the builders were retired (22 rows); the sweep is now one pin.
+// The family has no strip axis (the q4 path stays at K=1), which is asserted
+// here rather than left to a caller.
+static void matrix_q4_p2() {
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    struct PShape { int rows, cols; };
+    const PShape gshapes[] = {{2432, 768}, {1216, 768}, {768, 768}, {4096, 1024}};
+    const PShape ashapes[] = {{768, 768}, {768, 1216}, {1280, 1024}};
+    string pinned;
+    int rows = 0;
+    auto pin = [&](const char* name, const KMatvec& s) {
+        ++rows;
+        pinned += name;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    };
+    for (const PShape& sh : gshapes) pin("Q4P2Gate", kg_q4_p2_gate(sh.rows, sh.cols));
+    for (XFormat rf : ios) for (const PShape& sh : ashapes)
+        pin("Q4P2Add", kg_q4_p2_add(sh.rows, sh.cols, rf));
+    for (const PShape& sh : ashapes) pin("Q4P2AddP2", kg_q4_p2_add_p2(sh.rows, sh.cols));
+    const string h = sha256_hex(pinned);
+    const char* want = "a4b485c893017c7fe7b52caeed2653cfccc4350052a0295f2d40190b39d7f949";
+    if (h != want) {
+        printf("Q4P2SHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q4 P2 matrix pin is stale: " + h);
+    }
+    printf("ok    q4 P2 matrix: %d rows, %s\n", rows, h.c_str());
+    const char* names[] = {"gate", "add", "add_p2"};
+    for (int i = 0; i < 3; ++i) {
+        KMatvec s = i == 0 ? kg_q4_p2_gate(768, 768)
+                   : i == 1 ? kg_q4_p2_add(768, 768, XFormat::I16_2)
+                            : kg_q4_p2_add_p2(768, 768);
+        s.strip = 2;
+        if (!kg_matvec(s).empty())
+            checks::fail(__FILE__, __LINE__,
+                         string("q4 P2/") + names[i] + ": a strip spec must emit nothing");
+    }
+    {
+        KMatvec s = kg_q4_p2_add(768, 768, XFormat::I16_2);
+        s.out = XFormat::I16_1;
+        if (!kg_matvec(s).empty())
+            checks::fail(__FILE__, __LINE__, "q4 P2/add: res != out must emit nothing");
+    }
+}
+
 // The merged FFN families are the generator's: two chunk loops in one main
 // each, so they have no strip axis and every text axis is n1/n2/cols/act/hs
 // (the gate/up draw) or rows/cols_half/act/res/out (the down draw).  The
@@ -638,6 +688,7 @@ int main() {
     matrix_i16();
     matrix_q8_batch();
     matrix_q8_merged();
+    matrix_q4_p2();
     matrix_t3_pair();
     matrix_q4();
     matrix_q4_lean();
