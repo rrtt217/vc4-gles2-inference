@@ -1235,7 +1235,7 @@ regression baseline.  Each points at the document that owns the explanation.
 | SmolLM2-135M | `RMS_STORE=f32`; `--res q24` at pack time | **7.7157** Xe / **14.2941** Pi (SEQ=512) | `docs/smollm2-135m.md` |
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |
-| RWKV-7 0.1B q8r | CPU loop / `RWKV_GPU=1` are separate pins | **9.2919** CPU / **9.1850** GPU (SEQ=512) | `docs/rwkv7.md` |
+| RWKV-7 0.1B q8r | CPU loop / `RWKV_GPU=1` are separate pins | **9.2605** CPU / **9.1482** GPU (SEQ=512, 2026-12-03; the older 9.2919 / 9.1850 no longer reproduce at 6e26239) | `docs/rwkv7.md` |
 | LFM2.5-230M q4 | serial warm path | 29.1588 (28.6196 with `Q16_DECODE=exact`) | `docs/lfm2.5-230m.md` |
 | MoE (v3) | top-1, host routing | see the container's own rows | `AGENTS.md` |
 

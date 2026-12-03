@@ -400,6 +400,56 @@ static void matrix_q8_batch() {
     printf("ok    q8 batch matrix: %d rows, %s\n", rows, h.c_str());
 }
 
+// The merged FFN families are the generator's: two chunk loops in one main
+// each, so they have no strip axis and every text axis is n1/n2/cols/act/hs
+// (the gate/up draw) or rows/cols_half/act/res/out (the down draw).  The
+// gate/up builder emitted for every activation format -- it inlines the q16
+// pair decode whatever the format -- and the down builder only for the all-q16
+// triple; both sets were compared before the builders were retired (53 rows, 149
+// refused combinations) and the whole sweep is now hashed into one pin.
+static void matrix_q8_merged() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::I24_1, XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    string pinned;
+    int rows = 0;
+    auto pin = [&](const char* name, const KMatvec& s) {
+        ++rows;
+        pinned += name;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    };
+    for (XFormat a : acts) for (int hs = 0; hs <= 5; ++hs)
+        pin("Q8PairSwigluMerged/1216x1216x768", kg_pair_swiglu_merged(1216, 1216, 768, a, hs));
+    for (XFormat a : acts) for (int hs = 0; hs <= 1; ++hs)
+        pin("Q8PairSwigluMerged/1024x1408x1024", kg_pair_swiglu_merged(1024, 1408, 1024, a, hs));
+    pin("Q8PairSwigluMerged/8x0x768", kg_pair_swiglu_merged(8, 0, 768, XFormat::I16_2, 0));
+    struct MShape { int rows, cols_half; };
+    const MShape mshapes[] = {{768, 1216}, {768, 768}, {1280, 1024}, {64, 64}};
+    for (const MShape& sh : mshapes)
+        pin("Q8AddPairMerged", kg_add_pair_merged(sh.rows, sh.cols_half, XFormat::I16_2,
+                                                  XFormat::I16_2, XFormat::I16_2));
+    int refused = 0;
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) {
+        if (a == XFormat::I16_2 && r == XFormat::I16_2 && o == XFormat::I16_2) continue;
+        ++refused;
+        if (!kg_matvec(kg_add_pair_merged(768, 1216, a, r, o)).empty())
+            checks::fail(__FILE__, __LINE__,
+                         string("Q8AddPairMerged/refused: the ") + x_format_name(a) + "/" +
+                             x_format_name(r) + "/" + x_format_name(o) +
+                             " spec must emit nothing");
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "cc2d05a0452adabfc9be48c8543a750dca24dfe5eb0635fec897312f2cde689a";
+    if (h != want) {
+        printf("Q8MERGEDSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q8 merged matrix pin is stale: " + h);
+    }
+    printf("ok    q8 merged matrix: %d rows, %d refused, %s\n", rows, refused, h.c_str());
+}
+
 // The t3 pair families are the generator's: a board path, not a probe arm --
 // the t3 container's qkv, FFN gate and residual adds all run them.  When the
 // builders were retired the sweep had already compared every axis they take
@@ -587,6 +637,7 @@ int main() {
     matrix_single_add();
     matrix_i16();
     matrix_q8_batch();
+    matrix_q8_merged();
     matrix_t3_pair();
     matrix_q4();
     matrix_q4_lean();

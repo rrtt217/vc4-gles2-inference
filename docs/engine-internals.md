@@ -671,6 +671,29 @@ The machine override's RWKV pins (9.2919 / 9.1850) do not reproduce from this
 HEAD: a pristine HEAD binary reads the same 9.2605 / 9.1482, so that drift
 predates this change.
 
+### The FFN_MERGE families join, and get a digest entry (2026-12-03)
+
+`matvec_q8_pair_swiglu_merged` and `matvec_q8_add_pair_merged` are the
+`FFN_MERGE=1` arm: the two FFN chunks in one gate/up draw and one
+down+residual draw.  Each is two chunk loops inside one `main`, so neither has a
+strip axis -- the emitter spells the whole program at K=1 and refuses any other
+strip.  The gate/up half emits for every activation format (it inlines the q16
+pair decode whatever the format) and the down half only for the all-q16 triple,
+so the matrix covered 53 byte-identical rows and 149 combinations both sides
+refuse, before the builders were retired; the sweep is one pin now.
+
+Both had **no dump entry at all** -- a probe switch the digest table could not
+see.  They have one each now, and the table deliberately reads **207 programs /
+11080 bytes** (was 205 / 10940) for the two added texts.
+
+The arm's own numbers, Xe at SEQ=768 on MiniMind3 q8: default **272.5036** (the
+pin), `FFN_MERGE=1` **271.8210** with the same greedy text, and a pristine
+05289af binary reads the same 271.8210 -- the merged add reproduces the two-draw
+chain, but the gate/up fuses the swiglu inline, so the arm is 0.25% away from
+the chunked path rather than bit-identical as its comment claimed.  `KG_TRACE`
+with the switch on names both families 24 times (one a layer) and neither with
+it off.
+
 ## The q4 block joins the generator (2026-12-03)
 
 The 4-bit cells were the last large part of the engine that neither the emitter

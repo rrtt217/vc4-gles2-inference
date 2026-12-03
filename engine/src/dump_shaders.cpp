@@ -135,6 +135,18 @@ vector<Case> cases() {
         KMatvec s = kg_add_pair(768, 768, false, false); s.inline_decode = false; s.strip = 1;
         return kg_matvec(s);
     });
+    // The FFN_MERGE families (probe switch, off by default) had no entry at all:
+    // two kernels the switch runs every layer and the digest table could not
+    // see.  They are the generator's now, at K=1 (their main is two chunk
+    // loops, so they have no strip axis).
+    add(v, "matvec_q8_pair_swiglu_merged_1216x1216x768_i16_2", [] {
+        KMatvec s = kg_pair_swiglu_merged(1216, 1216, 768, I16_2, 0); s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_pair_merged_768x1216_i16_2", [] {
+        KMatvec s = kg_add_pair_merged(768, 1216, I16_2, I16_2, I16_2); s.strip = 1;
+        return kg_matvec(s);
+    });
 
     // --- 2-bit ternary weights (dtype 7).  Two shapes: the FFN gate's 4096 rows
     // tile into four, the qkv's 1280 into two, and the residual add takes both

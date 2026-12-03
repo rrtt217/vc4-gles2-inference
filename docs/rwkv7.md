@@ -121,14 +121,19 @@ different `SEQ`):
 
 | container | path | PPL | nll |
 |---|---|---:|---:|
-| 0.1B q8r | GPU fused (`RWKV_GPU=1`) | **9.1850** | 2.2176 |
-| 0.1B q8r | CPU loop | **9.2919** | 2.2230 |
+| 0.1B q8r | GPU fused (`RWKV_GPU=1`) | **9.1482** | 2.2136 |
+| 0.1B q8r | CPU loop | **9.2605** | 2.2258 |
 | 0.1B q8r | GPU, CPU f32 state (`RWKV_WKV_CPU=1`) | 9.1781 | — |
 | 0.1B f32 oracle (numpy, same ids) | — | 8.1014 | 2.09 |
 | 0.4B q8r | GPU fused | **6.3432** | 1.8474 |
 | 0.4B q8 | GPU fused | 7.0384 | 1.9514 |
 | 0.4B q4 | GPU fused | 7.7273 | 2.0448 |
 | 0.4B f32 oracle | — | 5.7405 | 1.7476 |
+
+Re-measured on Iris Xe at 6e26239 on 2026-12-03: the CPU loop reads 9.2605 and
+the fused loop 9.1482 (421 tokens, SEQ=512).  The older pins 9.2919 / 9.1850 no
+longer reproduce at this HEAD on this machine -- a pristine 6e26239 build reads
+the same 9.2605 / 9.1482 -- so the drift predates that measurement.
 
 So the engine sits 0.13 nats/token above a f32 forward of the same weights at
 0.1B (0.10 at 0.4B through the row scale), and the GPU loop is *slightly* better

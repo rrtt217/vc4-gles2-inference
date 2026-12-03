@@ -46,6 +46,11 @@ enum class KFamily : uint8_t {
     T3Add,       // one row, 2-bit ternary weights, residual add
     T3Pair,      // two rows, 2-bit weights, one pair store (all four bytes used)
     T3AddPair,   // two rows, 2-bit weights, pair residual add
+    // q8, the merged FFN (FFN_MERGE): two chunks in one draw each.  Their main
+    // is two chunk loops, not one body per strip step, so they have no K axis
+    // (kg_supported refuses strip > 1) and the emitter spells the whole main.
+    Q8PairSwigluMerged,  // both FFN gate/up chunk pairs, one draw
+    Q8AddPairMerged,     // both down-projection chunks + the residual, one draw
     // q4
     Q4Row,       // one row, packed nibbles, projection store
     Q4Add,       // one row, packed nibbles, residual add
@@ -82,6 +87,9 @@ struct KMatvec {
     XFormat proj = XFormat::I24_1;  // q8 SingleRow's projection store
     int rows = 0;
     int cols = 0;
+    // The merged FFN's second chunk: the first chunk's rows are `rows`, the
+    // second's are here, and the text spells each half with its own row count.
+    int rows2 = 0;
     int rows_per_frag = 2;
     int strip = 1;                  // column iterations merged a loop step
     bool wrow = false;              // the per-row scale plane
@@ -128,6 +136,8 @@ KMatvec kg_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
 KMatvec kg_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
 KMatvec kg_pair_swiglu4(int rows, int cols, int hs);
 KMatvec kg_pair_fused(int rows, int cols, bool wrow);
+KMatvec kg_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs);
+KMatvec kg_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of);
 KMatvec kg_add(int rows, int cols, bool wrow);
 KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
 KMatvec kg_add_xrow(int rows, int cols, bool wrow);

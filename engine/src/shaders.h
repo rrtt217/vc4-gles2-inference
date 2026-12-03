@@ -211,9 +211,6 @@ std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3
 // matvec_q8's text with the input row taken from gl_FragCoord.y, so fragment
 // (row r, batch b) is matvec_q8's result for row r of input b.
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-// FFN_MERGE: the two FFN chunks in one draw each (gate/up, and down+residual).
-std::string matvec_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat xf, int hs);
-std::string matvec_q8_add_pair_merged(int rows, int cols_half, XFormat xf, XFormat rf, XFormat of);
 // BiCrossGate: up(x) with the gate's projection store folded in, so the block's
 // `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
 // falls back to the two-pass path otherwise.

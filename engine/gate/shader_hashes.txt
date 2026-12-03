@@ -109,6 +109,7 @@ d005a0f130b71ed6    2865 matvec_q8_6400x768_i16_2
 77c0a9951aa21fdc    3730 matvec_q8_add_768x768_i8_4_i16_1
 9429a0ddebc5a5e9    5657 matvec_q8_add_pair_768x768_i16_2_gen
 f76f551221e0177a    2412 matvec_q8_add_pair_768x768_i16_2_inl
+1f3990c5c3028147    2736 matvec_q8_add_pair_merged_768x1216_i16_2
 31c2a9c1477f608d    2932 matvec_q8_batch_64x768_i16_2
 a97e3fa41b5e966e    2933 matvec_q8_batch_768x3072_i16_2
 3adcd54ee73d66f2    2933 matvec_q8_batch_768x768_i16_2
@@ -124,6 +125,7 @@ fd0e9a1a70024ad4    5642 matvec_q8_p2_add_768x768_i16_1
 5791b73d1415ff54    2294 matvec_q8_pair_logits_6400x768_i16_2
 8cd6d17ce0b01c34    4296 matvec_q8_pair_swiglu_2432x768_i16_2_gen
 520a44a26b5f61da    5854 matvec_q8_pair_swiglu_2432x768_i16_2_inl
+dafed0dca05573ae    6532 matvec_q8_pair_swiglu_merged_1216x1216x768_i16_2
 eecf377bea9d602a    5686 matvec_t3_1280x1024_i16_2_t1024x2
 066538216b65f07c    5687 matvec_t3_4096x1024_i16_2_t1024x4
 ec58eb4fd78d2c08    4651 matvec_t3_add_1024x1024_i16_2_i16_1

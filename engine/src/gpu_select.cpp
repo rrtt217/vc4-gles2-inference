@@ -108,6 +108,7 @@ static std::string mv_gen_k1(const KMatvec& s0, const std::string& key) {
     KMatvec s = s0;
     s.strip = 1;
     const std::string gen = kg_matvec(s);
+    kg_trace(s, key, !gen.empty());
     if (gen.empty()) {
         fprintf(stderr, "kernel_gen: unsupported spec for %s\n", key.c_str());
         abort();
@@ -780,6 +781,23 @@ GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
                           (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
+
+// The FFN_MERGE families: two chunk loops in one main each, so the emitter has
+// no strip axis for them and K=1 is the only form.  The keys are the ones the
+// callers built themselves before the families were the generator's.
+GLuint GPU::x_ffn_merged_swiglu(int n1, int n2, int cols, int hs){
+        std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
+                          to_string(cols) + "_" + x_format_name(ffn_fmt_) +
+                          (hs ? "_h" + to_string(hs) : "");
+        return x_prog(key, mv_gen_k1(kg_pair_swiglu_merged(n1, n2, cols, ffn_fmt_, hs), key));
+}
+
+GLuint GPU::x_matvec_add_merged(int rows, int cols_half, XFormat xf){
+        std::string key = "xq8am_" + to_string(rows) + "_" + to_string(cols_half) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(res_fmt_);
+        return x_prog(key, mv_gen_k1(kg_add_pair_merged(rows, cols_half, xf, res_fmt_,
+                                                        res_fmt_), key));
+}
 
 GLuint GPU::x_top2_fast_packed(int rows, int chunk){
         return x_prog("xt2fp_" + to_string(rows) + "_" + to_string(chunk), top2_fast_packed(rows, chunk));

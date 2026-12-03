@@ -137,7 +137,7 @@ static const SwitchDef kSwitches[] = {
     {"ATTN_FUSE", "1", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Att,
      "dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6).  On since 2026-12-02: -8.8 ms a token, q8 PPL 270.9168 -> 270.2206; =0 restores the two-draw block"},
     {"FFN_MERGE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
-     "dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the kernels keep the chunked path's rounding, off is the shipped chunked FFN"},
+     "dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the merged add keeps the two-draw chain's rounding but the gate/up fuses the swiglu inline, so the arm is PPL 271.8210 against the chunked 272.5036 (Xe, SEQ=768, same greedy); off is the shipped chunked FFN"},
     {"RMS_CONSUME", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Place,
      "2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone"},
     {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,

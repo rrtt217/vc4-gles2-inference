@@ -391,6 +391,11 @@ struct Emit {
             case KFamily::Q4AddPair4: return kAddPairAcc;
             // nacc() is 0 for the unrolled gate, so the array is never read.
             case KFamily::Q4PairSwiglu4: return kSingleAcc;
+            // The merged families never reach Emit: kg_matvec dispatches them to
+            // their own emitters.  The case keeps the switch exhaustive (-Wswitch
+            // is an error under warncheck).
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return kSingleAcc;
         }
         return kAddAcc;
     }
@@ -418,6 +423,8 @@ struct Emit {
             // whole loop (the group boundary resets them), so its strip is a
             // pure unroll and has no per-chain accumulator.
             case KFamily::Q4PairSwiglu4: return 0;
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return 0;   // never reaches Emit
         }
         return 0;
     }
@@ -950,6 +957,9 @@ struct Emit {
                 return lean_q4_body() ? body_q4_pair_swiglu4_lean(k) : body_q4_pair_swiglu4(k);
             case KFamily::Q4Row4:
                 return lean_q4_body() ? body_q4_row4_lean(k) : body_q4_row4(k);
+            // Never reached: kg_matvec emits these families before Emit.
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return string();
         }
         return string();
     }
@@ -1187,6 +1197,8 @@ struct Emit {
             case KFamily::Q4Row4:
                 return q4_head() + x_proj_glsl(s.out) +
                        "uniform sampler2D W,P,X;uniform float ps;";
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return string();   // never reaches Emit
         }
         return string();
     }
@@ -1230,6 +1242,9 @@ struct Emit {
                        ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");"
                        "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
                        "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;";
+            // Never reached: the merged families' whole main is their emitter.
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return string();
             case KFamily::T3Row:
             case KFamily::T3Add:
                 return "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);";
@@ -1389,11 +1404,108 @@ struct Emit {
                        "float v1=(r0+1<" + ROWS + ")?sl(qz(s11),qz(s21))" + HM + ":0.0;"
                        "gl_FragColor=x_st2(v0,v1);}";
             }
+            case KFamily::Q8PairSwigluMerged:
+            case KFamily::Q8AddPairMerged: return string();   // never reaches Emit
         }
         return string();
     }
 
 };
+
+// ---- the merged FFN families (FFN_MERGE) --------------------------------
+// Each is two chunk loops inside one main, so their shape is not "one body a
+// strip step": they have no K axis and are emitted whole.  The text is the
+// retired builders' byte for byte, which the matrix in test_kernel_gen pinned
+// before the deletion.
+
+// shaders_q8.cpp's matvec_q8_pair_swiglu_merged: the two FFN gate/up chunk
+// pairs in one draw.  Fragment t < n1/2 is chunk A's row pair, the rest is
+// chunk B's; each half is the fused gate/up body (four accumulators, one
+// activation decode, the swiglu store with the HIDSCALE fold).
+string emit_pair_swiglu_merged(const KMatvec& s) {
+    const string ROWS1 = to_string(s.rows), ROWS2 = to_string(s.rows2);
+    const string N1H = to_string(s.rows / 2);
+    const string COLS4 = to_string(s.cols / 4);
+    const string AXW = to_string(x_texels(s.cols, s.act));
+    const string HM = hid_scale_mul(s.hs);
+    auto half = [&](const char* W1, const char* W2, const char* S1, const char* S2,
+                    const string& rows, const string& base) {
+        return string("int r0=2*") + base + ";int r1=min(r0+1," + rows + "-1);"
+               "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
+               "for(int q=0;q<" + COLS4 + ";q++){"
+               "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
+               "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
+               "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
+               "vec4 c=texture2D(" + W1 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r0)+0.5)/float(" + rows + ")));vec4 w=c*255.0-128.0;"
+               "s10+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W2 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r0)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s20+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W1 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r1)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s11+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(" + W2 + ",vec2((float(q)+0.5)/float(" + COLS4 + "),"
+               "(float(r1)+0.5)/float(" + rows + ")));w=c*255.0-128.0;"
+               "s21+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;}"
+               "float v1=(r0+1<" + rows + ")?sl(qz(s11*" + S1 + "),qz(s21*" + S2 + ")):0.0;"
+               "gl_FragColor=x_st2(sl(qz(s10*" + S1 + "),qz(s20*" + S2 + "))" + HM + ",v1" + HM + ");";
+    };
+    return head(s.act) + hid_scale_def(s.hs) +
+        "uniform sampler2D W1A,W2A,W1B,W2B,X;uniform float ws1a,ws2a,ws1b,ws2b;"
+        + kDec16A + kDec16B + qz_sl() +
+        "void main(){int t=int(gl_FragCoord.x);"
+        "if(t<" + N1H + "){" + half("W1A", "W2A", "ws1a", "ws2a", ROWS1, "t") + "}"
+        "else{int tt=t-" + N1H + ";" +
+        half("W1B", "W2B", "ws1b", "ws2b", ROWS2, "tt") + "}}";
+}
+
+// shaders_q8.cpp's matvec_q8_add_pair_merged: the two down-projection chunks and
+// the residual in one draw.  Two loops, not one, so the compiler schedules and
+// contracts each exactly as the chunked kernel's loop did; the first half's q16
+// store is reproduced as an integer and then decoded, which is what makes the
+// two-draw chain's rounding come back bit for bit.
+string emit_add_pair_merged(const KMatvec& s) {
+    const int cols_half = s.cols / 2;
+    const int axw = x_texels(s.cols, s.act);          // the merged hidden plane
+    const int ct = x_texels(cols_half, s.act);        // one half's texel offset
+    const int rw = (s.rows + 1) / 2;
+    const string ROWS = to_string(s.rows), CH = to_string(cols_half / 4),
+                 AXW = to_string(axw), CT = to_string(ct), RAW = to_string(rw);
+    return "precision highp float;uniform sampler2D WA,WB,X,R;uniform float wsa,wsb;"
+           + kDec16A + kDec16B + kEnc16Raw +
+        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;"
+        "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + RAW + "),0.5));"
+        "float res0=dA(rc),res1=dB(rc);"
+        "float sa0=0.0,sa1=0.0;"
+        "for(int q=0;q<" + CH + ";q++){"
+        "vec4 c0=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
+        "(float(r0)+0.5)/float(" + ROWS + ")));"
+        "vec4 c1=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
+        "(float(min(r1," + to_string(s.rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+        "vec4 w0=c0*255.0-128.0,w1=c1*255.0-128.0;"
+        "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
+        "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
+        "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
+        "sa0+=w0.x*a0+w0.y*a1+w0.z*a2+w0.w*a3;"
+        "sa1+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;}"
+        "float sb0=0.0,sb1=0.0;"
+        "for(int q=0;q<" + CH + ";q++){"
+        "vec4 d0=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
+        "(float(r0)+0.5)/float(" + ROWS + ")));"
+        "vec4 d1=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
+        "(float(min(r1," + to_string(s.rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+        "vec4 u0=d0*255.0-128.0,u1=d1*255.0-128.0;"
+        "vec4 ya=texture2D(X,vec2((float(2*q+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
+        "vec4 yb=texture2D(X,vec2((float(2*q+1+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
+        "float b0=dA(ya),b1=dB(ya),b2=dA(yb),b3=dB(yb);"
+        "sb0+=u0.x*b0+u0.y*b1+u0.z*b2+u0.w*b3;"
+        "sb1+=u1.x*b0+u1.y*b1+u1.z*b2+u1.w*b3;}"
+        "float h0=clamp(floor(sa0*wsa+res0+0.5),-32768.0,32767.0);"
+        "float h1=clamp(floor(sa1*wsa+res1+0.5),-32768.0,32767.0);"
+        "vec2 o1=enc16(sb0*wsb+h0),o2=enc16(sb1*wsb+h1);"
+        "gl_FragColor=vec4(o1.x,o1.y,o2.x,o2.y);}";
+}
 
 // Column iterations in the untiled body, mirrored from Emit::steps().
 int kg_steps(const KMatvec& s) {
@@ -1509,6 +1621,26 @@ bool kg_supported(const KMatvec& s) {
                    s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
                    s.t3_th > 0 && s.t3_tiles >= 1 && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5";
+        case KFamily::Q8PairSwigluMerged:
+            // No strip axis: the merged main is two chunk loops, not one body a
+            // step, and a K>1 spec would silently emit the K=1 text.
+            // The second chunk may be empty (the builder's need_shape is
+            // n1 + n2 > 0) and the matrix exercises that boundary; the first is
+            // the spec's `rows`, which the global rows > 0 bound refuses.
+            return s.weight == KWeightCodec::Q8 && s.strip == 1 && s.cols % 4 == 0 &&
+                   s.rows >= 0 && s.rows2 >= 0 && s.rows + s.rows2 >= 1 &&
+                   s.rows_per_frag == 2 &&
+                   s.pack == KOutPack::SwigluPair && s.hs >= 0 && s.hs <= 5 &&
+                   !s.bias && s.xrow == "0.5";
+        case KFamily::Q8AddPairMerged:
+            // The builder emits nothing outside the all-q16 triple (the caller's
+            // gate refuses the other formats), so the spec is refused here for
+            // the same reason: never substitute another kernel.
+            // s.cols % 4 == 0 is the builder's need_shape(rows, 2*cols_half, 4).
+            return s.weight == KWeightCodec::Q8 && s.strip == 1 && s.cols % 4 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
+                   s.act == XFormat::I16_2 && s.res == XFormat::I16_2 &&
+                   s.out == XFormat::I16_2 && !s.bias && s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q4Row:
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
                    s.rows_per_frag == 1 && s.pack == KOutPack::Proj && kg_proj_ok(s.out) &&
@@ -1594,6 +1726,32 @@ KMatvec kg_pair_fused(int rows, int cols, bool wrow) {
     s.wrow = wrow;
     s.rows_per_frag = 1;
     s.pack = KOutPack::PairFused;
+    return s;
+}
+
+KMatvec kg_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs) {
+    KMatvec s;
+    s.family = KFamily::Q8PairSwigluMerged;
+    s.rows = n1;
+    s.rows2 = n2;
+    s.cols = cols;
+    s.act = act;
+    s.hs = hs;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of) {
+    KMatvec s;
+    s.family = KFamily::Q8AddPairMerged;
+    s.rows = rows;
+    s.cols = 2 * cols_half;   // the merged hidden plane spans both chunks
+    s.act = act;
+    s.res = res;
+    s.out = of;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
     return s;
 }
 
@@ -1831,6 +1989,10 @@ KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool
 
 std::string kg_matvec(const KMatvec& s) {
     if (!kg_supported(s)) return std::string();
+    // The merged FFN families have no strip axis and spell their whole main, so
+    // they do not go through Emit's body-a-step loop.
+    if (s.family == KFamily::Q8PairSwigluMerged) return emit_pair_swiglu_merged(s);
+    if (s.family == KFamily::Q8AddPairMerged) return emit_add_pair_merged(s);
     const Emit e(s);
     return e.prelude() + e.prologue() + e.decls() + e.loop() + e.folds() + e.epilogue();
 }

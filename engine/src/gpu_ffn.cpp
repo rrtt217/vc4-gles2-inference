@@ -109,10 +109,7 @@ GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, co
         CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int aw = x_texels(n1 + n2, ffn_fmt_);
         if (ffn_hm_.tex == 0 || ffn_hm_.w != aw) ffn_hm_ = make_target(aw, 1);
-        std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
-                          to_string(w1a.cols) + "_" + x_format_name(ffn_fmt_) +
-                          (hs ? "_h" + to_string(hs) : "");
-        GLuint p = x_prog(key, matvec_q8_pair_swiglu_merged(n1, n2, w1a.cols, ffn_fmt_, hs));
+        GLuint p = x_ffn_merged_swiglu(n1, n2, w1a.cols, hs);
         bind_fbo(ffn_hm_.fbo);
         viewport(0, 0, aw, 1);
         use_program(p);
@@ -138,10 +135,7 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         const int rw = (w2a.rows + 1) / 2;
         if (out.tex == 0 || out.w != rw) out = make_target(rw, 1);
-        std::string key = "xq8am_" + to_string(w2a.rows) + "_" + to_string(w2a.cols) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(res_fmt_);
-        GLuint p = x_prog(key, matvec_q8_add_pair_merged(w2a.rows, w2a.cols, xf, res_fmt_,
-                                                         res_fmt_));
+        GLuint p = x_matvec_add_merged(w2a.rows, w2a.cols, xf);
         bind_fbo(out.fbo);
         viewport(0, 0, rw, 1);
         use_program(p);

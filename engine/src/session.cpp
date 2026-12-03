@@ -1798,10 +1798,12 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             const FfnMats f = ffn_mats(m_, l, expert);
             const int hs = m_.hid_shift(l);   // FFN hidden store scale (key 15)
             // FFN_MERGE (J4/J5): the two chunk pairs collapse to one gate/up
-            // draw and one down+residual draw.  The kernels are the q8 pair
-            // family and reproduce the chunked path's two-step rounding, so the
-            // numbers are unchanged; a wr/other-format FFN keeps the chunked
-            // path (the merged text has no row-scale or non-q16 form).
+            // draw and one down+residual draw.  The merged add reproduces the
+            // chunked path's two-step rounding exactly; the gate/up fuses the
+            // swiglu inline, so the arm is its own number (PPL 271.8210 against
+            // the chunked 272.5036 on Xe, SEQ=768, same greedy text).  A
+            // wr/other-format FFN keeps the chunked path (the merged text has no
+            // row-scale or non-q16 form).
             static const bool ffn_merge_on = env_flag("FFN_MERGE");
             const bool ffn_merge = ffn_merge_on && m_.ffn_chunked &&
                 gpu_.ffn_fmt_ == XFormat::I16_2 && gpu_.act_fmt_ == XFormat::I16_2 &&

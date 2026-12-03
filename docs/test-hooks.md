@@ -107,7 +107,7 @@ same table with what *this* environment resolved to).
 | `BICROSS_FUSE` | `=1` | the BiCrossGate FFN's gate store folded into the up matvec (default on); BICROSS_FUSE=0 restores the mul2 pass |
 | `FFN_FLUSH` | `=1` | flush policy after the FFN (FFN_FLUSH=0 keeps the default) |
 | `FFN_FUSE` | `=1` | the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path.  For INT4 that path exists only in the packed view (Q4_FMT=0): a 4-bit matrix refuses rather than read the wrong texture layout |
-| `FFN_MERGE` | `=1` | dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the kernels keep the chunked path's rounding, off is the shipped chunked FFN |
+| `FFN_MERGE` | `=1` | dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the merged add keeps the two-draw chain's rounding but the gate/up fuses the swiglu inline, so the arm is PPL 271.8210 against the chunked 272.5036 (Xe, SEQ=768, same greedy); off is the shipped chunked FFN |
 | `FFN_PAIR` | `=1` | two output rows per FFN fragment (default on); FFN_PAIR=0 disables |
 | `FFN_SW_INLINE` | value | FFN_SW_INLINE=0 restores the generic X4Q activation decode in the swiglu |
 | `FFN_SYNC` | `=1` | sync after the FFN's draws |

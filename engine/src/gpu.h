@@ -282,6 +282,10 @@ public:
     void alloc_cross_kv(int n);
     void alloc_cross_proj();
     void alloc_enc_h_batch();
+    // FFN_MERGE (probe switch): the two chunk pairs in one draw each.  The text
+    // is the generator's and has no strip axis.
+    GLuint x_ffn_merged_swiglu(int n1, int n2, int cols, int hs);
+    GLuint x_matvec_add_merged(int rows, int cols_half, XFormat xf);
     // One q8 projection draw for every position (matvec_q8_batch); the
     // per-position form is matvec_to_row.
     void cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out);
