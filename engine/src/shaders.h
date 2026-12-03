@@ -214,7 +214,6 @@ std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
 // BiCrossGate: up(x) with the gate's projection store folded in, so the block's
 // `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
 // falls back to the two-pass path otherwise.
-std::string matvec_q8_ffn_mulgate(int rows, int cols, XFormat xf, XFormat proj, bool wrow = false);
 std::string matvec_q8_gate2(int rows, int cols);
 std::string matvec_q8_p2(int rows, int cols, bool wrow = false);
 std::string rms_stats2(int dim, XFormat rf);
@@ -227,8 +226,6 @@ std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
 // chunked FFN's default).  The packed nibble view has no P2 kernels; pair_ok()
 // asks for fmt4 rather than pretend.
 std::string p2_split(int rows, XFormat rf);
-std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool wrow = false);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.

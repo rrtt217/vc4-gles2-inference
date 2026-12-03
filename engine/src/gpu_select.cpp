@@ -207,14 +207,14 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
-        // The two formats are in the key for the same reason every other getter
-        // carries them: the text embeds both decoders, so a key that named only
-        // (rows, cols) would hand the first caller's program to the second
-        // model's formats.
-        return x_prog("xq8mg_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                      x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
-                      (wrow ? "_wr" : ""),
-                      matvec_q8_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_, wrow));
+        // The generator's since 2026-12-03: the two formats are still in the key
+        // because the text embeds both (the projection store's decoder and the
+        // activation's), and K=1 is the retired builder's text byte for byte.
+        std::string key = "xq8mg_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(kg_q8_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_,
+                                                       wrow), key));
     }
 
 GLuint GPU::x_q8_gate2(int rows, int cols){
@@ -386,8 +386,7 @@ GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
         std::string key = "xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
+        return x_prog(key, mv_gen_hard(s, key));
 }
 
 GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
@@ -400,8 +399,10 @@ GLuint GPU::x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow){
         std::string key = "xq8apx_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : "") + (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_q8_add_xrow(rows, cols, xf, res_fmt_, res_fmt_, wrow)));
+        // The pair family has no wrow form (a row pair reads wsr2), so a wrow
+        // pair spec is refused here instead of reusing the single-row context
+        // kernel's text; the reachable arm has wrow = false.
+        return x_prog(key, mv_gen_hard(s, key));
 }
 
 GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias){

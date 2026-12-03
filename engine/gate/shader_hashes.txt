@@ -110,6 +110,7 @@ d005a0f130b71ed6    2865 matvec_q8_6400x768_i16_2
 9429a0ddebc5a5e9    5657 matvec_q8_add_pair_768x768_i16_2_gen
 f76f551221e0177a    2412 matvec_q8_add_pair_768x768_i16_2_inl
 1f3990c5c3028147    2736 matvec_q8_add_pair_merged_768x1216_i16_2
+faf5999369b8a475    4023 matvec_q8_add_xrow_768x768_i16_2_i16_1
 31c2a9c1477f608d    2932 matvec_q8_batch_64x768_i16_2
 a97e3fa41b5e966e    2933 matvec_q8_batch_768x3072_i16_2
 3adcd54ee73d66f2    2933 matvec_q8_batch_768x768_i16_2

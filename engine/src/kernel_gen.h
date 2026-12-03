@@ -28,6 +28,10 @@ enum class KWeightCodec : uint8_t { Q8, Q4, T3, I16 };
 enum class KFamily : uint8_t {
     // q8
     PairLogits,  // two output rows a fragment, one q16 pair written
+    // BiCrossGate's up matvec with the gate's projection store folded in: two
+    // rows a fragment, one q8 dot each, the swiglu store carrying qz()*g/256.
+    // The gate store is a *projection* (proj) read back through x_projdec.
+    Q8FfnMulgate,
     PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
     PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
     Add,         // one row, q16 base plus a packed residual, q16 add store
@@ -62,6 +66,7 @@ enum class KFamily : uint8_t {
     // is four 4-bit weights of one row, so a fragment's fetch is two texels an
     // eight-weight step and the sampler does the decode; the group scale plane
     // (P) and the store are the same as the packed families'.
+    Q4Add4,      // one row, residual add, 4x4 view (RES unpacked)
     Q4AddPair4,  // two output rows a fragment, residual add, 4x4 view
     Q4PairSwiglu4,  // two rows, gate(W1)/up(W2) folded + swiglu, 4x4 view
     Q4Row4,      // one row, projection store, 4x4 view
@@ -154,6 +159,7 @@ KMatvec kg_add(int rows, int cols, bool wrow);
 KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
 KMatvec kg_add_xrow(int rows, int cols, bool wrow);
 KMatvec kg_single_row(int rows, int cols, XFormat proj, bool wrow);
+KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 
 KMatvec kg_i16_row(int rows, int cols, XFormat act, XFormat of);
@@ -167,6 +173,7 @@ KMatvec kg_t3_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of,
 KMatvec kg_q4_row(int rows, int cols, XFormat act, XFormat of, bool inl, bool q4_shift);
 KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool q4_shift);
 KMatvec kg_q4_add_pair4(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl);
+KMatvec kg_q4_add4(int rows, int cols, XFormat act, XFormat res, XFormat of);
 KMatvec kg_q4_pair_swiglu4(int rows, int cols, XFormat act, bool inl, int hs);
 KMatvec kg_q4_row4(int rows, int cols, XFormat act, XFormat of, bool inl);
 KMatvec kg_q4_pair(int rows, int cols, XFormat act, bool q4_shift);

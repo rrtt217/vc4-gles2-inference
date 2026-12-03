@@ -125,6 +125,14 @@ vector<Case> cases() {
     add(v, "matvec_q8_add_768x768_i16_2_i16_1", [] {
         KMatvec s = kg_add(768, 768, false); s.act=I16_2; s.strip=1; return kg_matvec(s);
     });
+    // The context-row add had no entry at all (the 2026-12-03 gap list missed
+    // it): a kernel the encoder-decoder's u_enc_wo draws, invisible to the
+    // table.  It has one now, which is why the count reads 208.
+    add(v, "matvec_q8_add_xrow_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_add_xrow(768, 768, false); s.act = I16_2; s.res = I16_1;
+        s.out = I16_1; s.strip = 1;
+        return kg_matvec(s);
+    });
     add(v, "matvec_q8_add_768x768_i8_4_i16_1", [] {
         KMatvec s = kg_add(768, 768, false); s.act=I8_4; s.strip=1; return kg_matvec(s);
     });
@@ -315,13 +323,12 @@ vector<Case> cases() {
     // the kernel BICROSS_FUSE=0 exists to compare against, and the reason it is
     // digested is that a fused kernel that drifts is a wrong FFN two stages
     // later with nothing in between to see.
-    add(v, "q8_mulgate_1152x384_i16_i24", [] { return matvec_q8_ffn_mulgate(1152, 384,
-                                                                          XFormat::I16_2,
-                                                                          XFormat::I24_1); });
-    add(v, "q8_mulgate_1152x384_i16_i24_wr", [] { return matvec_q8_ffn_mulgate(1152, 384,
-                                                                             XFormat::I16_2,
-                                                                             XFormat::I24_1,
-                                                                             true); });
+    add(v, "q8_mulgate_1152x384_i16_i24", [] {
+        KMatvec s = kg_q8_ffn_mulgate(1152, 384, I16_2, I24_1, false); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "q8_mulgate_1152x384_i16_i24_wr", [] {
+        KMatvec s = kg_q8_ffn_mulgate(1152, 384, I16_2, I24_1, true); s.strip = 1;
+        return kg_matvec(s); });
 
     // --- attention, one tag per layout the container can ask for
     AttnConfig c = attn_base();

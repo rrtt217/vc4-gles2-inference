@@ -196,49 +196,6 @@ string matvec_q8_gate2_p2(int rows, int cols, bool wrow) {
 // therefore the product in activation units -- the number `mul2` wrote and the
 // one `down` reads.  Both operands sit on the 1/256 lattice either way, so this
 // is the same product, computed one pass earlier.
-string matvec_q8_ffn_mulgate(int rows, int cols, XFormat xf, XFormat proj, bool wrow) {
-    need_shape("matvec_q8_ffn_mulgate", rows, cols, 4);
-    // The pair store is x_st2, which only the I16_2 codec defines, and the
-    // inline decode below is I16_2's.  The caller falls back to the two-pass
-    // mul2 path for any other pair of formats rather than this exiting.
-    if (xf != XFormat::I16_2) {
-        fprintf(stderr, "matvec_q8_ffn_mulgate: activation must be i16 pairs, not %s\n",
-                x_format_name(xf));
-        exit(2);
-    }
-    const int axw = x_texels(cols, xf);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string S0 = wrow ? "wsr(r0)" : "ws", S1 = wrow ? "wsr(r1)" : "ws";
-    const string WR0 = "vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r0)+0.5)/float(" + ROWS + "))";
-    const string WR1 = "vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r1)+0.5)/float(" + ROWS + "))";
-    const string GR0 = "vec2((float(r0)+0.5)/float(" + ROWS + "),0.5)";
-    const string GR1 = "vec2((float(r1)+0.5)/float(" + ROWS + "),0.5)";
-    return head(xf) + x_proj_glsl(proj) + qz_sl() +
-        "uniform sampler2D W,X,G;uniform float ws;" + WD +
-        kDec16A + kDec16B +
-        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
-        "int r1=min(r0+1," + to_string(rows - 1) + ");"
-        "float s0=0.0,s1=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
-        "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
-        "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
-        "vec4 c=texture2D(W," + WR0 + ");vec4 w=c*255.0-128.0;"
-        "s0+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
-        "c=texture2D(W," + WR1 + ");w=c*255.0-128.0;"
-        "s1+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;}"
-        "float g0=x_projdec(texture2D(G," + GR0 + "));"
-        "float v0=qz(s0*" + S0 + ")*0.00390625*g0;"
-        "float v1=0.0;"
-        "if(r0+1<" + ROWS + "){float g1=x_projdec(texture2D(G," + GR1 + "));"
-        "v1=qz(s1*" + S1 + ")*0.00390625*g1;}"
-        "gl_FragColor=x_st2(v0,v1);}";
-}
-
-// Two-position w2 whose residual is the previous w2 chunk output, which is
-// already P2: one texel carries both positions value r, so the add reads one
-// texel instead of two and the add itself is the same expression.
 string matvec_q8_p2_add_p2(int rows, int cols, bool wrow) {
     need_shape("matvec_q8_p2_add_p2", rows, cols, 4);
     const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), CW = to_string(cols);
@@ -298,31 +255,3 @@ string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow) {
         "float ra=Y1Q(RA,r," + RW + ".0),rb=Y1Q(RB,r," + RW + ".0);"
         "gl_FragColor=x_p2_stq(sa*" + SC + "+ra,sb*" + SC + "+rb);}";
 }
-
-string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of, bool wrow) {
-    if (xf != XFormat::I16_2) return string();
-    need_shape("matvec_q8_add_xrow", rows, cols, 4);
-    const int axw = x_texels(cols, xf);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4), AXW = to_string(axw);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string SC = wrow ? "wsr(r)" : "ws";
-    const string ST = (of == rf) ? std::string("YST1Q") : std::string("xs1");
-    return head(xf) + x_residual_glsl(rf) + (of == rf ? std::string() : x_store_glsl(of)) +
-        "uniform sampler2D W,X,R;uniform float ws;uniform float xr;" + WD +
-        "vec2 X2R(int b){return x_i16pairq(texture2D(X,vec2((float(b/2)+0.5)/float(" + AXW +
-        "),xr)));}"
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-        "(float(r)+0.5)/float(" + ROWS + ")));"
-        "vec4 w=c*255.0-128.0;"
-        "vec2 p0=X2R(q*4),p1=X2R(q*4+2);"
-        "s+=w.x*p0.x+w.y*p0.y+w.z*p1.x+w.w*p1.y;}"
-        "float res=Y1Q(R,r," + to_string(x_texels(rows, rf)) + ".0);"
-        "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
-}
-
-// `bias` folds a separate `bias_add` pass into this one.  The bias rides the
-// output row, so the two rows a fragment writes are two reads of the bias plane
-// and no extra draw is issued.  It is **not** byte-identical to a `bias_add`
-// after the matvec: the sum rounds once here and twice there, by up to 1/256.

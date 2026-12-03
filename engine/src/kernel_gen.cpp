@@ -378,7 +378,8 @@ struct Emit {
 
     const char* const* accs() const {
         switch (s.family) {
-            case KFamily::PairLogits: return kPairLogitsAcc;
+            case KFamily::PairLogits:
+            case KFamily::Q8FfnMulgate: return kPairLogitsAcc;
             case KFamily::PairSwiglu: return s.rows_per_frag == 4 ? kPairSwiglu4Acc : kPairSwigluAcc;
             case KFamily::PairFused: return kPairFusedAcc;
             case KFamily::Add:
@@ -414,7 +415,8 @@ struct Emit {
     }
     int nacc() const {
         switch (s.family) {
-            case KFamily::PairLogits: return 2;
+            case KFamily::PairLogits:
+            case KFamily::Q8FfnMulgate: return 2;
             case KFamily::PairSwiglu: return s.rows_per_frag == 4 ? 8 : 4;
             case KFamily::PairFused: return 2;
             case KFamily::Add: return 1;
@@ -485,6 +487,22 @@ struct Emit {
                "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
                acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
     }
+    // shaders_q8.cpp's matvec_q8_ffn_mulgate: BiCrossGate's up matvec with the
+    // gate's projection store folded in.  Two output rows a fragment, one
+    // activation decode feeding both, and the epilogue multiplies the qz()'d
+    // dot by the gate's projection (a projected value, hence x_projdec, and
+    // /256 because the store is an f32 in q16 units).
+    string body_q8_ffn_mulgate(int k) const {
+        const string Q = q(k);
+        return "vec4 xa=texture2D(X,vec2((float(2*" + Q + ")+0.5)/float(" + AXW + "),0.5));"
+               "vec4 xb=texture2D(X,vec2((float(2*" + Q + "+1)+0.5)/float(" + AXW + "),0.5));"
+               "float a0=dA(xa),a1=dB(xa),a2=dA(xb),a3=dB(xb);"
+               "vec4 c=texture2D(W," + coord(k, "r0") + ");vec4 w=c*255.0-128.0;" +
+               acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+               "c=texture2D(W," + coord(k, "r1") + ");w=c*255.0-128.0;" +
+               acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
+    }
+
     string body_pair_swiglu(int k) const {
         const bool lb = lean_body();
         const string dec = fold_on() ? "c*255.0" : "c*255.0-128.0";
@@ -668,6 +686,28 @@ struct Emit {
                "vec4 xb=X4Q(X," + Q + "*8+4," + AXW + ".0);" +
                acc("s", k) + "+=dot(t3dec(bb.x),xa)+dot(t3dec(bb.y),xb);";
     }
+    // The retired shaders_q4.cpp matvec_i4_add_4x4: the RGBA4 single-row
+    // residual add (the unpacked-RES arm; the packed pair add is Q4AddPair4's).
+    // One 4-bit texel is four weights, so a group step fetches two texels an
+    // eight-weight run and the sampler does the decode.
+    string body_q4_add4(int k) const {
+        const string Q = q(k);
+        const string GROUPS = to_string(steps());
+        const string TEXW = to_string(s.cols / 4);
+        return "vec4 p=texture2D(P,vec2((float(" + Q + ")+0.5)/float(" + GROUPS + "),vr));"
+               "float u=65280.0*15.0*ps,v=255.0*15.0*ps;"
+               "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
+               "float xsum=0.0,d=0.0;"
+               "for(int t=0;t<4;t++){int c=" + Q + "*32+t*8;"
+               "vec4 xa=X4Q(X,c," + AXW + ".0);"
+               "vec4 xb=X4Q(X,c+4," + AXW + ".0);" + q4_xsum() +
+               "float c0=(float(" + Q + "*8+t*2)+0.5)*itw,c1=c0+itw;"
+               "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
+               "d+=w0.x*xa.x+w0.y*xa.y+w0.z*xa.z+w0.w*xa.w+"
+               "w1.x*xb.x+w1.y*xb.y+w1.z*xb.z+w1.w*xb.w;}" +
+               acc("s", k) + "+=sc*d+mn*xsum;";
+    }
+
     // The retired shaders_t3.cpp matvec_t3_pair: two output rows a fragment, so
     // all four bytes of one weight fetch are used (b0,b1 = row 2t's two column
     // groups, b2,b3 = row 2t+1's) and the activation fetch feeds both dots.
@@ -1038,6 +1078,7 @@ struct Emit {
     string body(int k) const {
         switch (s.family) {
             case KFamily::PairLogits: return body_pair_logits(k);
+            case KFamily::Q8FfnMulgate: return body_q8_ffn_mulgate(k);
             case KFamily::PairSwiglu:
                 if (s.lowreg) return body_pair_swiglu_lowreg(k);
                 return s.rows_per_frag == 4 ? body_pair_swiglu4(k) : body_pair_swiglu(k);
@@ -1199,6 +1240,13 @@ struct Emit {
     string prelude() const {
         const string WD = s.wrow ? wrow_scale(s.rows) : "";
         switch (s.family) {
+            case KFamily::Q8FfnMulgate:
+                // The store is x_st2 and the decode is inline I16_2's; the
+                // builder refuses any other activation (the caller takes the
+                // two-pass mul2 path), so kg_supported does too.
+                return head(s.act) + x_proj_glsl(s.proj) + qz_sl() +
+                       "uniform sampler2D W,X,G;uniform float ws;" + WD +
+                       kDec16A + kDec16B;
             case KFamily::PairLogits:
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
@@ -1343,6 +1391,9 @@ struct Emit {
             case KFamily::PairLogits:
                 return string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
                        (s.wrow ? "vec2 s=wsr2(r0);" : "");
+            case KFamily::Q8FfnMulgate:
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
+                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");";
             case KFamily::PairSwiglu:
                 if (s.rows_per_frag == 4)
                     return "void main(){int t=int(gl_FragCoord.x);int r0=4*t;"
@@ -1438,6 +1489,17 @@ struct Emit {
                            "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
+            }
+            case KFamily::Q8FfnMulgate: {
+                const string S0 = s.wrow ? "wsr(r0)" : "ws", S1 = s.wrow ? "wsr(r1)" : "ws";
+                const string GR0 = "vec2((float(r0)+0.5)/float(" + ROWS + "),0.5)";
+                const string GR1 = "vec2((float(r1)+0.5)/float(" + ROWS + "),0.5)";
+                return "float g0=x_projdec(texture2D(G," + GR0 + "));"
+                       "float v0=qz(s0*" + S0 + ")*0.00390625*g0;"
+                       "float v1=0.0;"
+                       "if(r0+1<" + ROWS + "){float g1=x_projdec(texture2D(G," + GR1 + "));"
+                       "v1=qz(s1*" + S1 + ")*0.00390625*g1;}"
+                       "gl_FragColor=x_st2(v0,v1);}";
             }
             case KFamily::PairSwiglu: {
                 if (s.rows_per_frag == 4) {
@@ -1821,6 +1883,11 @@ bool kg_supported(const KMatvec& s) {
     const int steps = kg_steps(s);
     if (steps <= 0 || steps % s.strip) return false;
     switch (s.family) {
+        case KFamily::Q8FfnMulgate:
+            return s.weight == KWeightCodec::Q8 && s.strip == 1 &&
+                   s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 2 &&
+                   s.pack == KOutPack::SwigluPair && s.act == XFormat::I16_2 &&
+                   kg_proj_ok(s.proj) && s.hs == 0 && !s.bias && s.xrow == "0.5";
         case KFamily::PairLogits:
             return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 && s.rows % 2 == 0 &&
@@ -1997,6 +2064,19 @@ KMatvec kg_pair_logits(int rows, int cols, bool wrow) {
     s.wrow = wrow;
     s.rows_per_frag = 2;
     s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wrow) {
+    KMatvec s;
+    s.family = KFamily::Q8FfnMulgate;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.proj = proj;
+    s.wrow = wrow;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::SwigluPair;
     return s;
 }
 

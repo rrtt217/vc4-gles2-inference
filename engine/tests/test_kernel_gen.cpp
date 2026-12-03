@@ -352,6 +352,94 @@ static void matrix_single_add() {
                             XFormat::F32, XFormat::BF16};
 }
 
+static bool matrix_one(const char* name, const string& gen, const string& ship,
+                       XFormat act, XFormat res, XFormat out, int inl);
+
+// The q8 context-row add (matvec_q8_add_xrow): the encoder-decoder's u_enc_wo
+// residual, where the base is a row of the encoder context plane.  The
+// generator family is AddXRow; every axis its builder takes is compared here --
+// the activation, the base/store format pair and the row scale.
+static void matrix_q8_add_xrow() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I24_1,
+                           XFormat::F32, XFormat::BF16};
+    struct XShape { int rows, cols; };
+    const XShape shapes[] = {{768, 768}, {512, 512}};
+    string pinned;
+    int rows = 0;
+    for (const XShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
+        for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr) {
+            KMatvec s = kg_add_xrow(sh.rows, sh.cols, wr != 0);
+            s.act = a;
+            s.res = r;
+            s.out = o;
+            ++rows;
+            pinned += "Q8AddXRow:";
+            pinned += kg_matvec(s);
+            pinned += '\n';
+        }
+    const string h = sha256_hex(pinned);
+    const char* want = "4f424823656e6e2007010ba34fa33a8883715827d7564d3721a17a7904f7a2f4";
+    if (h != want) {
+        printf("Q8ADDXROWSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "add_xrow matrix pin is stale: " + h);
+    }
+    printf("ok    q8 add_xrow matrix: %d rows, %s\n", rows, h.c_str());
+}
+
+// BiCrossGate's mulgate: the up matvec with the gate's projection store folded
+// in.  The activation is I16_2 only (the builder exits on anything else and the
+// caller takes the two-pass mul2 path), so the axes are proj, wrow and shape.
+static void matrix_q8_mulgate() {
+    const XFormat projs[] = {XFormat::I24_1, XFormat::F32};
+    struct GShape { int rows, cols; };
+    const GShape shapes[] = {{1152, 384}, {1024, 1024}};
+    string pinned;
+    int rows = 0;
+    for (const GShape& sh : shapes) for (XFormat p : projs) for (int wr = 0; wr < 2; ++wr) {
+        ++rows;
+        pinned += "Q8FfnMulgate:";
+        pinned += kg_matvec(kg_q8_ffn_mulgate(sh.rows, sh.cols, XFormat::I16_2, p, wr != 0));
+        pinned += '\n';
+    }
+    const string h = sha256_hex(pinned);
+    const char* want = "a8e756a433ed7c318fa4e25a6e347959ee2b2d63971823ced0962ccb5d5f3d65";
+    if (h != want) {
+        printf("Q8MULGATESHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "mulgate matrix pin is stale: " + h);
+    }
+    printf("ok    q8 mulgate matrix: %d rows, %s\n", rows, h.c_str());
+    {
+        KMatvec s = kg_q8_ffn_mulgate(1152, 384, XFormat::I8_4, XFormat::I24_1, false);
+        if (!kg_matvec(s).empty())
+            checks::fail(__FILE__, __LINE__, "q8 mulgate: a non-I16_2 activation must emit nothing");
+        s = kg_q8_ffn_mulgate(1152, 384, XFormat::I16_2, XFormat::I16_2, false);
+        if (!kg_matvec(s).empty())
+            checks::fail(__FILE__, __LINE__, "q8 mulgate: a non-projecting store must emit nothing");
+    }
+}
+
+// The byte-for-byte comparison against a hand-written builder, for the
+// families this round is still bringing in.  Once a family's builder is gone
+// its sweep is hashed into one pin instead.
+static bool matrix_one(const char* name, const string& gen, const string& ship,
+                        XFormat act, XFormat res, XFormat out, int inl) {
+    size_t i = 0;
+    while (i < gen.size() && i < ship.size() && gen[i] == ship[i]) ++i;
+    const bool same = gen == ship;
+    printf("MATRIX %-24s act=%-5s res=%-5s out=%-5s inl=%d same=%d size=%zu/%zu",
+           name, x_format_name(act), x_format_name(res), x_format_name(out), inl,
+           same ? 1 : 0, gen.size(), ship.size());
+    if (!same) {
+        printf(" first=%zu gen='%.24s' ship='%.24s'", i,
+               gen.empty() ? "<empty>" : gen.c_str() + i,
+               ship.empty() ? "<empty>" : ship.c_str() + i);
+    }
+    printf("\n");
+    return same;
+}
+
 // The q8 batch family is the generator's: the RWKV chunked prefill runs it with
 // I24_1 activations (gpu_rwkv.cpp pins that format) and the encoder-decoder
 // cross projection with the ordinary act/proj axes.  Every (act, proj, wrow)
@@ -713,6 +801,8 @@ int main() {
     matrix_i16();
     matrix_q8_batch();
     matrix_q8_merged();
+    matrix_q8_mulgate();
+    matrix_q8_add_xrow();
     matrix_q4_p2();
     matrix_q4_packed();
     matrix_t3_pair();

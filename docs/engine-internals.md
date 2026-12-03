@@ -625,9 +625,9 @@ The two failures that taught this were a hard abort on `ACT=i8` and a PPL of
 1.6e21 on `RES=bf16`, both from deleting before the formats were covered.  A
 run that refuses is a bug; a run that answers with garbage is worse.
 
-What is left is the q6 family and the q8 probe/two-position shapes (`gate2`,
-`p2`, `p2_add`, `add_xrow`, and the BiCross `ffn_mulgate`).  The t3 row selectors
-are already behind `mv_gen` but no container reaches them.
+What is left is the q6 family, the q8 two-position shapes (`gate2`, `p2`,
+`p2_add`), the q4 single-row 4x4 add, and the t3 row/P2 builders (no shipped
+container reaches the t3 ones).
 
 ### The t3 pair families join (2026-12-03)
 
@@ -748,6 +748,55 @@ default path's pins held in the same run: q4 **326.2876**, q8 **272.5036** and
 run: Q4Row 248, Q4PairSwiglu 496 and Q4AddPair 2 with the shipped axes; Q4Pair
 496 with `FFN_FUSE=0`; Q4Add 744 with `RES=i16_1` (the packed add is the
 unpacked residual's arm).
+
+### The BiCross mulgate joins (2026-12-03)
+
+`matvec_q8_ffn_mulgate` is the BiCrossGate FFN's up matvec with the gate's
+projection store folded into the epilogue: two output rows a fragment, one
+activation decode feeding both dots, and `qz(dot)*g/256` written as the swiglu
+pair with `g` read back through `x_projdec`.  It is the **only default-path
+builder in the tree**: `BICROSS_FUSE` is on by default and the call site is
+`gpu_row.cpp:293`.  `KFamily::Q8FfnMulgate` carries the projection store and the
+row-scale plane as axes; the activation is I16_2 only, because the store is
+`x_st2` and the decode is inline I16_2's (the builder exits on anything else and
+the caller takes the two-pass `mul2` path).
+
+`test_kernel_gen` compared its 8 rows (two projections x row scale x two shapes)
+byte for byte before the builder was retired, and the sweep is one pin now; the
+two digest entries did not move, so the table stays at 207 programs / 11080
+bytes.
+
+**What this one could not be checked by.**  No container in this store is a
+BiCrossGate model (`find models -name '*.mmcf'` has no MiniYuanYuan), so the
+acceptance is the call site plus the byte-identical matrix and the digest
+entries -- not a PPL.  That is the one family in the campaign whose numbers a
+machine here cannot produce.
+
+### The context-row add joins, and the arm it cannot prove (2026-12-03)
+
+`matvec_q8_add_xrow` is the encoder-decoder's `u_enc_wo` residual: the base is
+a row of the encoder context plane (`X2R`), not the activation stream.  The
+generator already owned the family (`KFamily::AddXRow`); what was missing was
+the deletion and a digest entry -- it had **none**, so the table now reads
+**208 programs / 11144 bytes** for the one added text.  `test_kernel_gen`
+compared 500 rows byte for byte before the builder went (activation, the
+base/store format pair, the row scale, two shapes) and the sweep is one pin.
+
+The reachability finding is worth keeping: the only call site is
+`session.cpp:2823`, and it needs **both** `VB_BATCH=1` and an unpacked residual
+(`RES != i16_2`, so `res_pack_` is false).  With those set the family is
+requested exactly once (the encoder's first layer) and the run then aborts on a
+**pre-existing gap in the q8 Add family**: the caller asks for
+`xq8a_512_2048_x16_2_x16_2_x16_1` (base I16_2, store I16_1) and
+`KFamily::Add` only defines the `res == out == I16_1` text, so `mv_gen_hard`
+refuses.  The pristine c59e1dc binary refuses the same spec, so this is not this
+change's; the xrow arm simply cannot complete a run until that Add form is
+covered (a separate round: it needs matrix rows against a form whose builder is
+already gone, so it must be re-derived from the retired text, not compared).
+
+What a container *can* prove: the default-residual OPUS-MT run, which takes the
+generator's pair-xrow form, is unchanged -- same 5 target ids
+(`5359 2 143 7581 25`) and `你好,你好吗?` on both binaries.
 
 ## The q4 block joins the generator (2026-12-03)
 
