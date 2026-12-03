@@ -26,25 +26,27 @@
 enum class KWeightCodec : uint8_t { Q8, Q4, T3, I16 };
 
 enum class KFamily : uint8_t {
-    // q8
-    PairLogits,  // two output rows a fragment, one q16 pair written
+    // q8 -- every family carries its codec prefix, so the enum reads as a
+    // codec x shape table and no reader has to remember that the unprefixed
+    // names meant q8.
+    Q8PairLogits,  // two output rows a fragment, one q16 pair written
     // BiCrossGate's up matvec with the gate's projection store folded in: two
     // rows a fragment, one q8 dot each, the swiglu store carrying qz()*g/256.
     // The gate store is a *projection* (proj) read back through x_projdec.
     Q8FfnMulgate,
-    PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
-    PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
-    Add,         // one row, q16 base plus a packed residual, q16 add store
-    AddPair,     // two rows, q16 pair plus a packed residual
-    AddXRow,     // one row, the batch context row (X2R), residual add
-    SingleRow,   // one row, a projection store (q24 or f32)
+    Q8PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
+    Q8PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
+    Q8Add,         // one row, q16 base plus a packed residual, q16 add store
+    Q8AddPair,     // two rows, q16 pair plus a packed residual
+    Q8AddXRow,     // one row, the batch context row (X2R), residual add
+    Q8SingleRow,   // one row, a projection store (q24 or f32)
     // i16
     I16Row,      // one row, q16 pairs a texel, projection store
     I16Add,      // one row, q16 pairs a texel, residual add
     // q8 batch: matvec_q8's text with the input row from gl_FragCoord.y, one
     // fragment (row r, input b) -- the RWKV chunked prefill and the
     // encoder-decoder cross projection.
-    BatchRow,
+    Q8BatchRow,
     // t3
     T3Row,       // one row, 2-bit ternary weights, projection store
     T3Add,       // one row, 2-bit ternary weights, residual add
@@ -96,7 +98,7 @@ struct KMatvec {
     // The axes.  The factories below set the fixed ones; a caller only has to
     // set the values its model varies (act, strip, wrow) and the residual /
     // projection format where the family reads one.
-    KFamily family = KFamily::PairLogits;
+    KFamily family = KFamily::Q8PairLogits;
     KWeightCodec weight = KWeightCodec::Q8;
     XFormat act = XFormat::I16_2;   // activation codec
     XFormat res = XFormat::I16_2;   // residual read
