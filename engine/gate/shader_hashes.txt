@@ -107,6 +107,7 @@ e385c7b4c0c78431    2865 matvec_q8_1536x768_i16_2
 d005a0f130b71ed6    2865 matvec_q8_6400x768_i16_2
 6c8e85fcfe9ece91    1756 matvec_q8_add_768x768_i16_2_i16_1
 77c0a9951aa21fdc    3730 matvec_q8_add_768x768_i8_4_i16_1
+b5d68846aabbc003    3909 matvec_q8_add_896x896_i16_2_i24_1
 9429a0ddebc5a5e9    5657 matvec_q8_add_pair_768x768_i16_2_gen
 f76f551221e0177a    2412 matvec_q8_add_pair_768x768_i16_2_inl
 1f3990c5c3028147    2736 matvec_q8_add_pair_merged_768x1216_i16_2

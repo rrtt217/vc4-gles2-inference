@@ -355,6 +355,67 @@ static void matrix_single_add() {
 static bool matrix_one(const char* name, const string& gen, const string& ship,
                        XFormat act, XFormat res, XFormat out, int inl);
 
+// The q8 add family.  The inline integer form is the (I16_2, I16_1, I16_1)
+// triple; every other residual-capable base/store pair is the builder's generic
+// arm.  The first q8 campaign only matrixed the inline triple and deleted the
+// builder, which left every q24-residual container dead -- this is the matrix
+// that proves the generic arm byte for byte.
+static void matrix_q8_add() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I24_1,
+                           XFormat::F32, XFormat::BF16};
+    struct AShape { int rows, cols; };
+    const AShape shapes[] = {{896, 896}, {576, 576}, {384, 384}};
+    int rows = 0, bad = 0;
+    auto row = [&](const char* name, const string& gen, const string& ship,
+                   XFormat act, XFormat res, XFormat out, int inl) {
+        ++rows;
+        if (!matrix_one(name, gen, ship, act, res, out, inl)) ++bad;
+    };
+    for (const AShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
+        for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr) {
+            KMatvec s = kg_add(sh.rows, sh.cols, wr != 0);
+            s.act = a;
+            s.res = r;
+            s.out = o;
+            row("Q8Add", kg_matvec(s),
+                matvec_q8_add(sh.rows, sh.cols, a, r, o, wr != 0), a, r, o, 1);
+        }
+    if (bad)
+        checks::fail(__FILE__, __LINE__, to_string(bad) + " of " + to_string(rows) +
+                                          " q8 add rows are not byte-identical");
+    else
+        printf("ok    q8 add matrix: %d rows byte-identical\n", rows);
+}
+
+// The q4 4x4 single-row residual add (matvec_i4_add_4x4): the unpacked-RES arm
+// of the RGBA4 view.  Every activation and every base/store format pair is
+// compared byte for byte, at the shapes the engine draws it for.
+static void matrix_q4_add4() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I24_1,
+                           XFormat::F32, XFormat::BF16};
+    struct AShape { int rows, cols; };
+    const AShape shapes[] = {{768, 768}, {768, 1216}};
+    int rows = 0, bad = 0;
+    auto row = [&](const char* name, const string& gen, const string& ship,
+                   XFormat act, XFormat res, XFormat out, int inl) {
+        ++rows;
+        if (!matrix_one(name, gen, ship, act, res, out, inl)) ++bad;
+    };
+    for (const AShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
+        for (XFormat o : ios)
+            row("Q4Add4", kg_matvec(kg_q4_add4(sh.rows, sh.cols, a, r, o)),
+                matvec_i4_add_4x4(sh.rows, sh.cols, a, r, o), a, r, o, 1);
+    if (bad)
+        checks::fail(__FILE__, __LINE__, to_string(bad) + " of " + to_string(rows) +
+                                          " q4 add4 rows are not byte-identical");
+    else
+        printf("ok    q4 add4 matrix: %d rows byte-identical\n", rows);
+}
+
 // The q8 context-row add (matvec_q8_add_xrow): the encoder-decoder's u_enc_wo
 // residual, where the base is a row of the encoder context plane.  The
 // generator family is AddXRow; every axis its builder takes is compared here --
@@ -803,6 +864,8 @@ int main() {
     matrix_q8_merged();
     matrix_q8_mulgate();
     matrix_q8_add_xrow();
+    matrix_q8_add();
+    matrix_q4_add4();
     matrix_q4_p2();
     matrix_q4_packed();
     matrix_t3_pair();

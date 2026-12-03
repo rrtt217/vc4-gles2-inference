@@ -136,6 +136,15 @@ vector<Case> cases() {
     add(v, "matvec_q8_add_768x768_i8_4_i16_1", [] {
         KMatvec s = kg_add(768, 768, false); s.act=I8_4; s.strip=1; return kg_matvec(s);
     });
+    // The generic arm had NO entry: the table only ever pinned the inline
+    // (I16_2, I16_1, I16_1) triple, which is why the first q8 campaign could
+    // delete the builder and leave every q24 residual dead.  One entry, so the
+    // form is visible; the count reads 209.
+    add(v, "matvec_q8_add_896x896_i16_2_i24_1", [] {
+        KMatvec s = kg_add(896, 896, false); s.act = I16_2; s.res = I24_1;
+        s.out = I24_1; s.strip = 1;
+        return kg_matvec(s);
+    });
     add(v, "matvec_q8_add_pair_768x768_i16_2_inl", [] {
         KMatvec s = kg_add_pair(768, 768, false, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });

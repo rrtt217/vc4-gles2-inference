@@ -252,6 +252,7 @@ struct Emit {
             case KFamily::Q4AddPair:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4Add4:
             case KFamily::Q4AddPair4:
             case KFamily::Q4Row4:
                 return "g";
@@ -276,6 +277,7 @@ struct Emit {
             case KFamily::Q4AddPair:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4Add4:
             case KFamily::Q4AddPair4:
             case KFamily::Q4Row4:
                 return (s.cols + 31) / 32;
@@ -308,6 +310,14 @@ struct Emit {
     // pairswiglu4 probe, so lean shares its machinery rather than adding a
     // second spelling of the same epilogue.
     bool fold_on() const { return s.fold || lean_body(); }
+
+    // The q8 add's inline integer form is the builder's arm for this exact
+    // triple; every other activation/base/store combination is its generic
+    // X4Q/Y1Q text.  This is the discriminator the first q8 campaign missed.
+    bool add_inline() const {
+        return s.family == KFamily::Add && s.act == XFormat::I16_2 &&
+               s.res == XFormat::I16_1 && s.out == XFormat::I16_1;
+    }
 
     // W: g + (k+0.5)/COLS4; X: g + k/COLS4 + 0.5/AXW and + 1.5/AXW.  The
     // constants are the probe's `%.16g` spellings.
@@ -393,6 +403,7 @@ struct Emit {
             case KFamily::T3Add:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4Add4:
             case KFamily::Q4Row4: return kSingleAcc;
             case KFamily::T3Pair:
             case KFamily::T3AddPair:
@@ -430,6 +441,7 @@ struct Emit {
             case KFamily::T3Add:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4Add4:
             case KFamily::Q4Row4: return 1;
             case KFamily::T3Pair:
             case KFamily::T3AddPair:
@@ -604,7 +616,7 @@ struct Emit {
     }
     string body_add(int k) const {
         if ((s.family == KFamily::SingleRow || s.family == KFamily::Add) &&
-            s.act != XFormat::I16_2)
+            (s.family == KFamily::Add ? !add_inline() : s.act != XFormat::I16_2))
             return "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;"
                    "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
                    acc("s", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
@@ -1096,6 +1108,7 @@ struct Emit {
             case KFamily::T3AddPair: return body_t3_pair(k);
             case KFamily::Q4Row: return body_q4_row(k);
             case KFamily::Q4Add: return body_q4_add(k);
+            case KFamily::Q4Add4: return body_q4_add4(k);
             case KFamily::Q4Pair: return body_q4_pair(k);
             case KFamily::Q4PairSwiglu: return body_q4_pair_swiglu(k);
             case KFamily::Q4AddPair: return body_q4_add_pair(k);
@@ -1155,7 +1168,7 @@ struct Emit {
         if (s.family == KFamily::Q4AddPair4)
             out += "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
                    ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");";
-        if (s.family == KFamily::Q4Row4)
+        if (s.family == KFamily::Q4Row4 || s.family == KFamily::Q4Add4)
             out += "float vr=(float(r)+0.5)/float(" + ROWS + "),itw=1.0/float(" +
                    to_string(s.cols / 4) + ");";
         out += lean_decls();
@@ -1276,7 +1289,7 @@ struct Emit {
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
                        kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Add:
-                if (s.act != XFormat::I16_2)
+                if (!add_inline())
                     return head(s.act) + x_residual_glsl(s.res) +
                            (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                            "uniform sampler2D W,X,R;uniform float ws;" + WD;
@@ -1368,6 +1381,10 @@ struct Emit {
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                        "uniform sampler2D W,P,X,R;uniform float ps;";
+            case KFamily::Q4Add4:
+                return head(s.act) + x_residual_glsl(s.res) +
+                       (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
+                       "uniform sampler2D W,P,X,R;uniform float ps;";
             case KFamily::Q4AddPair4:
                 return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
                        "uniform sampler2D W,P,X,R;uniform float ps;";
@@ -1416,6 +1433,7 @@ struct Emit {
             case KFamily::I16Row:
             case KFamily::I16Add:
             case KFamily::Q4Pair:
+            case KFamily::Q4Add4:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4Row4:
@@ -1535,9 +1553,11 @@ struct Emit {
             }
             case KFamily::Add: {
                 const string SC = s.wrow ? "wsr(r)" : "ws";
-                if (s.act != XFormat::I16_2)
+                if (!add_inline()) {
+                    const string ST = (s.out == s.res) ? "YST1Q" : "xs1";
                     return "float res=Y1Q(R,r," + to_string(x_texels(s.rows, s.res)) + ".0);"
-                           "gl_FragColor=YST1Q(s*" + SC + "+res);}";
+                           "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
+                }
                 return "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0);"
                        "vec4 rc=texture2D(R,vec2((float(r)+0.5)/float(" + ROWS + "),0.5));"
                        "float oq=v+x_q16raw_at(rc.rg);"
@@ -1615,6 +1635,11 @@ struct Emit {
                 const string TX = to_string(x_texels(s.rows, s.res));
                 return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
                        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
+            }
+            case KFamily::Q4Add4: {
+                const string ST = (s.out == s.res) ? "YST1Q" : "xs1";
+                return "float res=Y1Q(R,r," + to_string(x_texels(s.rows, s.res)) + ".0);"
+                       "gl_FragColor=" + ST + "(s+res);}";
             }
             case KFamily::Q4Row4:
                 return "gl_FragColor=x_projenc(s);}";
@@ -1861,6 +1886,7 @@ int kg_steps(const KMatvec& s) {
             return (s.cols + 7) / 8;
         case KFamily::Q4Row:
         case KFamily::Q4Add:
+        case KFamily::Q4Add4:
         case KFamily::Q4AddPair4:
             return (s.cols + 31) / 32;
         case KFamily::Q4PairSwiglu4:
@@ -1909,11 +1935,14 @@ bool kg_supported(const KMatvec& s) {
                    s.pack == KOutPack::PairFused && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5" && s.inline_decode;
         case KFamily::Add:
+            // The inline integer form is the (I16_2, I16_1, I16_1) triple; every
+            // other activation/base/store combination is the builder's generic
+            // arm (head + x_residual_glsl + X4Q + YST1Q/xs1), which the deleted
+            // builder spelled for any residual-capable pair.
             return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
-                   s.pack == KOutPack::AddQ16 && s.res == XFormat::I16_1 &&
-                   s.out == XFormat::I16_1 && !s.bias && s.hs == 0 && s.xrow == "0.5" &&
-                   s.inline_decode;
+                   s.pack == KOutPack::AddQ16 && kg_residual_ok(s.res, s.out) &&
+                   !s.bias && s.hs == 0 && s.xrow == "0.5" && s.inline_decode;
         case KFamily::AddXRow:
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
@@ -2042,6 +2071,13 @@ bool kg_supported(const KMatvec& s) {
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 2 &&
                    s.rows_per_frag == 2 && s.pack == KOutPack::SwigluPair && !s.wrow &&
                    !s.bias && s.hs >= 0 && s.hs <= 5 && s.xrow == "0.5";
+        case KFamily::Q4Add4:
+            // One filter, the q4 4x4 single-row add: the store's format pair is
+            // not gated (the builder emitted x_residual_glsl(res) +
+            // x_store_glsl(out) for any pair and the matrix compares all 25).
+            return s.weight == KWeightCodec::Q4 && s.strip == 1 && s.cols % 32 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 1 && s.pack == KOutPack::AddRes &&
+                   !s.wrow && !s.bias && s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q4AddPair4:
             // The res/out pair is not gated: the shipped builder emits
             // x_pair2_glsl(out) + x_residual_glsl(res) for any format pair and
@@ -2351,6 +2387,20 @@ KMatvec kg_q4_pair_swiglu4(int rows, int cols, XFormat act, bool inl, int hs) {
     s.hs = hs;
     s.rows_per_frag = 2;
     s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_q4_add4(int rows, int cols, XFormat act, XFormat res, XFormat of) {
+    KMatvec s;
+    s.family = KFamily::Q4Add4;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.res = res;
+    s.out = of;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::AddRes;
     return s;
 }
 

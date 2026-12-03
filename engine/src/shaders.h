@@ -226,6 +226,8 @@ std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
 // chunked FFN's default).  The packed nibble view has no P2 kernels; pair_ok()
 // asks for fmt4 rather than pretend.
 std::string p2_split(int rows, XFormat rf);
+std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
+                          bool wrow = false);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.
