@@ -895,6 +895,45 @@ set `s.lean = true` before `kg_matvec`, and the digest table was re-baselined,
 because otherwise the gate would have been pinning a text the runtime no longer
 compiles.  The non-lean body stays covered by `test_kernel_gen`'s own digests.
 
+### The 4 KB instruction cache is a first-class limit (2026-12-03)
+
+The q4 strip is a loss -- MiniMind3 q4, SEQ=768, five interleaved pairs:
+**184.837 -> 275.065 ms a token (+48.8%, +90.23 ms)** with PPL 326.8016 ->
+328.3090.  That is far too large for the reassociation the strip does, and the
+counters name the mechanism: **the loop body stops fitting the VideoCore IV
+slice's 4 KB shared instruction cache.**
+
+| kernel | K | loop body | icache misses a draw | stall |
+|---|---:|---:|---:|---:|
+| q4_row4(1536,768) | 1 | 3.5 KB | 132 | 0.14 ms |
+| | 2 | 7.9 KB | **49 260** | **1.41 ms** |
+| q4_pair_swiglu4(1216,768) | 1 | 2.3 KB | 91 | 0.65 ms |
+| | 2 | 5.5 KB | **54 901** | **3.69 ms** |
+| q4_add_pair4(768,768) | 1 | 5.1 KB | 22 850 | 0.79 ms |
+| | 2 | 10.0 KB | 23 966 | 1.33 ms |
+
+Two bodies fit 4 KB at K=1 and pay almost nothing; K=2 puts both over and the
+miss count rises 373x and 603x while stall rises 9.8x and 5.7x.  The add-pair is
+already over 4 KB at K=1 (5.1 KB), so its K=2 only doubles the per-iteration
+misses and its stall rises 1.6x -- and that ordering is the proof: **stall
+tracks the miss count**, not the instruction count (the add-pair's exec is flat
+at 0.83 ms while its stall doubles), not TMU traffic (waiting-TMU is 0.05-0.11 ms
+and does not rise), and not geometry (quads are identical to the digit).  The
+cost is 27-53 ns a miss.
+
+Register pressure is real but is not the cause: peak liveness goes 28-43 -> 40-56
+of the 64 A/B slots and register moves 1.5-2.5x, yet there is no VPM reload and
+no thread switch at either K.  What matters is that q4's body has no headroom --
+the q8 pair-swiglu peaks at 18 of 64 at K=1 and 27 at K=2, which is why the same
+transform there sits at 1.1 -> 1.9 KB and keeps the win (-8.6 ms a token).
+
+**The rule this gives:** a kernel's loop body is a budget, about 500
+instructions or 4 KB, and a transform that doubles it is a 50% token regression
+on q4 even when it removes instructions.  Any future text growth -- strip, the
+lean body, a generic form, a wider decode -- has to be checked against the body
+size before it is measured end to end, because the failure mode is silent: fewer
+instructions, more time.
+
 ### Where a 189 ms token goes, and the two levers that did not move it
 
 The per-pass counters on the board (8 steady tokens, one binary, `PROFILE_CPU=1
