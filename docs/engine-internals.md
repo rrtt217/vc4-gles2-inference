@@ -716,15 +716,16 @@ three interleaved `PREFILL_REPEAT=4` pairs, 183-token prompt, q4), so the
 three builders stay and the digest table already pins their text.
 
 **The q4 lean body is the coordinate half, and it is worth 10%.**  Q4_LEAN
-(off by default) ports the running-float coordinate rewrite to the three 4x4
-families; the group plane has no zero point, so the q8 -128 fold has no q4
+(**on since 2026-12-03**, `=0` restores the shipped body) ports the
+running-float coordinate rewrite to the three 4x4 families; the group plane has no zero point, so the q8 -128 fold has no q4
 form.  The emitter simulates the binary32 recurrence and refuses above 0.5
 texel (drift 0.0000 on every shape), so the emitted fetches are the shipped
 ones, and both PPL pins are exact on both machines (Xe 326.2876, board
 326.7886, q8's 276.1908 unchanged).  Board, five interleaved pairs,
 IGNORE_EOS=1 --gen 256, the canonical prompt: **183.753 -> 164.701 ms a token
 median (-19.05 ms, -10.4%)**, minimum 183.661 -> 164.364, all five pairs
-negative.  The switch stays off for now: the default path and the digest table
-are untouched, and test_kernel_gen pins the whole lean matrix (292 rows, 31 of
-them reached; every row the switch does not reach must be byte-identical to the
-shipped text).
+negative.  The deployed build reads 159.56 / 162.25 / 163.31 ms a token on the
+board, and LFM2.5 -- also a q4 container -- keeps PPL 19.9663 and decodes at
+581 ms.  test_kernel_gen pins the whole lean matrix (292 rows, 31 of them
+reached; every row the switch does not reach must be byte-identical to the
+shipped text), and the digest table now carries the lean q4 text.
