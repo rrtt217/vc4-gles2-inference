@@ -919,3 +919,54 @@ board, and LFM2.5 -- also a q4 container -- keeps PPL 19.9663 and decodes at
 581 ms.  test_kernel_gen pins the whole lean matrix (292 rows, 31 of them
 reached; every row the switch does not reach must be byte-identical to the
 shipped text), and the digest table now carries the lean q4 text.
+
+## The third lane, carried in the depth buffer (2026-12-03)
+
+The store ceiling had been read as "one fragment writes four bytes of colour, so
+two q16 rows and no more".  `probes/store_ceiling_probe` showed the fragment also
+writes **24 bits of depth**, and `probes/three_lane_probe` priced the third row
+there.  It pays:
+
+| arm (1536x768, board, best of five, three runs) | rows | ns/weight | instr/weight |
+|---|---:|---:|---:|
+| shipped two rows, colour only | 2 | 2.33 | 15.16 |
+| two rows, depth attached and written | 2 | 2.67 | 15.04 |
+| **three rows, third in `gl_FragDepth`** | 3 | **1.92** | **10.95** |
+
+**1.22x** (three runs: 1.20 / 1.23 / 1.22), and the third value is really there:
+12 of 12 rows bit-identical to the shipped two-row kernel and to the CPU dot, in
+both scale cases, including the rails (`-32768` lands as depth word
+`0x000000`, `+32512` as `0xff00fe`).  Encoding `d = (v + 32768) / 65535` is
+lossless enough because the store is 24-bit fixed point: 0.0020 LSB of store
+quantisation plus 0.0039 from the highp divide is 0.006 of one q16 step.
+
+**Why the third lane pays where the fourth row lost.**  Four rows a fragment was
+1.94x *slower*; three is 1.22x faster.  The difference is what the lane
+amortises: with I16_2 activations -- the expensive decode -- instructions a
+weight fall 15.16 to 10.95 because the decode now covers 12 weights instead of
+8, and the per-instruction cost rises only 0.153 to 0.176 ns.  With the cheap
+one-fetch u8 activation stream the same third lane is **4% worse**, which is the
+whole story: a lane pays exactly where there is an expensive activation to
+square away, and loses where there is not.  Iris Xe is flat on the same pair
+(0.067 against 0.064 ns/weight), so it is a board lever and would need a gate.
+
+**The costs, measured, and they are not optional.**  The depth attachment alone
+is free (2.317 against 2.322); turning the depth *writes* on costs 15% when the
+lane is wasted; a depth clear before each draw costs 0.9-1.0 ms **a draw** (+34%),
+so a shipping form must never clear -- every fragment writes every texel it owns,
+which is why the colour path does not clear either.  Reading the lane back costs
++0.13 ms a token.  And two states are load-bearing: with a depth attachment but
+`GL_DEPTH_TEST` disabled the store is **silently dropped** (identical
+177-instruction shader, 15% faster), so `glEnable(GL_DEPTH_TEST)` +
+`glDepthFunc(GL_ALWAYS)` + `glDepthMask(GL_TRUE)` are required; a real `LESS`
+test against a cleared 1.0 would drop the row whose code is `-32768`.
+
+**What shipping it would take**, in the order the work has to happen: a
+`rows_per_frag = 3` family in `kernel_gen` with the pair store unchanged and
+`#extension GL_EXT_frag_depth` in the prelude; a DEPTH_COMPONENT24 attachment on
+every target that runs it; the depth state in the draw path; the row-triple
+layout in the upload (rows `2t, 2t+1` become `3t, 3t+1, 3t+2`, the third in the
+depth plane) and `rows/2` becoming `(rows+2)/3`; every reader of a row pair;
+and the odd-row shapes (259 and 489 are not divisible by 3, so they keep the
+two-row family).  Extending the FFN gate from four lanes to six by the same
+trick is a separate measurement: six is untested, and eight was the 1.94x loss.

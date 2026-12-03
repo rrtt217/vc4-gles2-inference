@@ -327,6 +327,19 @@ probes/store_ceiling_probe: probes/store_ceiling_probe.cpp probes/egl_surfaceles
 probes/store_ceiling_probe_pi: probes/store_ceiling_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Does a third output lane pay when it travels in the depth buffer?  The store
+# ceiling is 4 bytes of colour plus 3 of depth (store_ceiling_probe), so a
+# fragment can carry three q16 rows instead of two: colour keeps x_p2_stq(s0,s1)
+# and the third accumulator goes out as gl_FragDepth.  Renders it into an RGBA8
+# + DEPTH_COMPONENT24 FBO and compares all three rows against the shipped
+# two-row kernel and a CPU dot, then prices 2 rows against 3 on the board,
+# including the depth attachment's own cost (with and without the attachment,
+# with and without a clear before each draw) and the readback.
+probes/three_lane_probe: probes/three_lane_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/three_lane_probe_pi: probes/three_lane_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
