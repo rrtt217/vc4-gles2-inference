@@ -316,6 +316,17 @@ probes/draw_terms_probe: probes/draw_terms_probe.cpp probes/egl_surfaceless.h $(
 probes/draw_terms_probe_pi: probes/draw_terms_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Can one fragment produce more than four bytes of output?  The store ceiling
+# the closed optimisations rest on, measured instead of inferred: the limits and
+# the extension list, two colour attachments and every shader spelling of a
+# second output, every render-target format the driver might accept, MSAA
+# storage, viewports, glColorMask, framebuffer fetch and gl_FragDepth -- with
+# the EGL context the engine asks for.
+probes/store_ceiling_probe: probes/store_ceiling_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/store_ceiling_probe_pi: probes/store_ceiling_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
