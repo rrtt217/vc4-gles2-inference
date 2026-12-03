@@ -37,9 +37,15 @@ enum class KFamily : uint8_t {
     // i16
     I16Row,      // one row, q16 pairs a texel, projection store
     I16Add,      // one row, q16 pairs a texel, residual add
+    // q8 batch: matvec_q8's text with the input row from gl_FragCoord.y, one
+    // fragment (row r, input b) -- the RWKV chunked prefill and the
+    // encoder-decoder cross projection.
+    BatchRow,
     // t3
     T3Row,       // one row, 2-bit ternary weights, projection store
     T3Add,       // one row, 2-bit ternary weights, residual add
+    T3Pair,      // two rows, 2-bit weights, one pair store (all four bytes used)
+    T3AddPair,   // two rows, 2-bit weights, pair residual add
     // q4
     Q4Row,       // one row, packed nibbles, projection store
     Q4Add,       // one row, packed nibbles, residual add
@@ -126,12 +132,16 @@ KMatvec kg_add(int rows, int cols, bool wrow);
 KMatvec kg_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
 KMatvec kg_add_xrow(int rows, int cols, bool wrow);
 KMatvec kg_single_row(int rows, int cols, XFormat proj, bool wrow);
+KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 
 KMatvec kg_i16_row(int rows, int cols, XFormat act, XFormat of);
 KMatvec kg_i16_add(int rows, int cols, XFormat act, XFormat res, XFormat of);
 KMatvec kg_t3_row(int rows, int cols, XFormat act, XFormat of, bool wrow, int th, int tiles);
 KMatvec kg_t3_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool wrow,
                   int th, int tiles);
+KMatvec kg_t3_pair(int rows, int cols, XFormat act, bool wrow, int th, int tiles);
+KMatvec kg_t3_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool wrow,
+                       int th, int tiles);
 KMatvec kg_q4_row(int rows, int cols, XFormat act, XFormat of, bool inl, bool q4_shift);
 KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool q4_shift);
 KMatvec kg_q4_add_pair4(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl);

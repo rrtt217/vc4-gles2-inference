@@ -84,17 +84,21 @@ vector<Case> cases() {
     // the input row from gl_FragCoord.y.  Its own line in the golden file, so a
     // change to either kernel's arithmetic is visible in both.
     add(v, "matvec_q8_batch_768x768_i16_2",
-        [] { return matvec_q8_batch(768, 768, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 768, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     // No per-row-scale (wrow) entry: its unsigned scale decode carries no rail
     // fold and check_q16_decode.sh counts decodes against folds per line, which
     // is also why matvec_q8's own wrow form is not registered here.  The wrow
     // text is wrow_scale()'s, shared verbatim with that kernel.
     add(v, "matvec_q8_batch_64x768_i16_2",
-        [] { return matvec_q8_batch(64, 768, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(64, 768, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_batch_768x3072_i16_2",
-        [] { return matvec_q8_batch(768, 3072, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 3072, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_batch_768x768_i24_1",
-        [] { return matvec_q8_batch(768, 768, XFormat::I24_1, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 768, XFormat::I24_1, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_pair_2432x768_i16_2", [] { return matvec_q8_pair(2432, 768, I16_2); });
     add(v, "matvec_q8_pair_2432x768_i8_4", [] { return matvec_q8_pair(2432, 768, I8_4); });
     add(v, "matvec_q8_pair_logits_6400x768_i16_2", [] {
@@ -142,11 +146,13 @@ vector<Case> cases() {
     add(v, "matvec_t3_add_1024x1024_i16_2_i16_1",
         [] { return matvec_t3_add(1024, 1024, I16_2, I16_1, I16_1, true, 1024, 1); });
     add(v, "matvec_t3_pair_1280x1024_i16_2_t640x1",
-        [] { return matvec_t3_pair(1280, 1024, I16_2, true, 640, 1); });
+        [] { KMatvec s = kg_t3_pair(1280, 1024, I16_2, true, 640, 1); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "swiglu_pair2row_4096_i16_2",
         [] { return swiglu_pair2row(4096, I16_2, 0); });
     add(v, "matvec_t3_add_pair_1024x1024_i16_2_i16_2",
-        [] { return matvec_t3_add_pair(1024, 1024, I16_2, I16_2, I16_2, true, 512, 1); });
+        [] { KMatvec s = kg_t3_add_pair(1024, 1024, I16_2, I16_2, I16_2, true, 512, 1);
+             s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_t3_gate2_p2_1280x1024_t640x1",
         [] { return matvec_t3_gate2_p2(1280, 1024, true, 640, 1); });
     add(v, "matvec_t3_p2_add_1024x1024_i16_2_t512x1",

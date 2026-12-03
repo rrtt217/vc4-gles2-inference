@@ -100,6 +100,21 @@ static bool q4_lean() {
     return v;
 }
 
+// The shipped text for a family whose builder has been retired: K=1 (the strip
+// axis is a measured arm, not this default) and a hard abort on a spec the
+// emitter cannot spell.  A program key is not a program text, so the key still
+// carries every axis the text does; the caller adds it.
+static std::string mv_gen_k1(const KMatvec& s0, const std::string& key) {
+    KMatvec s = s0;
+    s.strip = 1;
+    const std::string gen = kg_matvec(s);
+    if (gen.empty()) {
+        fprintf(stderr, "kernel_gen: unsupported spec for %s\n", key.c_str());
+        abort();
+    }
+    return gen;
+}
+
 static std::string mv_q4_gen(const KMatvec& s0, const std::string& key) {
     KMatvec s = s0;
     s.strip = 1;
@@ -312,18 +327,20 @@ GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
 GLuint GPU::x_t3_pair(const Mat& m, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
-        return x_prog("xt3p_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles));
+        std::string key = "xt3p_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + to_string(th) +
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles), key));
     }
 
 GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
-        return x_prog("xt3ap_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                      x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles));
+        std::string key = "xt3ap_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow,
+                                                    th, tiles), key));
     }
 
 // The t3 two-position family, keyed by the body's tile geometry the way the
@@ -781,8 +798,11 @@ GLuint GPU::x_top1_final(int groups){
     }
 
 GLuint GPU::x_q8_batch(int rows, int cols, bool wrow){
-        return x_prog("xq8b_" + std::to_string(rows) + "_" + std::to_string(cols) + "_" +
+        // The generator's since 2026-12-03: K=1 is the retired builder's text
+        // byte for byte (test_kernel_gen pins every act/proj/wrow row), and the
+        // strip is a measured arm, not this default.
+        std::string key = "xq8b_" + std::to_string(rows) + "_" + std::to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
-                          (wrow ? "_wr" : ""),
-                      matvec_q8_batch(rows, cols, act_fmt_, proj_fmt_, wrow));
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(kg_q8_batch(rows, cols, act_fmt_, proj_fmt_, wrow), key));
 }

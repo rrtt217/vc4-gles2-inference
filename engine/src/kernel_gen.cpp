@@ -244,6 +244,8 @@ struct Emit {
         switch (s.family) {
             case KFamily::T3Row:
             case KFamily::T3Add:
+            case KFamily::T3Pair:
+            case KFamily::T3AddPair:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4AddPair4:
@@ -262,6 +264,8 @@ struct Emit {
                 return (s.cols + 1) / 2;
             case KFamily::T3Row:
             case KFamily::T3Add:
+            case KFamily::T3Pair:
+            case KFamily::T3AddPair:
                 return (s.cols + 7) / 8;
             case KFamily::Q4Row:
             case KFamily::Q4Add:
@@ -374,6 +378,7 @@ struct Emit {
             case KFamily::AddXRow: return kAddAcc;
             case KFamily::AddPair: return kAddPairAcc;
             case KFamily::SingleRow:
+            case KFamily::BatchRow:
             case KFamily::I16Row:
             case KFamily::I16Add:
             case KFamily::T3Row:
@@ -381,6 +386,8 @@ struct Emit {
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4Row4: return kSingleAcc;
+            case KFamily::T3Pair:
+            case KFamily::T3AddPair:
             case KFamily::Q4AddPair4: return kAddPairAcc;
             // nacc() is 0 for the unrolled gate, so the array is never read.
             case KFamily::Q4PairSwiglu4: return kSingleAcc;
@@ -395,7 +402,8 @@ struct Emit {
             case KFamily::Add: return 1;
             case KFamily::AddPair: return 2;
             case KFamily::AddXRow: return 1;
-            case KFamily::SingleRow: return 1;
+            case KFamily::SingleRow:
+            case KFamily::BatchRow: return 1;
             case KFamily::I16Row:
             case KFamily::I16Add:
             case KFamily::T3Row:
@@ -403,6 +411,8 @@ struct Emit {
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4Row4: return 1;
+            case KFamily::T3Pair:
+            case KFamily::T3AddPair:
             case KFamily::Q4AddPair4: return 2;
             // The flat gate keeps its temporaries and accumulators across the
             // whole loop (the group boundary resets them), so its strip is a
@@ -564,6 +574,31 @@ struct Emit {
                "vec2 p0=X2R(" + Q + "*4),p1=X2R(" + Q + "*4+2);" +
                acc("s", k) + "+=w.x*p0.x+w.y*p0.y+w.z*p1.x+w.w*p1.y;";
     }
+    // The retired shaders_q8.cpp matvec_q8_batch: matvec_q8's body with the
+    // input row taken from gl_FragCoord.y (`ay`, in the texture's normalized
+    // space, because the staging plane packs rows of different lengths).  The
+    // I16_2 fast path is inline; the other layouts keep the generic fetch, whose
+    // last arm is the I8_4 expression the builder emitted for every remaining
+    // format -- byte-identical coverage includes that arm.
+    string body_batch(int k) const {
+        const string Q = q(k);
+        const string WROW = "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;";
+        if (s.act == XFormat::I16_2)
+            return WROW +
+                   "vec4 xa=texture2D(X,vec2((float(2*" + Q + ")+0.5)/xw,ay));"
+                   "vec4 xb=texture2D(X,vec2((float(2*" + Q + "+1)+0.5)/xw,ay));" +
+                   acc("s", k) + "+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);";
+        auto fetch = [&](const string& i) -> string {
+            if (s.act == XFormat::I24_1)
+                return "x_q24raw(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)))";
+            if (s.act == XFormat::I16_1)
+                return "x_i16raw(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)).rg)";
+            return "((texture2D(X,vec2((float((" + i + ")/4)+0.5)/xw,ay))*255.0-128.0)*16.0)";
+        };
+        return WROW + "vec4 x=vec4(" + fetch(Q + "*4") + "," + fetch(Q + "*4+1") + ","
+               + fetch(Q + "*4+2") + "," + fetch(Q + "*4+3") + ");" +
+               acc("s", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
+    }
     string body_add_pair(int k) const {
         const bool lb = lean_body();
         const string w0 = lb ? lean_coord(k, "wt0") : coord(k, "r0");
@@ -606,6 +641,17 @@ struct Emit {
                "vec4 xa=X4Q(X," + Q + "*8," + AXW + ".0);"
                "vec4 xb=X4Q(X," + Q + "*8+4," + AXW + ".0);" +
                acc("s", k) + "+=dot(t3dec(bb.x),xa)+dot(t3dec(bb.y),xb);";
+    }
+    // The retired shaders_t3.cpp matvec_t3_pair: two output rows a fragment, so
+    // all four bytes of one weight fetch are used (b0,b1 = row 2t's two column
+    // groups, b2,b3 = row 2t+1's) and the activation fetch feeds both dots.
+    string body_t3_pair(int k) const {
+        const string Q = q(k);
+        return "vec4 c=" + t3_fetch("float(" + Q + ")", "float(t)") + ";"
+               "vec4 xa=X4Q(X," + Q + "*8," + AXW + ".0);"
+               "vec4 xb=X4Q(X," + Q + "*8+4," + AXW + ".0);" +
+               acc("s0", k) + "+=dot(t3dec(c.r),xa)+dot(t3dec(c.g),xb);" +
+               acc("s1", k) + "+=dot(t3dec(c.b),xa)+dot(t3dec(c.a),xb);";
     }
     string body_q4_row(int k) const {
         const string Q = q(k);
@@ -886,6 +932,7 @@ struct Emit {
                 return s.rows_per_frag == 4 ? body_pair_swiglu4(k) : body_pair_swiglu(k);
             case KFamily::PairFused: return body_pair_fused(k);
             case KFamily::Add: return body_add(k);
+            case KFamily::BatchRow: return body_batch(k);
             case KFamily::AddXRow: return body_add_xrow(k);
             case KFamily::AddPair: return body_add_pair(k);
             case KFamily::SingleRow: return body_add(k);
@@ -893,6 +940,8 @@ struct Emit {
             case KFamily::I16Add: return body_i16(k);
             case KFamily::T3Row:
             case KFamily::T3Add: return body_t3(k);
+            case KFamily::T3Pair:
+            case KFamily::T3AddPair: return body_t3_pair(k);
             case KFamily::Q4Row: return body_q4_row(k);
             case KFamily::Q4Add: return body_q4_add(k);
             case KFamily::Q4AddPair4:
@@ -1085,6 +1134,17 @@ struct Emit {
                            "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;" + x_proj_glsl(s.proj) +
                        "uniform sampler2D W,X;uniform float ws;" + WD + kDec16A + kDec16B;
+            case KFamily::BatchRow:
+                // The batch kernel's uniforms are xh/xw (the staging texture's
+                // own dimensions), never a literal: one call packs rows of
+                // different lengths into one plane.
+                if (s.act != XFormat::I16_2)
+                    return head(s.act) + x_proj_glsl(s.proj) +
+                           "uniform sampler2D W,X;uniform float ws;"
+                           "uniform float xh;uniform float xw;" + WD;
+                return "precision highp float;" + x_proj_glsl(s.proj) +
+                       "uniform sampler2D W,X;uniform float ws;"
+                       "uniform float xh;uniform float xw;" + WD + kDec16A + kDec16B;
             case KFamily::I16Row:
                 return head(s.act) + x_proj_glsl(s.out) +
                        "uniform sampler2D W,X;uniform float ws;";
@@ -1100,6 +1160,16 @@ struct Emit {
                 return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
                        x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
+                       "uniform sampler2D W,X,R;uniform float ws;" + WD;
+            case KFamily::T3Pair:
+                return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
+                       x_pair2_glsl(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
+            case KFamily::T3AddPair:
+                // The pair store is the *out* format's: the builder writes
+                // x_p2_stq whatever the residual is, and never asks for
+                // x_store_glsl.
+                return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
+                       x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
                        "uniform sampler2D W,X,R;uniform float ws;" + WD;
             case KFamily::Q4Row:
                 return q4_head() + x_proj_glsl(s.out) +
@@ -1139,6 +1209,9 @@ struct Emit {
             case KFamily::PairFused:
                 return string("void main(){int r=int(gl_FragCoord.x);") +
                        (s.wrow ? "vec2 s=wsr2(r);" : "");
+            case KFamily::BatchRow:
+                return "void main(){int r=int(gl_FragCoord.x);int b=int(gl_FragCoord.y);"
+                       "float ay=(float(b)+0.5)/xh;";
             case KFamily::Add:
             case KFamily::AddXRow:
             case KFamily::SingleRow:
@@ -1160,6 +1233,14 @@ struct Emit {
             case KFamily::T3Row:
             case KFamily::T3Add:
                 return "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);";
+            case KFamily::T3Pair:
+                return string("void main(){int t=int(gl_FragCoord.x);") +
+                       (s.wrow ? "vec2 sc=wsr2(2*t);" : "");
+            case KFamily::T3AddPair:
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=min(r0+1," +
+                       to_string(s.rows - 1) + ");" + (s.wrow ? "vec2 sc=wsr2(2*t);" : "") +
+                       "float res0=Y1Q(R,r0," + to_string(x_texels(s.rows, s.res)) + ".0);"
+                       "float res1=Y1Q(R,r1," + to_string(x_texels(s.rows, s.res)) + ".0);";
             case KFamily::AddPair: {
                 const string rw = to_string((s.rows + 1) / 2);
                 string out = string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
@@ -1264,6 +1345,10 @@ struct Emit {
                 const string SC = s.wrow ? "wsr(r)" : "ws";
                 return "gl_FragColor=x_projenc(s*" + SC + ");}";
             }
+            case KFamily::BatchRow: {
+                const string SC = s.wrow ? "wsr(r)" : "ws";
+                return "gl_FragColor=x_projenc(s*" + SC + ");}";
+            }
             case KFamily::I16Row:
                 return "gl_FragColor=x_projenc(s*ws);}";
             case KFamily::I16Add:
@@ -1277,6 +1362,14 @@ struct Emit {
                 const string SC = s.wrow ? "wsr(r)" : "ws";
                 return "float res=Y1Q(R,r," + to_string(x_texels(s.rows, s.res)) + ".0);"
                        "gl_FragColor=" + ST + "(s*" + SC + "+res);}";
+            }
+            case KFamily::T3Pair: {
+                const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
+                return "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
+            }
+            case KFamily::T3AddPair: {
+                const string SC0 = s.wrow ? "sc.x" : "ws", SC1 = s.wrow ? "sc.y" : "ws";
+                return "gl_FragColor=x_p2_stq(s0*" + SC0 + "+res0,s1*" + SC1 + "+res1);}";
             }
             case KFamily::Q4Row:
                 return "gl_FragColor=x_projenc(s);}";
@@ -1376,6 +1469,15 @@ bool kg_supported(const KMatvec& s) {
                    s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
                    s.pack == KOutPack::Proj && kg_proj_ok(s.proj) && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
+        case KFamily::BatchRow:
+            // The activation format is not gated: the builder's generic fetch
+            // spells I24_1 and I16_1 and falls through to the I8_4 form for
+            // everything else, and the matrix compares that text too, so a gate
+            // here would turn a byte comparison into an omission.
+            return s.weight == KWeightCodec::Q8 &&
+                   s.cols % 4 == 0 && s.rows >= 1 && s.rows_per_frag == 1 &&
+                   s.pack == KOutPack::Proj && kg_proj_ok(s.proj) && !s.bias &&
+                   s.hs == 0 && s.xrow == "0.5";
         case KFamily::I16Row:
             return s.weight == KWeightCodec::I16 && s.rows >= 1 && s.rows_per_frag == 1 &&
                    s.pack == KOutPack::Proj && kg_proj_ok(s.out) && !s.wrow && !s.bias &&
@@ -1393,6 +1495,20 @@ bool kg_supported(const KMatvec& s) {
                    s.rows_per_frag == 1 && s.pack == KOutPack::AddRes &&
                    kg_residual_ok(s.res, s.out) && s.t3_th > 0 && s.t3_tiles >= 1 &&
                    !s.bias && s.hs == 0 && s.xrow == "0.5";
+        case KFamily::T3Pair:
+            return s.weight == KWeightCodec::T3 && s.cols % 8 == 0 && s.rows >= 1 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
+                   s.t3_th > 0 && s.t3_tiles >= 1 && !s.bias && s.hs == 0 &&
+                   s.xrow == "0.5";
+        case KFamily::T3AddPair:
+            // res/out are not gated, exactly as Q4AddPair4's are not: the
+            // builder emits x_pair2_glsl(out) + x_residual_glsl(res) for any
+            // format pair and the matrix compares every one of them, so a gate
+            // here would turn a byte comparison into an omission.
+            return s.weight == KWeightCodec::T3 && s.cols % 8 == 0 && s.rows >= 1 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
+                   s.t3_th > 0 && s.t3_tiles >= 1 && !s.bias && s.hs == 0 &&
+                   s.xrow == "0.5";
         case KFamily::Q4Row:
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
                    s.rows_per_frag == 1 && s.pack == KOutPack::Proj && kg_proj_ok(s.out) &&
@@ -1533,6 +1649,19 @@ KMatvec kg_single_row(int rows, int cols, XFormat proj, bool wrow) {
     return s;
 }
 
+KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow) {
+    KMatvec s;
+    s.family = KFamily::BatchRow;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.proj = proj;
+    s.wrow = wrow;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::Proj;
+    return s;
+}
+
 KMatvec kg_i16_row(int rows, int cols, XFormat act, XFormat of) {
     KMatvec s;
     s.family = KFamily::I16Row;
@@ -1591,6 +1720,39 @@ KMatvec kg_t3_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool
     s.t3_tiles = tiles;
     s.rows_per_frag = 1;
     s.pack = KOutPack::AddRes;
+    return s;
+}
+
+KMatvec kg_t3_pair(int rows, int cols, XFormat act, bool wrow, int th, int tiles) {
+    KMatvec s;
+    s.family = KFamily::T3Pair;
+    s.weight = KWeightCodec::T3;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.wrow = wrow;
+    s.t3_th = th;
+    s.t3_tiles = tiles;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_t3_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool wrow,
+                       int th, int tiles) {
+    KMatvec s;
+    s.family = KFamily::T3AddPair;
+    s.weight = KWeightCodec::T3;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.res = res;
+    s.out = of;
+    s.wrow = wrow;
+    s.t3_th = th;
+    s.t3_tiles = tiles;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
     return s;
 }
 

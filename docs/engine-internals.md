@@ -625,29 +625,51 @@ The two failures that taught this were a hard abort on `ACT=i8` and a PPL of
 1.6e21 on `RES=bf16`, both from deleting before the formats were covered.  A
 run that refuses is a bug; a run that answers with garbage is worse.
 
-What is left is what no matrix covers yet: the t3 pair kernels (their pair
-write-back is a different epilogue), the q4 4x4 and pair variants (no generator
-families), the p2 and batch forms, and the q6 and merged kernels.  The t3 row
-selectors are already behind `mv_gen` but no container reaches them; the t3
-*container* the tree ships uses the pair path, which still calls its builder
-directly.
+What is left is what no matrix covers yet: the q4 4x4 and pair variants (the
+packed-nibble families, no generator shapes), the p2 and batch forms, and the q6
+and merged kernels.  The t3 row selectors are already behind `mv_gen` but no
+container reaches them.
 
-### The t3 pair kernel, as far as it is understood (2026-12-02)
+### The t3 pair families join (2026-12-03)
 
-The t3 family the board's own container reaches is `matvec_t3_pair`, and it is
-not a `T3Row` with a different epilogue: the pair is the weight bytes, not two
-spatial rows.  A fragment takes `t = gl_FragCoord.x`, fetches with
-`t3_fetch("float(g)","float(t)", nq, t3_th, t3_tiles)` where `nq = (cols+7)/8`
-is the eight-column group count, decodes `c.r/c.g` and `c.b/c.a` straight
-through `t3dec` (no `mix`), and writes `x_st2q(s0*SC0, s1*SC1)` with `ws` or
-`wsr2(2*t)` when the row scale is on.
+The t3 family the board's own container reaches is `matvec_t3_pair` and its
+residual twin `matvec_t3_add_pair`, and neither is a `T3Row` with a different
+epilogue: the pair is the weight bytes, not two spatial rows.  A fragment takes
+`t = gl_FragCoord.x`, fetches with `t3_fetch("float(g)","float(t)", nq, t3_th,
+t3_tiles)` where `nq = (cols+7)/8` is the eight-column group count, decodes
+`c.r/c.g` and `c.b/c.a` straight through `t3dec` (no `mix`), and writes
+`x_st2q(s0*SC0, s1*SC1)` with `ws` or `wsr2(2*t)` when the row scale is on; the
+twin writes `x_p2_stq(s*SC+res)`.
 
-Its prelude is `"//T3\n" + head(xf) + precision int + t3_dec_def + x_pair2_glsl(xf)`,
-which is a different composition from `T3Row`'s `head + x_proj_glsl + t3_dec_def`.
-Every helper it needs already exists, and the tile geometry fits the existing
-`t3_th`/`t3_tiles` fields; what is missing is a `KFamily::T3Pair` emitter with its
-own four emission points, and the matrix rows to prove it byte for byte.  That
-is a dedicated round of work, not an edit to squeeze into the end of one.
+Their prelude is `"//T3\n" + head(xf) + precision int + t3_dec_def +
+x_pair2_glsl(xf)`, a different composition from `T3Row`'s `head + x_proj_glsl +
+t3_dec_def`, so they are their own family with four emission points each.
+`test_kernel_gen` compared every axis the builders take byte for byte before
+they were retired -- the activation format, the row-scale plane, both tile
+geometries (the 4096-row FFN gate folds into two) and the add's whole res x out
+grid, 270 rows -- and now pins the whole sweep.  The selectors emit at K=1 (the
+strip is a measured arm, not this default), the digest table stayed at 205
+programs / 10940 bytes, and BitCPM t3 keeps PPL 35.6726 and its greedy answer.
+
+### The q8 batch family joins (2026-12-03)
+
+`matvec_q8_batch` is `matvec_q8`'s text with its input row taken from
+`gl_FragCoord.y`, so one draw covers a whole block of inputs: the RWKV chunked
+prefill (`RWKV_PREFILL=1`, the hybrid loop -- the fused one is a draw an op, so
+batching has nothing to fold) and the encoder-decoder cross projection.  It is
+`KFamily::BatchRow`, and every (act, proj, wrow) axis was compared byte for
+byte before the builder was retired -- including the generic fetch's I8_4
+fallback, which is what the builder emitted for every format it did not name:
+72 rows, now one pin.  The selector and the four dump entries emit at K=1 from
+the generator, and the digest table stayed at 205 programs / 10940 bytes.
+
+The RWKV numbers this machine reproduces are unchanged by the deletion: hybrid
+PPL **9.2605** (nll 2.2258) with and without `RWKV_PREFILL=1` -- the one-time
+guard reports no batched-vs-serial difference, so the batched kernel runs -- and
+fused `RWKV_GPU=1` **9.1482** (nll 2.2136), both greedy tripwires byte-identical.
+The machine override's RWKV pins (9.2919 / 9.1850) do not reproduce from this
+HEAD: a pristine HEAD binary reads the same 9.2605 / 9.1482, so that drift
+predates this change.
 
 ## The q4 block joins the generator (2026-12-03)
 

@@ -369,6 +369,73 @@ static void matrix_single_add() {
                             XFormat::F32, XFormat::BF16};
 }
 
+// The q8 batch family is the generator's: the RWKV chunked prefill runs it with
+// I24_1 activations (gpu_rwkv.cpp pins that format) and the encoder-decoder
+// cross projection with the ordinary act/proj axes.  Every (act, proj, wrow)
+// the selector can ask for was compared byte for byte before the builder was
+// retired (72 rows, including the generic fetch's I8_4 fallback arm for the
+// formats it does not name); with no builder left the sweep is hashed into one
+// pin, so a byte anywhere still fails the test.
+static void matrix_q8_batch() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::I24_1, XFormat::F32, XFormat::BF16};
+    const XFormat projs[] = {XFormat::I24_1, XFormat::F32};
+    struct BShape { int rows, cols; };
+    const BShape shapes[] = {{768, 768}, {64, 768}, {768, 3072}};
+    string pinned;
+    int rows = 0;
+    for (const BShape& sh : shapes) for (XFormat a : acts) for (XFormat p : projs)
+        for (int wr = 0; wr < 2; ++wr) {
+            ++rows;
+            pinned += "Q8Batch:";
+            pinned += kg_matvec(kg_q8_batch(sh.rows, sh.cols, a, p, wr != 0));
+            pinned += '\n';
+        }
+    const string h = sha256_hex(pinned);
+    const char* want = "da1a6f161010ec4fe80e1e05c4456e7e66db7e3e947caab2906e520aa5141695";
+    if (h != want) {
+        printf("Q8BATCHSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q8 batch matrix pin is stale: " + h);
+    }
+    printf("ok    q8 batch matrix: %d rows, %s\n", rows, h.c_str());
+}
+
+// The t3 pair families are the generator's: a board path, not a probe arm --
+// the t3 container's qkv, FFN gate and residual adds all run them.  When the
+// builders were retired the sweep had already compared every axis they take
+// byte for byte (act, the row-scale plane, both tile geometries -- the 4096-row
+// FFN gate folds into two -- and for the add the full res x out grid).  With no
+// builder left the sweep's whole output is hashed into one pin: every
+// combination is still generated, so a byte anywhere still fails the test.
+static void matrix_t3_pair() {
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    string pinned;
+    int rows = 0;
+    auto pin = [&](const char* name, const KMatvec& s) {
+        ++rows;
+        pinned += name;
+        pinned += ':';
+        pinned += kg_matvec(s);
+        pinned += '\n';
+    };
+    for (XFormat a : acts) for (int wr = 0; wr < 2; ++wr) {
+        pin("T3Pair/1280x1024", kg_t3_pair(1280, 1024, a, wr != 0, 640, 1));
+        pin("T3Pair/4096x1024/t2", kg_t3_pair(4096, 1024, a, wr != 0, 1024, 2));
+    }
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr)
+        pin("T3AddPair/1024x1024", kg_t3_add_pair(1024, 1024, a, r, o, wr != 0, 512, 1));
+    const string h = sha256_hex(pinned);
+    const char* want = "bfabc9cd79e0dafe246b72a879db709685fc39cced1c0ad5fe8136845cb6daad";
+    if (h != want) {
+        printf("T3PAIRSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "t3 pair matrix pin is stale: " + h);
+    }
+    printf("ok    t3 pair matrix: %d rows, %s\n", rows, h.c_str());
+}
+
 // The q4 families.  The packed-nibble pair (Q4Row/Q4Add) is reachable only with
 // Q4_FMT=0 and still has its builders, so it keeps a byte-for-byte row each.
 // The 4x4 view is the live default path, and its hand-written bodies were
@@ -519,6 +586,8 @@ int main() {
     shader_matrix();
     matrix_single_add();
     matrix_i16();
+    matrix_q8_batch();
+    matrix_t3_pair();
     matrix_q4();
     matrix_q4_lean();
 

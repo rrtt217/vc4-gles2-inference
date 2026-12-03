@@ -18,57 +18,6 @@ const string kEnc16Raw =
     "return vec2(hi/255.0,(v-hi*256.0)/255.0);}";
 }  // namespace
 
-string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wrow) {
-    need_shape("matvec_q8_batch", rows, cols, 4);
-    const string ROWS = to_string(rows), COLS4 = to_string(cols / 4);
-    const string WD = wrow ? wrow_scale(rows) : "";
-    const string SC = wrow ? "wsr(r)" : "ws";
-    // The batch row this fragment belongs to, in [0,1) texel space.  The X
-    // texture's width is a *uniform* (xw): one call packs rows of different
-    // lengths into one texture (the ups are 64/64/32/128 wide), so a literal
-    // divisor would scale each row's texels by the wrong stride and read the
-    // neighbouring row's data.  Sampling is nearest at a pixel center, so the
-    // row and column select are exact -- the same texels a one-row texture
-    // would hand matvec_q8.
-    const string AY = "int b=int(gl_FragCoord.y);float ay=(float(b)+0.5)/xh;";
-    const string WROW =
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),"
-        "(float(r)+0.5)/float(" + ROWS + ")));"
-        "vec4 w=c*255.0-128.0;";
-    if (xf == XFormat::I16_2) {
-        // matvec_q8's I16_2 fast path verbatim (two fetches, dA/dB inline); the
-        // only edits are the row coordinate and the encode's local name for the
-        // blue channel, which the batch index b occupies here.
-        return "precision highp float;" + x_proj_glsl(of) +
-               "uniform sampler2D W,X;uniform float ws;"
-               "uniform float xh;uniform float xw;" + WD +
-               kDec16A + kDec16B +
-               "void main(){int r=int(gl_FragCoord.x);" + AY + "float s=0.0;"
-               "for(int q=0;q<" + COLS4 + ";q++){" + WROW +
-               "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/xw,ay));"
-               "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/xw,ay));"
-               "s+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);}"
-               "gl_FragColor=x_projenc(s*" + SC + ");}";
-    }
-    // The other layouts keep the generic X4Q decode matvec_q8 uses, with the row
-    // substituted: one fetch per value (I24_1, I16_1) or per four (I8_4).
-    auto fetch = [&](const string& i) -> string {
-        if (xf == XFormat::I24_1)
-            return "x_q24raw(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)))";
-        if (xf == XFormat::I16_1)
-            return "x_i16raw(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)).rg)";
-        return "((texture2D(X,vec2((float((" + i + ")/4)+0.5)/xw,ay))*255.0-128.0)*16.0)";
-    };
-    return head(xf) + x_proj_glsl(of) +
-        "uniform sampler2D W,X;uniform float ws;uniform float xh;uniform float xw;" + WD +
-        "void main(){int r=int(gl_FragCoord.x);" + AY + "float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){" + WROW +
-        "vec4 x=vec4(" + fetch("q*4") + "," + fetch("q*4+1") + ","
-        + fetch("q*4+2") + "," + fetch("q*4+3") + ");"
-        "s+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
-        "gl_FragColor=x_projenc(s*" + SC + ");}";
-}
-
 string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow) {
     need_shape("matvec_q8_pair", rows, cols, 4);
     const int axw = x_texels(cols, xf);
