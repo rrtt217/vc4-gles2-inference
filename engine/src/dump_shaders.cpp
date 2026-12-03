@@ -181,14 +181,28 @@ vector<Case> cases() {
         [] { return matvec_i4_p2_add_4x4(768, 768, I16_1); });
     add(v, "matvec_i4_p2_add_p2_768x768",
         [] { return matvec_i4_p2_add_p2_4x4(768, 768); });
-    // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path.  The gate is the
-    // flat 8-wide form (byte-identical to the nested, ~43% faster on VC4).
-    add(v, "matvec_i4_pair_swiglu_4x4_1216x768_i16_2",
-        [] { return matvec_i4_pair_swiglu_4x4(1216, 768, I16_2, true, 0); });
-    add(v, "matvec_i4_pair_swiglu_4x4_2432x768_i16_2",
-        [] { return matvec_i4_pair_swiglu_4x4(2432, 768, I16_2, true, 0); });
-    add(v, "matvec_i4_4x4_1536x768_i16_2",
-        [] { return matvec_i4_4x4(1536, 768, I16_2, I24_1, true); });
+    // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path, from the
+    // generator at K=1: the text is the shipped builders' byte for byte (the
+    // matrix in test_kernel_gen), and the strip axis is the emitter's.
+    add(v, "matvec_i4_pair_swiglu_4x4_1216x768_i16_2", [] {
+        KMatvec s = kg_q4_pair_swiglu4(1216, 768, I16_2, true, 0); s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_i4_pair_swiglu_4x4_2432x768_i16_2", [] {
+        KMatvec s = kg_q4_pair_swiglu4(2432, 768, I16_2, true, 0); s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_i4_4x4_1536x768_i16_2", [] {
+        KMatvec s = kg_q4_row4(1536, 768, I16_2, I24_1, true); s.strip = 1;
+        return kg_matvec(s);
+    });
+    // The live residual add (w2/wo).  It had no entry, which is the gap the
+    // 2026-12-03 q4 campaign closed: a kernel the runtime draws every token and
+    // the digest table could not see.
+    add(v, "matvec_i4_add_pair_4x4_768x1216_i16_2", [] {
+        KMatvec s = kg_q4_add_pair4(768, 1216, I16_2, I16_2, I16_2, true); s.strip = 1;
+        return kg_matvec(s);
+    });
     add(v, "matvec_i4_add_4x4_768x1216_i16_2_i16_1",
         [] { return matvec_i4_add_4x4(768, 1216, I16_2, I16_1, I16_1); });
 

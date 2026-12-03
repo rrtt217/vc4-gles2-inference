@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-177 switches: 32 permanent, 129 probe, 16 retired; 16 legacy spellings are translated.
+177 switches: 32 permanent, 125 probe, 20 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -202,17 +202,13 @@ same table with what *this* environment resolved to).
 | Switch | Takes | What it moves |
 |---|---|---|
 | `Q4_SHIFT` | `0\|1` | Q4_SHIFT=0 forces the float nibble decode instead of the ESSL 3.00 shift |
-| `Q4_ADD_FIX` | `res\|drop\|pipe\|unif` | the q4 residual-add pair: res issues the epilogue residual fetch once at the top of the fragment (same arithmetic), pipe prefetches the next group's P pair, drop omits the residual fetch and add (a pricing arm, wrong output) |
 | `Q4_BFAST` | value | pricing arm: the fast block form of the q4 gate |
 | `Q4_FMT` | `rgba4\|0` | bind an INT4 matrix as GL_RGBA4 (dma-buf); Q4_FMT=0 keeps the packed view |
-| `Q4_GATE_NESTED` | value | restore the nested group-loop 4-bit FFN gate (pre-2026-11-16 default) |
 | `Q4_HFAST` | value | pricing arm: the fast half form of the q4 gate |
 | `Q4_IMPORT_CHECK` | value | after the first imported q4 surface, verify texel (0,0) end to end |
 | `Q4_INLINE` | value | inline the q4 group decode into the kernel body |
 | `Q4_MV4` | value | the four-output q4 matvec form |
-| `Q4_NOMIN` | value | pricing arm: drop the q4 min term |
 | `Q4_NOUNPACK` | value | pricing arm: constant scale/min instead of the group plane (wrong weights) |
-| `Q4_QKV_FLAT` | value | the flat-loop form of the q4 qkv matvec |
 | `Q4_SCOPE` | `all\|attn\|ffn` | which parts Q4_WEIGHTS converts |
 | `Q4_SHIFT_NO_MESA` | value | skip the MESA ES 3.00 version override that Q4_SHIFT needs |
 | `Q4_SHIFT_VERBOSE` | value | report the q4 decode choice at startup |
@@ -325,6 +321,10 @@ same table with what *this* environment resolved to).
 | `Q4_4X4_NOP` | value | dead: pricing arm, constant scale/min (84 ms of the gate's 159 on the Pi) |
 | `Q4_4X4_ONEROW` | value | dead: stage-removal arm, one row of the 4-bit gate (-> 5.71 ms) |
 | `Q4_4X4_ONEW` | value | dead: stage-removal arm, one matrix of the 4-bit gate (8.18 -> 6.31 ms) |
+| `Q4_ADD_FIX` | `res\|drop\|pipe\|unif` | dead: four priced arms of the 4x4 residual add (res +3% frag, drop pricing only, pipe +2% ns/wt, unif -0.4% text); the body is the generator's |
+| `Q4_GATE_NESTED` | value | dead: the pre-2026-11-16 nested gate; the flat body is the generator's |
+| `Q4_NOMIN` | value | dead: pricing arm that dropped the min term (wrong output) |
+| `Q4_QKV_FLAT` | value | dead: flat qkv loop, -12.5 ms/token against nested on the board; the nested body is the generator's |
 | `ROPE_HALF` | value | dead: the container carries the rope configuration |
 | `ROPE_THETA` | value | dead: the container carries the rope configuration |
 

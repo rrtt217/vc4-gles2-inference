@@ -244,22 +244,16 @@ static const SwitchDef kSwitches[] = {
      "per texture: dma-buf import or upload, and its logical size"},
     {"Q4_INLINE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "inline the q4 group decode into the kernel body"},
-    {"Q4_ADD_FIX", "", SwKind::Str, "res|drop|pipe|unif", SwStatus::Probe, SwAxis::Q4,
-     "the q4 residual-add pair: res issues the epilogue residual fetch once at the top of the fragment (same arithmetic), pipe prefetches the next group's P pair, drop omits the residual fetch and add (a pricing arm, wrong output)"},
     {"Q4_MV4", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "the four-output q4 matvec form"},
     {"Q4_NOUNPACK", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "pricing arm: constant scale/min instead of the group plane (wrong weights)"},
-    {"Q4_NOMIN", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "pricing arm: drop the q4 min term"},
+
     {"Q4_BFAST", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "pricing arm: the fast block form of the q4 gate"},
     {"Q4_HFAST", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "pricing arm: the fast half form of the q4 gate"},
-    {"Q4_GATE_NESTED", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "restore the nested group-loop 4-bit FFN gate (pre-2026-11-16 default)"},
-    {"Q4_QKV_FLAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "the flat-loop form of the q4 qkv matvec"},
+
     {"Q4_W2_FLAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "the flat-loop form of the q4 w2/wo matvec-add"},
 
@@ -382,6 +376,29 @@ static const SwitchDef kSwitches[] = {
      "the timezone the tool's date functions render in"},
 
     // ---- Retired: documented as gone; the source must not read them ------
+    // The four q4 4x4-view probes.  Every one of them kept a hand-written body
+    // alive after the generator had the same text, so they went when the three
+    // shipped 4x4 families were routed to the generator (2026-12-03): the q4
+    // matrix showed all 301 format rows byte-identical, the dump entries moved
+    // with them and shader_hashes.txt gained one line (205 programs / 10940 B).
+    // Q4_ADD_FIX named four arms and none won: res (hoist the residual fetch)
+    // cost +3% of fragment time, drop was pricing only (wrong output), pipe
+    // (prefetch the next group's P pair) cost +2% ns/weight, and unif (the
+    // scale constants hoisted out of the loop) cut 0.4% of the text with no
+    // exec change.  Q4_QKV_FLAT was the flat qkv loop: -12.5 ms/token against
+    // nested on the board (2026-11-16) and never the default.  Q4_GATE_NESTED
+    // was the pre-2026-11-16 nested gate, superseded by the flat 8-wide body
+    // and then by the generator's copy of it.  Q4_NOMIN was a pricing arm that
+    // dropped the min term (wrong output); the emitter reproduces neither it
+    // nor the others.
+    {"Q4_ADD_FIX", "", SwKind::Str, "res|drop|pipe|unif", SwStatus::Retired, SwAxis::Retired,
+     "dead: four priced arms of the 4x4 residual add (res +3% frag, drop pricing only, pipe +2% ns/wt, unif -0.4% text); the body is the generator's"},
+    {"Q4_QKV_FLAT", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: flat qkv loop, -12.5 ms/token against nested on the board; the nested body is the generator's"},
+    {"Q4_GATE_NESTED", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: the pre-2026-11-16 nested gate; the flat body is the generator's"},
+    {"Q4_NOMIN", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: pricing arm that dropped the min term (wrong output)"},
     // The 2026-11-16 q4 campaign's nine arms.  Each was a stage removal (ONEW,
     // ONEROW, NOOUT, NOP: wrong results on purpose) or a loop shape on the way
     // to the flat 8-wide gate (FLAT, FLAT8, FLAT8M, FLAT8G, FLAT8B), and the

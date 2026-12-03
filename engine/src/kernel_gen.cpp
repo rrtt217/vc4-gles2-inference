@@ -162,6 +162,8 @@ struct Emit {
             case KFamily::T3Add:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4AddPair4:
+            case KFamily::Q4Row4:
                 return "g";
             default:
                 return "q";
@@ -179,7 +181,11 @@ struct Emit {
                 return (s.cols + 7) / 8;
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4AddPair4:
+            case KFamily::Q4Row4:
                 return (s.cols + 31) / 32;
+            case KFamily::Q4PairSwiglu4:
+                return s.cols / 8;
             default:
                 return s.cols / 4;
         }
@@ -289,7 +295,11 @@ struct Emit {
             case KFamily::T3Row:
             case KFamily::T3Add:
             case KFamily::Q4Row:
-            case KFamily::Q4Add: return kSingleAcc;
+            case KFamily::Q4Add:
+            case KFamily::Q4Row4: return kSingleAcc;
+            case KFamily::Q4AddPair4: return kAddPairAcc;
+            // nacc() is 0 for the unrolled gate, so the array is never read.
+            case KFamily::Q4PairSwiglu4: return kSingleAcc;
         }
         return kAddAcc;
     }
@@ -307,7 +317,13 @@ struct Emit {
             case KFamily::T3Row:
             case KFamily::T3Add:
             case KFamily::Q4Row:
-            case KFamily::Q4Add: return 1;
+            case KFamily::Q4Add:
+            case KFamily::Q4Row4: return 1;
+            case KFamily::Q4AddPair4: return 2;
+            // The flat gate keeps its temporaries and accumulators across the
+            // whole loop (the group boundary resets them), so its strip is a
+            // pure unroll and has no per-chain accumulator.
+            case KFamily::Q4PairSwiglu4: return 0;
         }
         return 0;
     }
@@ -544,6 +560,103 @@ struct Emit {
                acc("s", k) + "+=sc*(d0+d1+d2+d3)" + q4_mint() + ";}";
     }
 
+    // shaders_q4.cpp's matvec_i4_add_pair_4x4 (the Q4_FMT=rgba4 residual add):
+    // two output rows a fragment, one RGBA4 texel a four-weight group step on
+    // each row, the group scale from the P plane.  The builder's default arm
+    // only; the 4x4 pricing probes that used to vary it are retired.
+    string body_q4_add_pair4(int k) const {
+        const string Q = q(k);
+        const string GROUPS = to_string(steps());
+        const string TEXW = to_string(s.cols / 4);
+        const auto D8 = [](const char* d, const char* w0, const char* w1) {
+            const string w(w0), v(w1);
+            return string(d) + "+=" + w + ".x*xa.x+" + w + ".y*xa.y+" + w + ".z*xa.z+" +
+                   w + ".w*xa.w+" + v + ".x*xb.x+" + v + ".y*xb.y+" + v + ".z*xb.z+" +
+                   v + ".w*xb.w;";
+        };
+        return "vec4 pa=texture2D(P,vec2((float(" + Q + ")+0.5)/float(" + GROUPS + "),v0r));"
+               "vec4 pb=texture2D(P,vec2((float(" + Q + ")+0.5)/float(" + GROUPS + "),v1r));"
+               "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;"
+               "float sa=pa.r*u1s+pa.g*v1s,sb=pb.r*u1s+pb.g*v1s;"
+               "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
+               "float xsum=0.0,dota=0.0,dotb=0.0;"
+               "for(int q=0;q<4;q++){int c=" + Q + "*32+q*8;" +
+               q4_act("c") + q4_xsum() +
+               "float c0=(float(" + Q + "*8+q*2)+0.5)*itw,c1=c0+itw;"
+               "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));" +
+               D8("dota", "wq0", "wq1") +
+               "vec4 wr0=texture2D(W,vec2(c0,v1r)),wr1=texture2D(W,vec2(c1,v1r));" +
+               D8("dotb", "wr0", "wr1") + "}" +
+               acc("s0", k) + "+=sa*dota+ma*xsum;" +
+               acc("s1", k) + "+=sb*dotb+mb*xsum;";
+    }
+
+    // shaders_q4.cpp's i4_gate_flat8b (the shipped Q4_FMT=rgba4 fused gate):
+    // one flat loop over eight-weight steps, the group boundary carried as
+    // q-g*4==0 / ==3, four accumulators (two rows x gate/up) committed once a
+    // group, and the temporaries shared across the whole loop.  Because the
+    // state is shared, a strip K is a PURE UNROLL of K consecutive steps: the
+    // iteration order, the reset/commit points and every sum are the shipped
+    // ones, so the K=2 text is the K=1 text with the index substituted.
+    string body_q4_pair_swiglu4(int k) const {
+        const string Q = q(k);
+        const string GROUPS = to_string((s.cols + 31) / 32);
+        const string TEXW = to_string(s.cols / 4);
+        const auto DOT8 = [](const char* w0, const char* w1) {
+            const string a(w0), b(w1);
+            return a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" + a + ".w*xa.w+" +
+                   b + ".x*xb.x+" + b + ".y*xb.y+" + b + ".z*xb.z+" + b + ".w*xb.w";
+        };
+        return "int g=" + Q + "/4;"
+               "if(" + Q + "-g*4==0){"
+               "d1=0.0;d2=0.0;e1=0.0;e2=0.0;xsum=0.0;"
+               "float gp=(float(g)+0.5)/float(" + GROUPS + ");"
+               "vec4 q1=texture2D(P1,vec2(gp,v0r)),q2=texture2D(P2,vec2(gp,v0r));"
+               "vec4 p1=texture2D(P1,vec2(gp,v1r)),p2=texture2D(P2,vec2(gp,v1r));"
+               "sa1=q1.r*u1s+q1.g*v1s;sa2=q2.r*u2s+q2.g*v2s;"
+               "sb1=p1.r*u1s+p1.g*v1s;sb2=p2.r*u2s+p2.g*v2s;"
+               "ma1=x_i16raw(q1.ba)*ps1;ma2=x_i16raw(q2.ba)*ps2;"
+               "mb1=x_i16raw(p1.ba)*ps1;mb2=x_i16raw(p2.ba)*ps2;}"
+               "int c=" + Q + "*8;" +
+               q4_act("c") + q4_xsum() +
+               "float c0=(float(" + Q + "*2)+0.5)*itw,c1=c0+itw;"
+               "vec4 wt0=texture2D(W1,vec2(c0,v0r)),wt1=texture2D(W1,vec2(c1,v0r));"
+               "d1+=" + DOT8("wt0", "wt1") + ";"
+               "vec4 wt2=texture2D(W2,vec2(c0,v0r)),wt3=texture2D(W2,vec2(c1,v0r));"
+               "d2+=" + DOT8("wt2", "wt3") + ";"
+               "vec4 wt4=texture2D(W1,vec2(c0,v1r)),wt5=texture2D(W1,vec2(c1,v1r));"
+               "e1+=" + DOT8("wt4", "wt5") + ";"
+               "vec4 wt6=texture2D(W2,vec2(c0,v1r)),wt7=texture2D(W2,vec2(c1,v1r));"
+               "e2+=" + DOT8("wt6", "wt7") + ";"
+               "if(" + Q + "-g*4==3){"
+               "s10+=sa1*d1+ma1*xsum;s20+=sa2*d2+ma2*xsum;"
+               "s11+=sb1*e1+mb1*xsum;s21+=sb2*e2+mb2*xsum;}";
+    }
+
+    // shaders_q4.cpp's matvec_i4_4x4 (the Q4_FMT=rgba4 projection matvec:
+    // qkv, the conv block's in/out projections): one row a fragment, a group
+    // loop with an inner four-step of eight weights, the projection store.
+    string body_q4_row4(int k) const {
+        const string Q = q(k);
+        const string GROUPS = to_string(steps());
+        const string TEXW = to_string(s.cols / 4);
+        const auto DOT8 = [](const char* w0, const char* w1) {
+            const string a(w0), b(w1);
+            return a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" + a + ".w*xa.w+" +
+                   b + ".x*xb.x+" + b + ".y*xb.y+" + b + ".z*xb.z+" + b + ".w*xb.w";
+        };
+        return "vec4 p=texture2D(P,vec2((float(" + Q + ")+0.5)/float(" + GROUPS + "),vr));"
+               "float u=65280.0*15.0*ps,v=255.0*15.0*ps;"
+               "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
+               "float xsum=0.0,d=0.0;"
+               "for(int t=0;t<4;t++){int c=" + Q + "*32+t*8;" +
+               q4_act("c") + q4_xsum() +
+               "float c0=(float(" + Q + "*8+t*2)+0.5)*itw,c1=c0+itw;"
+               "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
+               "d+=" + DOT8("w0", "w1") + ";}" +
+               acc("s", k) + "+=sc*d+mn*xsum;";
+    }
+
     string body(int k) const {
         switch (s.family) {
             case KFamily::PairLogits: return body_pair_logits(k);
@@ -561,6 +674,9 @@ struct Emit {
             case KFamily::T3Add: return body_t3(k);
             case KFamily::Q4Row: return body_q4_row(k);
             case KFamily::Q4Add: return body_q4_add(k);
+            case KFamily::Q4AddPair4: return body_q4_add_pair4(k);
+            case KFamily::Q4PairSwiglu4: return body_q4_pair_swiglu4(k);
+            case KFamily::Q4Row4: return body_q4_row4(k);
         }
         return string();
     }
@@ -581,6 +697,10 @@ struct Emit {
     }
 
     string decls() const {
+        if (s.family == KFamily::Q4PairSwiglu4)
+            return "float sa1=0.0,ma1=0.0,sa2=0.0,ma2=0.0,sb1=0.0,mb1=0.0,sb2=0.0,mb2=0.0;"
+                   "float d1=0.0,d2=0.0,e1=0.0,e2=0.0,xsum=0.0;"
+                   "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;";
         const char* const* a = accs();
         const int n = nacc();
         string out;
@@ -593,6 +713,12 @@ struct Emit {
             }
             out += ";";
         }
+        if (s.family == KFamily::Q4AddPair4)
+            out += "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
+                   ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");";
+        if (s.family == KFamily::Q4Row4)
+            out += "float vr=(float(r)+0.5)/float(" + ROWS + "),itw=1.0/float(" +
+                   to_string(s.cols / 4) + ");";
         out += lean_decls();
         return out;
     }
@@ -644,6 +770,12 @@ struct Emit {
     }
     string q4_mint() const {
         return "+mn*(xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w)";
+    }
+    // shaders_q4.cpp's q4_xsum(): the group's activation sum, accumulated once
+    // and multiplied by the min at the group's commit (the pair families use
+    // this instead of the in-line q4_mint sum).
+    string q4_xsum() const {
+        return "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;";
     }
     // shaders_t3.cpp's t3_fetch(), untiled and tile-folded.
     string t3_fetch(const string& g, const string& t) const {
@@ -746,6 +878,15 @@ struct Emit {
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                        "uniform sampler2D W,P,X,R;uniform float ps;";
+            case KFamily::Q4AddPair4:
+                return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
+                       "uniform sampler2D W,P,X,R;uniform float ps;";
+            case KFamily::Q4PairSwiglu4:
+                return q4_head() + hid_scale_def(s.hs) +
+                       "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" + qz_sl();
+            case KFamily::Q4Row4:
+                return q4_head() + x_proj_glsl(s.out) +
+                       "uniform sampler2D W,P,X;uniform float ps;";
         }
         return string();
     }
@@ -775,7 +916,17 @@ struct Emit {
             case KFamily::I16Add:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
+            case KFamily::Q4Row4:
                 return "void main(){int r=int(gl_FragCoord.x);";
+            case KFamily::Q4AddPair4:
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+            case KFamily::Q4PairSwiglu4:
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
+                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
+                       "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
+                       ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");"
+                       "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
+                       "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;";
             case KFamily::T3Row:
             case KFamily::T3Add:
                 return "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);";
@@ -902,6 +1053,19 @@ struct Emit {
             case KFamily::Q4Add:
                 return "float res=Y1Q(R,r," + to_string(x_texels(s.rows, s.res)) + ".0);"
                        "gl_FragColor=" + ST + "(s+res);}";
+            case KFamily::Q4AddPair4: {
+                const string TX = to_string(x_texels(s.rows, s.res));
+                return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
+                       "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
+            }
+            case KFamily::Q4Row4:
+                return "gl_FragColor=x_projenc(s);}";
+            case KFamily::Q4PairSwiglu4: {
+                const string HM = hid_scale_mul(s.hs);
+                return "float v0=sl(qz(s10),qz(s20))" + HM + ";"
+                       "float v1=(r0+1<" + ROWS + ")?sl(qz(s11),qz(s21))" + HM + ":0.0;"
+                       "gl_FragColor=x_st2(v0,v1);}";
+            }
         }
         return string();
     }
@@ -919,6 +1083,11 @@ int kg_steps(const KMatvec& s) {
             return (s.cols + 7) / 8;
         case KFamily::Q4Row:
         case KFamily::Q4Add:
+        case KFamily::Q4AddPair4:
+            return (s.cols + 31) / 32;
+        case KFamily::Q4PairSwiglu4:
+            return s.cols / 8;
+        case KFamily::Q4Row4:
             return (s.cols + 31) / 32;
         default:
             return s.cols / 4;
@@ -1003,6 +1172,22 @@ bool kg_supported(const KMatvec& s) {
                    s.rows_per_frag == 1 && s.pack == KOutPack::AddRes &&
                    kg_residual_ok(s.res, s.out) && !s.wrow && !s.bias && s.hs == 0 &&
                    s.xrow == "0.5";
+        case KFamily::Q4Row4:
+            return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
+                   s.rows_per_frag == 1 && s.pack == KOutPack::Proj && kg_proj_ok(s.out) &&
+                   !s.wrow && !s.bias && s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q4PairSwiglu4:
+            return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 2 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::SwigluPair && !s.wrow &&
+                   !s.bias && s.hs >= 0 && s.hs <= 5 && s.xrow == "0.5";
+        case KFamily::Q4AddPair4:
+            // The res/out pair is not gated: the shipped builder emits
+            // x_pair2_glsl(out) + x_residual_glsl(res) for any format pair and
+            // the 4x4 matrix compares all 25 of them, so a gate here would turn
+            // a byte comparison into an omission.
+            return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 2 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.wrow &&
+                   !s.bias && s.hs == 0 && s.xrow == "0.5";
     }
     return false;
 }
@@ -1191,6 +1376,49 @@ KMatvec kg_q4_row(int rows, int cols, XFormat act, XFormat of, bool inl, bool q4
     s.q4_shift = q4_shift;
     s.rows_per_frag = 1;
     s.pack = KOutPack::Proj;
+    return s;
+}
+
+KMatvec kg_q4_row4(int rows, int cols, XFormat act, XFormat of, bool inl) {
+    KMatvec s;
+    s.family = KFamily::Q4Row4;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.out = of;
+    s.inline_decode = inl;
+    s.rows_per_frag = 1;
+    s.pack = KOutPack::Proj;
+    return s;
+}
+
+KMatvec kg_q4_pair_swiglu4(int rows, int cols, XFormat act, bool inl, int hs) {
+    KMatvec s;
+    s.family = KFamily::Q4PairSwiglu4;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.inline_decode = inl;
+    s.hs = hs;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::SwigluPair;
+    return s;
+}
+
+KMatvec kg_q4_add_pair4(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl) {
+    KMatvec s;
+    s.family = KFamily::Q4AddPair4;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.res = res;
+    s.out = of;
+    s.inline_decode = inl;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
     return s;
 }
 

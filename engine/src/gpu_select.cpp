@@ -72,13 +72,30 @@ static std::string mv_gen(const KMatvec& s, std::string& key, const std::string&
     return gen;
 }
 
-// The q4 builders read Q4_NOMIN/Q4_HFAST/Q4_NOUNPACK/Q4_BFAST themselves
+// The packed-nibble builders read Q4_HFAST/Q4_NOUNPACK/Q4_BFAST themselves
 // (shaders_q4.cpp); the emitter only knows the shipped decode, so a set probe
 // keeps the shipped builder instead of generating text that would disagree.
 static bool mv_q4_probe_free() {
-    static const bool v = !getenv("Q4_NOMIN") && !getenv("Q4_HFAST") &&
-                          !getenv("Q4_NOUNPACK") && !getenv("Q4_BFAST");
+    static const bool v = !getenv("Q4_HFAST") && !getenv("Q4_NOUNPACK") &&
+                          !getenv("Q4_BFAST");
     return v;
+}
+
+// The shipped 4x4 (Q4_FMT=rgba4) bodies are the generator's since 2026-12-03:
+// every hand-written 4x4 builder and its pricing probe (Q4_QKV_FLAT,
+// Q4_ADD_FIX, Q4_GATE_NESTED, Q4_NOMIN) was retired once the q4 matrix showed
+// every format byte-identical.  K=1 is the byte-identical text (the matrix in
+// test_kernel_gen); the strip axis is the emitter's and is a measured arm, not
+// this default.
+static std::string mv_q4_gen(const KMatvec& s0, const std::string& key) {
+    KMatvec s = s0;
+    s.strip = 1;
+    const std::string gen = kg_matvec(s);
+    if (gen.empty()) {
+        fprintf(stderr, "kernel_gen: unsupported q4 spec for %s\n", key.c_str());
+        abort();
+    }
+    return gen;
 }
 #include "shaders.h"
 #include "xformat.h"
@@ -268,9 +285,12 @@ GLuint GPU::x_i4_pair(int rows, int cols){
 GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
         const bool inl = q4_inline("gate");
         const string tail = string(inl ? "" : "_gen") + (hs ? "_h" + to_string(hs) : "");
-        if (fmt4)
-                return x_prog("xi4ps4_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) + tail,
-                              matvec_i4_pair_swiglu_4x4(rows, cols, act_fmt_, inl, hs));
+        if (fmt4) {
+                const string key = "xi4ps4_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                                   x_format_name(act_fmt_) + tail;
+                KMatvec s = kg_q4_pair_swiglu4(rows, cols, act_fmt_, inl, hs);
+                return x_prog(key, mv_q4_gen(s, key));
+        }
         return x_prog("xi4ps_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(act_fmt_) + tail,
                       matvec_i4_pair_swiglu(rows, cols, act_fmt_, inl, hs));
     }
@@ -388,17 +408,20 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
         // The base's and the store's formats are both part of the key: this
         // kernel writes two rows into one texel, so a bf16 residual and a q16
         // one are different texts.
-        const char* fixv = getenv("Q4_ADD_FIX");
         const string key = string(fmt4 ? "xi4ap4_" : "xi4ap_") + to_string(rows) + "_" +
                            to_string(cols) + "_" + x_format_name(xf) + "_" +
                            x_format_name(rf) + "_" + x_format_name(res_fmt_) +
-                           (inl ? "" : "_gen") + ((fixv && *fixv) ? string("_") + fixv : "");
+                           (inl ? "" : "_gen");
         auto it = programs_.find(key);
         if (it != programs_.end()) return it->second;
         g_prog_key = key;
-        const string text = glsl_text(key,
-                                     fmt4 ? matvec_i4_add_pair_4x4(rows, cols, xf, rf, res_fmt_, inl)
-                                          : matvec_i4_add_pair(rows, cols, xf, rf, res_fmt_, inl));
+        string src;
+        if (!fmt4) src = matvec_i4_add_pair(rows, cols, xf, rf, res_fmt_, inl);
+        else {
+                KMatvec s = kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl);
+                src = mv_q4_gen(s, key);
+        }
+        const string text = glsl_text(key, src);
         GLuint p = link_program(text);
         programs_[key] = p;
         return p;
@@ -426,8 +449,10 @@ GLuint GPU::x_i4(int rows, int cols, bool fmt4){
         std::string key = string(fmt4 ? "xi44_" : "xi4_") + to_string(rows) + "_" +
                            to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
                            x_format_name(proj_fmt_) + (inl ? "" : "_gen");
-        if (fmt4)
-                return x_prog(key, matvec_i4_4x4(rows, cols, act_fmt_, proj_fmt_, inl));
+        if (fmt4) {
+                KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
+                return x_prog(key, mv_q4_gen(s, key));
+        }
         const string shipped = matvec_i4(rows, cols, act_fmt_, proj_fmt_, inl);
         if (!mv_q4_probe_free())
                 return x_prog(key, shipped);

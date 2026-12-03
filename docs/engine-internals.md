@@ -608,7 +608,8 @@ their text byte for byte: the four q8 families the runtime reaches
 (pair-fused, pair-logits, pair-swiglu, add-pair), then single-row and add, then
 the i16 pair. `shaders_q8.cpp` reads 473 lines against 898 at the start of the
 campaign, `shaders_i16.cpp` 8 against 41, and the digest table never moved for
-any of them: 204 programs, 10877 bytes.
+any of them: 204 programs, 10877 bytes.  The q4 campaign (below) added one
+entry, so the table reads 205 programs / 10940 bytes since 2026-12-03.
 
 Two things made a deletion admissible, and both were paid for by earlier
 failures:
@@ -647,3 +648,48 @@ Every helper it needs already exists, and the tile geometry fits the existing
 `t3_th`/`t3_tiles` fields; what is missing is a `KFamily::T3Pair` emitter with its
 own four emission points, and the matrix rows to prove it byte for byte.  That
 is a dedicated round of work, not an edit to squeeze into the end of one.
+
+## The q4 block joins the generator (2026-12-03)
+
+The 4-bit cells were the last large part of the engine that neither the emitter
+could verify nor the strip and lean axes could reach, and q4 is now the main
+path: LFM2.5-230M QAD is a q4 container, and so is MiniMind3's q4 file.
+
+**The live set was not what the emitter covered.**  Both containers are packed
+q4 with `Q4_FMT=rgba4` on, so every INT4 matrix is marked `fmt4` and runs the
+GL_RGBA4 view -- four 4-bit weights in one two-byte texel, one row's columns in
+natural order -- through `matvec_i4_4x4` (qkv and the conv projections),
+`matvec_i4_add_pair_4x4` (wo and w2) and `matvec_i4_pair_swiglu_4x4` (the FFN
+gate).  The packed-nibble families the emitter already had are reached only with
+`Q4_FMT=0`, and the P2 q4 trio only on a prefill where `pair_ok()` holds (Xe;
+VC4 refuses INT4 prefill).  `KG_TRACE` could not see any of this: those
+selectors called their builders directly.
+
+Three consequences worth keeping:
+
+- **The 4x4 view is not a laptop choice.**  Board, interleaved, five pairs:
+  MiniMind3 q4 decode **177.75** against 303.28 ms a token (1.71x) and PPL
+  326.7886 against 328.0145; LFM2.5 the same 1.71x (623.86 against 1065.65).
+  The counters say why -- the packed view costs more in *both* exec and stall
+  (ffn stall 1.4 -> 9.5 ms a layer), so the nibble-decode dependency chain is
+  worth more than the second TMU fetch.  Both views are 0.5 byte a weight.
+- **One 4x4 fragment is still one texel.**  The name is the weight layout, not
+  four output rows: a pair family writes two values, a projection one, so the
+  store ceiling that closed the four-row idea does not come back here.
+- **`matvec_i4_add_pair_4x4` had no dump entry at all** -- a kernel drawn every
+  token by both q4 containers and invisible to the digest table.  It has one
+  now, which is why the table reads 205.
+
+The emitter grew `Q4AddPair4`, `Q4PairSwiglu4` and `Q4Row4` (299 matrix rows,
+byte-identical, and the test fails on any non-identical row), the selectors call
+them at K=1, and the three builders plus the now-unreachable flat-8 helper are
+deleted: `shaders_q4.cpp` reads **633 lines against 896**.  Four pricing probes
+retired with them (`Q4_QKV_FLAT`, `Q4_ADD_FIX`, `Q4_GATE_NESTED`, `Q4_NOMIN`),
+each with its measured reason in the switch row.
+
+**The strip is not a q4 win.**  K=2 on MiniMind3 q4 reads 264.80 against 173.54
+ms a token (+52%) and PPL 328.3090 against 326.8016, so it stays at K=1 for the
+q4 families even though one of the three (the gate) is a numerically exact pure
+unroll.  The lean body has no q4 form: its q8 rewrite is a coordinate hoist
+*plus* the -128 zero-point fold, and the q4 group-scale plane has no zero point,
+so only the hoist half would port -- a code change, not a switch.

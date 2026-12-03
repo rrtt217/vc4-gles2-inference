@@ -35,22 +35,12 @@ static string q4_act(XFormat xf, int cols, bool inl) {
         "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
 }
 
-// Default-off probe (Q4_NOMIN=1): drop the per-group min term (mn*xsum) and
-// the seven adds that build xsum from the INT4 kernels.  The output is wrong
-// on purpose - this prices the ALU that a precomputed per-group activation
-// sum would remove, before any pass or texture plumbing is built for it.
-static bool q4_nomin() {
-    static const char* e = getenv("Q4_NOMIN");
-    static const bool v = e && strcmp(e, "0") != 0;
-    return v;
-}
-
 static string q4_mint() {
-    return q4_nomin() ? "" : "+mn*(xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w)";
+    return "+mn*(xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w)";
 }
 
 static string q4_xsum() {
-    return q4_nomin() ? "" : "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;";
+    return "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;";
 }
 
 // Vec4 form of the fused-gate tap decode (Q4_MV4=1, default off).  It is
@@ -90,9 +80,8 @@ static string q4_act8(XFormat xf, int cols, bool inl) {
 }
 
 static string q4_xsum8() {
-    return q4_nomin() ? "" : "vec4 xs=xe+xo;xsum+=xs.x+xs.y+xs.z+xs.w;";
+    return "vec4 xs=xe+xo;xsum+=xs.x+xs.y+xs.z+xs.w;";
 }
-
 
 // Default-off probe (Q4_NOUNPACK=1): swap the nibble unpack for a handful of
 // multiplies (the weights are nonsense on purpose) to price the four fetches
@@ -228,61 +217,6 @@ string matvec_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of
         "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
 }
 
-// Q4_FMT=rgba4 residual-add: w2 (and wo) with the weights bound as 4-bit
-// texels, two per eight weights, no decode, and the group scale folded as in
-// the gate.  The nibble reversal at upload (make_q4_texture) is what lets the
-// dot read the texel in natural column order.
-string matvec_i4_add_pair_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of, bool inl) {
-    need_shape("matvec_i4_add_pair_4x4", rows, cols, 32);
-    const int texw = cols / 4;
-    const int groups = (cols + 31) / 32;
-        const string ROWS = to_string(rows), GROUPS = to_string(groups), TEXW = to_string(texw);
-    // Q4_ADD_FIX (probe, off by default): the q4 residual-add family is 37-40 %
-    // stalled in the fragment counters.  "res" issues the epilogue residual
-    // fetch once at the top of the fragment (loop-invariant, same arithmetic,
-    // same store) so its latency is covered by the group loop; "drop" is the
-    // pricing arm that omits the fetch and the add entirely (wrong output) and
-    // says how much of the stall is the residual path at all.
-    const char* fixv = getenv("Q4_ADD_FIX");
-    const bool hoist_res = fixv && (!std::strcmp(fixv, "res") || !std::strcmp(fixv, "all"));
-    const bool drop_res = fixv && !std::strcmp(fixv, "drop");
-    const bool pipe_p = fixv && !std::strcmp(fixv, "pipe");
-    const bool unif = fixv && !std::strcmp(fixv, "unif");
-    const string res_decl = "float res0=Y1Q(R,r0," + to_string(x_texels(rows, rf)) + ".0)," +
-                            "res1=Y1Q(R,r1," + to_string(x_texels(rows, rf)) + ".0);";
-    return q4_head(xf, inl) + x_pair2_glsl(of) + x_residual_glsl(rf) +
-        "uniform sampler2D W,P,X,R;uniform float ps;"
-        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;"
-        "float s0=0.0,s1=0.0;"
-        "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" + ROWS + ");"
-        "float itw=1.0/float(" + TEXW + ");" +
-        (unif ? "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;" : "") +
-        (hoist_res ? res_decl : "") +
-        (pipe_p ? "vec4 pa=texture2D(P,vec2(0.5/float(" + GROUPS + "),v0r)),"
-                  "pb=texture2D(P,vec2(0.5/float(" + GROUPS + "),v1r));"
-                  "for(int g=0;g<" + GROUPS + ";g++){"
-                  "float gn=(float(g)+1.5)/float(" + GROUPS + ");"
-                  "vec4 pa_n=texture2D(P,vec2(gn,v0r)),pb_n=texture2D(P,vec2(gn,v1r));"
-                : string("for(int g=0;g<" + GROUPS + ";g++){"
-                         "vec4 pa=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v0r));"
-                         "vec4 pb=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),v1r));")) +
-        (unif ? "" : "float u1s=65280.0*15.0*ps,v1s=255.0*15.0*ps;") +
-        "float sa=pa.r*u1s+pa.g*v1s,sb=pb.r*u1s+pb.g*v1s;"
-        "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
-        "float xsum=0.0,dota=0.0,dotb=0.0;"
-        "for(int q=0;q<4;q++){int c=g*32+q*8;" +
-        q4_act(xf, cols, inl) + q4_xsum() +
-        "float c0=(float(g*8+q*2)+0.5)*itw,c1=c0+itw;"
-        "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));"
-        "dota+=wq0.x*xa.x+wq0.y*xa.y+wq0.z*xa.z+wq0.w*xa.w+wq1.x*xb.x+wq1.y*xb.y+wq1.z*xb.z+wq1.w*xb.w;"
-        "vec4 wr0=texture2D(W,vec2(c0,v1r)),wr1=texture2D(W,vec2(c1,v1r));"
-        "dotb+=wr0.x*xa.x+wr0.y*xa.y+wr0.z*xa.z+wr0.w*xa.w+wr1.x*xb.x+wr1.y*xb.y+wr1.z*xb.z+wr1.w*xb.w;}" +
-        (pipe_p ? "s0+=sa*dota+ma*xsum;s1+=sb*dotb+mb*xsum;pa=pa_n;pb=pb_n;}"
-                 : "s0+=sa*dota+ma*xsum;s1+=sb*dotb+mb*xsum;}") +
-        (drop_res ? string() : (hoist_res ? string() : res_decl)) +
-        (drop_res ? "gl_FragColor=x_p2_stq(s0,s1);}" : "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}");
-}
-
 // q4 FFN gate, paired: one fragment computes w1[r] and w3[r], sharing the
 // activation decode, and writes both as a raw q16 pair for swiglu.
 string matvec_i4_pair(int rows, int cols, XFormat xf) {
@@ -410,150 +344,16 @@ string matvec_i4_pair_swiglu(int rows, int cols, XFormat xf, bool inl, int hs) {
 // and only ~32 ms of that is the floor chain (Q4_NOUNPACK): the rest is eight
 // scalar taps and an eight-term scalar dot per texel, which is the shape a
 // four-lane texel does not need.
-// Two default-off pricing arms for the 4-bit gate, the same methodology as
-// Q4_NOUNPACK: each removes one candidate for the 2x it still pays against the
-// q8 gate, and the numbers are wrong on purpose.
-// Q4_GATE_NESTED=1 restores the nested group loop (the pre-2026-11-16 default)
-// for an interleaved A/B inside one binary.  The flat 8-wide gate is the
-// default: byte-identical (probe hash matches at 304/608/1216/2048 rows on both
-// Xe and VC4) and ~43% faster at the engine's 1216-row chunk (6.55 -> 3.74
-// ms/draw).  The legacy pricing arms (NOP/ONEW/ONEROW/NOOUT/NOMIN) are defined
-// on the nested body, so they route there too.
-static bool q4x4_nested(){ return getenv("Q4_GATE_NESTED") != nullptr; }
 // The flat-loop rewrite HELPED the gate (a pair kernel: 8 weight fetches and
 // four accumulators per inner iteration) but HURT the single-row qkv and
 // w2/wo kernels (2 fetches, one accumulator): measured on the Pi Zero
 // 2026-11-16, all-flat 197.5 ms/token against gate-only-flat 185.0 and
 // all-nested 227.3 -- the qkv/w2 flat form is ~12.5 ms/token slower than
-// nested, so those two stay nested by default.  Q4_QKV_FLAT=1 / Q4_W2_FLAT=1
-// opt into the flat forms (kept as the measurement arms that produced the
-// negative result); the gate's Q4_GATE_NESTED=1 is unchanged.
-static bool q4qkv_flat(){ return getenv("Q4_QKV_FLAT") != nullptr; }
+// nested, so the kept w2 builder stays nested by default.  Q4_W2_FLAT=1 opts
+// into the flat form (kept as the measurement arm that produced the negative
+// result); the gate's flat arm went with the 4x4 gate when it moved to the
+// generator (2026-12-03).
 static bool q4w2_flat(){ return getenv("Q4_W2_FLAT") != nullptr; }
-
-static string i4_gate_flat8b(int rows, int cols, XFormat xf, bool inl, int hs) {
-    const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
-    const int texw = cols / 4;
-    const int groups = (cols + 31) / 32;
-    const string ROWS = to_string(rows), TEXW = to_string(texw),
-                 GROUPS = to_string(groups), ITERS = to_string(cols / 8);
-    const string act8 = q4_act(xf, cols, inl);
-    const string xsum = q4_xsum();
-    const auto dot = [](const char* wt0, const char* wt1) {
-        return string(wt0) + ".x*xa.x+" + wt0 + ".y*xa.y+" + wt0 + ".z*xa.z+" + wt0 + ".w*xa.w+"
-             + wt1 + ".x*xb.x+" + wt1 + ".y*xb.y+" + wt1 + ".z*xb.z+" + wt1 + ".w*xb.w";
-    };
-    return q4_head(xf, inl) + HD +
-        "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" + qz_sl() +
-        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
-        "int r1=min(r0+1," + to_string(rows - 1) + ");"
-        "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" + ROWS + ");"
-        "float itw=1.0/float(" + TEXW + ");"
-        "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
-        "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;"
-        "float sa1=0.0,ma1=0.0,sa2=0.0,ma2=0.0,sb1=0.0,mb1=0.0,sb2=0.0,mb2=0.0;"
-        "float d1=0.0,d2=0.0,e1=0.0,e2=0.0,xsum=0.0;"
-        "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
-        "for(int q=0;q<" + ITERS + ";q++){"
-        "int g=q/4;"
-        "if(q-g*4==0){"
-        "d1=0.0;d2=0.0;e1=0.0;e2=0.0;xsum=0.0;"
-        "float gp=(float(g)+0.5)/float(" + GROUPS + ");"
-        "vec4 q1=texture2D(P1,vec2(gp,v0r)),q2=texture2D(P2,vec2(gp,v0r));"
-        "vec4 p1=texture2D(P1,vec2(gp,v1r)),p2=texture2D(P2,vec2(gp,v1r));"
-        "sa1=q1.r*u1s+q1.g*v1s;sa2=q2.r*u2s+q2.g*v2s;"
-        "sb1=p1.r*u1s+p1.g*v1s;sb2=p2.r*u2s+p2.g*v2s;"
-        "ma1=x_i16raw(q1.ba)*ps1;ma2=x_i16raw(q2.ba)*ps2;"
-        "mb1=x_i16raw(p1.ba)*ps1;mb2=x_i16raw(p2.ba)*ps2;}"
-        "int c=q*8;" + act8 + xsum +
-        "float c0=(float(q*2)+0.5)*itw,c1=c0+itw;"
-        "vec4 wt0=texture2D(W1,vec2(c0,v0r)),wt1=texture2D(W1,vec2(c1,v0r));"
-        "d1+=" + dot("wt0", "wt1") + ";"
-        "vec4 wt2=texture2D(W2,vec2(c0,v0r)),wt3=texture2D(W2,vec2(c1,v0r));"
-        "d2+=" + dot("wt2", "wt3") + ";"
-        "vec4 wt4=texture2D(W1,vec2(c0,v1r)),wt5=texture2D(W1,vec2(c1,v1r));"
-        "e1+=" + dot("wt4", "wt5") + ";"
-        "vec4 wt6=texture2D(W2,vec2(c0,v1r)),wt7=texture2D(W2,vec2(c1,v1r));"
-        "e2+=" + dot("wt6", "wt7") + ";"
-        "if(q-g*4==3){"
-        "s10+=sa1*d1+ma1*xsum;s20+=sa2*d2+ma2*xsum;"
-        "s11+=sb1*e1+mb1*xsum;s21+=sb2*e2+mb2*xsum;}}"
-        "float v0=sl(qz(s10),qz(s20))" + HM + ";"
-        "float v1=(r0+1<" + ROWS + ")?sl(qz(s11),qz(s21))" + HM + ":0.0;"
-        "gl_FragColor=x_st2(v0,v1);}";
-}
-
-
-string matvec_i4_pair_swiglu_4x4(int rows, int cols, XFormat xf, bool inl, int hs) {
-    need_shape("matvec_i4_pair_swiglu_4x4", rows, cols, 32);
-    // Default: the byte-identical flat 8-wide gate.  The nested form below is
-    // kept for Q4_GATE_NESTED=1 (the pre-2026-11-16 default) and for
-    // Q4_NOMIN=1, whose pricing definition is the nested body.
-    // The nine arms this dispatcher used to select (Q4_4X4_FLAT, FLAT8, FLAT8M,
-    // FLAT8G, FLAT8B, ONEW, ONEROW, NOOUT, NOP) are gone: they were the road to
-    // this body -- stage removals and loop shapes whose conclusion is the code
-    // below -- and each one was a second kernel text to keep verified.
-    if (!(q4x4_nested() || q4_nomin()))
-        return i4_gate_flat8b(rows, cols, xf, inl, hs);
-    const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
-    const int texw = cols / 4;              // one 4-bit texel = four weights
-    const int groups = (cols + 31) / 32;
-    const string ROWS = to_string(rows), GROUPS = to_string(groups), TEXW = to_string(texw);
-    // Q4_NOMIN=1 drops the asymmetric min term and the group sum that feeds it:
-    // 28 adds per 32-weight group, 672 per fragment against 768 MACs, which is
-    // the last unexplained cost against the q8 gate (q8 has one uniform scale).
-    const bool nom = q4_nomin();
-    const string MA1 = nom ? "" : "+ma1*xsum", MA2 = nom ? "" : "+ma2*xsum";
-    const string MB1 = nom ? "" : "+mb1*xsum", MB2 = nom ? "" : "+mb2*xsum";
-    return q4_head(xf, inl) + HD +
-        "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" + qz_sl() +
-        "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
-        "int r1=min(r0+1," + to_string(rows - 1) + ");"
-        "float u0=float(r0),u1=float(r1);"
-        // Precomputed once: the two row coordinates and the reciprocal of the
-        // texel width.  Emitting them per tap cost an integer->float conversion
-        // and two multiplies per tap, eight taps per 32-weight group.
-        "float v0r=(u0+0.5)/float(" + ROWS + "),v1r=(u1+0.5)/float(" + ROWS + ");"
-        "float itw=1.0/float(" + TEXW + ");"
-        "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
-        "for(int g=0;g<" + GROUPS + ";g++){"
-        // The scale is unsigned, so its 16-bit reconstruction folds into
-        // the two constants below and needs no negative-rail select; the
-        // min still needs one.  The plane was the gate's last big q4-only
-        // cost, and this is the half that costs no precision.
-        + "vec4 q1=texture2D(P1,vec2((float(g)+0.5)/float(" + GROUPS + "),(u0+0.5)/float(" + ROWS + ")));"
-                 "vec4 q2=texture2D(P2,vec2((float(g)+0.5)/float(" + GROUPS + "),(u0+0.5)/float(" + ROWS + ")));"
-                 "vec4 p1=texture2D(P1,vec2((float(g)+0.5)/float(" + GROUPS + "),(u1+0.5)/float(" + ROWS + ")));"
-                 "vec4 p2=texture2D(P2,vec2((float(g)+0.5)/float(" + GROUPS + "),(u1+0.5)/float(" + ROWS + ")));"
-                 "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
-                 "float u2s=65280.0*15.0*ps2,v2s=255.0*15.0*ps2;"
-                 "float sa1=q1.r*u1s+q1.g*v1s,sa2=q2.r*u2s+q2.g*v2s;"
-                 "float sb1=p1.r*u1s+p1.g*v1s,sb2=p2.r*u2s+p2.g*v2s;"
-                 "float ma1=x_i16raw(q1.ba)*ps1,ma2=x_i16raw(q2.ba)*ps2;"
-          "float mb1=x_i16raw(p1.ba)*ps1,mb2=x_i16raw(p2.ba)*ps2;"
-        "float xsum=0.0,d1=0.0,d2=0.0,e1=0.0,e2=0.0;"
-        "for(int q=0;q<4;q++){int c=g*32+q*8;" +
-        q4_act(xf, cols, inl) + q4_xsum() +
-        + "float c0=(float(g*8+q*2)+0.5)*itw,c1=c0+itw;"
-        // make_q4_texture reversed the nibbles at upload, so the texel is in
-        // natural column order and no .wzyx is needed (that operand measured
-        // 52 ms of the gate; it was the first thing this decomposition found).
-        + "vec4 wt0=texture2D(W1,vec2(c0,v0r)),wt1=texture2D(W1,vec2(c1,v0r));"
-          "d1+=wt0.x*xa.x+wt0.y*xa.y+wt0.z*xa.z+wt0.w*xa.w+wt1.x*xb.x+wt1.y*xb.y+wt1.z*xb.z+wt1.w*xb.w;"
-        + "vec4 wt2=texture2D(W2,vec2(c0,v0r)),wt3=texture2D(W2,vec2(c1,v0r));"
-          "d2+=wt2.x*xa.x+wt2.y*xa.y+wt2.z*xa.z+wt2.w*xa.w+wt3.x*xb.x+wt3.y*xb.y+wt3.z*xb.z+wt3.w*xb.w;"
-        + "vec4 wt4=texture2D(W1,vec2(c0,v1r)),wt5=texture2D(W1,vec2(c1,v1r));"
-          "e1+=wt4.x*xa.x+wt4.y*xa.y+wt4.z*xa.z+wt4.w*xa.w+wt5.x*xb.x+wt5.y*xb.y+wt5.z*xb.z+wt5.w*xb.w;"
-          "vec4 wt6=texture2D(W2,vec2(c0,v1r)),wt7=texture2D(W2,vec2(c1,v1r));"
-          "e2+=wt6.x*xa.x+wt6.y*xa.y+wt6.z*xa.z+wt6.w*xa.w+wt7.x*xb.x+wt7.y*xb.y+wt7.z*xb.z+wt7.w*xb.w;"
-        + "}" +
-        "s10+=sa1*d1" + MA1 + ";s20+=sa2*d2" + MA2 + ";"
-        "s11+=sb1*e1" + MB1 + ";s21+=sb2*e2" + MB2 + ";}"
-        "float v0=sl(qz(s10),qz(s20))" + HM + ";"
-        "float v1=(r0+1<" + ROWS + ")?sl(qz(s11),qz(s21))" + HM + ":0.0;"
-        + "gl_FragColor=x_st2(v0,v1);}";
-}
-
 
 // ---- the two-position (P2) family, 4-bit view ------------------------------
 //
@@ -575,12 +375,10 @@ string matvec_i4_gate2_p2_4x4(int rows, int cols) {
     const int groups = (cols + 31) / 32;
     const string ROWS = to_string(rows), COLS = to_string(cols),
                  GROUPS = to_string(groups), TEXW = to_string(texw);
-    const bool nom = q4_nomin();
-    const string XS = nom ? ""
-        : "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
-          "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
-    const string MA1 = nom ? "" : "+ma1*xsumA", MA2 = nom ? "" : "+ma2*xsumA";
-    const string MB1 = nom ? "" : "+ma1*xsumB", MB2 = nom ? "" : "+ma2*xsumB";
+    const string XS = "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
+        "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
+    const string MA1 = "+ma1*xsumA", MA2 = "+ma2*xsumA";
+    const string MB1 = "+ma1*xsumB", MB2 = "+ma2*xsumB";
     // Same operand order as the serial flat gate's `dot`: weight lane times
     // activation lane, eight terms.
     auto dot = [](const char* wt0, const char* wt1, const char* xa, const char* xb) {
@@ -644,9 +442,8 @@ string matvec_i4_p2_add_4x4(int rows, int cols, XFormat rf) {
     const string ROWS = to_string(rows), COLS = to_string(cols),
                  GROUPS = to_string(groups), TEXW = to_string(texw),
                  RW = to_string(x_texels(rows, rf));
-    const string XS = q4_nomin() ? ""
-        : "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
-          "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
+    const string XS = "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
+        "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
     auto dot = [](const char* wt0, const char* wt1, const char* xa, const char* xb) {
         const string w0(wt0), w1(wt1), a(xa), b(xb);
         return w0 + ".x*" + a + ".x+" + w0 + ".y*" + a + ".y+" +
@@ -696,9 +493,8 @@ string matvec_i4_p2_add_p2_4x4(int rows, int cols) {
     const int groups = (cols + 31) / 32;
     const string ROWS = to_string(rows), COLS = to_string(cols),
                  GROUPS = to_string(groups), TEXW = to_string(texw);
-    const string XS = q4_nomin() ? ""
-        : "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
-          "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
+    const string XS = "xsumA+=xaA.x+xaA.y+xaA.z+xaA.w+xbA.x+xbA.y+xbA.z+xbA.w;"
+        "xsumB+=xaB.x+xaB.y+xaB.z+xaB.w+xbB.x+xbB.y+xbB.z+xbB.w;";
     auto dot = [](const char* wt0, const char* wt1, const char* xa, const char* xb) {
         const string w0(wt0), w1(wt1), a(xa), b(xb);
         return w0 + ".x*" + a + ".x+" + w0 + ".y*" + a + ".y+" +
@@ -740,64 +536,6 @@ string matvec_i4_p2_add_p2_4x4(int rows, int cols) {
         "gl_FragColor=x_p2_stq(sA+x_p2_a(rc),sB+x_p2_b(rc));}";
 }
 
-// Q4_FMT=rgba4 for qkv (one row a fragment) and wo (residual add).  Same
-// transformation as the gate: two 4-bit texels per eight weights, no decode,
-// the group scale folded into two constants, nibbles reversed at upload.
-// Flat 8-wide qkv matvec, byte-identical to the nested matvec_i4_4x4: one row
-// per fragment, d/xsum reset at the group start (q%4==0), accumulate per
-// iteration, flush s+=sc*d+mn*xsum at the group end (q%4==3).  Conditional
-// float updates, which VC4 preserves (docs/vc4-glsl-costs.md §6).
-static string i4_qkv_flat(int rows, int cols, XFormat xf, XFormat of, bool inl) {
-    const int texw = cols / 4;
-    const int groups = (cols + 31) / 32;
-    const string ROWS = to_string(rows), GROUPS = to_string(groups),
-                 TEXW = to_string(texw), ITERS = to_string(cols / 8);
-    return q4_head(xf, inl) + x_proj_glsl(of) +
-        "uniform sampler2D W,P,X;uniform float ps;"
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "float vr=(float(r)+0.5)/float(" + ROWS + "),itw=1.0/float(" + TEXW + ");"
-        "float sc=0.0,mn=0.0,d=0.0,xsum=0.0;"
-        "for(int q=0;q<" + ITERS + ";q++){"
-        "int g=q/4;"
-        "if(q-g*4==0){"
-        "d=0.0;xsum=0.0;"
-        "vec4 p=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),vr));"
-        "float u=65280.0*15.0*ps,v=255.0*15.0*ps;"
-        "sc=p.r*u+p.g*v;mn=x_i16raw(p.ba)*ps;}"
-        "int c=q*8;" + q4_act(xf, cols, inl) + q4_xsum() +
-        "float c0=(float(q*2)+0.5)*itw,c1=c0+itw;"
-        "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
-        "d+=w0.x*xa.x+w0.y*xa.y+w0.z*xa.z+w0.w*xa.w+w1.x*xb.x+w1.y*xb.y+w1.z*xb.z+w1.w*xb.w;"
-        "if(q-g*4==3){s+=sc*d+mn*xsum;}}"
-        "gl_FragColor=x_projenc(s);}";
-}
-
-string matvec_i4_4x4(int rows, int cols, XFormat xf, XFormat of, bool inl) {
-    need_shape("matvec_i4_4x4", rows, cols, 32);
-    if (q4qkv_flat() && !q4_nomin()) return i4_qkv_flat(rows, cols, xf, of, inl);
-    const int texw = cols / 4;
-    const int groups = (cols + 31) / 32;
-    const string ROWS = to_string(rows), GROUPS = to_string(groups), TEXW = to_string(texw);
-    const bool nom = q4_nomin();
-    const string MA = nom ? "" : "+mn*xsum";
-    return q4_head(xf, inl) + x_proj_glsl(of) +
-        "uniform sampler2D W,P,X;uniform float ps;"
-        "void main(){int r=int(gl_FragCoord.x);float s=0.0;"
-        "float vr=(float(r)+0.5)/float(" + ROWS + "),itw=1.0/float(" + TEXW + ");"
-        "for(int g=0;g<" + GROUPS + ";g++){"
-        "vec4 p=texture2D(P,vec2((float(g)+0.5)/float(" + GROUPS + "),vr));"
-        "float u=65280.0*15.0*ps,v=255.0*15.0*ps;"
-        "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
-        "float xsum=0.0,d=0.0;"
-        "for(int t=0;t<4;t++){int c=g*32+t*8;" +
-        q4_act(xf, cols, inl) + q4_xsum() +
-        "float c0=(float(g*8+t*2)+0.5)*itw,c1=c0+itw;"
-        "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
-        "d+=w0.x*xa.x+w0.y*xa.y+w0.z*xa.z+w0.w*xa.w+w1.x*xb.x+w1.y*xb.y+w1.z*xb.z+w1.w*xb.w;}"
-        "s+=sc*d" + MA + ";}"
-        "gl_FragColor=x_projenc(s);}";
-}
-
 // Flat 8-wide w2/wo residual-add matvec, byte-identical to the nested
 // matvec_i4_add_4x4.  Keeps the generic X4Q activation decode (this kernel
 // never used the inline dA/dB form) and the residual add.  Same per-group
@@ -835,13 +573,12 @@ static string i4_w2_flat(int rows, int cols, XFormat xf, XFormat rf, XFormat of)
 
 string matvec_i4_add_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of) {
     need_shape("matvec_i4_add_4x4", rows, cols, 32);
-    if (q4w2_flat() && !q4_nomin()) return i4_w2_flat(rows, cols, xf, rf, of);
+    if (q4w2_flat()) return i4_w2_flat(rows, cols, xf, rf, of);
     const int texw = cols / 4;
     const int groups = (cols + 31) / 32;
     const int axw = x_texels(cols, xf);
     const string ROWS = to_string(rows), GROUPS = to_string(groups), TEXW = to_string(texw);
-    const bool nom = q4_nomin();
-    const string MA = nom ? "" : "+mn*xsum";
+    const string MA = "+mn*xsum";
     const string ST = (of == rf) ? std::string("YST1Q") : std::string("xs1");
     return head(xf) + x_residual_glsl(rf) + (of == rf ? std::string() : x_store_glsl(of)) +
         "uniform sampler2D W,P,X,R;uniform float ps;"

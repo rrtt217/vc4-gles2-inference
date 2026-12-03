@@ -77,6 +77,14 @@ static const StripSha kStripSha[] = {
     {"t3_add", 4, "a2f2b606195f8e08ebede419b24a63b280502a0fbe6c928836a5953c20cca4ff"},
     {"q4_row", 4, "f0c8b6ad5ab16e840e7104c2e4104dc0748c541cdfe63bce22d095ce9fc2e30c"},
     {"q4_add", 4, "e8f0ef6cba774840373bf4e5e68fb2ff57d4a3b9e3e9fbacc239a28b0ce98d57"},
+    {"q4_add_pair4/768x768", 2, "184f72fa61e6ccebc860899478b6844b5192156b94da8bc40eeada9b1af93428"},
+    {"q4_add_pair4/768x768", 4, "2e347a1f07f5a2f379047728ea52b56a38caf9b8dd465cbee7ef053f3bc58499"},
+    {"q4_add_pair4/768x1216", 2, "922c83efe1df29c37d900dcf696fda57d84c875815e88df1dc99600c67a5793b"},
+    {"q4_pair_swiglu4/1216x768", 2, "41f0ffeb349bbf39415cbb034827274d75b9e65c53e2a9ca52a31bd9144a2b17"},
+    {"q4_pair_swiglu4/1216x768", 4, "260314871b9b7a6814998f23a68f5c9864c8d82a663a7678552abe9d8c0040e4"},
+    {"q4_pair_swiglu4/1280x1024", 2, "f7ca15e383e8b0be862d026007906c0ce6057389958f86a637e97229a184c638"},
+    {"q4_row4/1536x768", 2, "98df52c1d10a31806d3b9f83de5f35665c6e4a77c73568c23f8415f22cc1e592"},
+    {"q4_row4/1536x768", 4, "3e35a0901f755b55eb7a84b0f71dde54bb1daab458fa7933c4545b3d39ea8b65"},
 };
 
 static const char* strip_sha_want(const char* name, int k) {
@@ -244,6 +252,58 @@ void check_strip(const char* name, KMatvec s, const char* acc0, int nacc, int st
     printf("ok    %s K=%d: %zu bytes, %d chains\n", name, K, text.size(), nacc * K);
 }
 
+// The q4 4x4 families' strip: the loop is over 32-weight groups and each strip
+// chain owns its group temporaries (xsum, dota, dotb) as well as its
+// accumulators, so the generic 2-chain shape does not apply.  The SHA pins the
+// bytes; the structural checks are check_strip's.
+void check_strip_q4(const char* name, KMatvec s, const char* var, int steps, int K,
+                    int zeros, const char* chain_suffix) {
+    s.strip = K;
+    const string text = kg_matvec(s);
+    if (text.empty()) {
+        checks::fail(__FILE__, __LINE__, string(name) + ": strip emitted nothing");
+        return;
+    }
+    const string hash = sha256_hex(text);
+    const char* want_hash = strip_sha_want(name, K);
+    if (!want_hash || !*want_hash) {
+        printf("SHA %s K=%d %s\n", name, K, hash.c_str());
+        fflush(stdout);
+        checks::fail(__FILE__, __LINE__, string(name) + ": no strip sha256 pinned");
+        return;
+    }
+    if (hash != want_hash) {
+        checks::fail(__FILE__, __LINE__, string(name) + " K=" + to_string(K) +
+                     ": strip sha256 " + hash + " != " + want_hash);
+        return;
+    }
+    const string loop_at = string("for(int ") + var + "=0;" + var + "<";
+    const string bound = loop_at + to_string(steps / K) + ";" + var + "++)";
+    if (text.find(bound) == string::npos)
+        checks::fail(__FILE__, __LINE__, string(name) + ": loop bound is not steps/K");
+    const int chains = count_sub(text, "=0.0");
+    if (chains != zeros)
+        checks::fail(__FILE__, __LINE__, string(name) + ": " + to_string(chains) +
+                                                 " zero initialisers, want " + to_string(zeros));
+    size_t end = string::npos;
+    const size_t at = text.find(loop_at);
+    if (at != string::npos) {
+        size_t i = text.find('{', at);
+        int depth = 0;
+        for (; i < text.size(); ++i) {
+            if (text[i] == '{') ++depth;
+            else if (text[i] == '}' && --depth == 0) { end = i; break; }
+        }
+    }
+    if (end == string::npos)
+        checks::fail(__FILE__, __LINE__, string(name) + ": no closed group loop");
+    else if (text.find("gl_FragColor") == string::npos || text.find("gl_FragColor") < end)
+        checks::fail(__FILE__, __LINE__, string(name) + ": the output is not after the loop");
+    if (chain_suffix && text.find(chain_suffix) == string::npos)
+        checks::fail(__FILE__, __LINE__, string(name) + ": the first chain is not suffixed");
+    printf("ok    %s K=%d: %zu bytes\n", name, K, text.size());
+}
+
 // The lean text, pinned per (family, format, K).  The emitted GLSL must also
 // carry the texel-exactness assertion that licenses the coordinate rewrite:
 // without that line the "same fetch" claim is not in the numerics record.
@@ -286,7 +346,7 @@ void check_unsupported(const char* name, const KMatvec& s) {
 
 }  // namespace
 
-static void matrix_one(const char* name, const string& gen, const string& ship,
+static bool matrix_one(const char* name, const string& gen, const string& ship,
                         XFormat act, XFormat res, XFormat out, int inl) {
     size_t i = 0;
     while (i < gen.size() && i < ship.size() && gen[i] == ship[i]) ++i;
@@ -300,12 +360,78 @@ static void matrix_one(const char* name, const string& gen, const string& ship,
                ship.empty() ? "<empty>" : ship.c_str() + i);
     }
     printf("\n");
+    return same;
 }
 
 static void matrix_single_add() {
     const int R = 768, C = 768;
     const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
                             XFormat::F32, XFormat::BF16};
+}
+
+// The q4 families.  The packed-nibble pair (Q4Row/Q4Add) is reachable only with
+// Q4_FMT=0 and still has its builders, so it keeps a byte-for-byte row each.
+// The 4x4 view is the live default path, and its hand-written bodies were
+// retired on 2026-12-03 once this sweep proved every format byte-identical:
+// with no builder left to compare against, the sweep's whole output is hashed
+// into one constant instead.  Every act x res x out x inline combination is
+// still generated, so a byte anywhere still fails the test.
+static void matrix_q4() {
+    int rows = 0, bad = 0;
+    auto row = [&](const char* name, const string& gen, const string& ship,
+                   XFormat act, XFormat res, XFormat out, int inl) {
+        ++rows;
+        if (!matrix_one(name, gen, ship, act, res, out, inl)) ++bad;
+    };
+    row("Q4Row", kg_matvec(kg_q4_row(1536, 768, XFormat::I16_2, XFormat::I24_1, true, false)),
+        matvec_i4(1536, 768, XFormat::I16_2, XFormat::I24_1, true),
+        XFormat::I16_2, XFormat::I16_2, XFormat::I24_1, 1);
+    row("Q4Add", kg_matvec(kg_q4_add(1536, 768, XFormat::I16_2, XFormat::I16_2,
+                                     XFormat::I16_2, false)),
+        matvec_i4_add(1536, 768, XFormat::I16_2, XFormat::I16_2, XFormat::I16_2),
+        XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, 1);
+
+    const XFormat acts[] = {XFormat::I16_2, XFormat::I8_4, XFormat::I16_1,
+                            XFormat::F32, XFormat::BF16};
+    const XFormat ios[] = {XFormat::I16_2, XFormat::I16_1, XFormat::I8_4,
+                           XFormat::F32, XFormat::BF16};
+    const XFormat projs[] = {XFormat::I24_1, XFormat::F32};
+    string pinned;
+    int moved = 0;
+    auto pin = [&](const char* name, const string& text) {
+        ++moved;
+        pinned += name;
+        pinned += ':';
+        pinned += text;
+        pinned += '\n';
+    };
+    for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int inl = 0; inl < 2; ++inl)
+        pin("Q4AddPair4/768x1216", kg_matvec(kg_q4_add_pair4(768, 1216, a, r, o, inl != 0)));
+    pin("Q4AddPair4/1536x768", kg_matvec(kg_q4_add_pair4(1536, 768, XFormat::I16_2,
+                                                         XFormat::I16_2, XFormat::I16_2, true)));
+    for (XFormat a : acts) for (int inl = 0; inl < 2; ++inl) {
+        pin("Q4PairSwiglu4/1280x1024", kg_matvec(kg_q4_pair_swiglu4(1280, 1024, a, inl != 0, 0)));
+        pin("Q4PairSwiglu4/1216x768", kg_matvec(kg_q4_pair_swiglu4(1216, 768, a, inl != 0, 0)));
+    }
+    pin("Q4PairSwiglu4/2432x768", kg_matvec(kg_q4_pair_swiglu4(2432, 768, XFormat::I16_2, true, 0)));
+    for (int hs = 1; hs <= 5; ++hs)
+        pin("Q4PairSwiglu4/hs", kg_matvec(kg_q4_pair_swiglu4(1216, 768, XFormat::I16_2, true, hs)));
+    for (XFormat a : acts) for (XFormat o : projs) for (int inl = 0; inl < 2; ++inl)
+        pin("Q4Row4/1536x768", kg_matvec(kg_q4_row4(1536, 768, a, o, inl != 0)));
+    pin("Q4Row4/1024x1024", kg_matvec(kg_q4_row4(1024, 1024, XFormat::I16_2, XFormat::I24_1, true)));
+    pin("Q4Row4/2048x1024", kg_matvec(kg_q4_row4(2048, 1024, XFormat::I16_2, XFormat::I24_1, true)));
+    const string h = sha256_hex(pinned);
+    const char* want = "6eeaa8d57c1fd213357c50278461506f0869bbf428c917f27ad3f8e56bc0b107";
+    if (h != want) {
+        printf("Q4MATRIXSHA %d rows %s\n", moved, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q4 matrix pin is stale: " + h);
+    }
+    if (bad)
+        checks::fail(__FILE__, __LINE__, to_string(bad) + " of " + to_string(rows) +
+                                          " builder rows are not byte-identical");
+    else
+        printf("ok    q4 matrix: %d builder rows identical, %d pinned rows, %s\n",
+               rows, moved, h.c_str());
 }
 
 static void matrix_i16() {
@@ -325,11 +451,16 @@ static void shader_matrix() {
 int main() {
     // The q4 builders read four pricing probes from the environment themselves;
     // the emitter only knows the shipped decode, so this golden runs unset.
-    for (const char* e : {"Q4_NOMIN", "Q4_HFAST", "Q4_NOUNPACK", "Q4_BFAST", "Q4_MV4"})
+    // The q4 builders read their pricing probes themselves: the probes are
+    // wrong-on-purpose arms and the emitter only knows the shipped decode.
+    // The 4x4 pricing probes (Q4_ADD_FIX, Q4_QKV_FLAT, Q4_GATE_NESTED, Q4_NOMIN)
+    // are retired; the packed-nibble ones are still live and wrong on purpose.
+    for (const char* e : {"Q4_HFAST", "Q4_NOUNPACK", "Q4_BFAST", "Q4_MV4", "Q4_W2_FLAT"})
         unsetenv(e);
     shader_matrix();
     matrix_single_add();
     matrix_i16();
+    matrix_q4();
 
     struct Shape { int rows, cols; };
     const Shape shapes[] = {{1536, 768}, {2432, 768}, {768, 2432}, {6400, 768}, {256, 128}};
@@ -437,6 +568,30 @@ int main() {
         check_strip("q4_add", kg_q4_add(1536, 768, XFormat::I16_2, XFormat::I16_2,
                                         XFormat::I16_2, false), "s", 1, 24, K);
     }
+
+    // The live q4 family: the same group loop at K=1 is the builder above; the
+    // strip merges K groups a loop step, each with its own temporaries.
+    for (int K : {2, 4})
+        check_strip_q4("q4_add_pair4/768x768",
+                       kg_q4_add_pair4(768, 768, XFormat::I16_2, XFormat::I16_2,
+                                       XFormat::I16_2, true), "g", 24, K, 5 * K, "s0_0");
+    check_strip_q4("q4_add_pair4/768x1216",
+                   kg_q4_add_pair4(768, 1216, XFormat::I16_2, XFormat::I16_2,
+                                   XFormat::I16_2, true), "g", 38, 2, 10, "s0_0");
+    // The flat gate's strip is a pure unroll: the temporaries and the
+    // accumulators are declared once and survive across the strip bodies, so
+    // there is no per-chain accumulator and the iteration order is unchanged.
+    for (int K : {2, 4})
+        check_strip_q4("q4_pair_swiglu4/1216x768",
+                       kg_q4_pair_swiglu4(1216, 768, XFormat::I16_2, true, 0), "q", 96, K,
+                       17 + 5 * K, nullptr);
+    check_strip_q4("q4_pair_swiglu4/1280x1024",
+                   kg_q4_pair_swiglu4(1280, 1024, XFormat::I16_2, true, 0), "q", 128, 2,
+                   27, nullptr);
+    for (int K : {2, 4})
+        check_strip_q4("q4_row4/1536x768",
+                       kg_q4_row4(1536, 768, XFormat::I16_2, XFormat::I24_1, true), "g",
+                       24, K, 3 * K, "s_0");
 
     // The lean axis: the four q8 families the runtime reaches, at the three
     // strip values, plus the two shapes the runtime uses (1536/6400-row logits,
