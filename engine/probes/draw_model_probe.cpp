@@ -1075,6 +1075,81 @@ static void phase_copy() {
     copy_arm("reader -> STALE plane (no dep)", 2);
 }
 
+
+// ---- the starvation sweep -------------------------------------------------
+// One kernel body, one fixed amount of work a fragment, and the draw's shape
+// swept: a 1-row target (W x 1, so a tile holds 64 fragments = one warp) against
+// a 64-wide target (64 x H, so one tile holds up to 4096 fragments = 64 warps).
+// The counters, not the wall, because the question is idle: idle per fragment
+// and idle as a share of the QPU's fragment time, at each point.
+static const char* kSweepBody =
+    "precision highp float;"
+    "void main(){vec4 v=vec4(0.25,0.5,0.75,1.0);"
+    "for(int i=0;i<32;i++){v.x=v.x*0.9999+0.0001;}"
+    "gl_FragColor=v;}\n";
+
+struct SweepRec { long idle, frag, exec, quads; };
+
+static void sweep_arm(int w, int h, const char* label, SweepRec* out) {
+    Tgt t = make_target(w, h, false);
+    string log;
+    Prog p = build_raw(kSweepBody, log);
+    if (!p.p) { printf("sweep program failed: %s\n", log.c_str()); return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(p.p);
+    const int iters = 20;
+    glDrawArrays(GL_TRIANGLES, 0, 3);   // warm
+    glFinish();
+    auto t0 = chrono::steady_clock::now();
+    for (int k = 0; k < iters; ++k) { glDrawArrays(GL_TRIANGLES, 0, 3); glFlush(); }
+    glFinish();
+    const double wall = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count() / iters;
+    g_pm->begin();
+    for (int k = 0; k < iters; ++k) { glDrawArrays(GL_TRIANGLES, 0, 3); glFlush(); }
+    PerfMon::Sample s = g_pm->end();
+    glFinish();
+    long long v[4] = {0, 0, 0, 0};
+    static const char* want[4] = {"idle-clk-cycles", "clk-cycles-fragment-shading",
+                                  "executing-valid-instr", "quads"};
+    for (size_t k = 0; k < s.value.size(); ++k) {
+        const string& tag = g_pm->picked_name(k);
+        for (int q = 0; q < 4; ++q) if (tag.find(want[q]) != string::npos) v[q] += (long long)s.value[k];
+    }
+    const double n = (double)iters;
+    const double to_ms = 1.0 / (g_pm->qpus() * PERFCNT_CLOCK_MHZ * 1000.0) / n;
+    const long frags = (long)w * h;
+    const long tiles = (long)((w + 63) / 64) * ((h + 63) / 64);
+    out->idle = (long)((double)v[0] * to_ms * 1e6);   // ns a draw
+    out->frag = (long)((double)v[1] * to_ms * 1e6);
+    out->exec = (long)((double)v[2] * to_ms * 1e6);
+    out->quads = (long)(v[3] / (long long)n);
+    const double idle_ms = (double)v[0] * to_ms, frag_ms = (double)v[1] * to_ms;
+    printf("%-22s %5dx%-5d %6ld frags %4ld tiles %8.4f ms  frag %7.4f  idle %7.4f (%3.0f%%)  "
+           "idle/frag %6.2f ns  exec %7.4f  quads %7ld\n",
+           label, w, h, frags, tiles, wall, frag_ms, idle_ms,
+           frag_ms > 0 ? 100.0 * idle_ms / frag_ms : 0.0,
+           frags ? (double)v[0] * to_ms * 1e6 / (double)frags : 0.0, (double)v[2] * to_ms,
+           out->quads);
+    glDeleteFramebuffers(1, &t.fbo);
+    glDeleteTextures(1, &t.tex);
+}
+
+static void phase_sweep() {
+    printf("-- sweep: one body, 32 ALU iterations a fragment, a flush a draw\n");
+    printf("%-22s %5s     %6s %4s %8s      %7s  %7s %6s  %6s       %7s  %7s\n", "arm", "shape",
+           "frags", "tiles", "wall ms", "frag ms", "idle ms", "idle%", "ns/fr", "exec ms", "quads");
+    printf("-- A: one row tall (a tile holds 64 fragments)\n");
+    const int W[] = {64, 128, 256, 512, 768, 1024, 2048};
+    for (int i = 0; i < 7; ++i) { SweepRec r; sweep_arm(W[i], 1, "A row", &r); }
+    printf("-- B: 64 wide (one tile holds the whole column)\n");
+    const int H[] = {1, 2, 4, 8, 16, 32, 64, 128, 512};
+    for (int i = 0; i < 9; ++i) { SweepRec r; sweep_arm(64, H[i], "B column", &r); }
+    printf("-- C: the lane's own two widths, one row tall\n");
+    { SweepRec r; sweep_arm(512, 1, "C lane 512", &r); }
+    { SweepRec r; sweep_arm(768, 1, "C pair 768", &r); }
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -1167,6 +1242,15 @@ int main(int argc, char** argv) {
     PerfMon pm;
     g_pm = &pm;
     const bool want_cnt = perfcnt_enabled();
+    // Armed here, not at the counter pass: a phase that reads the counters
+    // itself (sweep, lane) runs before it, and an unarmed monitor reports zeros
+    // rather than failing, which is the kind of zero that reads as a result.
+    bool cnt_ready = false;
+    if (want_cnt && !pm.missing())
+        cnt_ready = pm.pick({"clk-cycles-fragment-shading", "QPU-total-idle-clk-cycles",
+                             "executing-valid-instr", "waiting-TMU", "TMU-total-text-quads-processed",
+                             "TLB-quads-written-to-color-buffer",
+                             "TLB-quads-passing-z-and-stencil-test", "FEP-valid-quads"});
 
     const float tri[6] = {-1, -1, 3, -1, -1, 3};
     GLuint vb = 0;
@@ -1194,14 +1278,11 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "uv")) phase_uv();
     if (!strcmp(phase, "shape")) phase_shape();
     if (!strcmp(phase, "copy")) phase_copy();
+    if (!strcmp(phase, "sweep")) phase_sweep();
     derived();
 
     if (want_cnt) {
-        if (!pm.missing() &&
-            pm.pick({"clk-cycles-fragment-shading", "QPU-total-idle-clk-cycles",
-                     "executing-valid-instr", "waiting-TMU", "TMU-total-text-quads-processed",
-                     "TLB-quads-written-to-color-buffer", "TLB-quads-passing-z-and-stencil-test",
-                     "FEP-valid-quads"})) {
+        if (cnt_ready) {
             printf("\n-- counters: PERFCNT, %d QPU-equivalents at %d MHz, per draw\n", PERFCNT_QPUS,
                    PERFCNT_CLOCK_MHZ);
             for (size_t i = 0; i < g_cfgs.size(); ++i) counted(g_cfgs[i], g_seen[i].c_str());
