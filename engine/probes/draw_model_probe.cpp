@@ -25,6 +25,13 @@
 //   per chain   the buffer-graph wait: a job that samples a texture an
 //               unsubmitted job wrote forces that job out and waits for it --
 //               arms "dep-*".
+//   per draw    a shadow copy Mesa makes when the draw's target texture is
+//               still bound on a sampler unit (vc4_update_shadow_baselevel_
+//               texture through vc4_predraw_check_textures): a whole-plane
+//               blit inside the draw's job, charged as fragment-shading cycles
+//               and NOT as executing instructions -- the qkv-r3 arm's
+//               "+0.82 ms a draw while exec fell" is this term, measured at
+//               +0.53 to +0.96 ms a draw (phases fb/store).
 //   per tile    the RCL's tile setup, its clear, and its tile store (colour,
 //               and ZS when a depth attachment is present) -- arms "tile*",
 //               "clear*", "depth*".
@@ -36,6 +43,13 @@
 // The three columns that matter are wall, frag (QPU fragment-shading ms) and
 // wall - frag, which is where the RCL, the submit and the wait live -- and
 // which of those it is, this probe's arms say one at a time.
+//
+// The depth plane, three ways, because they differ by two orders of magnitude:
+// an attachment with the test off is 0.2-0.5 us a draw, a ZS plane stored in
+// the same tile write as the colour is 10-14 us at 1.2 MB, a clear is 0.43 ms
+// exposed plus the bytes (or 0.3-1.6 ms a MB), and a depth texture left bound
+// as a sampler is 0.53-0.96 ms a draw (phase fb).  A "depth attachment costs
+// 0.8 ms" reading is one of the last two, never the attachment.
 //
 // build: make -C engine -B probes/draw_model_probe[_pi]
 // run:   ./draw_model_probe [--phase floor|state|tiles|area|clear|depth|work|all]
@@ -98,7 +112,7 @@ struct Prog {
 // (the shader-work arm) and optionally with a depth output (the third-lane
 // arm).  KEY is a trailing comment, so two programs with the same arithmetic
 // still have different text -- a program switch is what that arm is about.
-static string fs_text(int work, bool frag_depth, int key, bool fixed_uv) {
+static string fs_text(int work, bool frag_depth, int key, bool fixed_uv, bool nofetch) {
     string s;
     // The extension directive has to be the shader's first token, before the
     // precision statement and before any other non-preprocessor text.
@@ -112,7 +126,15 @@ static string fs_text(int work, bool frag_depth, int key, bool fixed_uv) {
     // a 3x swing in waiting-TMU across the ladder).
     s += "precision highp float;\n#define USE_FIXED_UV ";
     s += fixed_uv ? "1" : "0";
-    s += "\nuniform sampler2D S0;uniform sampler2D S1;"
+    s += "\n";
+    if (nofetch) {
+        // A fragment that fetches nothing and stores four bytes: the only work
+        // left is rasterise + tile store, which is what a store needs priced.
+        s += "void main(){gl_FragColor=vec4(0.25,0.5,0.75,1.0);}\n// key ";
+        s += to_string(key);
+        return s;
+    }
+    s += "uniform sampler2D S0;uniform sampler2D S1;"
         "uniform float sx;uniform float tw;"
         "void main(){float w=tw;"
         "vec2 a=vec2((gl_FragCoord.x+sx)/w,0.5);"
@@ -127,12 +149,14 @@ static string fs_text(int work, bool frag_depth, int key, bool fixed_uv) {
     return s;
 }
 
-static Prog build(int work, bool frag_depth, int key, bool fixed_uv, string& log) {
+static Prog build(int work, bool frag_depth, int key, bool fixed_uv, bool nofetch,
+                  string& log) {
     Prog r;
     const char* vs = "attribute vec2 A;void main(){gl_Position=vec4(A,0.0,1.0);}";
     GLuint v = compile(GL_VERTEX_SHADER, vs, log);
     if (!v) return r;
-    GLuint f = compile(GL_FRAGMENT_SHADER, fs_text(work, frag_depth, key, fixed_uv), log);
+    GLuint f = compile(GL_FRAGMENT_SHADER, fs_text(work, frag_depth, key, fixed_uv, nofetch),
+                       log);
     if (!f) return r;
     GLuint pg = glCreateProgram();
     glAttachShader(pg, v);
@@ -216,6 +240,10 @@ struct Cfg {
     bool dep = false;        // draw d samples what draw d-1 wrote
     int work = 0;            // ALU iterations a fragment
     bool fixed_uv = false;   // sample one texel whatever the target's shape
+    bool fb_self = false;    // bind the TARGET's own texture as the sampler:
+                             // the qkv-r3 arm's pre-fix feedback loop
+    bool nofetch = false;    // a shader with no texture fetch at all, so a tile
+                             // store is what the draw is limited by
 };
 
 static Cfg g_cfg;
@@ -225,12 +253,13 @@ static Tgt g_fixed;          // a source texture nothing renders to
 static vector<Prog> g_progs;
 static vector<long> g_prog_keys;
 
-static int prog_for(int work, bool frag_depth, int key, bool fixed_uv) {
-    const long k = (long)work * 1000 + (frag_depth ? 100 : 0) + (fixed_uv ? 10 : 0) + key;
+static int prog_for(int work, bool frag_depth, int key, bool fixed_uv, bool nofetch) {
+    const long k = (long)work * 10000 + (frag_depth ? 1000 : 0) + (fixed_uv ? 100 : 0) +
+                   (nofetch ? 50 : 0) + key;
     for (size_t i = 0; i < g_prog_keys.size(); ++i)
         if (g_prog_keys[i] == k) return (int)i;
     string log;
-    Prog p = build(work, frag_depth, key, fixed_uv, log);
+    Prog p = build(work, frag_depth, key, fixed_uv, nofetch, log);
     if (!p.p) { printf("program (work %d, key %d) failed: %s\n", work, key, log.c_str()); exit(1); }
     g_progs.push_back(p);
     g_prog_keys.push_back(k);
@@ -244,9 +273,16 @@ static void one_draw(const Cfg& c, int d) {
     glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
     glViewport(0, 0, c.vw ? c.vw : dst.w, c.vh ? c.vh : dst.h);
     const int pi = c.prog_n > 1 ? d % c.prog_n : 0;
-    const Prog& pr = g_progs[(size_t)prog_for(c.work, c.depth_mode == 2, pi, c.fixed_uv)];
+    const Prog& pr =
+        g_progs[(size_t)prog_for(c.work, c.depth_mode == 2, pi, c.fixed_uv, c.nofetch)];
     glUseProgram(pr.p);
-    const GLuint src = (c.dep && d > 0) ? g_dst[(size_t)(d - 1)].tex : g_fixed.tex;
+    // fb_self is the pre-fix qkv-r3 shape: this draw's own target texture bound
+    // as the sampler.  Mesa notices (vc4_draw.c:126, the attachment was written
+    // and the sampler's shadow copy is stale) and refreshes the shadow with a
+    // blit -- a whole-plane copy, inside the draw's job, that no counter charges
+    // to the draw's own shader.
+    GLuint src = (c.dep && d > 0) ? g_dst[(size_t)(d - 1)].tex : g_fixed.tex;
+    if (c.fb_self) src = dst.tex;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src);
     glActiveTexture(GL_TEXTURE1);
@@ -612,6 +648,58 @@ static void derived() {
         show("128 ALU iterations a fragment (slope)", (w128 < 0 || w0 < 0) ? -1e9
               : ((w128 - w0) / D / (128.0 * g_frags)) * 1e6, "ns/iteration");
     }
+    {
+        // The feedback loop: same draw, same fragments, only the sampler's
+        // texture changes to the target's own.
+        const double f1 = look("fb-fixed-1216x1"), s1 = look("fb-self-1216x1");
+        const double f2 = look("fb-fixed-1536x256"), s2 = look("fb-self-1536x256");
+        show("feedback loop, 1216x1 target", (s1 < 0 || f1 < 0) ? -1e9
+              : ((s1 - f1) / D) * 1000.0, "us/draw");
+        show("feedback loop, 1536x256 target", (s2 < 0 || f2 < 0) ? -1e9
+              : ((s2 - f2) / D) * 1000.0, "us/draw");
+    }
+    {
+        // The store planes: a fetch-free fragment, so the tile write is exposed.
+        const double c0 = look("storeC-qkv"), cz = look("storeC-ZS-qkv");
+        const double t0 = look("storeC-64t"), tz = look("storeC-ZS-64t");
+        const double at = look("storeC-attach-64t");
+        show("ZS store, 1536x256 (1.5 MB C + 1.18 MB ZS)", (cz < 0 || c0 < 0) ? -1e9
+              : ((cz - c0) / D) * 1000.0, "us/draw");
+        show("ZS store, 512x512 (1 MB C + 0.79 MB ZS)", (tz < 0 || t0 < 0) ? -1e9
+              : ((tz - t0) / D) * 1000.0, "us/draw");
+        show("depth attachment with the test OFF", (at < 0 || t0 < 0) ? -1e9
+              : ((at - t0) / D) * 1000.0, "us/draw");
+        show("colour store alone, 1536x256", (c0 < 0) ? -1e9 : (c0 / D) * 1000.0, "us/draw");
+        show("colour store alone, 512x512", (t0 < 0) ? -1e9 : (t0 / D) * 1000.0, "us/draw");
+    }
+}
+
+
+// ---- the feedback loop and the ZS store ---------------------------------
+// Two arm families that answer the qkv-r3 question directly.  "fb-self" is the
+// arm's pre-fix configuration: the draw target's own texture left bound as the
+// sampler.  "store*" is a fetch-free fragment, so the tile store is what the
+// draw is limited by, and colour-only against colour+ZS prices the second plane.
+static void phase_fb() {
+    printf("-- feedback: the target's own texture bound as the sampler\n");
+    { Cfg c; c.w = 1216; c.h = 1; c.uni = true; arm("fb-fixed-1216x1", c); }
+    { Cfg c; c.w = 1216; c.h = 1; c.uni = true; c.fb_self = true; arm("fb-self-1216x1", c); }
+    { Cfg c; c.w = 1536; c.h = 256; c.uni = true; c.fixed_uv = true;
+      arm("fb-fixed-1536x256", c); }
+    { Cfg c; c.w = 1536; c.h = 256; c.uni = true; c.fixed_uv = true; c.fb_self = true;
+      arm("fb-self-1536x256", c); }
+}
+
+static void phase_store() {
+    printf("-- store: a fetch-free fragment, colour against colour plus ZS\n");
+    { Cfg c; c.w = 512; c.h = 512; c.uni = true; c.nofetch = true; arm("storeC-64t", c); }
+    { Cfg c; c.w = 512; c.h = 512; c.uni = true; c.nofetch = true; c.depth = true;
+      c.depth_mode = 0; arm("storeC-attach-64t", c); }
+    { Cfg c; c.w = 512; c.h = 512; c.uni = true; c.nofetch = true; c.depth = true;
+      c.depth_mode = 1; arm("storeC-ZS-64t", c); }
+    { Cfg c; c.w = 1536; c.h = 256; c.uni = true; c.nofetch = true; arm("storeC-qkv", c); }
+    { Cfg c; c.w = 1536; c.h = 256; c.uni = true; c.nofetch = true; c.depth = true;
+      c.depth_mode = 1; arm("storeC-ZS-qkv", c); }
 }
 
 // ---- the counter pass ---------------------------------------------------
@@ -724,6 +812,8 @@ int main(int argc, char** argv) {
     if (all || !strcmp(phase, "clear")) phase_clear();
     if (all || !strcmp(phase, "depth")) phase_depth();
     if (all || !strcmp(phase, "work")) phase_work();
+    if (all || !strcmp(phase, "fb")) phase_fb();
+    if (all || !strcmp(phase, "store")) phase_store();
     derived();
 
     if (want_cnt) {
