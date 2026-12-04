@@ -71,6 +71,13 @@ struct AttnConfig {
     bool rope_half = false;
     bool qk_norm = false;
     bool qkv_pair = false;  // qkv matvec writes two q16 rows per texel
+    // QKV_R3: the qkv matvec writes three q16 rows a fragment -- rows 3t and
+    // 3t+1 in the colour texel and 3t+2 in the fragment's depth store, which
+    // the reader samples through a second sampler (QKVD, RD).  The plane is
+    // (dim + 2*kv_dim + 2)/3 texels wide.  Only the shapes init_attention
+    // admits set it, so every other program's text is the shipped one
+    // (gate/shader_hashes.sh).
+    bool qkv_triple = false;
     // Every key is visible: a bidirectional pass (the encoder) or a
     // cross-attention.  Emitting nothing when it is true is what keeps every
     // decoder-only program's text byte-identical (gate/shader_hashes.sh).

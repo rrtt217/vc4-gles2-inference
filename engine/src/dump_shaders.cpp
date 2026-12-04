@@ -113,6 +113,16 @@ vector<Case> cases() {
     // text the shipped paths emit: with the switch unset this table stays at
     // 211 programs / 11325 bytes.  With it set, the three-row body is digested
     // too, so a change to it is a text change like any other.
+    // QKV_R3 is off by default too, and the digest set is the shipped text:
+    // with the switch unset this table stays at 211 programs / 11325 bytes.
+    // With it set, the qkv triple kernel and one consumer of the plane are
+    // digested, so a change to either is a text change like any other.
+    if (env_flag("QKV_R3")) {
+        add(v, "matvec_q8_triple_logits_qkv_1536x768_k1", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 1; s.lean = true;
+            return kg_matvec(s);
+        });
+    }
     if (env_flag("LOGITS_R3")) {
         add(v, "matvec_q8_triple_logits_1536x768_i16_2", [] {
             KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 2; s.lean = true;

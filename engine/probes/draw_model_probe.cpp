@@ -1150,6 +1150,54 @@ static void phase_sweep() {
     { SweepRec r; sweep_arm(768, 1, "C pair 768", &r); }
 }
 
+
+// ---- the ZS store on a one-row tile --------------------------------------
+// Every depth-store arm so far used full tiles.  The engine's qkv target is one
+// row tall, so its tiles are 64x1 -- partial -- and this measures what a ZS
+// store costs there against full-tile controls.  A fetch-free fragment, so the
+// store is the critical path, and a flush a draw so every draw is its own job.
+static void zs_arm(int w, int h, bool zs, const char* label) {
+    Tgt t = make_target(w, h, zs);
+    string log;
+    Prog p = build_raw(kShapePlain, log);
+    if (!p.p) { printf("zs program failed: %s\n", log.c_str()); return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(p.p);
+    if (zs) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
+    else    { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+    const int iters = 20;
+    glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+    g_pm->begin();
+    for (int k = 0; k < iters; ++k) { glDrawArrays(GL_TRIANGLES, 0, 3); glFlush(); }
+    PerfMon::Sample s = g_pm->end();
+    glFinish();
+    long long v[4] = {0, 0, 0, 0};
+    static const char* want[4] = {"idle-clk-cycles", "clk-cycles-fragment-shading",
+                                  "executing-valid-instr", "quads"};
+    for (size_t k = 0; k < s.value.size(); ++k) {
+        const string& tag = g_pm->picked_name(k);
+        for (int q = 0; q < 4; ++q) if (tag.find(want[q]) != string::npos) v[q] += (long long)s.value[k];
+    }
+    const double to_ms = 1.0 / (g_pm->qpus() * PERFCNT_CLOCK_MHZ * 1000.0) / iters;
+    const double idle = (double)v[0] * to_ms, frag = (double)v[1] * to_ms;
+    const long tiles = (long)((w + 63) / 64) * ((h + 63) / 64);
+    printf("%-26s %5dx%-4d zs=%d %4ld tiles  frag %7.4f  idle %7.4f  idle/tile %8.2f us\n",
+           label, w, h, (int)zs, tiles, frag, idle, tiles ? idle * 1000.0 / (double)tiles : 0.0);
+    glDisable(GL_DEPTH_TEST);
+    glDeleteFramebuffers(1, &t.fbo); glDeleteTextures(1, &t.tex);
+    if (t.depth) glDeleteTextures(1, &t.depth);
+}
+
+static void phase_zsrow() {
+    printf("-- zsrow: a fetch-free fragment, colour only against colour+ZS\n");
+    const int shapes[][2] = {{64, 1}, {512, 1}, {768, 1}, {1536, 1}, {512, 512}, {1536, 256}};
+    for (int i = 0; i < 6; ++i) {
+        zs_arm(shapes[i][0], shapes[i][1], false, "colour only");
+        zs_arm(shapes[i][0], shapes[i][1], true, "colour + ZS");
+    }
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -1279,6 +1327,7 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "shape")) phase_shape();
     if (!strcmp(phase, "copy")) phase_copy();
     if (!strcmp(phase, "sweep")) phase_sweep();
+    if (!strcmp(phase, "zsrow")) phase_zsrow();
     derived();
 
     if (want_cnt) {

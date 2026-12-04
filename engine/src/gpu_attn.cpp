@@ -89,12 +89,36 @@ void GPU::bind_seg(int base_unit, const char* base, const vector<GLuint>& tex, G
         }
 }
 
+// QKV_R3: the plane and its depth lane, on the units the program declares.
+// `name` is QKV for the rope and V-grid readers and R for the qk-norm and qrot
+// ones; the depth sampler is that name + D, which is what qkv_read emits.
+void GPU::bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit) {
+        bind_tex(unit, qkv_target_.tex);
+        set_sampler(prog, name, unit);
+        if (!att_qkv_triple_) return;
+        const string dname = string(name) + "D";
+        // QKV_R3_STALE=1: the readers sample a DEPTH plane the live qkv draw does
+        // not write -- allocated once, never updated -- so their fenced resource
+        // set is the pair side's while the decode path is unchanged.  A timing
+        // arm only: the values it reads are stale by construction.
+        static const bool stale = getenv("QKV_R3_STALE") != nullptr;
+        if (stale) {
+                if (!qkv_lane_stale_.depth)
+                        qkv_lane_stale_ = make_target(qkv_target_.w, qkv_target_.h, true);
+                bind_tex(depth_unit, qkv_lane_stale_.depth);
+        } else {
+                bind_tex(depth_unit, qkv_target_.depth);
+        }
+        set_sampler(prog, dname.c_str(), depth_unit);
+}
+
 void GPU::att_geometry_line() const {
         fprintf(stderr, "attn: dim %d seq %d heads %d head_dim %d nseg %d seg %d "
-                        "kv_width %d kv_bits %d kv_fmt %d qkv_pair %d qkv_pair_ok %d rope_none %d causal %d\n",
+                        "kv_width %d kv_bits %d kv_fmt %d qkv_pair %d qkv_triple %d "
+                        "rope_none %d causal %d\n",
                 att_dim_, att_seq_, att_heads_, att_head_dim_, att_nseg_, att_seg_,
                 kv_.texels, kv_.bits, (int)kv_.codec,
-                (int)att_qkv_pair_, (int)att_qkv_pair_,
+                (int)att_qkv_pair_, (int)att_qkv_triple_,
                 (int)att_rope_none_, (int)att_causal_);
 }
 
@@ -102,7 +126,8 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
                         int seq, bool rope_half, bool qk_norm, int layers,
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
-                        bool hybrid, const vector<uint8_t>* layer_type, bool rope_none){
+                        bool hybrid, const vector<uint8_t>* layer_type, bool rope_none,
+                        bool qkv_triple){
         // A new model/config invalidates every attention integer key below.
         ++att_cfg_epoch_;
         // v5: no rotation at all.  The causal/rope flags are AttnConfig, so the
@@ -168,7 +193,19 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         const int half = head_dim / 2;
         const int qkv_rows = dim + 2 * kv_dim;
         const int qkv_pairs = (qkv_rows + 1) / 2;
-        qkv_target_ = make_target(att_qkv_pair_ ? qkv_pairs : qkv_rows, 1);
+        // QKV_R3: the caller's container read, ANDed with what the plane and
+        // its readers need.  The three-row store is the q8 pair store's text
+        // with a third chain, so it needs I16_2 activations; the depth sampler
+        // is bound by four shaders and each of them is the shipped text with
+        // qkv_read's triple form, which the batch/prefill plane, the v5 bias
+        // front and NOROPE's Q-from-qkv shortcut do not go through.
+        att_qkv_triple_ = qkv_triple && att_qkv_pair_ && att_qkv_bias_ == 0 &&
+                          !rope_none && act_fmt_ == XFormat::I16_2 &&
+                          (dim % 4) == 0 && (qkv_rows % 3) == 0;
+        const int qkv_triples = (qkv_rows + 2) / 3;
+        qkv_target_ = make_target(att_qkv_triple_ ? qkv_triples
+                                                  : (att_qkv_pair_ ? qkv_pairs : qkv_rows),
+                                  1, att_qkv_triple_);
         // Long context: how many seq-sized textures the driver's limit forces.
         // `seg` is the positions a texture holds, `nseg` how many textures the
         // cache is cut into; nseg == 1 is the shipped layout and every kernel
@@ -276,11 +313,26 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
 
     }
 
-void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
+void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple){
         CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
             const bool wr = qkv.has_row_scale();
+            // QKV_R3: three rows a fragment into the depth-carrying plane.
+            // The target's width is the plane's layout, so a matrix that
+            // cannot take the third lane while the plane is the three-row one
+            // is a wrong answer either way -- refuse instead of drawing a
+            // pair into a triple plane (or the reverse).
+            const bool triple_ok = !wr && qkv.rows % 3 == 0 &&
+                                   (qkv.rows + 2) / 3 == dst.w;
+            if (triple && !triple_ok) {
+                cerr << "QKV_R3: the qkv plane is three rows a fragment, but this "
+                        "matrix is not (" << qkv.rows << " rows, row scale " << (int)wr
+                     << "); the plane and the kernel must agree\n";
+                exit(2);
+            }
+            triple = triple && triple_ok;
             const int pairs = (qkv.rows + 1) / 2;
+            const int triples = (qkv.rows + 2) / 3;
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
@@ -289,12 +341,29 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
                 AttnKeyScope ks(this);
                 if (qkv.type == WeightType::T3) {
                     p = x_t3_pair(qkv, wr);
+                } else if (triple) {
+                    p = x_q8_triple_logits_k1(qkv.rows, qkv.cols);
                 } else {
                     p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
                 }
             }
             bind_fbo(dst.fbo);
-            viewport(0, row, pairs, 1);
+            // The depth state is load-bearing, not decoration (probes/three_lane_probe):
+            // with the test disabled the driver drops every depth store and the
+            // third row is simply missing, with no error.  GL_ALWAYS rather than a
+            // real test because the row whose code is -32768 must reach the store,
+            // and there is no depth clear -- every fragment writes every texel it
+            // owns, and a clear is 0.9-1.0 ms a draw.
+            if (triple) {
+                // The consumers left this plane's own depth texture on the lane's
+                // sampler unit (4), and this draw's FBO has it attached: a texture
+                // may not be sampled while it is the draw's depth attachment, and
+                // the last one this pass wrote was the previous layer's.  Unbind it
+                // -- the readers re-bind it after the draw.
+                bind_tex(4, 0);
+                glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+            }
+            viewport(0, row, triple ? triples : pairs, 1);
             use_program(p);
             bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
             bind_tex(1, x); set_sampler(p, "X", 1);
@@ -302,13 +371,17 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
             if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
             setup_attrib(p);
             draw_tri();
+            // The state belongs to this draw alone: every other pass draws into
+            // a colour-only target, and leaving the test on across the block
+            // would make the driver store a depth plane nothing writes.
+            if (triple) glDisable(GL_DEPTH_TEST);
         } else {
             matvec_to_row(qkv, x, dst, row);
         }
 }
 
 void GPU::att_qkv_draw(const Mat& qkv, GLuint x){
-        att_qkv_draw_to(qkv, x, qkv_target_, 0);
+        att_qkv_draw_to(qkv, x, qkv_target_, 0, att_qkv_triple_);
         // v5: a block whose projection carries a bias (Marian biases q/k/v
         // separately).  The add writes into a second target and the two swap, so
         // kv_rope_write and att_qrot_stage keep reading `qkv_target_` and none of
@@ -338,7 +411,10 @@ void GPU::alloc_qkv_batch(){
 
 void GPU::att_qkv_batch(const Mat& qkv, GLuint x, int row){
         alloc_qkv_batch();
-        att_qkv_draw_to(qkv, x, qkv_batch_, row);
+        // The batch plane is the pair layout whatever the decode path does:
+        // its readers take the row from gl_FragCoord.y and there is one draw a
+        // position, so a third lane there would be a second mechanism.
+        att_qkv_draw_to(qkv, x, qkv_batch_, row, false);
         if (att_qkv_bias_) {
                 // The same rounding chain as att_qkv_draw: projection into the
                 // plane row, then this bias pass into the second plane row.  It
@@ -404,14 +480,14 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         const bool dup_c = dup_prof && pc_available();
         auto dup_price = [&](const char* name, auto&& fn) {
             if (!dup_prof) { fn(); return; }
-            unsigned long long idle = 0, frag = 0, exec = 0, quads = 0;
+            unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
             const auto t0 = Clock::now();
             sync();
             if (dup_c) pc_stage_begin();
             fn();
             sync();
             const double ms = elapsed_ms(t0, Clock::now());
-            const bool have = dup_c && pc_stage_end(idle, frag, exec, quads);
+            const bool have = dup_c && pc_stage_end(idle, frag, exec, quads, tmu);
             if (have) {
                 const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
                 // The same columns the PROF stage line prints, because a
@@ -424,7 +500,8 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                      << " gpu=" << ((double)frag * to_ms)
                      << " exec=" << ((double)exec * to_ms)
                      << " idle=" << ((double)idle * to_ms)
-                     << " quads=" << quads << "\n";
+                     << " quads=" << quads
+                     << " tmu=" << ((double)tmu * to_ms) << "\n";
             } else {
                 cerr << "DUPA " << name << " wall=" << ms << "\n";
             }
@@ -497,9 +574,9 @@ void GPU::kv_vscale(int layer, int pos){
         // was never one of its inputs, so asking for RT here only produced a
         // "uniform not found" line on the q8 KV step path.
         const int u_qkv = uloc(p, "QKV");
-        if (u_qkv != 0) forget_state();
-        bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
-        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+        const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
+        if (u_qkv != 0 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
+        bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
         setup_attrib(p);
         draw_tri();
         att_finish();
@@ -530,8 +607,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 bind_fbo(qscale_target_.fbo);
                 viewport(0, 0, att_heads_, 1);
                 use_program(pq);
-                bind_tex(0, qkv_target_.tex);
-                set_sampler(pq, "R", 0);
+                bind_qkv_plane(pq, "R", 0, att_qkv_triple_ ? uloc(pq, "RD") : 4);
                 setup_attrib(pq);
                 draw_tri();
                 att_finish();
@@ -566,9 +642,9 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 // for them (a "uniform not found" here reads like a typo).
                 const int u_r = uloc(pr, "R");
                 const int u_rt = att_rope_none_ ? -1 : uloc(pr, "RT");
-                if (u_r != 0 || u_rt != 1) forget_state();
-                bind_tex(u_r < 0 ? 0 : u_r, qkv_target_.tex);
-                set_sampler(pr, "R", u_r < 0 ? 0 : u_r);
+                const int u_rd = att_qkv_triple_ ? uloc(pr, "RD") : 4;
+                if (u_r != 0 || u_rt != 1 || (att_qkv_triple_ && u_rd != 4)) forget_state();
+                bind_qkv_plane(pr, "R", u_r < 0 ? 0 : u_r, u_rd < 0 ? 4 : u_rd);
                 if (!att_rope_none_) {
                     bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[qseg]);
                     set_sampler(pr, "RT", u_rt < 0 ? 1 : u_rt);
@@ -932,9 +1008,11 @@ void GPU::kv_rope_write(int layer, int pos){
         // prints "uniform not found", which for a *deliberately* removed fetch
         // reads like a typo.  The host knows, so it does not ask.
         const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
-        if (u_qkv != 0 || u_rt != 1) forget_state();
-        bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
-        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+        // QKV_R3 adds one sampler (the third row's depth plane) on unit 4,
+        // which is past the four this kernel already declares.
+        const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
+        if (u_qkv != 0 || u_rt != 1 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
+        bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
         if (!att_rope_none_) {
                 bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
                 set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
@@ -992,8 +1070,7 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
             bind_fbo(qscale_target_.fbo);
             viewport(0, 0, att_heads_, 1);
             use_program(pq);
-            bind_tex(0, qkv_target_.tex);
-            set_sampler(pq, "R", 0);
+            bind_qkv_plane(pq, "R", 0, att_qkv_triple_ ? uloc(pq, "RD") : 4);
             setup_attrib(pq);
             draw_tri();
             att_finish();
@@ -1004,8 +1081,7 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         // stages row b with the serial text unchanged.
         viewport(0, b, att_dim_ / 2, 1);
         use_program(pr);
-        bind_tex(0, qkv_target_.tex);
-        set_sampler(pr, "R", 0);
+        bind_qkv_plane(pr, "R", 0, att_qkv_triple_ ? uloc(pr, "RD") : 4);
         if (!att_rope_none_) {
                 bind_tex(1, rope_tex_);
                 set_sampler(pr, "RT", 1);

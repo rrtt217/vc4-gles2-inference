@@ -250,7 +250,12 @@ void GPU::dump_attention(int layer, int pos, GLuint kv){
 // The record layout is four words a counter: {group, counter, value, 0}.  This
 // walked three at a time once, which reads the group id as the counter id.
 namespace {
-enum PcSlot { PC_IDLE = 0, PC_FRAG = 1, PC_EXEC = 2, PC_QUADS = 3, PC_N = 4 };
+// PC_TMU is a FIFTH counter, opt-in through PC_TMU=1.  Adding a counter to the
+// selection is not free of consequences on this driver -- the set is one group
+// and the totals move when the membership changes -- so the fourth and fifth
+// forms are selectable at run time and the four-counter set stays the one the
+// campaign's numbers were taken with.
+enum PcSlot { PC_IDLE = 0, PC_FRAG = 1, PC_EXEC = 2, PC_QUADS = 3, PC_TMU = 4, PC_N = 5 };
 
 struct PcFns {
         void (GL_APIENTRY *gen)(GLsizei, GLuint*);
@@ -265,6 +270,7 @@ struct PcFns {
 };
 PcFns g_pc;
 GLuint g_pc_ids[PC_N];
+int pc_want_ = PC_N - 1;   // 4 by default; PC_TMU=1 adds waiting-TMU as a fifth
 bool g_pc_ready = false;
 }
 
@@ -309,22 +315,23 @@ void GPU::pc_init(){
         // "text-quads-processed".
         static const char* const want_name[PC_N] = {
                 "idle-clk-cycles", "clk-cycles-fragment-shading",
-                "executing-valid-instr", "text-quads-processed" };
-        bool found[PC_N] = {false, false, false, false};
+                "executing-valid-instr", "text-quads-processed", "waiting-TMU" };
+        pc_want_ = getenv("PC_TMU") ? PC_N : PC_N - 1;
+        bool found[PC_N] = {false, false, false, false, false};
         for (GLint i = 0; i < n; ++i) {
                 char nm[128] = {0};
                 GLsizei len = 0;
                 g_pc.cstr(pc_group_, ids[(size_t)i], sizeof(nm) - 1, &len, nm);
-                for (int k = 0; k < PC_N; ++k)
+                for (int k = 0; k < pc_want_; ++k)
                         if (!found[k] && strstr(nm, want_name[k])) {
                                 g_pc_ids[k] = ids[(size_t)i];
                                 found[k] = true;
                         }
         }
-        for (int k = 0; k < PC_N; ++k)
+        for (int k = 0; k < pc_want_; ++k)
                 if (!found[k]) { fprintf(stderr, "PERFCNT: counter \"%s\" is not exposed\n", want_name[k]); return; }
         g_pc.gen(1, &pc_monitor_);
-        g_pc.sel(pc_monitor_, GL_TRUE, pc_group_, PC_N, g_pc_ids);
+        g_pc.sel(pc_monitor_, GL_TRUE, pc_group_, (GLsizei)pc_want_, g_pc_ids);
         g_pc_ready = true;
         pc_ok_ = true;
 }
@@ -343,8 +350,9 @@ void GPU::pc_stage_begin(){
 }
 
 bool GPU::pc_stage_end(unsigned long long& idle, unsigned long long& frag,
-                       unsigned long long& exec, unsigned long long& quads){
-        idle = frag = exec = quads = 0;
+                       unsigned long long& exec, unsigned long long& quads,
+                       unsigned long long& tmu){
+        idle = frag = exec = quads = tmu = 0;
         if (!pc_ok_ || !pc_armed_) return false;
         pc_armed_ = false;
         g_pc.end(pc_monitor_);
@@ -359,10 +367,11 @@ bool GPU::pc_stage_end(unsigned long long& idle, unsigned long long& frag,
         // shrinking a reused one is the shape that faulted a standalone probe.
         vector<GLuint> res(size / 4 + 4);
         g_pc.data(pc_monitor_, GL_PERFMON_RESULT_AMD, size, res.data(), &written);
-        unsigned long long v[PC_N] = {0, 0, 0, 0};
+        unsigned long long v[PC_N] = {0, 0, 0, 0, 0};
         for (size_t i = 0; i + 3 < res.size(); i += 4)
-                for (int k = 0; k < PC_N; ++k)
+                for (int k = 0; k < pc_want_; ++k)
                         if (res[i + 1] == g_pc_ids[k]) v[k] += res[i + 2];
         idle = v[PC_IDLE]; frag = v[PC_FRAG]; exec = v[PC_EXEC]; quads = v[PC_QUADS];
+        tmu = v[PC_TMU];
         return true;
 }

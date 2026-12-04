@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-181 switches: 33 permanent, 124 probe, 24 retired; 16 legacy spellings are translated.
+185 switches: 33 permanent, 128 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -132,6 +132,8 @@ same table with what *this* environment resolved to).
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
+| `QKV_R3` | `=1` | the qkv projection's third lane: three output rows a fragment, rows 3t and 3t+1 in the colour texel exactly as x_q8_pair_logits_k1 writes them and 3t+2 as (q16 + 32768) / 65535 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; the four shaders that read the plane (kv_rope_write, kv_vscale, att_qnorm_scale, att_qrot) fetch the third row through a second sampler, and the batch/prefill plane, the v5 bias front, NOROPE, a non-I16_2 activation and a row count that does not divide by 3 keep the shipped pair projection |
+| `QKV_R3` | `=1` | the qkv projection's third output row: rows 3t and 3t+1 in the colour texel exactly as x_q8_pair_logits_k1 writes them, row 3t+2 in gl_FragDepth through a DEPTH_COMPONENT24 attachment that is never cleared; the four readers (kv_rope_write, kv_vscale, att_qnorm_scale, att_qrot) fetch the lane through a second sampler on the unit their own program declares.  The batch/prefill plane, the v5 bias front, NOROPE, a non-I16_2 activation and a row count that does not divide by 3 keep the shipped pair projection.  Off by default: measured twice, once through a fence bug and once clean, it loses |
 | `RMS_CONSUME` | `=1` | 2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone |
 | `ROW2` | `=1` | 2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%) |
 
@@ -149,9 +151,11 @@ same table with what *this* environment resolved to).
 | `LAYER_PROFILE` | `=1` | per-pass marks inside a layer |
 | `LOGITS_PERFCNT` | `=1` | with PERFCNT, the logits pass's own counters (its wall time cannot separate work from waiting) |
 | `PAIR_PROFILE` | value | the same for the two-position prefill pair |
+| `PC_TMU` | `=1` | adds waiting-TMU as a fifth hardware counter to the per-stage set; off is the four-counter set the campaign's numbers were taken with, because changing the group's membership moves the totals |
 | `PERFCNT` | `=1` | with LAYER_PROFILE or DUP_PROFILE, add the V3D hardware counters to each mark (gpu/exec/idle/quads) |
 | `PROFILE_CPU` | `=1` | per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls |
 | `PROG_CACHE` | `=1` | cache the vocabulary pair-logits program by its builder key, so the tiles of one head stop regenerating and re-hashing the same GLSL text; off is the shipped path |
+| `QKV_R3_STALE` | `=1` | with QKV_R3, the four readers sample a depth plane the live qkv draw never writes (allocated once, never updated), so their fenced resource set is the pair side's while the decode path is unchanged; a timing arm only, the values it reads are stale by construction |
 | `READBACK_TIME` | value | the per-token logits finish/read-back time |
 | `RWKV_CHUNK_TEST` | value | sweep the RWKV channel-mix cut (probe: it moves the numbers) |
 | `RWKV_PROFILE` | `=1` | the RWKV paths' per-phase timing |

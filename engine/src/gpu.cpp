@@ -82,15 +82,33 @@ void GPU::forget_state(){ gl_state_forget_bindings(); }
 vector<int> GPU::qkv_values(int rows){
         vector<int> out(rows, 0);
         if (qkv_target_.tex == 0) return out;
-        const int tw = att_qkv_pair_ ? (rows + 1) / 2 : rows;
+        const int tw = att_qkv_triple_ ? (rows + 2) / 3
+                                        : (att_qkv_pair_ ? (rows + 1) / 2 : rows);
         vector<uint8_t> b((size_t)tw * 4);
         glFinish();
         glBindFramebuffer(GL_FRAMEBUFFER, qkv_target_.fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(0, 0, tw, 1, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
         gl_state_forget_bindings();
+        // QKV_R3: the third row of every fragment is in the depth plane, so the
+        // dump has to read that plane too or the vector is a third wrong.
+        vector<uint32_t> d;
+        if (att_qkv_triple_ && qkv_target_.depth) d = read_depth(qkv_target_, tw, 1);
         for (int i = 0; i < rows; ++i) {
-            if (att_qkv_pair_) {
+            if (att_qkv_triple_ && !d.empty()) {
+                const int t = i / 3, k = i - 3 * t;
+                if (k == 2) {
+                    int n = (int)((d[(size_t)t] + 128u) / 256u);
+                    if (n < 0) n = 0;
+                    if (n > 65535) n = 65535;
+                    out[i] = n - 32768;
+                    continue;
+                }
+                const int o = t * 4 + (k ? 2 : 0);
+                int v = (int)b[o] * 256 + (int)b[o + 1];
+                if (v >= 32768) v -= 65536;
+                out[i] = v;
+            } else if (att_qkv_pair_) {
                 const int o = (i / 2) * 4 + ((i & 1) ? 2 : 0);
                 int v = (int)b[o] * 256 + (int)b[o + 1];
                 if (v >= 32768) v -= 65536;
@@ -145,6 +163,9 @@ AttnConfig GPU::att_cfg(int segk, bool accumulate) const{
         c.sum_log = att_sum_log_;
         c.exp_poly = exp_poly_enabled();   // EXP=drv|poly, one axis (shaders_common.cpp)
         c.qkv_pair = att_qkv_pair_;
+        // QKV_R3: the plane is the three-row one, so every reader of it emits
+        // qkv_read's triple form (a third row fetched from the depth lane).
+        c.qkv_triple = att_qkv_triple_;
         c.rope_none = att_rope_none_;
         c.causal = att_causal_;
         // Long context: the builders need the cut to emit the segment chain.

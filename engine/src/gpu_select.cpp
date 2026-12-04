@@ -788,6 +788,20 @@ GLuint GPU::x_q8_triple_logits(int rows, int cols, bool wrow){
         return x_prog(key, mv_gen_hard(s, key));
     }
 
+// QKV_R3: the triple family at the qkv front's strip.  The front is pinned to
+// K=1 (x_q8_pair_logits_k1), and that is the only form the board's measurement
+// covers: three rows a fragment at K=1 is 1.94 ms a 1536x768 tile against the
+// pair's 2.72 (probes/three_lane_probe, draws mode).
+GLuint GPU::x_q8_triple_logits_k1(int rows, int cols){
+        KMatvec s = kg_q8_triple_logits(rows, cols, false);
+        s.act = act_fmt_;
+        s.strip = 1;
+        s.lean = mv_lean();
+        std::string key = "xq8t31_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
         KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;

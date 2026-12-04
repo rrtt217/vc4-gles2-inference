@@ -212,10 +212,21 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // Decided before the format block below because the v5 qkv bias is
         // uploaded in the qkv target's own layout, which this flag picks.
         bool qkv_pair = true;
-        for (const Mat& m : m_.qkv)
+        // QKV_R3: the three-row plane needs the int8 pair family (a t3 qkv
+        // writes both rows of its pair in one texel, so it has no third lane),
+        // a row count that divides by 3 -- a fragment writes rows 3t, 3t+1 and
+        // 3t+2 -- and no row-scale plane (the family's two wsr fetches carry two
+        // scales).  Off by default; init_attention ANDs this with the
+        // configuration's own conditions.
+        bool qkv_triple = env_flag("QKV_R3");
+        for (const Mat& m : m_.qkv) {
             if ((m.type != WeightType::INT8 && m.type != WeightType::T3) || (m.rows & 1))
                 qkv_pair = false;
+            if (m.type != WeightType::INT8 || (m.rows % 3) != 0 || m.has_row_scale())
+                qkv_triple = false;
+        }
         if (env_zero("QKV_PAIR")) qkv_pair = false;
+        if (!qkv_pair) qkv_triple = false;
         if (gpu_layer_) {
             // A stream's format is checked against the weight-format table, not
             // a hand-written "model family" list: `act_mask` owns which kernels
@@ -406,7 +417,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                                 m_.seq, m_.rope_half, m_.qk_norm, m_.layers,
                                 m_.q_norm, m_.k_norm, rope_cos_, rope_sin_, qkv_pair,
                                 m_.hybrid, m_.hybrid ? &m_.layer_type : nullptr,
-                                /*rope_none=*/m_.is_encdec());
+                                /*rope_none=*/m_.is_encdec(), qkv_triple);
         // What this run actually asked the kernels for.  One line, because every
         // investigation here starts with "which stream is this texture in".
         if (gpu_attn_) {
@@ -421,11 +432,14 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
             // wins over the switch, so the answer comes from the format itself,
             // and the one case where the two inputs disagree says so.
             const char* rms = x_format_name(rms_store_format());
+            // qkv3 is QKV_R3's effective answer: the container's read ANDed
+            // with the plane's conditions, so a run that asked for the third
+            // lane and did not get it says so here rather than in a profile.
             fprintf(stderr, "formats: act %s res %s ffn %s proj %s | kv %s width %d | "
-                            "qkv_pair %d | rms %s%s\n",
+                            "qkv_pair %d qkv3 %d | rms %s%s\n",
                     x_format_name(gpu_.act_fmt_), x_format_name(gpu_.res_fmt_),
                     x_format_name(gpu_.ffn_fmt_), x_format_name(gpu_.proj_fmt_), kvs,
-                    gpu_.kv_.texels, (int)gpu_.att_qkv_pair_, rms,
+                    gpu_.kv_.texels, (int)gpu_.att_qkv_pair_, (int)gpu_.att_qkv_triple_, rms,
                     rms_store_f32_from_container() ? " (container key 19)" : "");
             // The parse above is inside `if (gpu_layer_)`; saying so is the
             // difference between "the axis was applied" and "the axis was

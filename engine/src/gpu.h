@@ -65,7 +65,16 @@ public:
     void pc_stage_begin();
     // Returns false when the counters are off or the region was not readable.
     bool pc_stage_end(unsigned long long& idle, unsigned long long& frag,
-                      unsigned long long& exec, unsigned long long& quads);
+                      unsigned long long& exec, unsigned long long& quads,
+                      unsigned long long& tmu);
+    // The four-column form every other caller uses; the TMU-wait column is
+    // opt-in (PC_TMU=1), because adding a counter to the selection moves the
+    // totals on this driver.
+    bool pc_stage_end(unsigned long long& idle, unsigned long long& frag,
+                      unsigned long long& exec, unsigned long long& quads) {
+        unsigned long long tmu = 0;
+        return pc_stage_end(idle, frag, exec, quads, tmu);
+    }
     // QPU-equivalents of clock the counters are summed over, and the clock in
     // MHz: the divisor that turns cycles into milliseconds.  Measured on the
     // board (12 and 300); see probes/perfcnt.h for how.
@@ -239,7 +248,13 @@ public:
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
                         bool hybrid = false, const std::vector<uint8_t>* layer_type = nullptr,
-                        bool rope_none = false);
+                        bool rope_none = false,
+                        // QKV_R3: the caller's read of the container (every qkv
+                        // Mat is int8, its row count divides by 3, no row-scale
+                        // plane).  init_attention ANDs it with what the
+                        // configuration needs -- I16_2 activations, no bias
+                        // front, rope present -- and stores the answer.
+                        bool qkv_triple = false);
 
     // One block, two callers.  `kv` overrides the K/V plane the three passes
     // read (0 = this layer's cache); `stage_kv` false skips `kv_rope_write`,
@@ -319,7 +334,10 @@ public:
     Target qkv_batch_, qkv_bias_batch_;
     GLuint enc_qkv_src_ = 0;
     void alloc_qkv_batch();
-    void att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row);
+    // `triple` is the caller's answer to "is dst the three-row plane?": only
+    // the decode path's qkv_target_ is (att_qkv_triple_), while the encoder's
+    // batch plane stays two rows a fragment.
+    void att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple);
     void att_qkv_batch(const Mat& qkv, GLuint x, int row);
     void kv_write_batch(int layer, int n);
     bool enc_front_batch_ok() const;
@@ -599,6 +617,10 @@ private:
     // took the strip when the default moved to 2; this keeps its text (and the
     // PPL pins) at K=1 while putting it behind the generator like the rest.
     GLuint x_q8_pair_logits_k1(int rows, int cols, bool wrow);
+    // QKV_R3: the triple family at the qkv front's pinned strip (K=1), which
+    // is the only form the board measured (probes/three_lane_probe's draws
+    // mode: 1.94 against 2.72 ms a 1536x768 tile).
+    GLuint x_q8_triple_logits_k1(int rows, int cols);
     GLuint x_top2_fast_packed(int rows, int chunk);
     GLuint x_top2_packed(int rows, int chunk);
     GLuint x_top1_group(int n);
@@ -857,6 +879,11 @@ private:
     // True when this position needs the generic (multi-segment) path.
     bool seg_split() const { return att_nseg_ > 1; }
     void bind_seg(int base_unit, const char* base, const std::vector<GLuint>& tex, GLuint prog);
+    // QKV_R3: bind the qkv plane under `name` and, when the plane is the
+    // three-row one, its depth attachment under `name` + "D" at `depth_unit`.
+    // One helper because four shaders read the plane and each of them must
+    // bind the same two textures, on the units its own program declares.
+    void bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit);
     Target hidden_a_, hidden_b_, xb_, xbf_, xf_, rms_stats_, rms_stats2_, rms_partial_, rms_partial2_, ffn_pair_a_, ffn_pair_b_;
     // Prefill pair (7c): two hidden streams, their post-attention scratch and
     // the FFN chunk-0 intermediate.  pp_a_ is also the layer output slot, so
@@ -893,6 +920,13 @@ private:  // matvec input (qkv/wo/gate/logits)
     bool att_rope_half_ = false;
     bool att_qk_norm_ = false;
     bool att_qkv_pair_ = false;  // qkv target holds two q16 per texel
+    // QKV_R3: the qkv target holds three q16 rows a texel's fragment -- .rg,
+    // .ba and the depth store -- so its width is (rows + 2)/3 and every reader
+    // that samples it goes through qkv_read's triple form.  Decided once, in
+    // init_attention, because the target's attachments are chosen there and
+    // every program's text depends on it.
+    bool att_qkv_triple_ = false;
+    Target qkv_lane_stale_;   // QKV_R3_STALE: a depth plane the live draw never writes
     // The KV cache's layout: codec, values a texel, row width, grid and the
     // 8-bit per-head V grid.  Built once from `KV` in init_attention; this is
     // the only place those facts live.

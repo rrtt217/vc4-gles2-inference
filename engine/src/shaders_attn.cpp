@@ -23,6 +23,40 @@ namespace {
 string qkv_read(const AttnConfig& c, const char* tex, const char* macro,
                 const char* row = "0.5") {
     const string t(tex), m(macro), y(row);
+    if (c.qkv_triple) {
+        // QKV_R3: three rows a fragment.  Rows 3t and 3t+1 are the colour
+        // texel's two q16 pairs, exactly where the pair family puts them, and
+        // 3t+2 is the fragment's depth store read through its own sampler:
+        // the shader wrote (clamp(q) + 32768) / 65535 and the attachment is
+        // 24-bit fixed point, so q = round(d * 65535) - 32768 is exact --
+        // probes/three_lane_probe round-trips it through both the read-back
+        // and the sampler.  The decode is x_q16dec_at's, /256 as in the pair
+        // form, so the readers see the same integers QKV_PAIR=1 produced.
+        // The third row's code comes back through two operations the colour
+        // rows' do not need, so it is built into the *same* pair the colour
+        // texel holds and decoded by the same call: the store keeps the code in
+        // its top 16 bits (the kernel writes v * 256 / (2^24 - 1)), so
+        // d * (2^24 - 1) / 256 is that integer, and from there hi/255 + lo/255
+        // through x_q16dec_at is the colour path byte for byte.  Anything else
+        // -- a direct code / 256, or d * 65535 -- is a different rounding of the
+        // same number, and a reader that is 1e-7 out shifts the qk-norm's sum of
+        // squares enough to move a K value by one unit of KVSCALE.
+        const string fn = string("qkvr_") + t;
+        return "\nuniform sampler2D " + t + "D;"
+               "\nfloat " + fn + "(int i){int t=i/3;int k=i-t*3;"
+               "vec2 y=vec2((float(t)+0.5)/float(QKVTW3)," + y + ");"
+               // The lane stores code + 32768 and the colour texel stores the
+               // q16 encoder's own unsigned form, so re-bias first and then run
+               // the encoder's two bytes through its own inverse -- the same
+               // x_q16dec_at the colour rows call, on the same pair.
+               "if(k==2){float v=floor(texture2D(" + t + "D,y).r*65535.99609375+0.5)"
+               "-32768.0;if(v<0.0)v+=65536.0;float hi=floor(v/256.0);"
+               "return x_q16dec_at(vec2(hi/255.0,(v-hi*256.0)/255.0),256.0);}"
+               "vec4 c=texture2D(" + t + ",y);"
+               "vec2 p=((k==0)?c.rg:c.ba);"
+               "return x_q16dec_at(p,256.0);}\n"
+               "#define " + m + "(I) " + fn + "(I)\n";
+    }
     if (!c.qkv_pair)
         return "\n#define " + m + "(I) dec24q(texture2D(" + t +
                ",vec2((float(I)+0.5)/float(QKVDIM)," + y + ")))\n";
@@ -184,6 +218,10 @@ string att_defs(const AttnConfig& c) {
            "#define KVDIM " + to_string(c.kv_dim) + "\n" +
            "#define QKVDIM " + to_string(c.dim + 2 * c.kv_dim) + "\n" +
            "#define QKVTW " + to_string((c.dim + 2 * c.kv_dim + 1) / 2) + "\n" +
+           // QKV_R3's own width: emitted only for the three-row plane, so no
+           // shipped program's text moves.
+           (c.qkv_triple ? "#define QKVTW3 " +
+                               to_string((c.dim + 2 * c.kv_dim + 2) / 3) + "\n" : "") +
            "#define HEADS " + to_string(c.heads) + "\n" +
            "#define KVHEADS " + to_string(c.kv_heads) + "\n" +
            "#define GROUP " + to_string(c.heads / c.kv_heads) + "\n" +
