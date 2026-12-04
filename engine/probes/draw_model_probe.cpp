@@ -1253,6 +1253,79 @@ static void phase_bins() {
     }
 }
 
+
+// ---- warps against latency: the law's blind spot -------------------------
+// The law (idle ~ 23.7 us + 1.93 us a tile) was measured with a compute-bound
+// body: warps retire independently and a tile costs the same however many it
+// holds.  A matvec body is TMU-latency bound: a warp that issues a fetch and
+// waits cannot be replaced unless another warp is resident on that QPU.  This
+// runs the same ladder with both bodies and prints idle against tiles AND
+// against the warps the draw supplies (64 fragments a warp, four QPUs, so
+// warps a QPU = fragments / 256).
+static const char* kBodyAlu =
+    "precision highp float;"
+    "void main(){vec4 v=vec4(0.25,0.5,0.75,1.0);"
+    "for(int i=0;i<32;i++){v.x=v.x*0.9999+0.0001;}"
+    "gl_FragColor=v;}\n";
+static const char* kBodyTmu =
+    "precision highp float;uniform sampler2D S;uniform vec2 WH;"
+    "void main(){vec2 uv=(gl_FragCoord.xy+vec2(0.5))/WH;float acc=0.0;"
+    "for(int i=0;i<8;i++){vec4 c=texture2D(S,uv);acc+=c.x;"
+    "uv=vec2(c.y,c.z)*0.5+uv*0.25;}"
+    "gl_FragColor=vec4(acc);}\n";
+
+static void warp_arm(int w, int h, bool tmu, GLuint src) {
+    Tgt t = make_target(w, h, false);
+    string log;
+    Prog p = build_raw(tmu ? kBodyTmu : kBodyAlu, log);
+    if (!p.p) { printf("warp program failed: %s\n", log.c_str()); return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(p.p);
+    if (tmu) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src);
+        glUniform1i(glGetUniformLocation(p.p, "S"), 0);
+        glUniform2f(glGetUniformLocation(p.p, "WH"), (float)w, (float)h);
+    }
+    const int iters = 20;
+    glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+    g_pm->begin();
+    for (int k = 0; k < iters; ++k) { glDrawArrays(GL_TRIANGLES, 0, 3); glFlush(); }
+    PerfMon::Sample s = g_pm->end();
+    glFinish();
+    long long v[3] = {0, 0, 0};
+    (void)0;
+    static const char* want[3] = {"idle-clk-cycles", "clk-cycles-fragment-shading",
+                                  "executing-valid-instr"};
+    for (size_t k = 0; k < s.value.size(); ++k) {
+        const string& tag = g_pm->picked_name(k);
+        for (int q = 0; q < 3; ++q) if (tag.find(want[q]) != string::npos) v[q] += (long long)s.value[k];
+    }
+    const double to_ms = 1.0 / (g_pm->qpus() * PERFCNT_CLOCK_MHZ * 1000.0) / iters;
+    const double idle = (double)v[0] * to_ms, frag = (double)v[1] * to_ms;
+    const long tiles = (long)((w + 63) / 64) * ((h + 63) / 64);
+    const long warps = (long)w * h / 64;
+    printf("%-5s %5dx%-5d %6ld frags %5ld tiles %5ld warps %6.2f w/QPU  frag %8.4f  idle %8.4f  "
+           "idle/tile %8.2f us  idle/warp %8.2f us\n",
+           tmu ? "tmu" : "alu", w, h, (long)w * h, tiles, warps, warps / 4.0, frag, idle,
+           tiles ? idle * 1000.0 / (double)tiles : 0.0,
+           warps ? idle * 1000.0 / (double)warps : 0.0);
+    glDeleteFramebuffers(1, &t.fbo); glDeleteTextures(1, &t.tex);
+}
+
+static void phase_warps() {
+    printf("-- warps: the same ladder, a compute-bound body and a fetch-bound one\n");
+    Tgt src = make_target(512, 64, false);
+    const int shapes[][2] = {{64, 1}, {128, 1}, {256, 1}, {512, 1}, {768, 1}, {1024, 1},
+                             {2048, 1}, {64, 8}, {64, 32}, {64, 64}, {64, 128}, {64, 512}};
+    for (int i = 0; i < 12; ++i) {
+        warp_arm(shapes[i][0], shapes[i][1], false, src.tex);
+        warp_arm(shapes[i][0], shapes[i][1], true, src.tex);
+    }
+    glDeleteFramebuffers(1, &src.fbo); glDeleteTextures(1, &src.tex);
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -1384,6 +1457,7 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "sweep")) phase_sweep();
     if (!strcmp(phase, "zsrow")) phase_zsrow();
     if (!strcmp(phase, "bins")) phase_bins();
+    if (!strcmp(phase, "warps")) phase_warps();
     derived();
 
     if (want_cnt) {
