@@ -1326,6 +1326,74 @@ static void phase_warps() {
     glDeleteFramebuffers(1, &src.fbo); glDeleteTextures(1, &src.tex);
 }
 
+
+// ---- the fetch burst: n independent loads a step --------------------------
+// The pair kernel issues 4 requests a 4-column step (2 weights + 2
+// activations) and the lane kernel 5 (3 weights + 2 activations).  The TMU
+// keeps a bounded number of requests in flight per QPU, so a burst one wider
+// than the queue would stall the sending warp: idle up, exec down, no
+// dependence on warps or tiles.  One body, one shape, one plane as the source,
+// n independent loads an iteration for n = 1..6, and n x iters fetches a
+// fragment either way.
+static string burst_text(int n, int iters) {
+    string s =
+        "precision highp float;uniform sampler2D S;uniform vec2 WH;"
+        "void main(){vec2 uv=(gl_FragCoord.xy+0.5)/WH;float acc=0.0;"
+        "for(int i=0;i<" + to_string(iters) + ";i++){float fi=float(i)*0.001;";
+    for (int k = 0; k < n; ++k) {
+        // Distinct constant offsets, so the loads are independent of one
+        // another and cannot be commoned up, and the loop index keeps them from
+        // being hoisted out of the loop.
+        char off[32];
+        snprintf(off, sizeof off, "%.4f", 0.0007 * (k + 1));
+        s += "acc+=texture2D(S,uv+vec2(fi+" + string(off) + ",0.0)).x;";
+    }
+    s += "}gl_FragColor=vec4(acc);}\n";
+    return s;
+}
+
+static void burst_arm(int w, int h, int n, int iters, GLuint src) {
+    Tgt t = make_target(w, h, false);
+    string log;
+    Prog p = build_raw(burst_text(n, iters).c_str(), log);
+    if (!p.p) { printf("burst n=%d failed: %s\n", n, log.c_str()); return; }
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, w, h);
+    glUseProgram(p.p);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glUniform1i(glGetUniformLocation(p.p, "S"), 0);
+    glUniform2f(glGetUniformLocation(p.p, "WH"), (float)w, (float)h);
+    const int rep = 20;
+    glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+    g_pm->begin();
+    for (int k = 0; k < rep; ++k) { glDrawArrays(GL_TRIANGLES, 0, 3); glFlush(); }
+    PerfMon::Sample s = g_pm->end();
+    glFinish();
+    long long v[3] = {0, 0, 0};
+    static const char* want[3] = {"idle-clk-cycles", "clk-cycles-fragment-shading",
+                                  "executing-valid-instr"};
+    for (size_t k = 0; k < s.value.size(); ++k) {
+        const string& tag = g_pm->picked_name(k);
+        for (int q = 0; q < 3; ++q) if (tag.find(want[q]) != string::npos) v[q] += (long long)s.value[k];
+    }
+    const double to_ms = 1.0 / (g_pm->qpus() * PERFCNT_CLOCK_MHZ * 1000.0) / rep;
+    const long tiles = (long)((w + 63) / 64) * ((h + 63) / 64);
+    printf("n=%d %5dx%-4d %4ld tiles %4d iters %6d fetches/frag  frag %8.4f  idle %8.4f  "
+           "exec %8.4f  idle/tile %7.2f us\n",
+           n, w, h, tiles, iters, n * iters, (double)v[1] * to_ms, (double)v[0] * to_ms,
+           (double)v[2] * to_ms, tiles ? (double)v[0] * to_ms * 1000.0 / (double)tiles : 0.0);
+    glDeleteFramebuffers(1, &t.fbo); glDeleteTextures(1, &t.tex);
+}
+
+static void phase_burst() {
+    printf("-- burst: n independent fetches an iteration, one plane, 512x1 and 768x1\n");
+    Tgt src = make_target(512, 64, false);
+    for (int n = 1; n <= 6; ++n) burst_arm(512, 1, n, 16, src.tex);
+    for (int n = 1; n <= 6; ++n) burst_arm(768, 1, n, 16, src.tex);
+    glDeleteFramebuffers(1, &src.fbo); glDeleteTextures(1, &src.tex);
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -1458,6 +1526,7 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "zsrow")) phase_zsrow();
     if (!strcmp(phase, "bins")) phase_bins();
     if (!strcmp(phase, "warps")) phase_warps();
+    if (!strcmp(phase, "burst")) phase_burst();
     derived();
 
     if (want_cnt) {
