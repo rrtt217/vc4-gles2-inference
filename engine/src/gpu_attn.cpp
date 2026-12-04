@@ -414,9 +414,17 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
             const bool have = dup_c && pc_stage_end(idle, frag, exec, quads);
             if (have) {
                 const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+                // The same columns the PROF stage line prints, because a
+                // replay's wall is only interpretable next to them: gpu is the
+                // QPU's fragment-shading cycles, exec the ones that retired an
+                // instruction, idle the ones it had nothing to issue, and quads
+                // the TMU's text quads.  A wall that rises while gpu falls has
+                // to land in idle, in quads, or outside the QPU altogether.
                 cerr << "DUPA " << name << " wall=" << ms
                      << " gpu=" << ((double)frag * to_ms)
-                     << " exec=" << ((double)exec * to_ms) << "\n";
+                     << " exec=" << ((double)exec * to_ms)
+                     << " idle=" << ((double)idle * to_ms)
+                     << " quads=" << quads << "\n";
             } else {
                 cerr << "DUPA " << name << " wall=" << ms << "\n";
             }

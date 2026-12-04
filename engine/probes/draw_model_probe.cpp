@@ -954,6 +954,12 @@ static void shape_arm(const char* name, int w, int frags, bool depth, int depth_
     glDeleteFramebuffers(1, &src.fbo); glDeleteTextures(1, &src.tex);
 }
 
+static const char* kShapeLong =
+    "precision highp float;"
+    "void main(){vec4 v=vec4(0.25,0.5,0.75,1.0);"
+    "for(int i=0;i<128;i++){v.x=v.x*0.9999+0.0001;}"
+    "gl_FragColor=v;}\n";
+
 static void phase_shape() {
     printf("-- shape: a 512x1 plane with and without a depth attachment, and a lane reader\n");
     shape_arm("qkv-shape colour only", 512, 512, false, 0, kShapePlain, 0.0f);
@@ -973,6 +979,11 @@ static void phase_shape() {
     shape_arm("job/draw colour only+fetch", 512, 512, false, 0, kShapeFetch, 0.0f);
     g_flush = true;
     g_alt = true;
+    g_flush = true;
+    printf("-- the same shape with a 128-iteration body: does the ZS store eat QPU time?\n");
+    shape_arm("long/shader colour only", 512, 512, false, 0, kShapeLong, 0.0f);
+    shape_arm("long/shader +attach test off", 512, 512, true, 0, kShapeLong, 0.0f);
+    shape_arm("long/shader +ZS test on", 512, 512, true, 1, kShapeLong, 0.0f);
     printf("-- two targets alternating, a flush a draw: a cold job and cold tiles\n");
     shape_arm("alt colour only", 512, 512, false, 0, kShapePlain, 0.0f);
     shape_arm("alt +attach test off", 512, 512, true, 0, kShapePlain, 0.0f);
