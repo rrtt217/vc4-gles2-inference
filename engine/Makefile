@@ -316,6 +316,16 @@ probes/draw_terms_probe: probes/draw_terms_probe.cpp probes/egl_surfaceless.h $(
 probes/draw_terms_probe_pi: probes/draw_terms_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# What is one draw's time made of, as a sum of named terms?  The five
+# per-draw numbers this tree has quoted (0.337, 0.72, 0.30, 0.055 and 1.0 ms)
+# are each a different sum of different terms; this probe changes one term at a
+# time around the same draw and prices the tile store, the submit, the
+# dependency wait, the clear and the shader separately.
+probes/draw_model_probe: probes/draw_model_probe.cpp probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/draw_model_probe_pi: probes/draw_model_probe.cpp probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 # Can one fragment produce more than four bytes of output?  The store ceiling
 # the closed optimisations rest on, measured instead of inferred: the limits and
 # the extension list, two colour attachments and every shader spelling of a
