@@ -1570,7 +1570,7 @@ struct Emit {
                 return "vec2 p1=enc16(" + C0 + ",ws),p2=enc16(" + C1 + ",ws);"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);"
                        "gl_FragDepthEXT=(clamp(floor((" + C2 +
-                       ")*ws+0.5),-32768.0,32767.0)+32768.0)/65535.0;}";
+                       ")*ws+0.5),-32768.0,32767.0)+32768.0)*256.0/16777215.0;}";
             }
             case KFamily::Q8FfnMulgate: {
                 const string S0 = s.wrow ? "wsr(r0)" : "ws", S1 = s.wrow ? "wsr(r1)" : "ws";

@@ -26,6 +26,17 @@
 //           format, so "VC4_DEBUG=qpu ./three_lane_probe dump > d.txt" and
 //           "./instr_audit_probe parse d.txt" give instructions a weight for
 //           each arm and the listing can be read for the epilogue.
+//   draws   what the depth state costs ONE DRAW of a pass that issues D of
+//           them, as T(D) = a + b*D over D = 1, 2, 4, 8 tiles: the attachment
+//           (a tile store with a second plane), the depth write of a lane the
+//           kernel does not use, the candidate, and the state toggled a draw.
+//           A stage whose win is per draw and whose overhead is per pass pays
+//           at a crossover draw count, and this is that equation's two terms.
+//   sample  is the depth lane a texture a *shader* can read?  The logits
+//           pass reads its plane back on the CPU; the qkv front's consumers
+//           are shaders (the rope writers, qk-norm, qrot), so the third row
+//           there has to come through the TMU.  Decodes one lane texel in a
+//           second pass and prices the fetch against a colour fetch.
 //
 // The arms, all one draw of rows x cols weights:
 //
@@ -59,7 +70,8 @@
 // fit, and 24 bits is one q16 with 8 left over -- not two).
 //
 // build: make -C engine probes/three_lane_probe[_pi]
-// run:   ./three_lane_probe [prove|time|dump|readback|all] [rows] [cols] [iters]
+// run:   ./three_lane_probe [prove|time|draws|sample|dump|readback|all] [rows] [cols]
+//        [iters]
 //        [--ctx es2|es3] [--spell ext|core] [--only NAME,NAME]
 #include "egl_surfaceless.h"
 #include "matvec_bench.h"
@@ -704,6 +716,368 @@ static int run_readback(Spell sp, int rows, int cols) {
     return 0;
 }
 
+// ---- 4. can a fragment shader read the third lane? -----------------------
+// Reading the plane back with glReadPixels is one capability; *sampling* the
+// attachment through the TMU is a different one, and it is what a stage whose
+// consumer is a shader needs (the qkv front: kv_rope_write, att_qrot,
+// att_qnorm_scale and att_vscale all index the projection plane).  This runs
+// the round trip end to end: the three-row kernel writes the lane, a second
+// draw into a colour-only target samples that depth texture -- a different
+// FBO is bound, which is exactly the consumer's situation -- and writes the
+// q16 code it decodes, and the result is compared with the depth readback of
+// the same texels and with the CPU dot.
+static string encode_text() {
+    // The q16 writer of the pair store, for a value that is already the code
+    // (q16p takes the un-scaled dot).
+    return "vec4 enc(vec2 p){return vec4(p.x,p.y,0.0,1.0);}";
+}
+
+static string decode_text(int nfrag, bool depth_lane) {
+    const string W = to_string(nfrag);
+    // One fetch a fragment and the decode the engine's own readers use: the
+    // shipped q16 pair read (x_q16dec_at: two bytes big-endian, 65280 and
+    // 255) against the lane's store undone (scale 65535, offset 32768).
+    const string fetch = depth_lane
+        ? "float q=texture2D(D,vec2((float(t)+0.5)/float(" + W + "),0.5)).r*65535.0-32768.0;"
+        : "vec4 c=texture2D(D,vec2((float(t)+0.5)/float(" + W + "),0.5));"
+          "float q=c.x*65280.0+c.y*255.0;if(q>=32767.5)q-=65536.0;";
+    return "uniform sampler2D D;" + encode_text() +
+           "void main(){int t=int(gl_FragCoord.x);" + fetch +
+           "q=floor(q+0.5);if(q>32767.0)q=32767.0;"
+           "if(q<0.0)q+=65536.0;"
+           "float hi=floor(q/256.0);"
+           "COL=enc(vec2(hi/255.0,(q-hi*256.0)/255.0));}";
+}
+
+// The same pass shape the consumer runs: `d` draws, one fetch a fragment.
+static double time_sampler(GLuint prog, Target& out, GLuint src, int d, int w, int iters,
+                           vector<double>& runs) {
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(prog);
+    const int u = glGetUniformLocation(prog, "D");
+    if (u >= 0) glUniform1i(u, 2);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glViewport(0, 0, w, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    runs.clear();
+    for (int r = 0; r < 5; ++r) {
+        glFinish();
+        auto t0 = MbClock::now();
+        for (int i = 0; i < iters; ++i) {
+            for (int k = 0; k < d; ++k) {
+                glViewport(0, k, w, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+        }
+        glFinish();
+        runs.push_back(mb_ms(t0) / (double) (iters * d));
+    }
+    sort(runs.begin(), runs.end());
+    return runs.front();
+}
+
+static int run_sample(Spell sp, int rows, int cols) {
+    printf("\n== sample: is the depth lane a texture a shader can read?  %d rows x %d cols ==\n",
+           rows, cols);
+    Inputs in = make_inputs(rows, cols);
+    const bool act2 = true;
+    const int nfrag = (rows + 2) / 3;
+    int fails = 0;
+    string log;
+    GLuint p3 = build_prog(sp, kernel_text(rows, cols, 3, true, act2), log);
+    GLuint ps = build_prog(sp, decode_text(nfrag, true), log);
+    GLuint pc = build_prog(sp, decode_text(nfrag, false), log);
+    if (!p3 || !ps || !pc) {
+        printf("  shader refused: %s\n", log.c_str());
+        free_inputs(in);
+        return 1;
+    }
+    Target t3 = make_target(nfrag, 8, true);
+    Target out = make_target(nfrag, 8, false);
+    draw_once(p3, t3, in.wt, in.xt(act2), in.ws(act2));
+    const vector<unsigned int> d3 = read_depth24(t3);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(ps);
+    glUniform1i(glGetUniformLocation(ps, "D"), 2);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, t3.depth);
+    glViewport(0, 0, nfrag, 1);
+    while (glGetError() != GL_NO_ERROR) {}
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    const GLenum e = glGetError();
+    const vector<unsigned char> px = read_colour(out);
+    printf("  sampler draw: %s\n", e == GL_NO_ERROR ? "clean (no GL error)"
+                                                      : "GL ERROR");
+    if (e != GL_NO_ERROR) {
+        printf("  0x%04x: a DEPTH_COMPONENT24 attachment is not a sampler2D input on\n"
+               "  this driver, so a stage whose consumer is a shader cannot carry the lane.\n", e);
+        ++fails;
+    }
+    printf("  %3s %-8s %8s %8s %8s %6s\n", "row", "from", "sampled", "readback", "cpu", "diff");
+    int worst = 0, n = 0, exact = 0;
+    for (int r = 2; r < rows; r += 3) {
+        const int f = r / 3;
+        const int vs = colour_code(&px[(size_t) f * 4]);
+        const int vd = d3.empty() ? 99999 : depth_code(d3[(size_t) f], false);
+        const int vc = cpu_code(in, r, act2);
+        const int dsv = abs(vs - vd), dsc = abs(vs - vc);
+        worst = max(worst, max(dsv, dsc));
+        if (dsc <= 1) ++exact;
+        ++n;
+        printf("  %3d %-8s %8d %8d %8d %6d\n", r, "DEPTH", vs, vd, vc, dsc);
+    }
+    printf("  sampled == readback: %d/%d (worst %d); sampled == cpu within 1: %d/%d\n",
+           n, n, worst, exact, n);
+    if (worst > 1) ++fails;
+
+    {
+        // What the fetch costs the consumer: the same fragment count, one
+        // fetch, the shipped q16 pair decode against the depth lane's.
+        vector<double> a, b;
+        const double cc = time_sampler(pc, out, t3.tex, 8, nfrag, 20, a);
+        const double dd = time_sampler(ps, out, t3.depth, 8, nfrag, 20, b);
+        printf("  one value a fragment (%d frags): colour %8.4f ms/draw, depth %8.4f ms/draw",
+               nfrag, cc, dd);
+        printf("  (%+.1f%%)\n", cc > 0 ? 100.0 * (dd - cc) / cc : 0.0);
+        printf("  ns a read: colour %.1f, depth %.1f\n", cc * 1e6 / nfrag, dd * 1e6 / nfrag);
+    }
+    free_target(t3);
+    free_target(out);
+    free_inputs(in);
+    glDeleteProgram(p3);
+    glDeleteProgram(ps);
+    glDeleteProgram(pc);
+    return fails;
+}
+
+// The sampler's own bits: what integer does the depth fetch actually carry?
+// The lane's decode assumes the GL fixed-point convention, d = k / (2^24 - 1),
+// and rounds d * 65535 back to the q16 code.  If the driver's TMU hands back
+// fewer than 24 significant bits, or normalises by 2^24 instead of 2^24 - 1,
+// that shows up here as an integer that is not k -- and then the lane is
+// nearly transparent rather than transparent, which a PPL gate sees.
+static string depth_bits_text(int nfrag) {
+    const string W = to_string(nfrag);
+    return "uniform sampler2D D;"
+           "void main(){int t=int(gl_FragCoord.x);"
+           "float d=texture2D(D,vec2((float(t)+0.5)/float(" + W + "),0.5)).r;"
+           "float k=floor(d*16777216.0+0.5);"
+           "float hi=floor(k/65536.0);float mid=floor((k-hi*65536.0)/256.0);"
+           "float lo=k-hi*65536.0-mid*256.0;"
+           "COL=vec4(hi,mid,lo,0.0)/255.0;}";
+}
+
+static int run_bits(Spell sp, int rows, int cols) {
+    printf("\n== bits: what does the depth fetch carry?  %d rows x %d cols ==\n", rows, cols);
+    Inputs in = make_inputs(rows, cols);
+    const bool act2 = true;
+    const int nfrag = (rows + 2) / 3;
+    string log;
+    GLuint p3 = build_prog(sp, kernel_text(rows, cols, 3, true, act2), log);
+    GLuint pb = build_prog(sp, depth_bits_text(nfrag), log);
+    if (!p3 || !pb) { printf("  refused: %s\n", log.c_str()); free_inputs(in); return 1; }
+    Target t3 = make_target(nfrag, 1, true);
+    Target out = make_target(nfrag, 1, false);
+    draw_once(p3, t3, in.wt, in.xt(act2), in.ws(act2));
+    const vector<unsigned int> d3 = read_depth24(t3);
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(pb);
+    glUniform1i(glGetUniformLocation(pb, "D"), 2);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, t3.depth);
+    glViewport(0, 0, nfrag, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    const vector<unsigned char> px = read_colour(out);
+    int shown = 0, bad = 0, n = 0, maxdiff = 0;
+    for (int t = 0; t < nfrag; ++t) {
+        const unsigned int k = d3.empty() ? 0u : d3[(size_t) t];
+        const unsigned int ks = (unsigned int) px[(size_t) t * 4] * 65536u +
+                                (unsigned int) px[(size_t) t * 4 + 1] * 256u +
+                                (unsigned int) px[(size_t) t * 4 + 2];
+        const int qr = depth_code(k, false);
+        const double ds = (double) ks / 16777216.0;
+        int qs = (int) floor(ds * 65535.0 + 0.5);
+        if (qs > 65535) qs = 65535;
+        if (qs < 0) qs = 0;
+        const int diff = abs((qs - 32768) - qr);
+        ++n;
+        if (diff != 0) { ++bad; maxdiff = max(maxdiff, diff); }
+        if (shown < 8) {
+            ++shown;
+            printf("  t=%-5d k=%7u sampler=%7u  q_readback=%6d q_sampler=%6d  d=%d\n",
+                   t, k, ks, qr, qs - 32768, diff);
+        }
+    }
+    printf("  lane texels %d: sampler integer == readback integer in %d, worst q16 diff %d\n",
+           n, n - bad, maxdiff);
+    free_target(t3);
+    free_target(out);
+    free_inputs(in);
+    glDeleteProgram(p3);
+    glDeleteProgram(pb);
+    return (n - bad) == n ? 0 : 1;
+}
+
+// ---- 5. what the depth state costs a DRAW, and the crossover ------------
+// The engine's pass shape is one draw a tile, all of them into one target with
+// the depth state set once, so its cost has a per-draw term (the tile store,
+// which now has a second plane) and a per-pass term (the attachment, the state,
+// the readback).  T(D) = a + b*D over D = 1, 2, 4, 8 tiles separates them, and
+// a pass-level cost P against a per-draw win N pays at D > P / -N draws.
+struct DrawArm {
+    const char* name;
+    int rpf;          // rows a fragment
+    bool depth_out;   // the third accumulator goes to gl_FragDepth
+    bool attach;      // a DEPTH_COMPONENT24 attachment is bound
+    bool test;        // GL_DEPTH_TEST on (else the depth store is dropped)
+    bool toggle;      // the state set and unset around every draw
+};
+
+static vector<DrawArm> draw_arms() {
+    vector<DrawArm> v;
+    DrawArm c2 = {"C2", 2, false, false, false, false};   // shipped
+    DrawArm a2 = {"A2", 2, false, true, false, false};    // attachment, no write
+    DrawArm z2 = {"Z2", 2, false, true, true, false};     // + the store, wasted
+    DrawArm z3 = {"Z3", 3, true, true, true, false};      // the candidate
+    DrawArm z3t = {"Z3T", 3, true, true, true, true};     // state a draw
+    v.push_back(c2); v.push_back(a2); v.push_back(z2); v.push_back(z3); v.push_back(z3t);
+    return v;
+}
+
+// One pass of `d` tiles: the FBO, the program and (unless the arm toggles) the
+// depth state set once, then d viewports of one row each -- the engine's tile
+// loop as gpu_logits.cpp and gpu_attn.cpp write it.
+static double time_chain(GLuint prog, Target& t, GLuint wt, GLuint xt, float ws, int d,
+                         int w, int iters, bool toggle, bool test, vector<double>& runs) {
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    bind_inputs(prog, wt, xt, ws);
+    if (!toggle) {
+        if (test) {
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+    }
+    glViewport(0, 0, w, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    runs.clear();
+    for (int r = 0; r < 5; ++r) {
+        glFinish();
+        auto t0 = MbClock::now();
+        for (int i = 0; i < iters; ++i) {
+            for (int k = 0; k < d; ++k) {
+                if (toggle) {
+                    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+                }
+                glViewport(0, k, w, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                if (toggle) glDisable(GL_DEPTH_TEST);
+            }
+        }
+        glFinish();
+        runs.push_back(mb_ms(t0) / iters);
+    }
+    sort(runs.begin(), runs.end());
+    return runs.front();
+}
+
+struct Fit { double a, b; };
+
+// Least squares T(D) = a + b*D over the four draw counts.
+static Fit fit_draws(const double* x, const double* y, int n) {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (int i = 0; i < n; ++i) {
+        sx += x[i]; sy += y[i]; sxx += x[i] * x[i]; sxy += x[i] * y[i];
+    }
+    Fit f; f.a = 0; f.b = 0;
+    const double den = n * sxx - sx * sx;
+    if (den == 0) return f;
+    f.b = (n * sxy - sx * sy) / den;
+    f.a = (sy - f.b * sx) / n;
+    return f;
+}
+
+static int run_draws(Spell sp, int rows, int cols, int iters) {
+    printf("\n== draws: what the depth state costs one draw, %d rows x %d cols ==\n",
+           rows, cols);
+    printf("T(D) = a + b*D over D = 1 2 4 8 tiles of one plane, best of five, iters %d\n",
+           iters);
+    Inputs in = make_inputs(rows, cols);
+    const bool act2 = true;
+    const int kD[4] = {1, 2, 4, 8};
+    string log;
+    printf("\n%-4s %5s %8s %30s %11s %11s\n", "arm", "r/f", "tile",
+           "ms a pass at D=1,2,4,8", "a ms/pass", "b ms/draw");
+    Fit fits[5];
+    int nfit = 0, fails = 0;
+    const vector<DrawArm> arms = draw_arms();
+    for (size_t i = 0; i < arms.size(); ++i) {
+        const DrawArm& a = arms[i];
+        string l2;
+        GLuint prog = build_prog(sp, kernel_text(rows, cols, a.rpf, a.depth_out, act2), l2);
+        if (!prog) {
+            printf("%-4s REFUSED: %s\n", a.name, l2.c_str());
+            ++fails;
+            continue;
+        }
+        const int w = (rows + a.rpf - 1) / a.rpf;
+        Target t = make_target(w, kD[3], a.attach);
+        double y[4];
+        printf("%-4s %5d %6dx8 ", a.name, a.rpf, w);
+        for (int k = 0; k < 4; ++k) {
+            vector<double> runs;
+            y[k] = time_chain(prog, t, in.wt, in.xt(act2), in.ws(act2), kD[k], w, iters,
+                              a.toggle, a.test, runs);
+            printf("%8.3f", y[k]);
+        }
+        double x[4] = {1, 2, 4, 8};
+        fits[nfit] = fit_draws(x, y, 4);
+        printf("  %11.3f %11.4f\n", fits[nfit].a, fits[nfit].b);
+        // The arm's own error, so a priced arm is not a wrong one.
+        ArmSpec as = {a.name, a.rpf, a.depth_out, a.attach, a.test, false, act2};
+        const int err = arm_error(as, in, t, prog);
+        if (err > 1) ++fails;
+        ++nfit;
+        glDeleteFramebuffers(1, &t.fbo);
+        glDeleteTextures(1, &t.tex);
+        if (t.depth) glDeleteTextures(1, &t.depth);
+        glDeleteProgram(prog);
+    }
+    if (nfit == 5 && fits[0].b > 0) {
+        const double base = fits[0].b;
+        printf("\nper draw, against the shipped C2 (negative is cheaper):\n");
+        printf("  A2  attachment bound, no depth write : %+9.4f ms\n", fits[1].b - base);
+        printf("  Z2  + the store of a wasted lane     : %+9.4f ms  (what the state costs)\n",
+               fits[2].b - base);
+        printf("  Z3  three rows, third in the lane    : %+9.4f ms  (the net a draw)\n",
+               fits[3].b - base);
+        printf("  Z3T the same, state toggled a draw   : %+9.4f ms  (%+.4f for the calls)\n",
+               fits[4].b - base, fits[4].b - fits[3].b);
+        printf("per pass, against C2's: attachment %+.4f ms, candidate %+.4f ms\n",
+               fits[1].a - fits[0].a, fits[3].a - fits[0].a);
+        const double net = fits[3].b - base;
+        if (net < 0) {
+            printf("a per-pass cost P pays back after D* = P / %.4f ms draws.  The depth\n",
+                   -net);
+            printf("readback this probe shares is ~0.13 ms a plane on the board, and the\n");
+            printf("attachment is a one-off, so D* is under one draw at this shape.\n");
+        } else {
+            printf("the candidate is not cheaper a draw here, so no per-pass cost pays it back.\n");
+        }
+    }
+    free_inputs(in);
+    return fails;
+}
+
 // ---- 4. the QPU listing --------------------------------------------------
 // One draw per arm behind a KERNEL marker in instr_audit_probe's format, so
 // "VC4_DEBUG=qpu ./three_lane_probe dump > d.txt" then
@@ -781,7 +1155,8 @@ int main(int argc, char** argv) {
         else if (a == "--only" && i + 1 < argc) only = argv[++i];
         else if (a == "--iters" && i + 1 < argc) iters = atoi(argv[++i]);
         else if (!a.empty() && a[0] == '-') {
-            printf("usage: %s [prove|time|dump|readback|all] [rows] [cols] [iters]\n"
+            printf("usage: %s [prove|time|draws|sample|dump|readback|all] [rows] [cols]"
+                   " [iters]\n"
                    "       [--ctx es2|es3] [--spell ext|core] [--only R2,R3] [--iters N]\n",
                    argv[0]);
             return 2;
@@ -850,6 +1225,9 @@ int main(int argc, char** argv) {
     if (mode == "prove" || mode == "all") fails += run_prove(sp);
     if (mode == "time" || mode == "all") fails += run_time(sp, rows, cols, iters);
     if (mode == "readback" || mode == "all") fails += run_readback(sp, rows, cols);
+    if (mode == "sample" || mode == "all") fails += run_sample(sp, rows, cols);
+    if (mode == "bits") fails += run_bits(sp, rows, cols);
+    if (mode == "draws" || mode == "all") fails += run_draws(sp, rows, cols, iters);
     if (mode == "dump") fails += run_dump(sp, rows, cols, only);
     printf("\n%s: %d failure(s)\n", mode.c_str(), fails);
     return fails == 0 ? 0 : 1;

@@ -29,9 +29,14 @@ bool logits_r3_on(){
 // fixed point, so the value is round(k / (2^24-1) * 65535) - 32768; 8 bits of
 // headroom over a 16-bit code means every one of the 65536 codes survives
 // (probes/three_lane_probe checked 12 of 12 rows, rails included).
+// The store holds the code in its top 16 bits: the shader wrote
+// (code + 32768) * 256 / (2^24 - 1), so k / 256 is that code.  Rounding to the
+// nearest 256-word absorbs the last place of the store (k can land one below a
+// multiple of 256), and -- the reason for the whole encoding -- it makes the
+// inverse exact through a *sampler* as well, which the qkv front needs
+// (docs/engine-internals.md, "The third lane").
 int depth_code(uint32_t k24){
-    const double d = (double)k24 / 16777215.0;
-    int n = (int)floor(d * 65535.0 + 0.5);
+    int n = (int)((k24 + 128u) / 256u);
     if (n < 0) n = 0;
     if (n > 65535) n = 65535;
     return n - 32768;

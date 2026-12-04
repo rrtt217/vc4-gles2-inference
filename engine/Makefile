@@ -340,6 +340,17 @@ probes/three_lane_probe: probes/three_lane_probe.cpp probes/egl_surfaceless.h pr
 probes/three_lane_probe_pi: probes/three_lane_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Does the q16 encoder want to stay in the integer domain?  `floor` is five
+# instructions on this ISA (ntq_ffloor: FTOI + ITOF + FSUB + predicated FSUB +
+# MOV, because FTOI truncates toward zero), so the printed encoder spends about
+# twenty a value: the probe proves an integer tail byte-identical over all 65536
+# codes, and prices it in the four elementwise bodies it lives in (rms_norm's
+# lane scan, the swiglu, the rope writer, the residual add) on the board.
+probes/enc16_probe: probes/enc16_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/enc16_probe_pi: probes/enc16_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)

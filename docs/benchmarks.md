@@ -468,6 +468,46 @@ together are 0.17 ms a layer, 1.3 ms a token, against a 190 ms token: fusing
 them would recover a couple of round trips at most, so this is the last thing
 to optimise, not the first.
 
+### The q16 encoder in the integer domain: correct, cheaper a fragment, worth nothing here
+
+`x_q16enc_at` is fp32 end to end, and its two `floor`s are five instructions
+each on this ISA (`vc4_program.c:596-611` `ntq_ffloor`: FTOI + ITOF + FSUB +
+predicated FSUB + MOV, because FTOI truncates toward zero), so the store under
+every elementwise pass spends about twenty instructions a value.  The tail --
+the `q/256` split and the two divides -- is a shift, a mask and one division in
+integers.
+
+`probes/enc16_probe` runs all 65536 codes through three encoders at two scales
+and three rounding-boundary offsets and compares the *bytes* the store holds:
+
+| encoder | board (VC4) | Xe |
+|---|---:|---:|
+| `int(v*s+0.5)`, no floor | **2734 codes wrong** (low byte, every one negative) | 32768 wrong |
+| `floor`, then shift / mask / divide | **0 of 65536** | 0 of 65536 |
+
+The naive form is the trap the ISA sets: FTOI truncates toward zero, so it is
+`floor` only on the positive half -- and which codes it breaks is driver
+dependent (2734 on VC4, all 32768 on Xe).  The floor cannot be dropped; what
+can drop is everything after it.
+
+Priced in the four bodies the encoder lives in, 64 rows of each so the fragment
+work is what is measured, best of five, the board:
+
+| pass | shipped ms | integer ms | ratio | ns a fragment |
+|---|---:|---:|---:|---:|
+| rms_norm (32-way lane scan, 2 values) | 0.9174 | 0.8963 | **0.977** | 36.5 |
+| swiglu | 0.3706 | 0.3450 | **0.931** | 7.0 |
+| rope writer | 0.2862 | 0.2628 | **0.918** | 10.7 |
+| residual add | 0.5232 | 0.4801 | **0.917** | 9.8 |
+
+Two to eight per cent of a fragment's own work, and worth nothing in the engine,
+because an elementwise pass is *one row*: 384-1216 values is 0.3-3 us of QPU
+against a dependent draw that costs 0.42-0.65 ms on this board
+(`probes/attpass_probe`).  Those draws are submit- and dependency-bound, not
+instruction-bound, so their instruction count is the wrong lever; the passes
+where instructions do bind are the matvecs, and there the epilogue is 53
+instructions of ~25 000 (0.2%).  The change is available, exact and measured,
+and there is nothing to buy with it today.
 ### The interleaved target is 1.53x on the qkv pass and unmeasurable on the token
 
 `ROW2` (default off) puts the qkv projection's output in a two-row target with

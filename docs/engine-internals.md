@@ -994,5 +994,42 @@ colour plane as a two-rows-a-texel texture and have no depth sampler, so a pass
 with any three-row tile falls back to the full read-back the greedy and
 `--ppl` paths already use.
 
+**The qkv projection was the next candidate, and it loses (`QKV_R3`, off).**  The
+same family serves the projection -- its pair kernel is `x_q8_pair_logits_k1` --
+so the plane becomes `(dim + 2*kv_dim + 2)/3` texels wide with a depth attachment,
+and the four shaders that read it (`kv_rope_write`, `kv_vscale`,
+`att_qnorm_scale`, `att_qrot`) fetch the third row through a second sampler.
+`floor` is five instructions on this ISA (`vc4_program.c:596-611`, `ntq_ffloor`:
+FTOI + ITOF + FSUB (flag) + a predicated FSUB + MOV, because FTOI truncates
+toward zero), so the lane's encode is ~13 instructions a fragment and `enc16`
+~20 a row -- 53 instructions of a ~25 000-instruction fragment, 0.2%.  That is
+why the epilogue never explained the loss, and `probes/enc16_probe` is what
+prices the encoder itself.
+This is the arm where the lane's consumer is a *shader*, and that changed the
+encoding: the shader writes `(code + 32768) * 256 / (2^24 - 1)`, so the store
+holds the code in its top 16 bits and the reader rebuilds the q16 encoder's own
+two bytes and calls `x_q16dec_at`, the colour rows' decode.  Encoding at `/65535`
+and decoding at `*65535` leaves a fraction the store's rounding makes arbitrary,
+and fp32's last place then flips about one code in a hundred -- q8 PPL 269.5585
+against 270.5609, a *reader* defect and not a numerics change, since the
+read-back path is exact either way.
+It does not pay, and the counters say why.  `ATTN_DUP=qkv` with `PERFCNT=1`
+prices one qkv draw (232 laps, q8, SEQ 768): execution **1.707 -> 1.497 ms**
+(-12.3%, the kernel's own win) against wall **8.771 -> 9.594 ms**.  A draw here
+is mostly not QPU work, and a depth attachment adds to the part that is not, so
+the stage's own lap (`PROFATT qkv`, 320 laps) reads 4.8020 -> 5.4498 ms a layer
+and five interleaved token pairs at `--gen 256` read a paired median **+1.7 ms**
+(+0.9%, minima 172.152 against 177.751).  q4 is the control the container picks:
+its qkv is INT4, the pair family never applies (`qkv_pair 0 qkv3 0`) and its
+pairs read 163.273/163.401 and 162.965/165.335.
+
+**What that makes the crossover.**  The win and the overhead are both per draw,
+so no draw *count* makes the mechanism pay -- a *tile size* does:
+`overhead / 0.657 ns` = **1.5M weights a draw**.  1536x768 is 1.18M, i.e. 0.78 ms
+of win against ~1.0 ms of cost, which is one number for both failed arms.  The
+logits read-back's 0.13 ms a plane is per *pass* -- a fifth of a tile -- so it
+decides nothing.  The only shape in the engine above the line is the FFN down
+projection (768x2432 = 1.87M weights, 1.23 ms of win a draw), and there the
+reader would be the next rmsnorm.
 Extending the FFN gate from four lanes to six by the same trick is a separate
 measurement: six is untested, and eight was the 1.94x loss.

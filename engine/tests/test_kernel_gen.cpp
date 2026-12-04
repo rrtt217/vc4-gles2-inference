@@ -977,11 +977,11 @@ void triple_logits() {
     struct V { const char* name; int strip; bool lean; const char* hex; };
     static const V kPins[] = {
         {"triple_logits/1536x768 K=1", 1, false,
-         "7865745e081585146dc3c4cbc756bc5cec73eba6fc820492ee1f5ae9772bcf67"},
+         "7b679d139f6050cd155cbc9e48599e5045e7a8c6f6bb43c42f6398b20d71898c"},
         {"triple_logits/1536x768 K=2 lean", 2, true,
-         "435fe65ab74ae6eac7e170c8ed6ca0ba079c3c4ca9eae65f3acc221ca53ec674"},
+         "fddc14aa9490f37bfedb0434756ac321ddec6d31e92737f85829e411c59952cc"},
         {"triple_logits/1536x768 K=2", 2, false,
-         "0207877eb3c24519581a0a6c108f289b175eaa2e995a92d13f491952928ef0d3"},
+         "b83e841d548d4c1d62b24ae2983a58f305a6ce59a07288fe2b36b5b5d7a562b0"},
     };
     for (const V& v : kPins) {
         KMatvec s = kg_q8_triple_logits(1536, 768, false);
@@ -999,8 +999,12 @@ void triple_logits() {
         const string t = kg_matvec(s);
         CHECK(t.compare(0, 38, "#extension GL_EXT_frag_depth : enable\n") == 0);
         CHECK(t.find("gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);") != string::npos);
+        // The store holds the code in its top 16 bits: v * 256 / (2^24 - 1).
+        // Decoding k / 256 (the read-back) and d * (2^24 - 1) / 256 (the
+        // sampler) are then both exact, which the /65535 encode was not -- its
+        // inverse leaves an arbitrary fraction that fp32's last place flips.
         CHECK(t.find("gl_FragDepthEXT=(clamp(floor((s2)*ws+0.5),-32768.0,32767.0)"
-                     "+32768.0)/65535.0;}") != string::npos);
+                     "+32768.0)*256.0/16777215.0;}") != string::npos);
         CHECK(t.find("int r0=3*t;int r1=r0+1;int r2=r0+2;") != string::npos);
         // The three rows share one activation decode and one weight plane pass.
         CHECK_LL(count_sub(t, "vec4 xa=texture2D(X,"), 1);
