@@ -968,6 +968,76 @@ static void shader_matrix() {
                            XFormat::F32, XFormat::BF16};
 }
 
+// The third lane (LOGITS_R3).  No hand-written builder to be identical to --
+// the family is new -- so its text is pinned by digest, the shape rule by the
+// support matrix.  Both halves matter: a byte change to the body is a numerics
+// change like any other, and the caller's rule (gpu_logits.cpp's
+// logits_r3_tile) is only safe while exactly these shapes are emit­table.
+void triple_logits() {
+    struct V { const char* name; int strip; bool lean; const char* hex; };
+    static const V kPins[] = {
+        {"triple_logits/1536x768 K=1", 1, false,
+         "7865745e081585146dc3c4cbc756bc5cec73eba6fc820492ee1f5ae9772bcf67"},
+        {"triple_logits/1536x768 K=2 lean", 2, true,
+         "435fe65ab74ae6eac7e170c8ed6ca0ba079c3c4ca9eae65f3acc221ca53ec674"},
+        {"triple_logits/1536x768 K=2", 2, false,
+         "0207877eb3c24519581a0a6c108f289b175eaa2e995a92d13f491952928ef0d3"},
+    };
+    for (const V& v : kPins) {
+        KMatvec s = kg_q8_triple_logits(1536, 768, false);
+        s.strip = v.strip;
+        s.lean = v.lean;
+        check_gen_sha(v.name, kg_matvec(s), v.hex);
+    }
+    {
+        // The three pieces the design owns: the depth extension first (the
+        // directive has to precede every other token), the pair store byte for
+        // byte the two-row family's, and the third row as the same q16 code
+        // carried in gl_FragDepth.
+        KMatvec s = kg_q8_triple_logits(1536, 768, false);
+        s.strip = 1;
+        const string t = kg_matvec(s);
+        CHECK(t.compare(0, 38, "#extension GL_EXT_frag_depth : enable\n") == 0);
+        CHECK(t.find("gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);") != string::npos);
+        CHECK(t.find("gl_FragDepthEXT=(clamp(floor((s2)*ws+0.5),-32768.0,32767.0)"
+                     "+32768.0)/65535.0;}") != string::npos);
+        CHECK(t.find("int r0=3*t;int r1=r0+1;int r2=r0+2;") != string::npos);
+        // The three rows share one activation decode and one weight plane pass.
+        CHECK_LL(count_sub(t, "vec4 xa=texture2D(X,"), 1);
+        CHECK_LL(count_sub(t, "texture2D(W,"), 3);
+    }
+    {
+        // The shape rule: only a tile that divides by 3, with the inline I16_2
+        // decode and no row-scale plane, has the family.  Everything else keeps
+        // the two-row kernel, and an empty text is how the caller finds out.
+        KMatvec ok = kg_q8_triple_logits(1536, 768, false);
+        CHECK(!kg_matvec(ok).empty());
+        CHECK(kg_supported(ok));
+        KMatvec s;
+        s = kg_q8_triple_logits(259, 640, false);       // void1's vocabulary
+        CHECK(kg_matvec(s).empty());
+        // 65001 = 42 x 1536 + 489 and 489 is 3 x 163, so opus/minecraft's short
+        // last tile *does* take the third lane; the odd vocabulary is void1's.
+        s = kg_q8_triple_logits(489, 768, false);
+        CHECK(!kg_matvec(s).empty());
+        s = kg_q8_triple_logits(490, 768, false);
+        CHECK(kg_matvec(s).empty());
+        s = kg_q8_triple_logits(256, 768, false);       // MiniMind3's short tile
+        CHECK(kg_matvec(s).empty());
+        s = kg_q8_triple_logits(1536, 768, true);       // the row-scale plane
+        CHECK(kg_matvec(s).empty());
+        s = kg_q8_triple_logits(1536, 768, false);
+        s.act = XFormat::I8_4;
+        CHECK(kg_matvec(s).empty());
+        s = kg_q8_triple_logits(1536, 768, false);
+        s.pack = KOutPack::Q16Pair;                     // the store is the axis
+        CHECK(kg_matvec(s).empty());
+        s = kg_q8_triple_logits(1536, 768, false);
+        s.strip = 7;                                    // does not divide 192
+        CHECK(kg_matvec(s).empty());
+    }
+}
+
 int main() {
     // The q4 builders read four pricing probes from the environment themselves;
     // the emitter only knows the shipped decode, so this golden runs unset.
@@ -987,6 +1057,7 @@ int main() {
     matrix_q8_add();
     matrix_q8_add_pair();
     matrix_q8_pair_logits();
+    triple_logits();
     matrix_q4_add4();
     matrix_q4_p2();
     matrix_q4_packed();

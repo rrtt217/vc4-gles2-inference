@@ -588,6 +588,12 @@ private:
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
+    // LOGITS_R3: the same head with a third row a fragment, carried in
+    // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
+    // for a spec the emitter refuses -- every shape outside kg_supported's
+    // triple-logits rule -- which is the caller's signal to keep the pair
+    // family rather than draw a kernel it does not have.
+    GLuint x_q8_triple_logits(int rows, int cols, bool wrow = false);
     // The qkv front's own entry: the same kernel, pinned to strip 1.  The
     // attention block used to call the builder directly, which is why qkv never
     // took the strip when the default moved to 2; this keeps its text (and the
@@ -601,6 +607,18 @@ private:
     bool logits_pair_ok(const vector<Mat>& tiles) const;
     void logits_pass(const vector<Mat>& tiles, GLuint x);
     vector<float> read_logits_full(const vector<Mat>& tiles);
+    // The logits plane's row mapping, in one place because the draw and the
+    // read-back must agree: with LOGITS_R3 on, a tile whose row count divides by
+    // 3 is drawn three rows a fragment and read back as rows 3t, 3t+1 from the
+    // colour texel and 3t+2 from the depth texel.  Every other tile -- an odd
+    // vocabulary (void1 259, opus/minecraft 489), a tile with a row scale, a
+    // non-I16_2 activation -- keeps the shipped two-row family.
+    bool logits_r3_tile(const Mat& m) const;
+    bool logits_r3_any(const vector<Mat>& tiles) const;
+    // Whether the last logits pass drew any three-row tile (the read-back's
+    // switch, and what makes the top-k and argmax paths fall back to the full
+    // read-back: they sample the colour plane as a two-rows-a-texel texture).
+    bool logits_r3_ = false;
 
     // Counter state.  Function pointers resolved through eglGetProcAddress:
     // GL_AMD_performance_monitor exports none through libGLESv2.
@@ -1013,7 +1031,14 @@ private:  // matvec input (qkv/wo/gate/logits)
     // LayerNorm's affine needs.
     static GLuint make_q16_pair2_texture(const vector<float>& x);
 
-    Target make_target(int w, int h);
+    // depth = true also attaches a DEPTH_COMPONENT24 texture of the same size
+    // (the third lane of the logits plane).  The depth attachment is free; what
+    // is not free is a depth clear, which no caller here does (every fragment
+    // writes every texel it owns).
+    Target make_target(int w, int h, bool depth = false);
+    // The DEPTH_COMPONENT24 texture a depth-carrying target attaches; it is in
+    // the scene ledger, so release_scene() owns it.
+    GLuint make_depth_texture(int w, int h);
 
     Target& target_for(int rows);
 
@@ -1116,6 +1141,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     void draw(const Mat& m, GLuint x, Target& t, int row = 0);
 
     vector<int32_t> read_i32(Target& t, int w, int h);
+    // The depth attachment, as the 24-bit integers the driver stores.  Mesa
+    // returns them in the high three bytes of the word on both machines
+    // measured (probes/store_ceiling_probe), so the low 24 bits are normalised
+    // here and no caller has to know.
+    vector<uint32_t> read_depth(Target& t, int w, int h);
     // A readback of the projection store: f32 reads the floats, i24 the
     // offset-binary layout at 1/256 (what read_i32 decodes).
     vector<float> read_proj(Target& t, int w, int h);

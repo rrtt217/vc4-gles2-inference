@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-178 switches: 33 permanent, 121 probe, 24 retired; 16 legacy spellings are translated.
+179 switches: 33 permanent, 122 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -128,6 +128,7 @@ same table with what *this* environment resolved to).
 | `CPU_FFN` | value | force the FFN onto the CPU (overrides GPU_LAYER's FFN) |
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
 | `GPU_FFN` | value | force the FFN onto the GPU |
+| `LOGITS_R3` | `=1` | the logits pass's third lane: three vocabulary rows a fragment, rows 3t and 3t+1 in the colour texel exactly as the pair family writes them and 3t+2 as (q16 + 32768) / 65535 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; a tile whose row count does not divide by 3, a row-scale plane and a non-I16_2 activation keep the shipped two-row family, and the top-k and argmax reductions fall back to the full read-back because they sample the colour plane; off is the shipped plane |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |

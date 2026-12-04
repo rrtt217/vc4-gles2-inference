@@ -30,6 +30,12 @@ enum class KFamily : uint8_t {
     // codec x shape table and no reader has to remember that the unprefixed
     // names meant q8.
     Q8PairLogits,  // two output rows a fragment, one q16 pair written
+    // Three output rows a fragment: rows 2t, 2t+1 exactly as the pair family
+    // writes them, and the third row as a q16 code in gl_FragDepth -- the
+    // fragment's one remaining store (docs/engine-internals.md, "The third
+    // lane").  The caller only asks for a tile whose row count divides by 3,
+    // and the depth attachment is a property of the target, not of this text.
+    Q8TripleLogits,
     // BiCrossGate's up matvec with the gate's projection store folded in: two
     // rows a fragment, one q8 dot each, the swiglu store carrying qz()*g/256.
     // The gate store is a *projection* (proj) read back through x_projdec.
@@ -92,6 +98,11 @@ enum class KOutPack : uint8_t {
     AddQ16,      // x_q16enc_at of (q16 matvec + q16 residual)
     AddRes,      // YST1Q/xs1 of (q16 matvec + residual) for the add families
     Proj,        // x_projenc(q16), the i24/f32 projection store
+    // The pair store unchanged in .rgba, plus the third row's q16 code as
+    // gl_FragDepth = (clamp(q) + 32768) / 65535.  The read-back decodes
+    // round(depth * 65535) - 32768; the 24-bit depth store is what makes that
+    // lossless (8 bits of headroom over the 16-bit code).
+    Q16PairDepth,
 };
 
 struct KMatvec {
@@ -150,6 +161,11 @@ struct KMatvec {
 // The shipped axes, one factory a family.  A caller that leaves the spec
 // untouched gets the K=1 text the hand-written builder emits.
 KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow);
+// The pair logits with the third row in gl_FragDepth.  rows must be a multiple
+// of 3 and the row scale plane is refused (a fragment would need a third scale
+// the pair fetches do not carry), so the caller keeps the two-row family for
+// those shapes.
+KMatvec kg_q8_triple_logits(int rows, int cols, bool wrow);
 KMatvec kg_q8_pair_swiglu(int rows, int cols, bool wrow, int hs);
 KMatvec kg_q8_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
 KMatvec kg_q8_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
@@ -197,6 +213,11 @@ KMatvec kg_q4_p2_add_p2(int rows, int cols);
 // pair/gate/P2, and i16 adds with a non-residual store.  They are fallbacks,
 // not emitted families.
 std::string kg_matvec(const KMatvec& s);
+
+// Whether the emitter knows this spec -- the same answer kg_matvec gives as an
+// empty string.  A caller that chooses between two families before building
+// either text asks this one instead of generating a kernel to throw away.
+bool kg_supported(const KMatvec& s);
 
 // The body's column steps at K=1.  A caller that owns the strip axis has to
 // pick a divisor of this before asking for text: the emitter refuses a strip

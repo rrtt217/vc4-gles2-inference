@@ -291,6 +291,33 @@ vector<int32_t> GPU::read_i32_rows(Target& t, int w, int y, int h){
         }
         return out;
 }
+// The depth attachment, as the integers the driver stores.  This is the third
+// lane's read-back (LOGITS_R3): the shader wrote (q16 + 32768) / 65535, the
+// store is 24-bit fixed point, and gpu_logits.cpp decodes
+// round(k / (2^24-1) * 65535) - 32768.  Mesa returns the 24-bit value in the
+// high three bytes of the word on both machines measured
+// (probes/store_ceiling_probe), so the low 24 bits are normalised here once and
+// no caller has to know which convention the driver used.
+vector<uint32_t> GPU::read_depth(Target& t, int w, int h){
+        bind_fbo(t.fbo);
+        viewport(0, 0, t.w, t.h);
+        vector<uint32_t> d((size_t)w * h);
+        note_sync();
+        while (glGetError() != GL_NO_ERROR) {}
+        glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, d.data());
+        if (GLenum e = glGetError()) {
+                fprintf(stderr, "read_depth: glReadPixels(GL_DEPTH_COMPONENT, GL_UNSIGNED_INT) "
+                                "refused on %dx%d (0x%04x)\n", w, h, e);
+                exit(1);
+        }
+        bool shifted = false;
+        for (size_t i = 0; i < d.size(); ++i)
+                if (d[i] > 0xffffffu) { shifted = true; break; }
+        if (shifted)
+                for (size_t i = 0; i < d.size(); ++i) d[i] >>= 8;
+        return d;
+}
+
 vector<float> GPU::read_proj(Target& t, int w, int h){
         if (proj_fmt_ == XFormat::F32) {
                 bind_fbo(t.fbo);

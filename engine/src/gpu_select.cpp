@@ -773,6 +773,21 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
         return p;
     }
 
+GLuint GPU::x_q8_triple_logits(int rows, int cols, bool wrow){
+        KMatvec s = kg_q8_triple_logits(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        s.lean = mv_lean();
+        // mv_gen_hard answers K=1 for a strip that does not divide the body and
+        // aborts on a spec the emitter does not know; the caller's rule
+        // (logits_r3_tile) is the same predicate as kg_supported's triple case,
+        // so a refusal here is a defect in that rule and not a fallback.
+        std::string key = "xq8t3_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+    }
+
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
         KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
         s.act = act_fmt_;

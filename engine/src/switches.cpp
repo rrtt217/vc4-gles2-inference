@@ -146,6 +146,8 @@ static const SwitchDef kSwitches[] = {
      "the generated q8 matvec body's two 2026-12-02 rewrites, off by default: one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only"},
     {"ROW2", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Place,
      "2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%)"},
+    {"LOGITS_R3", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "the logits pass's third lane: three vocabulary rows a fragment, rows 3t and 3t+1 in the colour texel exactly as the pair family writes them and 3t+2 as (q16 + 32768) / 65535 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; a tile whose row count does not divide by 3, a row-scale plane and a non-I16_2 activation keep the shipped two-row family, and the top-k and argmax reductions fall back to the full read-back because they sample the colour plane; off is the shipped plane"},
 
     // ---- Act: the activation streams' precision ----------------------------
     // The GPU streams (the uploaded h, the attention output, xb, xbf) are one

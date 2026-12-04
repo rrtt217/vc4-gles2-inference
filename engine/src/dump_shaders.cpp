@@ -109,6 +109,20 @@ vector<Case> cases() {
     add(v, "matvec_q8_pair_logits_259x640_i16_2", [] {
         KMatvec s = kg_q8_pair_logits(259, 640, false); s.strip = 1; return kg_matvec(s);
     });
+    // The third lane (LOGITS_R3) is off by default, and the digest set is the
+    // text the shipped paths emit: with the switch unset this table stays at
+    // 211 programs / 11325 bytes.  With it set, the three-row body is digested
+    // too, so a change to it is a text change like any other.
+    if (env_flag("LOGITS_R3")) {
+        add(v, "matvec_q8_triple_logits_1536x768_i16_2", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 2; s.lean = true;
+            return kg_matvec(s);
+        });
+        add(v, "matvec_q8_triple_logits_1536x768_i16_2_plain", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 1;
+            return kg_matvec(s);
+        });
+    }
     add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl", [] {
         KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0); s.strip = 1; s.lean = true; return kg_matvec(s);
     });

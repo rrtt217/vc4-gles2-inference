@@ -961,12 +961,38 @@ which is why the colour path does not clear either.  Reading the lane back costs
 `glDepthFunc(GL_ALWAYS)` + `glDepthMask(GL_TRUE)` are required; a real `LESS`
 test against a cleared 1.0 would drop the row whose code is `-32768`.
 
-**What shipping it would take**, in the order the work has to happen: a
-`rows_per_frag = 3` family in `kernel_gen` with the pair store unchanged and
-`#extension GL_EXT_frag_depth` in the prelude; a DEPTH_COMPONENT24 attachment on
-every target that runs it; the depth state in the draw path; the row-triple
-layout in the upload (rows `2t, 2t+1` become `3t, 3t+1, 3t+2`, the third in the
-depth plane) and `rows/2` becoming `(rows+2)/3`; every reader of a row pair;
-and the odd-row shapes (259 and 489 are not divisible by 3, so they keep the
-two-row family).  Extending the FFN gate from four lanes to six by the same
-trick is a separate measurement: six is untested, and eight was the 1.94x loss.
+**It ships for the logits plane only, as `LOGITS_R3`, off by default.**  The
+logits plane is the one pass where the third lane is free of consequences: its
+only consumers are the read-back and the Top-K reduction, it has no residual to
+add, and its tile is a whole vocabulary row block, so the layout is decided once
+a pass.  Four pieces, and each one is load-bearing:
+
+- **The family.**  `kernel_gen`'s `Q8TripleLogits`: the pair-logits column loop
+  with a third accumulator, the pair store `x_p2_stq` unchanged in `.rgba` and
+  `gl_FragDepthEXT = (clamp(q) + 32768) / 65535`, where `q` is the same q16 the
+  pair store writes (so the lean body's `-128*xsum` fold applies to all three
+  rows).  The extension directive is the shader's **first line** -- it must
+  precede every other token -- and the spelling is the probe's ESSL 1.00 one,
+  which works under the engine's forced ES 3.0 context on both machines.
+- **The attachment.**  `make_target(w, h, depth)` adds a `DEPTH_COMPONENT24`
+  texture of the same size, registered in the scene ledger like every other
+  texture.  The attachment alone is free.
+- **The state, in the draw path.**  `GL_DEPTH_TEST` on, `GL_ALWAYS`, a true
+  depth mask, and **no depth clear, ever**: every fragment writes every texel it
+  owns, and a clear is 0.9-1.0 ms a draw.  With the test off the store is
+  dropped without an error, which is the failure this state exists to prevent.
+- **The mapping.**  Rows `3t`, `3t+1` in the colour texel, `3t+2` in the depth
+  texel, and the read-back decodes `round(k / (2^24-1) * 65535) - 32768`.
+
+A tile whose row count does not divide by 3 (void1's 259) keeps the shipped
+two-row family, and so does a tile with a row-scale plane or a non-I16_2
+activation.  The rule is one function, `logits_r3_tile()`, asked by the draw and
+by the read-back, so the two cannot disagree; the pass is therefore mixed, not
+all-or-nothing -- MiniMind3's four 1536-row tiles take the third lane and its
+256-row last tile keeps the pair.  The Top-K and GPU-argmax reductions sample the
+colour plane as a two-rows-a-texel texture and have no depth sampler, so a pass
+with any three-row tile falls back to the full read-back the greedy and
+`--ppl` paths already use.
+
+Extending the FFN gate from four lanes to six by the same trick is a separate
+measurement: six is untested, and eight was the 1.94x loss.

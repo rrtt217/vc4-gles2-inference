@@ -217,6 +217,8 @@ const char* kT3Dec =
     "uintBitsToFloat(0x3F800000u|(((u>>7)&1u)<<31))*float((u>>6)&1u));}\n";
 
 const char* const kPairLogitsAcc[] = {"s0", "s1"};
+// The third lane: the pair's two accumulators and the depth row's.
+const char* const kTripleLogitsAcc[] = {"s0", "s1", "s2"};
 const char* const kPairSwigluAcc[] = {"s10", "s20", "s11", "s21"};
 const char* const kPairSwiglu4Acc[] = {"s10", "s20", "s11", "s21", "s12", "s22", "s13", "s23"};
 const char* const kPairFusedAcc[] = {"s1", "s2"};
@@ -296,6 +298,7 @@ struct Emit {
         if (!s.lean || s.act != XFormat::I16_2 || !s.inline_decode) return false;
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8TripleLogits:
             case KFamily::Q8PairFused:
                 return true;
             case KFamily::Q8AddPair:
@@ -358,6 +361,10 @@ struct Emit {
             case KFamily::Q8PairSwiglu:
                 out += "float wt0=" + row_coord("r0") + ",wt1=" + row_coord("r1") + ";";
                 break;
+            case KFamily::Q8TripleLogits:
+                out += "float wt0=" + row_coord("r0") + ",wt1=" + row_coord("r1") +
+                       ",wt2=" + row_coord("r2") + ";";
+                break;
             case KFamily::Q8AddPair:
                 out += "float wt0=" + row_coord("r0") + ",wt1=" +
                        row_coord("min(r1," + to_string(s.rows - 1) + ")") + ";";
@@ -390,6 +397,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::Q8PairLogits:
             case KFamily::Q8FfnMulgate: return kPairLogitsAcc;
+            case KFamily::Q8TripleLogits: return kTripleLogitsAcc;
             case KFamily::Q8PairSwiglu: return s.rows_per_frag == 4 ? kPairSwiglu4Acc : kPairSwigluAcc;
             case KFamily::Q8PairFused: return kPairFusedAcc;
             case KFamily::Q8Add:
@@ -428,6 +436,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::Q8PairLogits:
             case KFamily::Q8FfnMulgate: return 2;
+            case KFamily::Q8TripleLogits: return 3;
             case KFamily::Q8PairSwiglu: return s.rows_per_frag == 4 ? 8 : 4;
             case KFamily::Q8PairFused: return 2;
             case KFamily::Q8Add: return 1;
@@ -498,6 +507,30 @@ struct Emit {
                acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
                "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
                acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
+    }
+    // The pair-logits loop with one more chain: the same two weight rows and
+    // one activation decode, plus the row that leaves through gl_FragDepth.
+    // Only the inline I16_2 spelling exists -- a column step's decode is shared
+    // by three rows here, and the generic X4Q form was never priced -- so
+    // kg_supported refuses every other activation.
+    string body_triple_logits(int k) const {
+        if (lean_body()) {
+            return act_named_lean(k, "0.5") + "xsum+=a0+a1+a2+a3;"
+                   "vec4 c=texture2D(W," + lean_coord(k, "wt0") + ");vec4 w=c*255.0;" +
+                   acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+                   "c=texture2D(W," + lean_coord(k, "wt1") + ");w=c*255.0;" +
+                   acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
+                   "c=texture2D(W," + lean_coord(k, "wt2") + ");w=c*255.0;" +
+                   acc("s2", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
+        }
+        const string w0 = coord(k, "r0"), w1 = coord(k, "r1"), w2 = coord(k, "r2");
+        return act_named(k, "0.5") +
+               "vec4 c=texture2D(W," + w0 + ");vec4 w=c*255.0-128.0;" +
+               acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
+               "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
+               acc("s1", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
+               "c=texture2D(W," + w2 + ");w=c*255.0-128.0;" +
+               acc("s2", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;";
     }
     // shaders_q8.cpp's matvec_q8_ffn_mulgate: BiCrossGate's up matvec with the
     // gate's projection store folded in.  Two output rows a fragment, one
@@ -1090,6 +1123,7 @@ struct Emit {
     string body(int k) const {
         switch (s.family) {
             case KFamily::Q8PairLogits: return body_pair_logits(k);
+            case KFamily::Q8TripleLogits: return body_triple_logits(k);
             case KFamily::Q8FfnMulgate: return body_q8_ffn_mulgate(k);
             case KFamily::Q8PairSwiglu:
                 if (s.lowreg) return body_pair_swiglu_lowreg(k);
@@ -1265,6 +1299,16 @@ struct Emit {
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
                        kDec16A + kDec16B + kEnc16Mul;
+            case KFamily::Q8TripleLogits:
+                // The third lane needs the fragment-depth extension, and the
+                // directive has to precede every other token, so it is the
+                // shader's first line.  The spelling is the one
+                // probes/three_lane_probe measured under this engine's forced
+                // ES 3.0 context on both machines: ESSL 1.00 text plus
+                // GL_EXT_frag_depth, whose output name is gl_FragDepthEXT.
+                return "#extension GL_EXT_frag_depth : enable\n"
+                       "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
+                       kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8PairSwiglu:
                 if (!s.inline_decode || s.act != XFormat::I16_2)
                     return head(s.act) + hid_scale_def(s.hs) +
@@ -1408,6 +1452,11 @@ struct Emit {
             case KFamily::Q8PairLogits:
                 return string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
                        (s.wrow ? "vec2 s=wsr2(r0);" : "");
+            case KFamily::Q8TripleLogits:
+                // Three whole rows per fragment: the family is only emitted for
+                // a tile whose row count divides by 3, so no row is clamped.
+                return "void main(){int t=int(gl_FragCoord.x);int r0=3*t;int r1=r0+1;"
+                       "int r2=r0+2;";
             case KFamily::Q8FfnMulgate:
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");";
@@ -1507,6 +1556,21 @@ struct Emit {
                            "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
+            }
+            case KFamily::Q8TripleLogits: {
+                // The pair store is the two-row family's text, unchanged; the
+                // third row is the same q16 code enc16 would write (its first
+                // line), carried as a normalised depth.  The probe priced this
+                // encoding: 0.0020 LSB of store quantisation plus 0.0039 from
+                // the highp divide, against a 24-bit store -- exact for all
+                // 65536 codes, and row for row identical to the pair kernel.
+                const string C0 = lean_body() ? "s0-128.0*xsum" : "s0";
+                const string C1 = lean_body() ? "s1-128.0*xsum" : "s1";
+                const string C2 = lean_body() ? "s2-128.0*xsum" : "s2";
+                return "vec2 p1=enc16(" + C0 + ",ws),p2=enc16(" + C1 + ",ws);"
+                       "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);"
+                       "gl_FragDepthEXT=(clamp(floor((" + C2 +
+                       ")*ws+0.5),-32768.0,32767.0)+32768.0)/65535.0;}";
             }
             case KFamily::Q8FfnMulgate: {
                 const string S0 = s.wrow ? "wsr(r0)" : "ws", S1 = s.wrow ? "wsr(r1)" : "ws";
@@ -1909,7 +1973,7 @@ bool kg_residual_ok(XFormat res, XFormat out) {
     return x_can_residual(res) && (out == res || x_can_residual(out));
 }
 
-bool kg_supported(const KMatvec& s) {
+bool kg_supported_impl(const KMatvec& s) {
     if (s.rows <= 0 || s.cols <= 0 || s.strip < 1) return false;
     const int steps = kg_steps(s);
     if (steps <= 0 || steps % s.strip) return false;
@@ -1928,6 +1992,19 @@ bool kg_supported(const KMatvec& s) {
             return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 &&
                    s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.bias &&
+                   s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q8TripleLogits:
+            // Three rows a fragment, the pair store unchanged and the third row
+            // in the depth buffer.  A tile must divide by 3: the reader maps row
+            // 3t and 3t+1 to the colour texel and 3t+2 to the depth texel, so a
+            // phantom row at the end would be a real row read from the wrong
+            // plane.  The row-scale plane is refused because the pair's two
+            // wsr() fetches carry two scales and a third row would need one the
+            // fragment does not fetch; both shapes keep the two-row family.
+            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+                   s.inline_decode && s.cols % 4 == 0 && s.rows >= 3 &&
+                   s.rows % 3 == 0 && s.rows_per_frag == 3 &&
+                   s.pack == KOutPack::Q16PairDepth && !s.wrow && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8PairSwiglu:
             if (s.rows_per_frag == 4)
@@ -2102,6 +2179,11 @@ bool kg_supported(const KMatvec& s) {
 
 }  // namespace
 
+// The public form (kernel_gen.h): the same answer kg_matvec gives as an empty
+// string.  A caller that must choose between two families before it builds
+// either text asks here, so the choice and the emitter cannot disagree.
+bool kg_supported(const KMatvec& s) { return kg_supported_impl(s); }
+
 KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow) {
     KMatvec s;
     s.family = KFamily::Q8PairLogits;
@@ -2110,6 +2192,17 @@ KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow) {
     s.wrow = wrow;
     s.rows_per_frag = 2;
     s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q8_triple_logits(int rows, int cols, bool wrow) {
+    KMatvec s;
+    s.family = KFamily::Q8TripleLogits;
+    s.rows = rows;
+    s.cols = cols;
+    s.wrow = wrow;
+    s.rows_per_frag = 3;
+    s.pack = KOutPack::Q16PairDepth;
     return s;
 }
 
@@ -2532,7 +2625,7 @@ KMatvec kg_q4_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool
 int kg_matvec_steps(const KMatvec& s) { return kg_steps(s); }
 
 std::string kg_matvec(const KMatvec& s) {
-    if (!kg_supported(s)) return std::string();
+    if (!kg_supported_impl(s)) return std::string();
     // The merged FFN families have no strip axis and spell their whole main, so
     // they do not go through Emit's body-a-step loop.
     if (s.family == KFamily::Q8PairSwigluMerged) return emit_pair_swiglu_merged(s);
@@ -2545,7 +2638,7 @@ std::string kg_matvec(const KMatvec& s) {
 }
 
 int kg_matvec_budget(const KMatvec& s) {
-    if (!kg_supported(s)) return 0;
+    if (!kg_supported_impl(s)) return 0;
     // Per strip step: four fetches, two coordinate evaluations, four decode
     // moves and eight multiply-adds (paired into four instructions) -- the
     // pair-logits reference the audit prints next to the measured exec cycles.

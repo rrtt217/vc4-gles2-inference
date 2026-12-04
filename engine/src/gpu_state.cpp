@@ -23,6 +23,12 @@
 #include <string>
 #include <vector>
 
+// GLES2's headers carry GL_DEPTH_COMPONENT16 and no 24-bit form; the number is
+// the one gl2ext.h spells GL_DEPTH_COMPONENT24_OES.
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+
 // Scene ledgers, private to this file: nothing outside the release path may walk
 // them (a texture is owned by whichever factory made it).
 static std::vector<GLuint> g_scene_tex;
@@ -652,7 +658,39 @@ GLuint GPU::make_q16_texture(const vector<float>& x){
         return make_texture((int)x.size(), 1, data.data());
     }
 
-Target GPU::make_target(int w, int h){
+// A DEPTH_COMPONENT24 texture, the one surface the RGBA8 upload path cannot
+// make.  Only the three-row logits plane asks for one (LOGITS_R3): the third
+// row of every fragment leaves through gl_FragDepth, so the depth store is data.
+// probes/store_ceiling_probe read the store back (0xffffff levels) and
+// probes/three_lane_probe priced the attachment as free; the texture goes into
+// the scene ledger like every other texture, so release_scene() deletes it and a
+// model swap cannot leak it.
+GLuint GPU::make_depth_texture(int w, int h){
+        GLuint t = 0;
+        glGenTextures(1, &t); g_scene_tex.push_back(t);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t);
+        gl_state_forget_bindings();
+        while (glGetError() != GL_NO_ERROR) {}
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT,
+                     GL_UNSIGNED_INT, nullptr);
+        if (GLenum e = glGetError()) {
+                cerr << "texture upload failed: DEPTH_COMPONENT24 " << w << "x" << h
+                     << " (0x" << hex << e << dec << "), " << g_scene_tex.size()
+                     << " textures / " << g_tex_bytes << " B so far\n";
+                report_mem("depth texture upload");
+                exit(1);
+        }
+        // The driver allocates a 32-bit word per texel for a 24-bit depth
+        // attachment; the ledger is a footprint, so it counts that.
+        g_tex_bytes += (size_t)w * h * 4;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        return t;
+    }
+
+Target GPU::make_target(int w, int h, bool depth){
         if (w <= 0 || h <= 0 || w > max_target_dim_ || h > max_target_dim_) {
             cerr << "target " << w << "x" << h
                  << " exceeds GL target limit " << max_target_dim_ << "\n";
@@ -660,9 +698,13 @@ Target GPU::make_target(int w, int h){
         }
         Target t; t.w = w; t.h = h;
         t.tex = make_texture(w, h, nullptr);
+        if (depth) t.depth = make_depth_texture(w, h);
         glGenFramebuffers(1, &t.fbo); g_scene_fbo.push_back(t.fbo);
         bind_fbo(t.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+        if (depth)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                                   t.depth, 0);
         const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             const GLenum err = glGetError();
@@ -670,12 +712,17 @@ Target GPU::make_target(int w, int h){
             glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
             glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_rb);
             glGetIntegerv(GL_MAX_VIEWPORT_DIMS, max_vp);
+            GLint depth_bits = 0;
+            if (depth) glGetIntegerv(GL_DEPTH_BITS, &depth_bits);
             cerr << "FBO incomplete: " << w << "x" << h
+                 << (depth ? " depth24" : "")
                  << " status 0x" << hex << status << dec
                  << " glerr 0x" << hex << err << dec
                  << " max_tex " << max_tex << " max_rb " << max_rb
                  << " max_viewport " << max_vp[0] << "x" << max_vp[1]
-                 << " tex " << t.tex << ", textures " << g_scene_tex.size()
+                 << " tex " << t.tex << (depth ? " depth tex " + std::to_string(t.depth) : "")
+                 << " depth_bits " << depth_bits
+                 << ", textures " << g_scene_tex.size()
                  << " / " << g_tex_bytes << " B\n";
             report_mem("FBO incomplete");
             exit(1);

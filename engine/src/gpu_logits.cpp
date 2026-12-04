@@ -8,9 +8,36 @@
 #include "xformat.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+namespace {
+
+// LOGITS_R3: the logits plane's third lane (docs/test-hooks.md).  Off by
+// default, and latching: the draw, the read-back and the two GPU reductions must
+// agree for a whole run, and the target's attachments are chosen once.
+bool logits_r3_on(){
+    static const bool on = env_flag("LOGITS_R3");
+    return on;
+}
+
+// A depth word back to the q16 code the shader wrote.  The store is 24-bit
+// fixed point, so the value is round(k / (2^24-1) * 65535) - 32768; 8 bits of
+// headroom over a 16-bit code means every one of the 65536 codes survives
+// (probes/three_lane_probe checked 12 of 12 rows, rails included).
+int depth_code(uint32_t k24){
+    const double d = (double)k24 / 16777215.0;
+    int n = (int)floor(d * 65535.0 + 0.5);
+    if (n < 0) n = 0;
+    if (n > 65535) n = 65535;
+    return n - 32768;
+}
+
+}  // namespace
 
 bool GPU::logits_pair() const{
         if (getenv("LOGITS_SPLIT")) return false;
@@ -24,17 +51,60 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
         return true;
     }
 
+// Three rows a fragment, or the shipped two: the one rule, evaluated by the
+// draw and by the read-back so they cannot disagree.  A tile whose row count
+// does not divide by 3 (void1 259, opus/minecraft 489, MiniMind3's short last
+// tile at 256), a tile with a per-row scale plane and any activation that is
+// not I16_2 keep the pair family -- the third lane's reader assumes the triple
+// layout and only those shapes have it.
+bool GPU::logits_r3_tile(const Mat& m) const{
+        return logits_r3_on() && act_fmt_ == XFormat::I16_2 && m.cols % 4 == 0 &&
+               m.rows >= 3 && m.rows % 3 == 0 && !m.has_row_scale();
+}
+
+bool GPU::logits_r3_any(const vector<Mat>& tiles) const{
+        for (size_t i = 0; i < tiles.size(); ++i)
+                if (logits_r3_tile(tiles[i])) return true;
+        return false;
+}
+
 void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
         CpuScope cs(this, CPU_LOGITS);   // PROFILE_CPU
         const int rows = (int)tiles.size();
         if (logits_pair_ok(tiles)) {
-            if (logits_target_.tex == 0 || logits_target_.h != rows || logits_target_.w != kLogitsGridPacked)
-                logits_target_ = make_target(kLogitsGridPacked, rows);
+            // The plane's shape in fragments.  A pair tile is (rows+1)/2 wide
+            // and a triple tile (rows+2)/3, and they share one target (and so
+            // one depth attachment).  With the third lane off the width is
+            // kLogitsGridPacked exactly as before -- the Top-K kernels divide
+            // the vocabulary index by that stride, so it may not shrink.
+            bool r3 = false;
+            int tw = kLogitsGridPacked;
+            for (int i = 0; i < rows; ++i) {
+                const int n = tiles[i].rows;
+                const bool t3 = logits_r3_tile(tiles[i]);
+                r3 = r3 || t3;
+                tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
+            }
+            logits_r3_ = r3;
+            if (logits_target_.tex == 0 || logits_target_.h != rows || logits_target_.w != tw ||
+                (r3 && logits_target_.depth == 0))
+                logits_target_ = make_target(tw, rows, r3);
             logits_packed_ = true;
+            // The depth state is load-bearing, not decoration: with the test
+            // disabled the driver drops every depth store (the same shader, 15%
+            // faster, no third row), so GL_DEPTH_TEST + GL_ALWAYS + a true mask
+            // are what make the lane exist.  GL_ALWAYS rather than a real test
+            // because the row whose code is -32768 must still reach the store.
+            // There is no depth clear: every fragment writes every texel it
+            // owns, which is also why the colour path does not clear, and a
+            // clear costs 0.9-1.0 ms a draw.
+            if (r3) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
             for (int i = 0; i < rows; ++i) {
                 const Mat& m = tiles[i];
                 const bool wr = m.has_row_scale();
-                GLuint p = x_q8_pair_logits(m.rows, m.cols, wr);
+                const bool t3 = logits_r3_tile(m);
+                GLuint p = t3 ? x_q8_triple_logits(m.rows, m.cols, wr)
+                              : x_q8_pair_logits(m.rows, m.cols, wr);
                 bind_fbo(logits_target_.fbo);
                 use_program(p);
                 bind_tex(0, m.tex); set_sampler(p, "W", 0);
@@ -42,9 +112,10 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 uniform1f(uloc(p, "ws"), m.scale);
                 if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
                 setup_attrib(p);
-                viewport(0, i, (m.rows + 1) / 2, 1);
+                viewport(0, i, t3 ? (m.rows + 2) / 3 : (m.rows + 1) / 2, 1);
                 draw_tri();
             }
+            if (r3) glDisable(GL_DEPTH_TEST);
             return;
         }
         if (logits_target_.tex == 0 || logits_target_.h != rows || logits_target_.w != kLogitsGrid)
@@ -74,6 +145,19 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
         // tile pipeline does not order that sample after the FBO renders, so
         // finish the logits pass before starting Top-K.
         if (needs_finish()) { glFlush(); glFinish(); }
+
+        // The third lane leaves a third of the vocabulary in the depth plane,
+        // and both reductions below sample the *colour* plane as a
+        // two-rows-a-texel texture.  Rather than teach them a second sampler,
+        // the candidate path answers "not complete": chat.cpp then samples the
+        // full read-back, which knows the plane's layout.  Greedy and --ppl
+        // already take the full read-back, so only top-k sampling pays this, and
+        // only with the switch on.
+        if (logits_r3_) {
+            CandidateResult res;
+            res.full = read_logits_full(tiles);
+            return res;
+        }
 
         if (getenv("TOPK_FAST")) {
             const int chunk = 16;
@@ -239,6 +323,10 @@ bool GPU::logits_argmax_ok(const vector<Mat>& tiles) const{
         // read-back even when the flag is set.
         const char* v = getenv("GPU_ARGMAX");
         if (!(v && strcmp(v, "1") == 0)) return false;
+        // The reduction reads the colour plane at the pair layout, so a plane
+        // with any three-row tile in it has no GPU argmax; the caller falls back
+        // to read_logits_full + max_element, which is what greedy already does.
+        if (logits_r3_any(tiles)) return false;
         return logits_pair_ok(tiles);
     }
 
@@ -419,13 +507,35 @@ vector<float> GPU::read_logits_full(const vector<Mat>& tiles){
             vector<uint8_t> b((size_t)w * rows * 4);
             note_sync();
             glReadPixels(0, 0, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+            // The third lane's rows leave through the depth attachment, one
+            // depth read for the whole plane (the probe priced it at ~0.13 ms a
+            // token).  A tile that the pass drew as a pair is read from colour
+            // exactly as before, which is what keeps an odd vocabulary working.
+            vector<uint32_t> d;
+            if (logits_r3_ && logits_target_.depth)
+                d = read_depth(logits_target_, w, rows);
             for (int i = 0; i < rows; ++i) {
                 const int n = tiles[i].rows;
+                const bool r3 = logits_r3_ && !d.empty() && logits_r3_tile(tiles[i]);
                 for (int j = 0; j < n; ++j) {
-                    const int t = j / 2, half = j - t * 2;
-                    const size_t o = ((size_t)i * w + t) * 4 + (half ? 2 : 0);
-                    int v = (int)b[o] * 256 + b[o + 1];
-                    if (v >= 32768) v -= 65536;
+                    int v;
+                    if (r3) {
+                        // Rows 3t, 3t+1 in the colour texel, 3t+2 in the depth
+                        // texel of the same fragment.
+                        const int t = j / 3, k = j - 3 * t;
+                        if (k == 2) {
+                            v = depth_code(d[(size_t)i * w + t]);
+                        } else {
+                            const size_t o = ((size_t)i * w + t) * 4 + k * 2;
+                            v = (int)b[o] * 256 + b[o + 1];
+                            if (v >= 32768) v -= 65536;
+                        }
+                    } else {
+                        const int t = j / 2, half = j - t * 2;
+                        const size_t o = ((size_t)i * w + t) * 4 + (half ? 2 : 0);
+                        v = (int)b[o] * 256 + b[o + 1];
+                        if (v >= 32768) v -= 65536;
+                    }
                     out.push_back((float)v / ACT_SCALE);
                 }
             }

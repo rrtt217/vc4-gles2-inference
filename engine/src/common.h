@@ -137,6 +137,11 @@ inline const void* mat_borrowed_ptr(const Mat& m) {
 
 struct Target {
     GLuint tex = 0, fbo = 0;
+    // A DEPTH_COMPONENT24 attachment of the same size, or 0 when the target has
+    // none.  Only the three-row logits plane asks for one (LOGITS_R3): its
+    // third row leaves through gl_FragDepth, so the fragment's depth store is
+    // data.  Everything else draws into a colour-only target exactly as before.
+    GLuint depth = 0;
     int w = 0, h = 0;
 };
 
