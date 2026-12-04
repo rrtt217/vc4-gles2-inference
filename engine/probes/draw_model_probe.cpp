@@ -867,6 +867,203 @@ static void phase_uv() {
     printf("  256 byte values, %ld differ from n/255.0 (worst %ld of 1/65536)\n", bad, worst);
 }
 
+
+// ---- the two shapes the qkv lane changes, priced one at a time -----------
+// A 512x1 plane is what the qkv front writes (1536 rows / 3).  Two things about
+// it are new with the lane and neither is in the model: a DEPTH attachment on a
+// ONE-ROW target, and a reader fragment that must choose between the colour
+// plane and the depth plane.
+static const char* kShapeFetch =
+    "precision highp float;uniform sampler2D S;uniform float W;"
+    "void main(){float i=floor(gl_FragCoord.x);"
+    "gl_FragColor=texture2D(S,vec2((i+0.5)/W,0.5));}\n";
+static const char* kShapePlain =
+    "precision highp float;"
+    "void main(){gl_FragColor=vec4(0.25,0.5,0.75,1.0);}\n";
+// The reader: one fetch for a pair row, a second texture when the row is the
+// lane.  Both fetches are in the text, as the engine's reader has them.
+static const char* kShapeReader =
+    "precision highp float;uniform sampler2D C;uniform sampler2D D;"
+    "uniform float W;uniform float LANE;"
+    "void main(){float i=floor(gl_FragCoord.x);"
+    "vec2 y=vec2((floor(i/2.0)+0.5)/W,0.5);"
+    "vec4 c=texture2D(C,y);"
+    "float k=mod(i,3.0);"
+    "vec4 d=texture2D(D,y);"
+    "gl_FragColor=(k==2.0&&LANE>0.5)?d:c;}\n";
+
+static bool g_toggle = false;   // set the depth state inside the loop, a draw
+static bool g_flush = false;    // a submit a draw: one job a draw, as the engine runs
+
+static bool g_alt = false;   // alternate two targets: every draw a new job and a cold tile
+
+static void shape_arm(const char* name, int w, int frags, bool depth, int depth_mode,
+                      const char* fs, float lane) {
+    Tgt t = make_target(w, 1, depth);
+    Tgt t2 = make_target(w, 1, depth);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, frags, 1);
+    if (depth && depth_mode > 0) {
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+    } else {
+        glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
+    }
+    Tgt src = make_target(w, 1, false);
+    string log;
+    Prog p = build_raw(fs, log);
+    if (!p.p) { printf("shape program failed: %s\n", log.c_str()); return; }
+    glUseProgram(p.p);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src.tex);
+    glUniform1i(glGetUniformLocation(p.p, "S"), 0);
+    glUniform1i(glGetUniformLocation(p.p, "C"), 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depth ? t.depth : src.tex);
+    glUniform1i(glGetUniformLocation(p.p, "D"), 1);
+    glUniform1f(glGetUniformLocation(p.p, "W"), (float)w);
+    glUniform1f(glGetUniformLocation(p.p, "LANE"), lane);
+    vector<double> v;
+    for (int r = 0; r < 5; ++r) {
+        glFinish();
+        auto t0 = chrono::steady_clock::now();
+        for (int k = 0; k < 200; ++k) {
+            if (g_alt) glBindFramebuffer(GL_FRAMEBUFFER, (k & 1) ? t2.fbo : t.fbo);
+            if (g_toggle && depth && depth_mode > 0) {
+                // What the engine does per draw: the depth state around the
+                // draw, because a plane that is not the lane must not carry it.
+                glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
+            } else {
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+            // The engine draws once into each plane and then submits; a loop of
+            // 200 draws into one FBO is ONE job, so its tile (and its ZS tile)
+            // is stored once.  A flush a draw is the only way this arm prices
+            // what the engine pays.
+            if (g_flush) glFlush();
+        }
+        glFinish();
+        v.push_back(chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count() / 200);
+    }
+    qsort(v.data(), v.size(), sizeof(double), cmp_d);
+    printf("%-34s %5d frags  %8.4f ms/draw (min %8.4f)\n", name, frags, v[v.size() / 2], v.front());
+    glDisable(GL_DEPTH_TEST);
+    glDeleteFramebuffers(1, &t.fbo); glDeleteTextures(1, &t.tex);
+    if (t.depth) glDeleteTextures(1, &t.depth);
+    glDeleteFramebuffers(1, &src.fbo); glDeleteTextures(1, &src.tex);
+}
+
+static void phase_shape() {
+    printf("-- shape: a 512x1 plane with and without a depth attachment, and a lane reader\n");
+    shape_arm("qkv-shape colour only", 512, 512, false, 0, kShapePlain, 0.0f);
+    shape_arm("qkv-shape +attach test off", 512, 512, true, 0, kShapePlain, 0.0f);
+    shape_arm("qkv-shape +ZS test on", 512, 512, true, 1, kShapePlain, 0.0f);
+    shape_arm("qkv-shape +ZS, fetch", 512, 512, true, 1, kShapeFetch, 0.0f);
+    g_toggle = true;
+    shape_arm("qkv-shape +ZS toggle/draw", 512, 512, true, 1, kShapePlain, 0.0f);
+    shape_arm("qkv-shape +ZS+fetch toggle/draw", 512, 512, true, 1, kShapeFetch, 0.0f);
+    g_toggle = false;
+    printf("-- one job a draw (a flush a draw), which is how the engine runs\n");
+    g_flush = true;
+    shape_arm("job/draw colour only", 512, 512, false, 0, kShapePlain, 0.0f);
+    shape_arm("job/draw +attach test off", 512, 512, true, 0, kShapePlain, 0.0f);
+    shape_arm("job/draw +ZS test on", 512, 512, true, 1, kShapePlain, 0.0f);
+    shape_arm("job/draw +ZS+fetch", 512, 512, true, 1, kShapeFetch, 0.0f);
+    shape_arm("job/draw colour only+fetch", 512, 512, false, 0, kShapeFetch, 0.0f);
+    g_flush = true;
+    g_alt = true;
+    printf("-- two targets alternating, a flush a draw: a cold job and cold tiles\n");
+    shape_arm("alt colour only", 512, 512, false, 0, kShapePlain, 0.0f);
+    shape_arm("alt +attach test off", 512, 512, true, 0, kShapePlain, 0.0f);
+    shape_arm("alt +ZS test on", 512, 512, true, 1, kShapePlain, 0.0f);
+    g_alt = false;
+    g_flush = false;
+    printf("-- reader: 384 fragments, one fetch against the lane's two\n");
+    shape_arm("reader pair (1 fetch)", 512, 384, false, 0, kShapeReader, 0.0f);
+    shape_arm("reader triple (2 fetches)", 512, 384, true, 1, kShapeReader, 1.0f);
+    printf("-- reader at the V-writer's shape\n");
+    shape_arm("reader pair 768 frags", 512, 768, false, 0, kShapeReader, 0.0f);
+    shape_arm("reader triple 768 frags", 512, 768, true, 1, kShapeReader, 1.0f);
+}
+
+
+// ---- is the reader's cost the plane it samples, or the lane? ------------
+// The engine's readers sample the qkv plane's DEPTH attachment right after the
+// qkv draw wrote it.  Three arms, one writer draw each iteration and one reader
+// draw after it, all with a flush between so every draw is its own job:
+//
+//   reader -> the live DEPTH attachment   (the lane's shape)
+//   reader -> the live COLOUR attachment  (the pair shape)
+//   reader -> a STALE plane of the same size, written once
+//
+// The depth arm minus the colour arm is the depth-specific term; the stale arm
+// is the no-dependency floor.  A shadow/blit copy inside Mesa would land in the
+// depth arm only, and -- unlike an ioctl count -- this measures it.
+static const char* kReaderOne =
+    "precision highp float;uniform sampler2D S;uniform float W;uniform float H;"
+    "void main(){float i=floor(gl_FragCoord.x);"
+    "vec2 y=vec2((i+0.5)/W,0.5);gl_FragColor=texture2D(S,y);}\n";
+
+static void copy_arm(const char* name, int which) {   // 0 depth, 1 colour, 2 stale
+    const int W = 598, H = 768;
+    Tgt f = make_target(W, H, true);
+    Tgt stale = make_target(W, H, false);
+    Tgt dst = make_target(H, 1, false);
+    string log;
+    Prog pw = build_raw(kShapePlain, log);       // writes colour (+depth, test on)
+    Prog pr = build_raw(kReaderOne, log);
+    if (!pw.p || !pr.p) { printf("copy program failed: %s\n", log.c_str()); return; }
+    // fill the stale plane once
+    glBindFramebuffer(GL_FRAMEBUFFER, stale.fbo);
+    glViewport(0, 0, W, H);
+    glUseProgram(pw.p);
+    glDisable(GL_DEPTH_TEST);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    GLuint src = which == 0 ? f.depth : which == 1 ? f.tex : stale.tex;
+    vector<double> v;
+    for (int r = 0; r < 5; ++r) {
+        glFinish();
+        auto t0 = chrono::steady_clock::now();
+        for (int k = 0; k < 100; ++k) {
+            // the writer: the whole plane, depth stored with colour
+            glBindFramebuffer(GL_FRAMEBUFFER, f.fbo);
+            glViewport(0, 0, W, H);
+            glUseProgram(pw.p);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
+            glFlush();
+            // the reader: one texel a fragment, from whichever plane
+            glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
+            glViewport(0, 0, H, 1);
+            glUseProgram(pr.p);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, src);
+            glUniform1i(glGetUniformLocation(pr.p, "S"), 0);
+            glUniform1f(glGetUniformLocation(pr.p, "W"), (float)W);
+            glUniform1f(glGetUniformLocation(pr.p, "H"), (float)H);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFlush();
+        }
+        glFinish();
+        v.push_back(chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count() / 100);
+    }
+    qsort(v.data(), v.size(), sizeof(double), cmp_d);
+    printf("%-32s %8.4f ms a write+read (min %8.4f)\n", name, v[v.size() / 2], v.front());
+    glDeleteFramebuffers(1, &f.fbo); glDeleteTextures(1, &f.tex); glDeleteTextures(1, &f.depth);
+    glDeleteFramebuffers(1, &stale.fbo); glDeleteTextures(1, &stale.tex);
+    glDeleteFramebuffers(1, &dst.fbo); glDeleteTextures(1, &dst.tex);
+}
+
+static void phase_copy() {
+    printf("-- copy: the reader's plane, 598x768 written each iteration\n");
+    copy_arm("reader -> live DEPTH (the lane)", 0);
+    copy_arm("reader -> live COLOUR (the pair)", 1);
+    copy_arm("reader -> STALE plane (no dep)", 2);
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -984,6 +1181,8 @@ int main(int argc, char** argv) {
     if (all || !strcmp(phase, "store")) phase_store();
     if (!strcmp(phase, "lane")) phase_lane();
     if (!strcmp(phase, "uv")) phase_uv();
+    if (!strcmp(phase, "shape")) phase_shape();
+    if (!strcmp(phase, "copy")) phase_copy();
     derived();
 
     if (want_cnt) {

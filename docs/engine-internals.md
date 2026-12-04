@@ -1033,3 +1033,48 @@ projection (768x2432 = 1.87M weights, 1.23 ms of win a draw), and there the
 reader would be the next rmsnorm.
 Extending the FFN gate from four lanes to six by the same trick is a separate
 measurement: six is untested, and eight was the 1.94x loss.
+
+### The qkv third lane: a real kernel win over an unattributed 1.84 ms (2026-12-04)
+
+The lane pays in the kernel and loses in the draw, and the loss now has a size but
+not a name.  Per qkv draw, measured with the lap instrument (`DUPA qkv`,
+`LAYER_PROFILE=1 PERFCNT=1`), lane off against on:
+
+| | off | on | delta |
+|---|---:|---:|---:|
+| wall | 5.65 / 5.70 ms | 6.79 / 6.82 | **+1.12 ms** |
+| gpu (all QPU cycles) | 4.36 | 3.65 | -0.72 |
+| exec (executing-valid-instructions) | 3.4148 | 2.9888 | **-0.426 ms (-12.5%)** |
+
+So the emitter's 1.22x is real *inside the engine*, and what appears is **1.84 ms a
+draw of non-QPU time** (wall up, gpu down).  Sixteen qkv draws a token, and the laps
+inflate by the documented factor of about three, gives +0.6 ms a draw against the
+measured **+9.42 ms a token** (five interleaved pairs, 5.5 to 11.7): the *size*
+closes, the *name* does not.
+
+Everything the source put in front of us is excluded by measurement:
+
+| candidate | predicted | measured |
+|---|---:|---:|
+| shadow copy of the depth plane | ~+1.0 ms a layer | **+0.006** |
+| shadow copy of the colour plane | "already paid" | +0.06 (noise) |
+| an extra `DRM_IOCTL_VC4_SUBMIT_CL` a reader draw | 1 | **1242 against 1242** |
+| ZS stored with the colour, engine shape, one job a draw | 6-14 us | <=0.03 ms |
+| the attachment alone | 0.2-0.5 us | 0 |
+| the depth-state toggle a draw | ~0 | +0.006 |
+| the readers' extra fetch (`xkv` 14 -> 15 sites, `xqr` 5 -> 6) | ? | +0.022 ms a reader draw, **+1.3 ms a token** |
+
+**And the shadow-copy mechanism does not exist for a render target at all**, which is
+worth knowing independently: `vc4_state.c:560-592` creates a shadow texture only when
+the sampled resource is raster or linear -- an `RGBA32R` `vc4_format`, an unsupported
+format, or a mip-range mismatch.  A GL render target is **tiled**, so
+`vc4_create_sampler_view` takes the else branch, `view->texture == view->base.texture`,
+and `vc4_draw.c:126` never reaches `vc4_update_shadow_baselevel_texture`.  What the
+`fb-self` arm measured (+0.49/+0.95 ms) was therefore a **job break** -- 32 submits for
+32 draws -- not a blit, and the difference between those two configurations is *the
+current attachment* against *a previous job's output*.
+
+The arm does not ship, for the stated reason: a real, sized, unexplained 1.84 ms a
+draw.  What it leaves behind is the instrument pair that isolates the quantity in one
+run (`DUPA qkv`: wall, gpu, exec per draw), the corrected model terms, and the fact
+that any future attempt starts with a producer that is already 12.5% cheaper.
