@@ -13,6 +13,7 @@
 // ledger complete.
 
 #include "gpu.h"
+#include <algorithm>
 #include "gpu_internal.h"
 
 #include <cmath>
@@ -93,7 +94,98 @@ GPU::CpuScope::~CpuScope() {
         g->cpu_cat_ = prev;
 }
 
+// GL_AUDIT=1: the self-sampling audit.  A draw that samples a texture which is
+// also an attachment of its own FBO is the one configuration that breaks the
+// job (one submit a draw) and serialises the chain -- measured at 0.49-0.95 ms
+// a draw against 0.06 ms in probes/draw_model_probe's fb arms, and it is
+// invisible to every counter that names work.  The switch is default-off so a
+// shipped run is unchanged; when on, it costs two GL queries a draw and prints
+// one line a hit plus a summary, so an audit is a run and not a reading.
+void GPU::audit_draw() {
+        GLint fbo = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+        GLuint attached[2] = {0, 0};
+        static const GLenum at[2] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT};
+        for (int k = 0; k < 2; ++k) {
+                GLint obj = 0;
+                glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, at[k],
+                                                      GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &obj);
+                if (obj != GL_TEXTURE) continue;
+                glGetFramebufferAttachmentParameteriv(
+                    GL_FRAMEBUFFER, at[k], GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &obj);
+                attached[k] = (GLuint)obj;
+        }
+        // Only a unit the CURRENT PROGRAM samples counts.  The bind cache is
+        // deliberately stale -- the engine never unbinds a unit it has finished
+        // with -- so a texture sitting on a unit the program does not declare is
+        // not a dependency and must not be reported: the first version of this
+        // audit reported 211 of 5090 draws for exactly that reason, and every
+        // one of them was a unit the program had no sampler for.
+        // The criterion is Mesa's, not the shader's: vc4_predraw_check_textures
+        // walks the bound sampler views up to the shader's sampler COUNT
+        // (vc4_draw.c:119, stage_tex->num_textures), so a unit the program
+        // declares but never samples still flushes the job that wrote it.  The
+        // engine knows the declared count only through the names its builder
+        // binds, so the audit treats every unit up to the highest one bound for
+        // this program as declared -- a superset of what the shader samples and
+        // the closest thing to num_textures the caller can see.
+        auto it = sampler_set_.find(g_cur_prog);
+        if (it == sampler_set_.end()) { ++audit_draws_; return; }
+        int maxu = -1;
+        for (const SampRec& s : it->second) maxu = std::max(maxu, s.unit);
+        if (maxu < 0) { ++audit_draws_; return; }
+        // GL_AUDIT_INJECT=1: the audit's own control.  Deliberately leaves the
+        // target's colour attachment bound on a unit the program samples, once,
+        // so "0 hits" can be shown to mean something.  The injected draw renders
+        // garbage -- that is the point of a control run.
+        static bool injected = false;
+        static const bool inject = getenv("GL_AUDIT_INJECT") != nullptr;
+        if (inject && !injected && attached[0] && !it->second.empty()) {
+                const int u = it->second[0].unit;
+                if (u >= 0 && u < 8) {
+                        glActiveTexture(GL_TEXTURE0 + u);
+                        glBindTexture(GL_TEXTURE_2D, attached[0]);
+                        g_bound_tex[u] = attached[0];
+                        injected = true;
+                }
+        }
+        GLint vp[4] = {0, 0, 0, 0};
+        bool have_vp = false;
+        for (int u = 0; u <= std::min(maxu, 7); ++u) {
+                const GLuint t = g_bound_tex[u];
+                if (!t) continue;
+                if (t != attached[0] && t != attached[1]) continue;
+                const SampRec* named = nullptr;
+                for (const SampRec& s : it->second) if (s.unit == u) named = &s;
+                const SampRec s = named ? *named : SampRec{"(declared, unsampled)", u};
+                if (!have_vp) { glGetIntegerv(GL_VIEWPORT, vp); have_vp = true; }
+                ++audit_hits_;
+                // One row a (program, unit, plane), not one row a draw: the
+                // question is which kernel samples its own target, and how big
+                // the plane is.
+                const string key = g_prog_key + " | " + s.name + " unit " + to_string(s.unit) +
+                                   (t == attached[0] ? " colour" : " depth") + " | " +
+                                   to_string(vp[2]) + "x" + to_string(vp[3]);
+                ++audit_rows_[key];
+        }
+        ++audit_draws_;
+}
+
+
+void GPU::audit_report() const {
+        vector<pair<string, long>> rows(audit_rows_.begin(), audit_rows_.end());
+        std::sort(rows.begin(), rows.end(),
+             [](const pair<string, long>& a, const pair<string, long>& b) {
+                     return a.second > b.second;
+             });
+        for (const auto& r : rows)
+                fprintf(stderr, "GL_AUDIT row %6ld draws  %s\n", r.second, r.first.c_str());
+        fprintf(stderr, "GL_AUDIT draws=%ld self_sampled=%ld families=%zu %s\n", audit_draws_,
+                audit_hits_, audit_rows_.size(), audit_hits_ ? "FAIL" : "ok");
+}
+
 void GPU::draw_tri() {
+        if (audit_on_) audit_draw();
         if (!cpu_prof()) {
                 // The shipped path, byte for byte.
                 glDrawArrays(GL_TRIANGLES, 0, 3);

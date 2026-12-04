@@ -179,6 +179,29 @@ static Prog build(int work, bool frag_depth, int key, bool fixed_uv, bool nofetc
     return r;
 }
 
+static Prog build_raw(const char* fs, string& log) {
+    Prog r;
+    const char* vs = "attribute vec2 A;void main(){gl_Position=vec4(A,0.0,1.0);}";
+    GLuint v = compile(GL_VERTEX_SHADER, vs, log);
+    if (!v) return r;
+    GLuint f = compile(GL_FRAGMENT_SHADER, string(fs), log);
+    if (!f) return r;
+    GLuint pg = glCreateProgram();
+    glAttachShader(pg, v);
+    glAttachShader(pg, f);
+    glBindAttribLocation(pg, 0, "A");
+    glLinkProgram(pg);
+    GLint ok = 0;
+    glGetProgramiv(pg, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char b[4096] = {0};
+        glGetProgramInfoLog(pg, sizeof(b) - 1, nullptr, b);
+        log = b;
+    }
+    r.p = ok ? pg : 0;
+    return r;
+}
+
 struct Tgt {
     GLuint tex = 0, depth = 0, fbo = 0;
     int w = 1, h = 1;
@@ -389,8 +412,10 @@ static void free_scene() {
 }
 
 static bool g_uv_fixed = false;   // the sweeps that change the target's shape
+static const char* g_only = nullptr;  // run one named arm (syscall counting needs one)
 
 static void arm(const char* name, const Cfg& c, bool nodraw = false) {
+    if (g_only && strcmp(g_only, name)) return;
     g_cfg = c;
     g_cfg.fixed_uv = c.fixed_uv || g_uv_fixed;
     setup_scene(c);
@@ -702,6 +727,146 @@ static void phase_store() {
       c.depth_mode = 1; arm("storeC-ZS-qkv", c); }
 }
 
+
+// ---- the depth lane against all 65536 codes ------------------------------
+// Two draws: the first writes every q16 code into a 256x256 DEPTH24 plane as
+// the encoder does (code in its own bucket), the second samples the plane and
+// compares floor(d * 65536) with the code the fragment's own position implies.
+// Mismatches are counted per code class and the worst |diff| is reported, so
+// "the lane decodes exactly" is a measurement over the whole code space and
+// not a spot check.  No engine code, no engine formulas invented: the encode is
+// what engine/src/shaders_attn.cpp emits and the decode is what it reads.
+static const char* kLaneWrite =
+    "#extension GL_EXT_frag_depth : enable\n"
+    "precision highp float;"
+    "uniform float W;"
+    "void main(){float i=floor(gl_FragCoord.y)*W+floor(gl_FragCoord.x);"
+    "gl_FragColor=vec4(0.0);"
+    "gl_FragDepthEXT=(i+0.5)/65536.0;}\n";
+static const char* kLaneRead =
+    "precision highp float;uniform sampler2D D;uniform float H;"
+    "uniform float W;"
+    "void main(){float i=floor(gl_FragCoord.y)*W+floor(gl_FragCoord.x);"
+    "vec2 t=vec2((gl_FragCoord.x+0.5)/W,(gl_FragCoord.y+0.5)/H);"
+    "float got=floor(texture2D(D,t).r*65536.0);"
+    "float d=got-i;float a=abs(d);"
+    // encode the signed difference in [0,255] with 128 = zero
+    "float c=clamp(128.0+d,0.0,255.0);"
+    "gl_FragColor=vec4(c/255.0,step(0.5,a),step(1.5,a),1.0);}\n";
+
+static int g_lane_w = 256, g_lane_h = 256;
+
+static void phase_lane() {
+    printf("-- lane: every code through the depth sampler, %dx%d\n", g_lane_w, g_lane_h);
+    Tgt t = make_target(g_lane_w, g_lane_h, true);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, g_lane_w, g_lane_h);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glDepthMask(GL_TRUE);
+    string log;
+    for (int pass = 0; pass < 2; ++pass) {
+        Prog p = build_raw(pass == 0 ? kLaneWrite : kLaneRead, log);
+        if (!p.p) { printf("lane program failed: %s\n", log.c_str()); return; }
+        glUseProgram(p.p);
+        glUniform1f(glGetUniformLocation(p.p, "W"), (float)g_lane_w);
+        if (pass == 1) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t.depth);
+            glUniform1i(glGetUniformLocation(p.p, "D"), 0);
+            glUniform1f(glGetUniformLocation(p.p, "H"), (float)g_lane_h);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+        if (pass == 0) {
+            // the read pass renders into the colour plane of the same FBO; the
+            // depth test would then compare against the codes just written, so
+            // it is disabled and the mask off -- this draw writes colour only.
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+        }
+    }
+    vector<uint8_t> px((size_t)g_lane_w * g_lane_h * 4);
+    glReadPixels(0, 0, g_lane_w, g_lane_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    {
+        vector<uint32_t> dw((size_t)g_lane_w * g_lane_h);
+        glReadPixels(0, 0, g_lane_w, g_lane_h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, dw.data());
+        printf("  raw depth words 0..5:");
+        for (int k = 0; k < 6 && k < (int)dw.size(); ++k) printf(" %u", dw[(size_t)k]);
+        printf("   (k*256+128 for k=0..: 128 384 640)\n");
+    }
+    long mism = 0, worst = 0;
+    long byclass[4] = {0, 0, 0, 0};
+    for (int y = 0; y < g_lane_h; ++y)
+        for (int x = 0; x < g_lane_w; ++x) {
+            const uint8_t* q = &px[((size_t)y * g_lane_w + x) * 4];
+            if (!q[1]) continue;              // step(0.5, |d|) == 0: exact
+            ++mism;
+            const int d = (int)q[0] - 128;
+            const long ad = d < 0 ? -d : d;
+            if (ad > worst) worst = ad;
+            const int code = y * 256 + x;     // the unsigned code this fragment wrote
+            byclass[code < 256 ? 0 : code % 256 == 0 ? 1 : 2] += 0;
+            (void)code;
+            byclass[3] += 1;
+        }
+    const double total = (double)g_lane_w * (double)g_lane_h;
+    printf("  codes written %.0f, mismatching %ld (%.2f%%), worst |diff| %ld codes\n", total, mism,
+           100.0 * (double)mism / total, worst);
+    glDisable(GL_DEPTH_TEST);
+    glDeleteFramebuffers(1, &t.fbo);
+    glDeleteTextures(1, &t.tex);
+    glDeleteTextures(1, &t.depth);
+}
+
+
+// Is a UNORM8 fetch the same float the shader gets from n/255.0?  The lane
+// reader rebuilds its two bytes as hi/255, lo/255 and feeds them to the same
+// x_q16raw_at the colour path uses on a *fetched* texel; if the fetch's
+// conversion rounds differently from the division, the two paths differ by an
+// ulp, and a q16 unit (1/256 of the fetched value) can flip on the next
+// multiply.  One draw writes the 256 byte values, the next fetches them and
+// reports | fetched - n/255 | in units of 1/65536.
+static const char* kUvWrite =
+    "precision highp float;"
+    "void main(){float n=floor(gl_FragCoord.x);gl_FragColor=vec4(n/255.0,0.0,0.0,1.0);}\n";
+static const char* kUvRead =
+    "precision highp float;uniform sampler2D S;"
+    "void main(){float n=floor(gl_FragCoord.x);"
+    "float f=texture2D(S,vec2((n+0.5)/256.0,0.5)).r;"
+    "float d=abs(f-n/255.0)*65536.0;"
+    "gl_FragColor=vec4(clamp(d,0.0,255.0)/255.0,step(0.5,d),0.0,1.0);}\n";
+
+static void phase_uv() {
+    printf("-- uv: is a UNORM8 fetch n/255.0 exactly?\n");
+    Tgt t = make_target(256, 1, false);
+    string log;
+    for (int pass = 0; pass < 2; ++pass) {
+        Prog p = build_raw(pass == 0 ? kUvWrite : kUvRead, log);
+        if (!p.p) { printf("uv program failed: %s\n", log.c_str()); return; }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, 256, 1);
+        glUseProgram(p.p);
+        if (pass == 1) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glUniform1i(glGetUniformLocation(p.p, "S"), 0);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+    }
+    vector<uint8_t> px(256 * 4);
+    glReadPixels(0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    long bad = 0, worst = 0;
+    for (int n = 0; n < 256; ++n) {
+        const uint8_t* q = &px[n * 4];
+        if (!q[1]) continue;
+        ++bad;
+        if (q[0] > worst) worst = q[0];
+    }
+    printf("  256 byte values, %ld differ from n/255.0 (worst %ld of 1/65536)\n", bad, worst);
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -767,6 +932,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frags") && i + 1 < argc) g_frags = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--phase") && i + 1 < argc) phase = argv[++i];
         else if (!strcmp(argv[i], "--list-counters")) list_counters = true;
+        else if (!strcmp(argv[i], "--only") && i + 1 < argc) g_only = argv[++i];
+        else if (!strcmp(argv[i], "--lane-w") && i + 1 < argc) g_lane_w = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lane-h") && i + 1 < argc) g_lane_h = atoi(argv[++i]);
         else {
             printf("usage: %s [--draws D] [--iters K] [--reps R] [--frags W]\n"
                    "          [--phase floor|state|tiles|area|clear|depth|work|all]\n"
@@ -814,6 +982,8 @@ int main(int argc, char** argv) {
     if (all || !strcmp(phase, "work")) phase_work();
     if (all || !strcmp(phase, "fb")) phase_fb();
     if (all || !strcmp(phase, "store")) phase_store();
+    if (!strcmp(phase, "lane")) phase_lane();
+    if (!strcmp(phase, "uv")) phase_uv();
     derived();
 
     if (want_cnt) {

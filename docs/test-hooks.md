@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-179 switches: 33 permanent, 122 probe, 24 retired; 16 legacy spellings are translated.
+181 switches: 33 permanent, 124 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -144,6 +144,8 @@ same table with what *this* environment resolved to).
 | `DUP_PROFILE` | `=1` | with a *_DUP replay, price the replay itself: wall against gpu cycles |
 | `ENC_FFN_SPLIT` | `=1` | v5: keep the encoder FFN's fc2 bias as a separate add (default: folded into w2, one rounding) |
 | `ENC_WO_SPLIT` | `=1` | v5: keep the encoder wo bias as a separate add (default: folded into the add) |
+| `GL_AUDIT` | `=1` | the self-sampling audit: each draw's declared sampler units against its own FBO's attachments, one row a (program, unit, plane) plus a summary, so 'no draw samples its own target' is a run and not a reading |
+| `GL_AUDIT_INJECT` | `=1` | with GL_AUDIT, leave the target's colour attachment on a unit the program samples once: the audit's own control, so a clean audit is shown able to fail (the injected draw renders garbage) |
 | `LAYER_PROFILE` | `=1` | per-pass marks inside a layer |
 | `LOGITS_PERFCNT` | `=1` | with PERFCNT, the logits pass's own counters (its wall time cannot separate work from waiting) |
 | `PAIR_PROFILE` | value | the same for the two-position prefill pair |

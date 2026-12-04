@@ -306,5 +306,8 @@ int main(int argc, char** argv) {
     // The chat paths return through here so the report is not lost.
     int rc = app.opt.chat ? chat.repl() : chat.complete();
     if (app.gpu.cpu_prof()) app.gpu.cpu_prof_report();
+    // GL_AUDIT=1: the summary is printed whether or not a hit was found, so
+    // "0 of N draws self-sampled" is a measurement and not an absence.
+    if (app.gpu.audit_on()) app.gpu.audit_report();
     return rc;
 }

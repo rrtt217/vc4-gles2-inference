@@ -670,6 +670,16 @@ public:
     static unsigned long long cpu_ns_now();
     bool cpu_prof() const { return cpu_prof_on_; }
     void draw_tri();
+    // GL_AUDIT=1 (gpu_state.cpp): the self-sampling audit, default off.  A draw
+    // that samples its own attachment breaks the job every draw; the audit is
+    // the run-time proof that no shipped draw does.
+    void audit_draw();
+    void audit_begin() { audit_on_ = true; }
+    void audit_report() const;
+    bool audit_on() const { return audit_on_; }
+    bool audit_on_ = false;
+    long audit_draws_ = 0, audit_hits_ = 0;
+    unordered_map<string, long> audit_rows_;   // (program|unit|plane) -> draws
     void cpu_prof_report() const;
     struct CpuScope {
         CpuScope(GPU* g_, int c_);
