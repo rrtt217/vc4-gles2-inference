@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-186 switches: 33 permanent, 129 probe, 24 retired; 16 legacy spellings are translated.
+187 switches: 33 permanent, 130 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -142,6 +142,7 @@ same table with what *this* environment resolved to).
 | Switch | Takes | What it moves |
 |---|---|---|
 | `ATTN_DUP` | value | replay one attention pass; the end-to-end delta is its marginal cost |
+| `BLOCK_PROFILE` | `=1` | the attention block's own marks, each closing a hardware-counter region instead of reading a clock: per draw, wall against idle/frag/exec/tmu/quads, so which neighbour the QPU waits for has a name |
 | `DRAWCOUNT` | value | draws per decoded token |
 | `DUP_PROFILE` | `=1` | with a *_DUP replay, price the replay itself: wall against gpu cycles |
 | `ENC_FFN_SPLIT` | `=1` | v5: keep the encoder FFN's fc2 bias as a separate add (default: folded into w2, one rounding) |

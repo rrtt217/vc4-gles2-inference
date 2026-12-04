@@ -465,8 +465,34 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // Per-pass attribution: the block is five dependent draws and the whole
         // thing used to be one number in the profile.
         const bool prof = env_set("LAYER_PROFILE");
+        // BLOCK_PROFILE=1: the same marks, but each one closes a hardware-counter
+        // region instead of reading a clock, so the block's timeline carries the
+        // QPU's own columns -- idle above all -- with a draw's name attached.
+        // LAYER_PROFILE's wall cannot separate "this stage worked" from "this
+        // stage waited"; the counters can, and the difference between the pair
+        // and the lane arms lives in exactly that gap.
+        static const bool blk = env_set("BLOCK_PROFILE");
+        const bool blk_c = blk && pc_available();
+        if (blk_c) pc_stage_begin();
         auto tp = Clock::now();
         auto lap = [&](const char* name) {
+            if (blk_c) {
+                glFinish();
+                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
+                if (pc_stage_end(idle, frag, exec, quads, tmu)) {
+                    const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+                    auto now = Clock::now();
+                    cerr << "BLK " << name << " wall=" << elapsed_ms(tp, now)
+                         << " idle=" << (double)idle * to_ms
+                         << " frag=" << (double)frag * to_ms
+                         << " exec=" << (double)exec * to_ms
+                         << " tmu=" << (double)tmu * to_ms
+                         << " quads=" << quads << "\n";
+                    tp = now;
+                }
+                pc_stage_begin();
+                if (!prof) return;
+            }
             if (!prof) return;
             glFinish();
             auto now = Clock::now();

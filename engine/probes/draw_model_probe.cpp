@@ -1189,6 +1189,20 @@ static void zs_arm(int w, int h, bool zs, const char* label) {
     if (t.depth) glDeleteTextures(1, &t.depth);
 }
 
+// One job, one draw, many bins: the tile buffer is allocated per bin, and a
+// depth attachment doubles a bin's footprint (4 KB colour against 8 KB
+// colour+Z+S).  If the RCL's bin pipeline is limited by tile-buffer bytes the
+// concurrency falls and idle rises inside the job -- which no earlier arm has
+// looked at.  A linear 13 us a bin says the footprint is not the constraint.
+static void phase_binjob() {
+    printf("-- binjob: one job, one draw, many bins, fetch-free body\n");
+    const int shapes[][2] = {{512, 512}, {1024, 1024}, {2048, 1024}};
+    for (int i = 0; i < 3; ++i) {
+        zs_arm(shapes[i][0], shapes[i][1], false, "one job colour");
+        zs_arm(shapes[i][0], shapes[i][1], true, "one job colour+ZS");
+    }
+}
+
 static void phase_zsrow() {
     printf("-- zsrow: a fetch-free fragment, colour only against colour+ZS\n");
     const int shapes[][2] = {{64, 1}, {512, 1}, {768, 1}, {1536, 1}, {512, 512}, {1536, 256}};
@@ -1527,6 +1541,7 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "bins")) phase_bins();
     if (!strcmp(phase, "warps")) phase_warps();
     if (!strcmp(phase, "burst")) phase_burst();
+    if (!strcmp(phase, "binjob")) phase_binjob();
     derived();
 
     if (want_cnt) {

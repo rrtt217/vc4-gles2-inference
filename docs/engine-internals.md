@@ -1098,3 +1098,48 @@ The arm does not ship, for the stated reason: a real, sized, unexplained 1.84 ms
 draw.  What it leaves behind is the instrument pair that isolates the quantity in one
 run (`DUPA qkv`: wall, gpu, exec per draw), the corrected model terms, and the fact
 that any future attempt starts with a producer that is already 12.5% cheaper.
+
+### The qkv lane, closed: the readers cost more than the kernel saves (2026-12-04)
+
+The block instrument settles it, and it changes which term matters.  Per stage,
+medians over 48 blocks a token, lane off against on (`BLOCK_PROFILE=1`):
+
+| stage | wall | idle | frag | exec |
+|---|---:|---:|---:|---:|
+| qkv | 6.62 / 7.65 | 1.730 / 2.657 (**+0.93**) | 13.57 / 13.19 (-0.38) | 8.40 / 8.21 (-0.19) |
+| rope | 1.61 / 2.02 | 0.076 / 0.104 | 0.34 / 0.66 (**+0.32**) | 0.20 / 0.40 |
+| scores (+qnorm, qrot) | 2.55 / 3.20 | 0.113 / 0.217 | 1.00 / 1.57 (**+0.57**) | 0.44 / 0.85 |
+| stats, v, probs | 1.25 / 1.22 / 0.46 | unchanged | unchanged | unchanged |
+
+Sixty per cent of the damage is **not** the qkv draw: the four readers pay
+**+0.89 ms of fragment time a layer** (rope +0.32, qnorm and qrot inside scores
++0.57), because they now branch between two planes -- `xkv` goes from 14 to 15
+fetch sites, `xqr` from 5 to 6 -- and the engine's readers issue three to four
+fetches a fragment, where the probe's single-fetch arm under-priced the same
+change by **3 to 5x** (+0.02 ms a reader draw predicted, +0.9 ms a layer
+measured).  A new row for the cost model, and the third time in this campaign
+that a probe shape under-priced an engine shape.
+
+The remaining +0.93 ms of idle is **inside the qkv region with no neighbour to
+blame** -- no other stage gains idle (stats, v and probs are bit-identical, rope
++0.03, scores +0.10), which is the opposite of what the block instrument was
+built to show.  Its cause is still unnamed, but it no longer decides anything.
+
+**The shipping arithmetic, and why the question is closed regardless**: at the
+documented ~3.6x lap inflation a layer splits into about **+0.26 ms of qkv idle
+and +0.25 ms of readers' frag** against a kernel win of **-0.05 ms**.  Even if the
+idle were free, the readers' half (+~4 ms a token) would exceed the kernel's win
+(+~0.8 ms) by five times.  The arm does not ship, and no further attribution of
+the idle can change that.
+
+Two measurements worth keeping from this round, both cleaner than what they
+replace:
+
+- **the ZS store is 9.8-10.1 us of idle a bin, linear to 512 bins** (512x512,
+  1024x1024, 2048x1024; no knee, no super-linearity), so the tile-buffer
+  footprint does not limit bins in flight inside a job -- and the CL confirms it:
+  all 504 blocks are identical apart from `Width (in tiles)`, with the same
+  allocator address, initial block size and 64-bit-colour-depth bit;
+- the idle law holds for a fetch-bound body too (`25.8 us + 2.60 us a tile`
+  against `24.1 + 2.04` for a compute-bound one), so warp starvation is not a
+  mechanism this machine offers.
