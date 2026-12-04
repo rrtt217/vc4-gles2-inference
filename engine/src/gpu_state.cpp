@@ -14,6 +14,9 @@
 
 #include "gpu.h"
 #include <algorithm>
+
+// TARGET_LOG's counters, file-static so every construction site can bump one.
+long g_tl[6] = {0, 0, 0, 0, 0, 0};   // targets, textures, depth tex, fbo, resets, depth bytes
 #include "gpu_internal.h"
 
 #include <cmath>
@@ -338,6 +341,7 @@ void GPU::reset_format_plan(){
     }
 
 void GPU::reset_targets(){
+        ++g_tl[4];
         // Every scratch target this GPU owns, in one place: release_scene()
         // deletes their textures, and a Target that still carried a deleted
         // name would be *reused* by the guarded create sites in this file
@@ -599,6 +603,7 @@ void GPU::upload_batch_end(){
 
 
 GLuint GPU::make_texture(int w, int h, const void* data){
+        ++g_tl[1];
         const double t0 = shader_time_ms();
         GLuint t = 0; glGenTextures(1, &t); g_scene_tex.push_back(t);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t); gl_state_forget_bindings();
@@ -758,6 +763,7 @@ GLuint GPU::make_q16_texture(const vector<float>& x){
 // the scene ledger like every other texture, so release_scene() deletes it and a
 // model swap cannot leak it.
 GLuint GPU::make_depth_texture(int w, int h){
+        ++g_tl[2];
         GLuint t = 0;
         glGenTextures(1, &t); g_scene_tex.push_back(t);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t);
@@ -782,7 +788,19 @@ GLuint GPU::make_depth_texture(int w, int h){
         return t;
     }
 
+// TARGET_LOG=1: how many targets, textures, depth textures and FBO attachments the
+// run builds, and how many targets reset_targets() releases.  A plane rebuilt a
+// draw is milliseconds and hides in the same bucket as a submit; counting the
+// constructions is the only thing that separates them from the draw's own cost.
+void GPU::target_log_report() const {
+        fprintf(stderr,
+                "TARGET_LOG make_target=%ld make_texture=%ld make_depth=%ld attach=%ld "
+                "reset_targets=%ld depth_bytes=%ld\n",
+                g_tl[0], g_tl[1], g_tl[2], g_tl[3], g_tl[4], g_tl[5]);
+}
+
 Target GPU::make_target(int w, int h, bool depth){
+        ++g_tl[0];
         if (w <= 0 || h <= 0 || w > max_target_dim_ || h > max_target_dim_) {
             cerr << "target " << w << "x" << h
                  << " exceeds GL target limit " << max_target_dim_ << "\n";
@@ -790,7 +808,8 @@ Target GPU::make_target(int w, int h, bool depth){
         }
         Target t; t.w = w; t.h = h;
         t.tex = make_texture(w, h, nullptr);
-        if (depth) t.depth = make_depth_texture(w, h);
+        if (depth) { t.depth = make_depth_texture(w, h); g_tl[5] += (long)w * h * 4; }
+        ++g_tl[3];
         glGenFramebuffers(1, &t.fbo); g_scene_fbo.push_back(t.fbo);
         bind_fbo(t.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);

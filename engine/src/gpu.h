@@ -698,6 +698,8 @@ public:
     void audit_draw();
     void audit_begin() { audit_on_ = true; }
     void audit_report() const;
+    // TARGET_LOG=1 (gpu_state.cpp): target/texture/FBO constructions per run.
+    void target_log_report() const;
     bool audit_on() const { return audit_on_; }
     bool audit_on_ = false;
     long audit_draws_ = 0, audit_hits_ = 0;

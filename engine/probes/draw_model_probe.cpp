@@ -1198,6 +1198,61 @@ static void phase_zsrow() {
     }
 }
 
+
+// ---- how many jobs in flight does a ZS plane allow? ----------------------
+// Rotate draws over K targets so K jobs can be in flight, with and without a
+// depth attachment: if the tile buffer's footprint per bin halves with ZS, the
+// per-draw cost should step up at a lower K.  No flush inside the loop, so the
+// CPU runs ahead exactly as it does in a block of dependent draws.
+static void bins_arm(int w, int h, int K, bool zs, const char* label) {
+    static Tgt ts[8][2];
+    for (int i = 0; i < K; ++i) ts[i][zs ? 1 : 0] = make_target(w, h, zs);
+    string log;
+    Prog p = build_raw(kShapePlain, log);
+    if (!p.p) { printf("bins program failed: %s\n", log.c_str()); return; }
+    glUseProgram(p.p);
+    if (zs) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
+    else    { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+    glViewport(0, 0, w, h);
+    const int iters = 40;
+    glBindFramebuffer(GL_FRAMEBUFFER, ts[0][zs ? 1 : 0].fbo);
+    glDrawArrays(GL_TRIANGLES, 0, 3); glFinish();
+    vector<double> v;
+    for (int r = 0; r < 5; ++r) {
+        glFinish();
+        auto t0 = chrono::steady_clock::now();
+        for (int k = 0; k < iters; ++k) {
+            glBindFramebuffer(GL_FRAMEBUFFER, ts[k % K][zs ? 1 : 0].fbo);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        glFinish();
+        v.push_back(chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count() / iters);
+    }
+    qsort(v.data(), v.size(), sizeof(double), cmp_d);
+    printf("%-28s %4dx%-4d K=%d zs=%d  %7.4f ms/draw (min %7.4f)\n", label, w, h, K, (int)zs,
+           v[v.size() / 2], v.front());
+    glDisable(GL_DEPTH_TEST);
+    for (int i = 0; i < K; ++i) {
+        glDeleteFramebuffers(1, &ts[i][zs ? 1 : 0].fbo);
+        glDeleteTextures(1, &ts[i][zs ? 1 : 0].tex);
+        if (ts[i][zs ? 1 : 0].depth) glDeleteTextures(1, &ts[i][zs ? 1 : 0].depth);
+        ts[i][zs ? 1 : 0] = Tgt();
+    }
+}
+
+static void phase_bins() {
+    printf("-- bins: draws rotated over K targets, no flush inside the loop\n");
+    const int Ks[] = {2, 4, 6, 8};
+    for (int i = 0; i < 4; ++i) {
+        bins_arm(512, 1, Ks[i], false, "512x1 colour");
+        bins_arm(512, 1, Ks[i], true, "512x1 colour+ZS");
+    }
+    for (int i = 0; i < 4; ++i) {
+        bins_arm(1536, 256, Ks[i], false, "1536x256 colour");
+        bins_arm(1536, 256, Ks[i], true, "1536x256 colour+ZS");
+    }
+}
+
 // ---- the counter pass ---------------------------------------------------
 // The eight counters that name a term rather than a symptom.  "store" is the
 // one the tile-store claim rests on: TLB-quads-written-to-color-buffer is the
@@ -1328,6 +1383,7 @@ int main(int argc, char** argv) {
     if (!strcmp(phase, "copy")) phase_copy();
     if (!strcmp(phase, "sweep")) phase_sweep();
     if (!strcmp(phase, "zsrow")) phase_zsrow();
+    if (!strcmp(phase, "bins")) phase_bins();
     derived();
 
     if (want_cnt) {

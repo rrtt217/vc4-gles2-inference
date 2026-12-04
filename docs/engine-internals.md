@@ -1034,7 +1034,7 @@ reader would be the next rmsnorm.
 Extending the FFN gate from four lanes to six by the same trick is a separate
 measurement: six is untested, and eight was the 1.94x loss.
 
-### The qkv third lane: a real kernel win over an unattributed 1.84 ms (2026-12-04)
+### The qkv third lane: a kernel win, and an idle excess that is one column (2026-12-04)
 
 The lane pays in the kernel and loses in the draw, and the loss now has a size but
 not a name.  Per qkv draw, measured with the lap instrument (`DUPA qkv`,
@@ -1042,15 +1042,32 @@ not a name.  Per qkv draw, measured with the lap instrument (`DUPA qkv`,
 
 | | off | on | delta |
 |---|---:|---:|---:|
-| wall | 5.65 / 5.70 ms | 6.79 / 6.82 | **+1.12 ms** |
-| gpu (all QPU cycles) | 4.36 | 3.65 | -0.72 |
-| exec (executing-valid-instructions) | 3.4148 | 2.9888 | **-0.426 ms (-12.5%)** |
+| wall | 5.68 / 5.76 ms | 6.91 / 8.27 | +1.5 ... +2.6 (lap, serialised) |
+| gpu (all QPU cycles) | 2.19 (2.186 / 2.204) | 1.845 | -0.35 |
+| exec (executing-valid-instructions) | 1.70741 | 1.518 | **-0.189 ms (-11.1%)** |
+| idle | 0.091 / 0.110 | **0.99 / 1.00** | **+0.90 ms** |
 
-So the emitter's 1.22x is real *inside the engine*, and what appears is **1.84 ms a
-draw of non-QPU time** (wall up, gpu down).  Sixteen qkv draws a token, and the laps
-inflate by the documented factor of about three, gives +0.6 ms a draw against the
-measured **+9.42 ms a token** (five interleaved pairs, 5.5 to 11.7): the *size*
-closes, the *name* does not.
+So the emitter's 1.22x is real *inside the engine*, and what appears is **+0.90 ms a
+draw of QPU idle** (wall up, gpu down, exec down).  Sixteen qkv draws a token and the
+laps inflate by the documented factor of about three: +0.9 x 16 / 3 ~ +4.8 ms against
+the measured **+9.42 ms a token** (five interleaved pairs, 5.5 to 11.7) -- the same
+order, and the *name* is now a counter column rather than a bucket.
+
+**Two corrections to this table, and both were mine.**  The first set of numbers here
+read gpu 4.36 / exec 3.4148 / idle 0.230, and it is **withdrawn**: the V3D counters are
+*whole-GPU* totals, and that set was taken while another client was drawing.  The same
+binary that produced it now repeats the numbers in the table above, twice, and so does
+a second build; the tell is that the ratios collapsed by exactly two, which no thermal
+or clock change can do at a fixed 300 MHz.  Both the tables in this section that predate the
+16:29 re-take are **withdrawn** -- the per-draw `gpu`/`exec`/`idle` columns, the
+excess stated as 1.84 ms, and the exclusion table's numbers, all of which were
+computed from that set.  The *ratios* measured within a single run (exec -11 to
+-12.5%, quads -15 to -17%, the ZS delta, the counter-set comparison) survive,
+because a constant background from another client cancels in a difference taken
+inside one run; the absolute columns do not.  Every figure in this campaign taken
+under load needs re-reading with that in mind.  The second: adding the `PC_TMU` counter
+changes **neither** `gpu` nor `exec` (2.20502/1.70741 against 2.20512/1.70741), so
+the counter *membership* is innocent and the four-counter set stands.
 
 Everything the source put in front of us is excluded by measurement:
 
@@ -1059,7 +1076,10 @@ Everything the source put in front of us is excluded by measurement:
 | shadow copy of the depth plane | ~+1.0 ms a layer | **+0.006** |
 | shadow copy of the colour plane | "already paid" | +0.06 (noise) |
 | an extra `DRM_IOCTL_VC4_SUBMIT_CL` a reader draw | 1 | **1242 against 1242** |
-| ZS stored with the colour, engine shape, one job a draw | 6-14 us | <=0.03 ms |
+| the readers fencing a live depth plane | the whole excess | **identical**: `QKV_R3_STALE` (a depth plane the live draw never writes) reads idle 1.003 against the live arm's 0.99-1.00 |
+| the schedule (forced sync/flush) | ? | **invariant**: `always_sync` 1.786, `always_flush` 1.789, against 1.784 (the withdrawn set's excess; the ratio is what matters) |
+| a different command list | ? | **identical**: 7113 packets, 504 jobs, same names; the only CL difference is the qkv job's binning grid 12x1 -> 8x1 |
+| ZS stored with the colour, at 1 tile | 6-14 us a **draw** | withdrawn: 200 draws in one job store the tile once.  The term is **13 us of idle a tile**, uniform in tile shape (the `zsrow` sweep: 1-row 13.1-14.7, full tiles 12.3-13.3), so it is **0.106 ms** at the qkv's 8 tiles and **0.65-1.0 ms** for a 64-96-tile plane |
 | the attachment alone | 0.2-0.5 us | 0 |
 | the depth-state toggle a draw | ~0 | +0.006 |
 | the readers' extra fetch (`xkv` 14 -> 15 sites, `xqr` 5 -> 6) | ? | +0.022 ms a reader draw, **+1.3 ms a token** |

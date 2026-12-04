@@ -100,6 +100,8 @@ static const SwitchDef kSwitches[] = {
      "per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls"},
     {"LAYER_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "per-pass marks inside a layer"},
+    {"TARGET_LOG", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "at exit, how many targets, textures, depth textures, FBO attachments and reset_targets() calls the run made: a plane rebuilt a draw costs milliseconds and hides in the same bucket as a submit"},
     {"PC_TMU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "adds waiting-TMU as a fifth hardware counter to the per-stage set; off is the four-counter set the campaign's numbers were taken with, because changing the group's membership moves the totals"},
     {"PERFCNT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,

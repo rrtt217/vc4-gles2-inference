@@ -309,5 +309,6 @@ int main(int argc, char** argv) {
     // GL_AUDIT=1: the summary is printed whether or not a hit was found, so
     // "0 of N draws self-sampled" is a measurement and not an absence.
     if (app.gpu.audit_on()) app.gpu.audit_report();
+    if (getenv("TARGET_LOG")) app.gpu.target_log_report();
     return rc;
 }
