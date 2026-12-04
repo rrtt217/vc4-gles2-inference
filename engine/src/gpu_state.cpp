@@ -253,13 +253,13 @@ void GPU::cpu_prof_report() const {
                     cpu_step_scope_ns_[4] + cpu_step_scope_ns_[5]) / 1e6 / per_token)
              << "ms\n";
         {
-                // MiniMind3 dense decode: 135 draws a token (16 a layer + the
-                // final norm and the logits block).  A mismatch means the
-                // decode boundary is wrong, not that the model changed.
-                // The decode's draw count is a machine fact (VC4 135, Xe 152:
-                // the Xe logits path has one more tile block), so the check
-                // compares against this renderer's number.
-                const int expect = renderer_.find("VC4") != string::npos ? 135 : 152;
+                // MiniMind3 dense decode, draws a token on VC4 and on Xe.  The
+                // numbers are machine facts, but they are also *shipped-path*
+                // facts: the strip (K=2), the lean body and the fused qk-norm
+                // each removed draws, and this constant was left at the 2026-11
+                // value.  A mismatch means the boundary moved -- compare it
+                // against the stage account's count, not against this comment.
+                const int expect = renderer_.find("VC4") != string::npos ? 127 : 144;
                 const double dps = draws_ps;
                 cerr << "DRAWS_CHECK draws/step=" << dps << " expect=" << expect << " "
                      << (dps > expect - 1.0 && dps < expect + 1.0 ? "ok" : "MISMATCH") << "\n";
@@ -363,6 +363,10 @@ void GPU::reset_targets(){
         ffn_b_ = Target();
         ffn_h_ = Target();
         ffn_ab_ = Target();
+        // QKV_R3_STALE's plane: a depth target the live qkv draw never writes.
+        // It is a Target member like the rest, so it belongs in this list --
+        // gate/check_target_reset.sh is what says so.
+        qkv_lane_stale_ = Target();
         // The BiCrossGate FFN's three scratch targets (metadata key 23).
         bic_ac_ = Target();
         bic_g_ = Target();
