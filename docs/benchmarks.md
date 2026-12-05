@@ -617,9 +617,9 @@ hundred instructions, so the saving is roughly three instructions a read, which
 is 1 to 3% of an attention pass and under a percent of a token.  The idea is
 real; it is not a lever, and it does not change the 180-183 ms picture.
 
-### What a matvec actually costs: the audit of the instruction model (2026-12-02)
+### What a matvec actually costs: the audit of the instruction model
 
-`kg_matvec_budget()` was a planning number, `strip*14 + 6`, and the audit
+`kg_matvec_budget()` was a planning number, `strip*14 + 6`, and the audit (2026-12-02)
 measured what the board executes instead.  Seven kernels, one draw each on the
 board at 300 MHz, best of five, QPU listings parsed from `VC4_DEBUG=qpu` with
 `probes/instr_audit_probe` (`time` / `dump` / `parse`):
@@ -659,7 +659,7 @@ instructions for pair-logits and 92 for single-row.  Wall time is that count
 times 0.147-0.205 ns (mean 0.166), within 9% for every family but swiglu, which
 carries more TMU traffic.
 
-### The activation format axis is exhausted (2026-12-02)
+### The activation format axis is exhausted
 
 The audit said 31-44% of a matvec's instructions read a uniform and that is the
 activation decode, so the obvious next move is a cheaper activation format.  It
@@ -683,7 +683,7 @@ wide ones cost +31% to +89%.  The control that makes this conclusive: I8_4
 quarters the activation plane and halves the activation fetches, and lands on
 the *same* instruction count as I16_2 (23 896 = 23 896, 17 732 = 17 732).
 
-End to end on q8 MiniMind3, the pins reproduce exactly (270.9168 / 326.1483),
+End to end on q8 MiniMind3 (2026-12-02), the pins reproduce exactly (270.9168 / 326.1483),
 and then:
 
 | ACT | PPL (SEQ 768) | decode, Xe | decode, board |
@@ -704,7 +704,7 @@ calls.  One line in `shaders_block.cpp` now emits it when `out == F32`; the
 digest table did not move (204 programs / 10 877 bytes), because no dumped entry
 uses that store format, and `ACT=f32` runs on both machines for the first time.
 
-### Four weight rows a fragment: the decode amortises, the wall time does not (2026-12-02)
+### Four weight rows a fragment: the decode amortises, the wall time does not
 
 `probes/instr_audit_probe --rpf N` forces the rows a fragment.  Three of the
 four q8 shapes have no 4-row body at all: `kg_supported()` pins PairLogits and
@@ -737,7 +737,7 @@ measured grid-split +15% and a deeper body -2%), and the only four-row shape
 that wins writes u8, which is the `ACT=i8` stream at +8.8% token time and
 +4.19% PPL.  Decode amortisation is closed on the q16 path.
 
-### The qkv projection cannot take the gate's fourth lane (2026-12-02)
+### The qkv projection cannot take the gate's fourth lane
 
 The FFN gate's 1.79 ns a weight comes from four lanes: two rows of one texel times
 two weight planes, because gate and up **fold** -- `x_st2(sl(qz(gate)), v1)` puts
@@ -766,7 +766,7 @@ So the fourth lane is a fold, and the qkv projection has nothing to fold.  This
 closes the lane-amortisation family: the store is the ceiling on this path and
 the engine is at it.
 
-#### Instrument traps found while building the stage account (2026-12-02)
+#### Instrument traps found while building the stage account
 
 Three ways to silently misread this board's counters:
 
@@ -781,7 +781,7 @@ Three ways to silently misread this board's counters:
   real 184.  The frag/exec/idle counters are unaffected; use a `TIMING=1`-only
   arm as the wall reference and apportion the round trip by draw count.
 
-### The 124-instruction step, accounted, and the two rewrites that survive the strip (2026-12-02)
+### The 124-instruction step, accounted, and the two rewrites that survive the strip
 
 Every instruction of the shipped `kg_q8_pair_logits(1536,768)` loop body, assigned
 once (the per-index map is in `probes/instr_audit_notes.md`):
@@ -826,7 +826,7 @@ the PPL gate.  Branchless decode is closed: the predicated select costs 4.5
 instructions and a floor costs 9.  The 30-instruction loop tail is Mesa's
 lowering, not the GLSL form.
 
-### The two rewrites in the engine, end to end (2026-12-02)
+### The two rewrites in the engine, end to end
 
 The probe's `both` text is now the emitter's, behind `MV_LEAN` (probe switch,
 default off, so the strip K=2 path and every shader digest are untouched).  It
@@ -855,7 +855,7 @@ the 30 runs 182.524 -> 174.658 ms (-7.866 ms, -4.31%), arm-to-arm medians
 and close to the probe's prediction (-8.8% of a 109 ms matvec is -9.6 ms), so
 the rewrites are not absorbed: they move the token.
 
-The PPL move is a reassociation's, and it is not a regression.  Board (q8
+The PPL move is a reassociation's (2026-12-02), and it is not a regression.  Board (q8
 SEQ=256, q4 SEQ=512, the machine's own pins): q8 279.7950 -> **276.1908
 (-1.29%, a gain)**, q4 326.7931 -> 326.7886 (the q4 path does not reach these
 families, so this is the format pin's noise).  Iris Xe (SEQ=768): q8 270.9168
@@ -879,7 +879,7 @@ Reproduce: the same command with and without `MV_LEAN=1` (strip at its default
 2); `test_kernel_gen` pins the new text per (family, format, K) and holds the
 off path to the 204-program digest table.
 
-### ATTN_FUSE is now the shipped block: 8.8 ms for removing a chain link (2026-12-02)
+### ATTN_FUSE is now the shipped block: 8.8 ms for removing a chain link
 
 The stage account put 47.35 ms of the token in the round trip, and the draw
 probe decomposed it: 555 us of every draw is the submit that cannot start until
@@ -890,7 +890,7 @@ millisecond, while a sibling merge is worth 0.3 -- and the cheapest chain link
 was already built and off: `ATTN_FUSE` folds the qk-norm scale into the
 rotated-Q pass, taking attention from seven draws a layer to six.
 
-Board, one binary, five interleaved rounds, `--gen 64`, medians: 183.7 ms
+Board, one binary, five interleaved rounds (2026-12-02), `--gen 64`, medians: 183.7 ms
 without, **175.1 ms with** (paired median -8.8 ms).  The numerics improved
 rather than degraded: q8 PPL 270.9168 -> **270.2206**, q4 326.1483 -> 326.2876
 (+0.04%, the q4 path does not reach this kernel), and the greedy string is
@@ -903,7 +903,7 @@ restores the two-draw block).  Two consequences recorded deliberately:
   grow 5923 to 6026 bytes because the fused body carries the scale; 204
   programs, and the unfused `att_qrot` is no longer in the table -- it is
   reachable only with `ATTN_FUSE=0` and is covered by the PPL pin instead;
-- the pins in AGENTS.local.md moved to 270.2206 / 326.2876.
+- the pins in AGENTS.local.md moved to 270.2206 / 326.2876 (2026-12-02).
 
 One trap on the way: the switch is read in two places (`gpu_attn.cpp` decides
 whether to draw the qknorm pass, `shaders_attn.cpp` decides what text the qrot
@@ -912,14 +912,14 @@ scale the shader still assumed, and PPL went to 7673 -- a garbage number, not a
 crash.  Both reads now use `!env_zero(...)`, which is the pattern
 `common.h` documents for exactly this mistake.
 
-### The lean body ships too: 184.9 -> 167.9 ms on the board (2026-12-02)
+### The lean body ships too: 184.9 -> 167.9 ms on the board
 
 `MV_LEAN` (the row-coordinate hoist and the q8 zero-point fold) is on by
 default since 2026-12-02.  Board, `--gen 64`, the same canonical prompt, two
 runs after the fused attention block: **167.93 and 171.79 ms/token** against the
 184.87 the day started with, i.e. about **-9%** for the two flips together.
 
-The price is a reassociation, and it is paid where the rail is:
+The price is a reassociation (2026-12-02), and it is paid where the rail is:
 
 | machine | q8 PPL | q4 PPL |
 |---|---:|---:|
@@ -935,9 +935,9 @@ set `s.lean = true` before `kg_matvec`, and the digest table was re-baselined,
 because otherwise the gate would have been pinning a text the runtime no longer
 compiles.  The non-lean body stays covered by `test_kernel_gen`'s own digests.
 
-### The 4 KB instruction cache is a first-class limit (2026-12-03)
+### The 4 KB instruction cache is a first-class limit
 
-The q4 strip is a loss -- MiniMind3 q4, SEQ=768, five interleaved pairs:
+The q4 strip is a loss (2026-12-03) -- MiniMind3 q4, SEQ=768, five interleaved pairs:
 **184.837 -> 275.065 ms a token (+48.8%, +90.23 ms)** with PPL 326.8016 ->
 328.3090.  That is far too large for the reassociation the strip does, and the
 counters name the mechanism: **the loop body stops fitting the VideoCore IV

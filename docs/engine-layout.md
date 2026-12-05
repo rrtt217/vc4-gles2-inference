@@ -10,7 +10,8 @@ responsibility, not by line count:
 | `src/core/weight_format.h` | **the only weight-format definition**: one row per `WeightType` with its scale modes, slice alignment, accepted activation formats and the pipeline stages (`WStage`) it has a kernel for, plus the container dtype mapping |
 | `src/core/logits_grid.h` | **the only vocabulary-grid definition**: tile rows, the packed half-width, the matvec strip threshold |
 | `src/core/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
-| `src/core/session.h/.cpp` + `src/core/prefix_cache.cpp` | KV cache, RoPE, attention, transformer forward, prefix cache |
+| `src/core/exec_plan.h/.cpp` | GL-free static execution plan for `Session::forward_gpu_hidden()`: Tier 1/2 FFN lowering, strict residual ping-pong slot allocation, hazard validation, and `PLAN_DUMP` |
+| `src/core/session.h/.cpp` + `src/core/prefix_cache.cpp` | KV cache, RoPE, attention, compiled `ExecPlan` GPU execution, CPU/RWKV/encdec forward, prefix cache |
 | `src/core/switches.h/.cpp` | the environment switch registry (canonical names, legacy aliases, kinds, axes) |
 | `src/shaders/shaders.h` | the builder API: pure `(rows, cols, formats…) -> std::string` functions; no GL, no weight type |
 | `src/shaders/shaders_internal.h` + `src/shaders/shaders_common.cpp` | the prelude every builder emits, and the decode text more than one format shares |
@@ -21,7 +22,7 @@ responsibility, not by line count:
 | `src/shaders/kernel_gen.h/.cpp` | declarative kernel generator for tile matvec layouts (`kg_matvec_*`) |
 | `src/shaders/dump_shaders.h/.cpp` | the `--dump-shaders` matrix: every builder's emitted GLSL, digested |
 | `src/gpu/glsl_io.h/.cpp` | runtime GLSL text: `GLSL_DUMP` seeds `<dir>/<key>.glsl`, `GLSL_OVERRIDE` compiles a named program's file (the kernel experiment without a rebuild) |
-| `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes.  142 lines; it was 2674 before the 2026-11-14 split |
+| `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes |
 | `src/gpu/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context, the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
 | `src/gpu/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
 | `src/gpu/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
@@ -175,6 +176,15 @@ names the builder.  `att_defs()` does the same for the attention layout
 but not declared is reported once with the program name: `-1` from
 `glGetUniformLocation` used to be a silent no-op, which is a wrong number rather
 than an error.
+
+## Execution plan (`ExecPlan`)
+
+`Session::forward_gpu_hidden()` executes a pre-compiled linear sequence of `ExecOp`s (`ExecPlan`, in `src/core/exec_plan.h/.cpp`) rather than branching per layer at runtime:
+
+- **When built**: constructed and validated at the end of `Session::Session()` once format axes (`ACT`, `RES`, `FFN_HID`, `PROJ`) and persistent weight tables settle; `Session::reset()` rebuilds it automatically on `/model` swaps. Diagnostic and replay switches (`PlanDiag`) are frozen once at build time so the hot loop issues no per-layer `getenv()` calls.
+- **Two-tier FFN lowering**: `build_exec_plan()` centralizes fast-path eligibility using `wf_can()` and format constraints. Models or configurations meeting all requirements select **Tier 2** fused/paired kernels (`merged`, `chunked_t3`, `chunked_fused_i8`/`i4`, `chunked_pair`, `bicross_fused`, `split_pair`, `fused_w13_pair`); unsupported formats, odd chunk sizes, row-scaled merged attempts, or mixed-precision MoE layers automatically lower to **Tier 1** general primitives (`chunked_serial`, `bicross_split`, `split_serial`, `fused_w13_serial`) plus `MatvecAdd`.
+- **Ping-pong residual invariant**: residual-writing passes (`ConvBlock`, `ConvSkipCopy`, `MatvecAdd`, `MatvecAddMerged`) strictly alternate between `HiddenA` and `HiddenB` starting from `HiddenIn`, eliminating same-texture read/write hazards across chunked layers. `validate_exec_plan()` enforces `dst_slot != in_slot` and `dst_slot != res_slot` before any token runs.
+- **Inspection & tests**: `PLAN_DUMP=1` prints the compiled `ExecPlan` header and op list at startup (`T2`/`T1` path and slot flow per layer); `engine/tests/test_exec_plan.cpp` validates lowering and hazard rejection across dense, chunked, merged, T3, hybrid conv+attn, MoE, and BiCrossGate topologies with no GL context.
 
 ## Build
 
