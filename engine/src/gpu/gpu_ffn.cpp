@@ -307,7 +307,7 @@ GLuint GPU::swiglu_split(Target& a, Target& b){
     }
 
 GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
-        const int aw = (hidden + 1) / 2;
+        const int aw = x_texels(hidden, ffn_fmt_);
         if (ffn_h_.tex == 0 || ffn_h_.w != aw) ffn_h_ = make_target(aw, 1);
         GLuint p = x_swiglu(hidden, true, hs);
         bind_fbo(ffn_h_.fbo);
