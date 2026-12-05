@@ -67,6 +67,9 @@ def f32rows(T, kind):
 
 
 def main(argv):
+    if len(argv) > 1 and argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
     if len(argv) < 4:
         print(__doc__)
         return 2
