@@ -78,6 +78,8 @@ static const SwitchDef kSwitches[] = {
      "write every program this run builds to <dir>/<key>.glsl: the seed for a kernel experiment"},
     {"GLSL_OVERRIDE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "compile <file> for <key>, one or more <key>=<file>[,<key>=<file>...]; a key that never builds is named at exit"},
+    {"PLAN_DUMP", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Dump,
+     "print the compiled ExecPlan op list and Tier 1/2 lowering at session setup"},
 
     // ---- Probe: what one pass costs ----------------------------------------
     {"TEX_LIMIT", "", SwKind::Int, "0..16384", SwStatus::Probe, SwAxis::Probe,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/common.h"
+#include "core/exec_plan.h"
 #include <cstdint>
 #include "core/model.h"
 #include "gpu/gpu.h"
@@ -119,6 +120,7 @@ private:
     // oldest first.  Decode reads it and then shifts in the new row.
     vector<vector<float>> conv_state_;
     vector<float> rope_cos_, rope_sin_;
+    ExecPlan exec_plan_;
 
     // ---- RWKV-7 (docs/rwkv7.md) ----------------------------
     // An RWKV layer has no KV cache: its whole history is one head_size x
@@ -200,6 +202,7 @@ private:
     // path, not a fast path: CPU_FFN=1 has to be able to say whether the three
     // new kernels agree.
     vector<float> bicross_ffn(const vector<float>& x, int l);
+    GLuint run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool dump);
     // The FFN's hidden stream on the fused path, for all three block shapes
     // (SwiGLU pair, fused W13, BiCrossGate).  Empty Mats mean "this model does
     // not use that form"; a BiCross model has no w3 at all.

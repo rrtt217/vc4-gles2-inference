@@ -190,7 +190,11 @@ public:
     // the SwiGLU output is written *2^-hs and w2's scale was already folded by
     // 2^hs in Model::apply_hidden_scale().  hs = 0 is the historical path.
     GLuint ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
+    GLuint ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
+    GLuint ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
+    GLuint ffn_fused_pair(const Mat& w13, GLuint x, int hidden, int hs = 0);
+    GLuint ffn_fused_serial(const Mat& w13, GLuint x, int hidden, int hs = 0);
 
     // Paired gate matvec + swiglu for one FFN chunk.
     GLuint ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, Target& pair_buf, Target& out, int hs = 0);
@@ -216,6 +220,16 @@ public:
                            Target& out, XFormat xf);
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_chunked_t3(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                        GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_chunked_fused_i8(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_chunked_fused_i4(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_chunked_pair(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                          GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_chunked_serial(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
 
     GLuint swiglu_2row(Target& src, int hidden, int hs = 0);
 

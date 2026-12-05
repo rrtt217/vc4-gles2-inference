@@ -45,7 +45,6 @@ static bool pass_dup(const char* name){ return dup_env("PASS_DUP", name); }
 // Scratch destination for the w2 replays (see the note at the call site); the
 // contents are never read, so one target serves every layer and token.
 static Target w2_replay_;
-static bool matvec_dup(const char* name){ return dup_env("MATVEC_DUP", name); }
 
 
 // KV8_SIM probe (default off): quantise the CPU float KV cache to 8 bits at
@@ -453,6 +452,17 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // three empty vectors (and did: SIGSEGV in memmove).
         if ((gpu_layer_ || getenv("CPU_RMS_GPU")) && !m_.is_encdec())
             gpu_.init_persistent(m_.dim, m_.layers, m_.rms_att, m_.rms_ffn, m_.rms_final);
+        if (gpu_layer_ && !m_.is_rwkv() && !m_.is_encdec()) {
+            const ExecCaps caps = exec_caps_from_env(gpu_.act_fmt_, gpu_.res_fmt_,
+                                                     gpu_.ffn_fmt_, gpu_.proj_fmt_);
+            const PlanDiag diag = plan_diag_from_env();
+            exec_plan_ = build_exec_plan(m_, caps, diag);
+            if (!exec_plan_.valid) {
+                cerr << "ExecPlan build failed: " << exec_plan_.error << "\n";
+                abort();
+            }
+            if (exec_plan_.diag.plan_dump) cerr << exec_plan_.format_plan();
+        }
     }
 
 // The block's whole history: one head_size x head_size recurrence per head per
@@ -712,6 +722,41 @@ vector<float> Session::forward(int token, int pos){
         return x;
     }
 
+GLuint Session::run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool dump){
+    //   a = act1(q1*x), c = act2(q2*x)   (two draws into one 2*dim target)
+    //   g = gate(concat(a,c))            (an ordinary matvec)
+    //   y = g * up(x)                    (w1 is up; the two-stream multiply)
+    // One draw: the kernel reads both halves of q(x) and writes
+    // concat(act1(q1*x), act2(q2*x)) into the 2*dim target.
+    // q(x) must be *drawn* first: bicross_act reads its 2*dim output, not
+    // the weight matrix.  Passing the Mat and letting the kernel fetch
+    // `q.tex` read the weights themselves -- every value then saturated and
+    // the gate input was a pattern of 0 and 127.
+    gpu_.matvec_to(m_.bicross_q[l], x, gpu_.bic_q_);
+    // BICROSS_DUMP=1 prints every stage of the block in the format each one
+    // is actually stored in.  It is the only way to bisect this FFN: the
+    // three kernels feed each other, and a wrong intermediate shows up as a
+    // bad PPL three stages later.
+    if (dump) gpu_.dump_target(gpu_.bic_q_, "bicq", 16, gpu_.proj_fmt_);
+    gpu_.bicross_act(gpu_.bic_q_.tex, x, m_.dim,
+                     (m_.bicross_acts & 0xFF) | (((m_.bicross_acts >> 8) & 0xFF) << 8),
+                     0, gpu_.bic_ac_);
+    if (dump) gpu_.dump_target(gpu_.bic_ac_, "bicac", 16);
+    gpu_.matvec_to(m_.bicross_gate[l], gpu_.bic_ac_.tex, gpu_.bic_g_);
+    if (dump) gpu_.dump_target(gpu_.bic_g_, "bicg", 16, gpu_.proj_fmt_);
+    if (fused) {
+        GLuint r = gpu_.ffn_mulgate(up, x, gpu_.bic_g_.tex, m_.hidden, gpu_.bic_m_);
+        if (dump) gpu_.dump_target(gpu_.bic_m_, "bichid", 16);
+        return r;
+    }
+    gpu_.matvec_to(up, x, gpu_.bic_up_);
+    if (dump) gpu_.dump_target(gpu_.bic_up_, "bicup", 16, gpu_.proj_fmt_);
+    GLuint r = gpu_.mul2(gpu_.bic_g_.tex, gpu_.proj_fmt_, gpu_.bic_up_.tex,
+                        gpu_.proj_fmt_, m_.hidden, gpu_.bic_m_);
+    if (dump) gpu_.dump_target(gpu_.bic_m_, "bichid", 16);
+    return r;
+}
+
 // The FFN's hidden stream, on the fused path.  One place, because the block now
 // has three shapes and every call site used to spell the choice out: a SwiGLU
 // pair (w1/w3), a fused W13, or the BiCrossGate block (q + gate + w1-as-up).
@@ -722,27 +767,6 @@ vector<float> Session::forward(int token, int pos){
 GLuint Session::ffn_hidden(const Mat& w1, const Mat& w3, const Mat& w13,
                           int width, int l, GLuint x, int hs){
     if (m_.is_bicross()) {
-        //   a = act1(q1*x), c = act2(q2*x)   (two draws into one 2*dim target)
-        //   g = gate(concat(a,c))            (an ordinary matvec)
-        //   y = g * up(x)                    (w1 is up; the two-stream multiply)
-        // One draw: the kernel reads both halves of q(x) and writes
-        // concat(act1(q1*x), act2(q2*x)) into the 2*dim target.
-        // q(x) must be *drawn* first: bicross_act reads its 2*dim output, not
-        // the weight matrix.  Passing the Mat and letting the kernel fetch
-        // `q.tex` read the weights themselves -- every value then saturated and
-        // the gate input was a pattern of 0 and 127.
-        gpu_.matvec_to(m_.bicross_q[l], x, gpu_.bic_q_);
-        // BICROSS_DUMP=1 prints every stage of the block in the format each one
-        // is actually stored in.  It is the only way to bisect this FFN: the
-        // three kernels feed each other, and a wrong intermediate shows up as a
-        // bad PPL three stages later.
-        if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_q_, "bicq", 16, gpu_.proj_fmt_);
-        gpu_.bicross_act(gpu_.bic_q_.tex, x, m_.dim,
-                         (m_.bicross_acts & 0xFF) | (((m_.bicross_acts >> 8) & 0xFF) << 8),
-                         0, gpu_.bic_ac_);
-        if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_ac_, "bicac", 16);
-        gpu_.matvec_to(m_.bicross_gate[l], gpu_.bic_ac_.tex, gpu_.bic_g_);
-        if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_g_, "bicg", 16, gpu_.proj_fmt_);
         // The gate's store and up(x) meet in one pass, so the block pays one
         // pass a layer instead of two: on VC4 a pass is ~1 ms whatever it
         // carries (docs/miniyuanyuan.md, "What a pass costs").  The fused kernel
@@ -751,18 +775,9 @@ GLuint Session::ffn_hidden(const Mat& w1, const Mat& w3, const Mat& w13,
         // -- keeps the two passes below, which is why the axis sweep and the
         // i16 reference container still exercise the old path.
         static const bool fuse = !env_zero("BICROSS_FUSE");
-        if (fuse && w1.type == WeightType::INT8 &&
-            gpu_.act_fmt_ == XFormat::I16_2 && gpu_.ffn_fmt_ == XFormat::I16_2) {
-            GLuint r = gpu_.ffn_mulgate(w1, x, gpu_.bic_g_.tex, m_.hidden, gpu_.bic_m_);
-            if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_m_, "bichid", 16);
-            return r;
-        }
-        gpu_.matvec_to(w1, x, gpu_.bic_up_);
-        if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_up_, "bicup", 16, gpu_.proj_fmt_);
-        GLuint r = gpu_.mul2(gpu_.bic_g_.tex, gpu_.proj_fmt_, gpu_.bic_up_.tex,
-                            gpu_.proj_fmt_, m_.hidden, gpu_.bic_m_);
-        if (env_set("BICROSS_DUMP")) gpu_.dump_target(gpu_.bic_m_, "bichid", 16);
-        return r;
+        const bool fused = fuse && w1.type == WeightType::INT8 &&
+                           gpu_.act_fmt_ == XFormat::I16_2 && gpu_.ffn_fmt_ == XFormat::I16_2;
+        return run_bicross_gpu(w1, l, x, fused, env_set("BICROSS_DUMP"));
     }
     if (w1.rows) return gpu_.ffn_split(w1, w3, x, width, hs);
     return gpu_.ffn_fused(w13, x, width, hs);
@@ -1670,7 +1685,8 @@ vector<float> Session::step_rwkv(int token, bool want_logits){
 static vector<float> decode_act_row(const vector<uint8_t>& b, int texels, XFormat f);
 
 GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
-        bool prof = env_set("LAYER_PROFILE");
+        const PlanDiag& d = exec_plan_.diag;
+        const bool prof = d.layer_profile;
         auto pt = Clock::now();
         // The laps print the draw count as well as the time: on VC4 a pass costs
         // a fixed ~1 ms of draw overhead before its arithmetic, so "which phase"
@@ -1687,13 +1703,13 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             if (!prof) return;
             gpu_.sync();
             auto now = Clock::now();
-            const long d = (long)gpu_.draws();
+            const long dc = (long)gpu_.draws();
             const double ms = elapsed_ms(pt, now);
             unsigned long long idle = 0, frag = 0, exec = 0, quads = 0;
             bool have = false;
             if (counters) have = gpu_.pc_stage_end(idle, frag, exec, quads);
             cerr << "PROF l=" << l << " " << name << " " << ms
-                 << " draws=" << (d - draws_at_last_mark);
+                 << " draws=" << (dc - draws_at_last_mark);
             if (have) {
                 // cycles / (qpus * MHz) = ms; the divisor is measured, not
                 // assumed (12 QPU-equivalents at 300 MHz on this board).
@@ -1709,27 +1725,18 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             // Arranged so a stage's region covers that stage only: begin here,
             // after the current pipeline is drained.
             if (counters) gpu_.pc_stage_begin();
-            draws_at_last_mark = d;
+            draws_at_last_mark = dc;
             pt = now;
         };
         if (counters) gpu_.pc_stage_begin();
 
-        // A replay probe's delta is a wall-time delta, and a wall-time delta
-        // cannot say whether the extra pass cost QPU cycles or a finish.  This
-        // brackets the *replay* with its own counter region and prints the same
-        // columns the stage line does, so the two numbers can be compared:
-        // dup_gpu ~= delta_wall means the pass is arithmetic, dup_gpu << delta
-        // means the pass is its own synchronisation and belongs to fusion work.
-        // DUP_PROFILE=1 turns it on; without it the replay is untouched.
-        static const bool dup_prof = env_set("DUP_PROFILE");
-        // DUP_PROFILE does not need LAYER_PROFILE: it is the profiler of a
-        // replay, and a replay run with the stage marks off is the cleanest
-        // case (no other region is open to return early).
-        const bool dup_counters = dup_prof && gpu_.pc_available();
+        // DUP_PROFILE=1 brackets each replay with its own counter region so the
+        // marginal pass cost splits into QPU work vs sync overhead.
+        const bool dup_counters = d.dup_profile && gpu_.pc_available();
         auto replay = [&](const char* name, int layer, auto&& fn) {
-            if (!dup_prof) { fn(); return; }
+            if (!d.dup_profile) { fn(); return; }
             const auto t0 = Clock::now();
-            gpu_.sync();                       // start from a drained pipeline
+            gpu_.sync();
             if (dup_counters) gpu_.pc_stage_begin();
             fn();
             gpu_.sync();
@@ -1750,151 +1757,240 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             }
         };
 
+        auto slot_target = [&](Slot s) -> Target& {
+            switch (s) {
+                case Slot::HiddenA: return gpu_.hidden_a_;
+                case Slot::HiddenB: return gpu_.hidden_b_;
+                case Slot::Xb: return gpu_.xb_;
+                case Slot::Xbf: return gpu_.xbf_;
+                case Slot::AttOut: return gpu_.att_out_;
+                case Slot::FfnH: return gpu_.ffn_h_;
+                case Slot::FfnHa: return gpu_.ffn_h_a_;
+                case Slot::FfnHb: return gpu_.ffn_h_b_;
+                case Slot::FfnHm: return gpu_.ffn_hm_;
+                case Slot::BicM: return gpu_.bic_m_;
+                case Slot::Xf: return gpu_.xf_;
+                case Slot::HiddenIn:
+                case Slot::None:
+                    break;
+            }
+            cerr << "ExecPlan: slot has no Target " << slot_name(s) << "\n";
+            abort();
+        };
+        auto slot_tex = [&](Slot s) -> GLuint {
+            if (s == Slot::HiddenIn) return gpu_.hidden_in_;
+            return slot_target(s).tex;
+        };
+
         vector<float> emb = embedding(token);
         GLuint h = gpu_.upload_hidden(emb);
-        if (pass_dup("embed")) replay("embed", -1, [&]{ emb = embedding(token); h = gpu_.upload_hidden(emb); });
+        if (d.dup_embed) replay("embed", -1, [&]{ emb = embedding(token); h = gpu_.upload_hidden(emb); });
         mark("embed", -1);
-        for (int l = 0; l < m_.layers; ++l) {
-            if (g_stop) return h;
-            GLuint xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_);
-            if (pass_dup("rms_att")) replay("rms_att", l, [&]{ xb = gpu_.rmsnorm(h, gpu_.rms_att_tex_[l], gpu_.xb_); });
-            mark("rms_att", l);
-            // Dump as floats with the CPU path's printer, so GPU_LAYER=0 and
-            // GPU_LAYER=1 dumps are diffable even though the GPU keeps its own
-            // residual format (the byte dump of a target is layout-specific).
-            if (getenv("STAGE_DUMP")) {
-                vector<uint8_t> db = gpu_.read_bytes(gpu_.xb_, gpu_.xb_.w, 1);
-                gpu_.dump_cpu_row(decode_act_row(db, gpu_.xb_.w, gpu_.act_fmt_), gpu_.act_fmt_, "xb", 4096);
+
+        Slot active_h = Slot::HiddenIn;
+        int cur_layer = -1;
+        int expert = -1;
+
+        for (const ExecOp& op : exec_plan_.ops) {
+            if (op.layer != cur_layer) {
+                cur_layer = op.layer;
+                expert = -1;
+                if (g_stop) return slot_tex(active_h);
             }
-            if (m_.is_conv(l) && getenv("CONV_SKIP")) {
-                gpu_.conv_copy(h, gpu_.hidden_b_);   // probe: conv layer = identity
-            } else if (m_.is_conv(l)) {
-                gpu_.conv_block(m_.conv_in_b[l], m_.conv_in_c[l], m_.conv_in_x[l],
-                                m_.conv_out[l], xb, h, l, gpu_.hidden_b_);
-                if (getenv("STAGE_DUMP"))
-                    gpu_.dump_cpu_row(read_hidden(gpu_.hidden_b_), gpu_.act_fmt_, "x1", 4096);
-                mark("conv", l);
-            } else {
-                GLuint att_tex = gpu_.attention_block(m_.qkv[l], xb, l, pos);
-                if (getenv("STAGE_DUMP")) {
-                    vector<uint8_t> db = gpu_.read_bytes(gpu_.att_out_, gpu_.att_out_.w, 1);
-                    gpu_.dump_cpu_row(decode_act_row(db, gpu_.att_out_.w, gpu_.act_fmt_), gpu_.act_fmt_, "att", 4096);
+            switch (op.kind) {
+                case ExecOpKind::RmsNorm: {
+                    const GLuint rms_tex = (op.rms_kind == RmsKind::Att)
+                        ? gpu_.rms_att_tex_[op.layer]
+                        : (op.rms_kind == RmsKind::Ffn)
+                            ? gpu_.rms_ffn_tex_[op.layer]
+                            : gpu_.rms_final_tex_;
+                    Target& dst = slot_target(op.dst_slot);
+                    const GLuint in_tex = slot_tex(op.in_slot);
+                    gpu_.rmsnorm(in_tex, rms_tex, dst);
+                    if (op.rms_kind == RmsKind::Att) {
+                        if (d.dup_rms_att) replay("rms_att", op.layer, [&]{ gpu_.rmsnorm(in_tex, rms_tex, dst); });
+                        if (op.mark_after) mark("rms_att", op.layer);
+                        if (d.stage_dump) {
+                            vector<uint8_t> db = gpu_.read_bytes(dst, dst.w, 1);
+                            gpu_.dump_cpu_row(decode_act_row(db, dst.w, gpu_.act_fmt_), gpu_.act_fmt_, "xb", 4096);
+                        }
+                    } else {
+                        if (d.stage_dump) {
+                            vector<uint8_t> db = gpu_.read_bytes(dst, dst.w, 1);
+                            gpu_.dump_cpu_row(decode_act_row(db, dst.w, gpu_.act_fmt_), gpu_.act_fmt_, "xbf", 4096);
+                        }
+                        if (d.dup_rms_ffn) replay("rms_ffn", op.layer, [&]{ gpu_.rmsnorm(in_tex, rms_tex, dst); });
+                        if (op.mark_after) mark("rms_ffn", op.layer);
+                    }
+                    break;
                 }
-                mark("attn", l);
-                gpu_.matvec_add(m_.wo[l], att_tex, h, gpu_.hidden_b_, gpu_.act_fmt_);
-                if (matvec_dup("wo"))
-                    replay("wo", l, [&]{ gpu_.matvec_add(m_.wo[l], att_tex, h, gpu_.hidden_b_, gpu_.act_fmt_); });
-                if (getenv("STAGE_DUMP"))
-                    gpu_.dump_cpu_row(read_hidden(gpu_.hidden_b_), gpu_.act_fmt_, "x1", 4096);
-                mark("wo", l);
-            }
-            GLuint x1 = gpu_.hidden_b_.tex;
-            GLuint xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_);
-            if (getenv("STAGE_DUMP")) {
-                vector<uint8_t> db = gpu_.read_bytes(gpu_.xbf_, gpu_.xbf_.w, 1);
-                gpu_.dump_cpu_row(decode_act_row(db, gpu_.xbf_.w, gpu_.act_fmt_), gpu_.act_fmt_, "xbf", 4096);
-            }
-            if (pass_dup("rms_ffn")) replay("rms_ffn", l, [&]{ xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_); });
-            mark("rms_ffn", l);
-            int expert = -1;
-            if (m_.is_moe() && getenv("MOE_FIXED")) {
-                // Probe: skip the router and its read-back, pin one expert.
-                expert = atoi(getenv("MOE_FIXED"));
-            } else if (m_.is_moe()) {
-                // The route is a 4-value read-back: one sync per layer per
-                // token, the price of a discrete choice on a GLES2 pipeline.
-                vector<float> gate = gpu_.matvec_from(m_.router[l], xbf);
-                expert = pick_expert(gate);
-                if (getenv("MOE_DUMP"))
-                    cerr << "MOE l=" << l << " route=" << expert << " gate="
-                         << gate[0] << "," << gate[1] << "," << gate[2] << "," << gate[3] << "\n";
-            }
-            const FfnMats f = ffn_mats(m_, l, expert);
-            const int hs = m_.hid_shift(l);   // FFN hidden store scale (key 15)
-            // FFN_MERGE (J4/J5): the two chunk pairs collapse to one gate/up
-            // draw and one down+residual draw.  The merged add reproduces the
-            // chunked path's two-step rounding exactly; the gate/up fuses the
-            // swiglu inline, so the arm is its own number (PPL 271.8210 against
-            // the chunked 272.5036 on Xe, SEQ=768, same greedy text).  A
-            // wr/other-format FFN keeps the chunked path (the merged text has no
-            // row-scale or non-q16 form).
-            static const bool ffn_merge_on = env_flag("FFN_MERGE");
-            const bool ffn_merge = ffn_merge_on && m_.ffn_chunked &&
-                gpu_.ffn_fmt_ == XFormat::I16_2 && gpu_.act_fmt_ == XFormat::I16_2 &&
-                gpu_.res_fmt_ == XFormat::I16_2 &&
-                f.w1a->type == WeightType::INT8 && f.w3a->type == WeightType::INT8 &&
-                f.w1b->type == WeightType::INT8 && f.w3b->type == WeightType::INT8 &&
-                f.w2a->type == WeightType::INT8 && f.w2b->type == WeightType::INT8 &&
-                !f.w1a->has_row_scale() && !f.w2a->has_row_scale() &&
-                (m_.ffn_chunk & 1) == 0 && ((f.width - m_.ffn_chunk) & 1) == 0;
-            if (ffn_merge) {
-                GLuint hm = gpu_.ffn_merged_swiglu(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
-                                                   m_.ffn_chunk, f.width - m_.ffn_chunk, hs);
-                if (getenv("FFN_DUMP") && l == 0) {
-                    gpu_.sync();
-                    gpu_.dump_target(gpu_.ffn_hm_, "hm", 8);
+                case ExecOpKind::ConvSkipCopy: {
+                    gpu_.conv_copy(slot_tex(op.in_slot), slot_target(op.dst_slot));
+                    active_h = op.dst_slot;
+                    break;
                 }
-                mark("ffn", l);
-                // The residual sits in hidden_b_ (x1), so the merged output
-                // lands in hidden_a_ (reading and writing one texture in a draw
-                // is a feedback loop).
-                gpu_.matvec_add_merged(*f.w2a, *f.w2b, hm, x1, gpu_.hidden_a_, gpu_.ffn_fmt_);
-                mark("w2", l);
-                h = gpu_.hidden_a_.tex;
-                if (getenv("HIDDEN_DUMP"))
-                    gpu_.dump_cpu_row(read_hidden(gpu_.hidden_a_), gpu_.act_fmt_, "hidA", 4096);
-            } else if (m_.ffn_chunked) {
-                GLuint ha, hb;
-                gpu_.ffn_split_chunked(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
-                                       m_.ffn_chunk, f.width - m_.ffn_chunk, ha, hb, hs);
-                if (matvec_dup("ffn"))
-                    replay("ffn", l, [&]{ gpu_.ffn_split_chunked(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
-                                           m_.ffn_chunk, f.width - m_.ffn_chunk, ha, hb, hs); });
-                if (getenv("FFN_DUMP") && l == 0) {
-                    gpu_.sync();
-                    gpu_.dump_target(gpu_.ffn_h_a_, "ha", 8);
-                    gpu_.dump_target(gpu_.ffn_h_b_, "hb", 8);
+                case ExecOpKind::ConvBlock: {
+                    Target& dst = slot_target(op.dst_slot);
+                    gpu_.conv_block(m_.conv_in_b[op.layer], m_.conv_in_c[op.layer],
+                                    m_.conv_in_x[op.layer], m_.conv_out[op.layer],
+                                    slot_tex(op.in_slot), slot_tex(op.res_slot),
+                                    op.layer, dst);
+                    active_h = op.dst_slot;
+                    if (d.stage_dump)
+                        gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "x1", 4096);
+                    if (op.mark_after) mark("conv", op.layer);
+                    break;
                 }
-                mark("ffn", l);
-                // The two w2 halves are NOT replay-safe in place: w2b writes
-                // gpu_.hidden_b_, which is exactly the texture `x1` names as
-                // w2a's residual.  Replaying the pair after the fact fed w2a a
-                // residual of the layer's *output* and doubled it (the greedy
-                // answer moved).  Each replay therefore goes into its own
-                // scratch target, and w2a's happens before w2b clobbers x1.
-                gpu_.matvec_add(*f.w2a, ha, x1, gpu_.hidden_a_, gpu_.ffn_fmt_);
-                if (matvec_dup("w2"))
-                    replay("w2a", l, [&]{ gpu_.matvec_add(*f.w2a, ha, x1, w2_replay_, gpu_.ffn_fmt_); });
-                gpu_.matvec_add(*f.w2b, hb, gpu_.hidden_a_.tex, gpu_.hidden_b_, gpu_.ffn_fmt_);
-                if (matvec_dup("w2"))
-                    replay("w2b", l, [&]{ gpu_.matvec_add(*f.w2b, hb, gpu_.hidden_a_.tex, w2_replay_, gpu_.ffn_fmt_); });
-                mark("w2", l);
-                h = gpu_.hidden_b_.tex;
-            if (getenv("HIDDEN_DUMP"))
-                gpu_.dump_cpu_row(read_hidden(gpu_.hidden_b_), gpu_.act_fmt_, "hidA", 4096);
-            } else if (m_.is_bicross() && getenv("CPU_FFN")) {
-                // The oracle for the fused BiCross path.  Without this the
-                // block's three kernels had no reference in the loop `--ppl` and
-                // `--gen` actually run, so a wrong gate input could only be seen
-                // as a bad PPL with no way to tell which stage did it.
-                vector<float> xb = read_hidden(gpu_.xbf_);
-                vector<float> y = bicross_ffn(xb, l);
-                h = gpu_.upload_hidden_fmt(y, gpu_.ffn_fmt_);
-            } else {
-                GLuint hffn;
-                hffn = ffn_hidden(f.w1 ? *f.w1 : Mat(), f.w3 ? *f.w3 : Mat(),
-                                  f.w13 ? *f.w13 : Mat(), f.width, l, xbf, hs);
-                mark("ffn", l);
-                gpu_.matvec_add(*f.w2, hffn, x1, gpu_.hidden_a_, gpu_.ffn_fmt_);
-                mark("w2", l);
-                h = gpu_.hidden_a_.tex;
-            if (getenv("HIDDEN_DUMP"))
-                gpu_.dump_cpu_row(read_hidden(gpu_.hidden_a_), gpu_.act_fmt_, "hidA", 4096);
+                case ExecOpKind::Attention: {
+                    gpu_.attention_block(m_.qkv[op.layer], slot_tex(op.in_slot), op.layer, pos);
+                    if (d.stage_dump) {
+                        Target& att_out = slot_target(op.dst_slot);
+                        vector<uint8_t> db = gpu_.read_bytes(att_out, att_out.w, 1);
+                        gpu_.dump_cpu_row(decode_act_row(db, att_out.w, gpu_.act_fmt_), gpu_.act_fmt_, "att", 4096);
+                    }
+                    if (op.mark_after) mark("attn", op.layer);
+                    break;
+                }
+                case ExecOpKind::MatvecAdd: {
+                    const Mat* mat = nullptr;
+                    if (op.mat_role == MatRole::Wo) {
+                        mat = &m_.wo[op.layer];
+                    } else {
+                        const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
+                        mat = (op.mat_role == MatRole::W2a) ? f.w2a
+                            : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
+                    }
+                    const GLuint in_tex = slot_tex(op.in_slot);
+                    const GLuint res_tex = slot_tex(op.res_slot);
+                    Target& dst = slot_target(op.dst_slot);
+                    gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt);
+                    active_h = op.dst_slot;
+                    if (op.mat_role == MatRole::Wo) {
+                        if (d.dup_wo)
+                            replay("wo", op.layer, [&]{ gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt); });
+                        if (d.stage_dump)
+                            gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "x1", 4096);
+                        if (op.mark_after) mark("wo", op.layer);
+                    } else {
+                        if (d.dup_w2) {
+                            const char* label = (op.mat_role == MatRole::W2a) ? "w2a"
+                                              : (op.mat_role == MatRole::W2b) ? "w2b" : "w2";
+                            replay(label, op.layer, [&]{ gpu_.matvec_add(*mat, in_tex, res_tex, w2_replay_, op.in_fmt); });
+                        }
+                        if (op.mark_after) mark("w2", op.layer);
+                        if (op.dump_hidden_after && d.hidden_dump)
+                            gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "hidA", 4096);
+                    }
+                    break;
+                }
+                case ExecOpKind::PickExpert: {
+                    if (op.fixed_expert >= 0) {
+                        expert = op.fixed_expert;
+                    } else {
+                        vector<float> gate = gpu_.matvec_from(m_.router[op.layer], slot_tex(op.in_slot));
+                        expert = pick_expert(gate);
+                        if (d.moe_dump)
+                            cerr << "MOE l=" << op.layer << " route=" << expert << " gate="
+                                 << gate[0] << "," << gate[1] << "," << gate[2] << "," << gate[3] << "\n";
+                    }
+                    break;
+                }
+                case ExecOpKind::FfnMergedSwiglu: {
+                    const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
+                    gpu_.ffn_merged_swiglu(*f.w1a, *f.w3a, *f.w1b, *f.w3b,
+                                           slot_tex(op.in_slot), op.n1, op.n2, op.hs);
+                    if (d.ffn_dump && op.layer == 0) {
+                        gpu_.sync();
+                        gpu_.dump_target(gpu_.ffn_hm_, "hm", 8);
+                    }
+                    if (op.mark_after) mark("ffn", op.layer);
+                    break;
+                }
+                case ExecOpKind::MatvecAddMerged: {
+                    const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
+                    Target& dst = slot_target(op.dst_slot);
+                    gpu_.matvec_add_merged(*f.w2a, *f.w2b, slot_tex(op.in_slot),
+                                           slot_tex(op.res_slot), dst, op.in_fmt);
+                    active_h = op.dst_slot;
+                    if (op.mark_after) mark("w2", op.layer);
+                    if (op.dump_hidden_after && d.hidden_dump)
+                        gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "hidA", 4096);
+                    break;
+                }
+                case ExecOpKind::FfnSplitChunked: {
+                    const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
+                    const GLuint in_tex = slot_tex(op.in_slot);
+                    GLuint ha = 0, hb = 0;
+                    auto run_chunked = [&]() {
+                        switch (op.ffn_path) {
+                            case FfnPath::ChunkedT3Pair:
+                                gpu_.ffn_chunked_t3(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
+                                break;
+                            case FfnPath::ChunkedFusedGateInt8:
+                                gpu_.ffn_chunked_fused_i8(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
+                                break;
+                            case FfnPath::ChunkedFusedGateInt4:
+                                gpu_.ffn_chunked_fused_i4(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
+                                break;
+                            case FfnPath::ChunkedPair:
+                                gpu_.ffn_chunked_pair(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
+                                break;
+                            default:
+                                gpu_.ffn_chunked_serial(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
+                                break;
+                        }
+                    };
+                    run_chunked();
+                    if (d.dup_ffn) replay("ffn", op.layer, run_chunked);
+                    if (d.ffn_dump && op.layer == 0) {
+                        gpu_.sync();
+                        gpu_.dump_target(gpu_.ffn_h_a_, "ha", 8);
+                        gpu_.dump_target(gpu_.ffn_h_b_, "hb", 8);
+                    }
+                    if (op.mark_after) mark("ffn", op.layer);
+                    break;
+                }
+                case ExecOpKind::BicrossCpuOracle: {
+                    vector<float> xb = read_hidden(gpu_.xbf_);
+                    vector<float> y = bicross_ffn(xb, op.layer);
+                    gpu_.upload_hidden_fmt(y, gpu_.ffn_fmt_);
+                    active_h = op.dst_slot;
+                    break;
+                }
+                case ExecOpKind::BicrossFfn: {
+                    const FfnMats f = ffn_mats(m_, op.layer, -1);
+                    run_bicross_gpu(*f.w1, op.layer, slot_tex(op.in_slot),
+                                    op.ffn_path == FfnPath::BicrossFused, d.bicross_dump);
+                    if (op.mark_after) mark("ffn", op.layer);
+                    break;
+                }
+                case ExecOpKind::FfnDense: {
+                    const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
+                    const GLuint in_tex = slot_tex(op.in_slot);
+                    switch (op.ffn_path) {
+                        case FfnPath::SplitPair:
+                            gpu_.ffn_split_pair(*f.w1, *f.w3, in_tex, op.width, op.hs);
+                            break;
+                        case FfnPath::SplitSerial:
+                            gpu_.ffn_split_serial(*f.w1, *f.w3, in_tex, op.width, op.hs);
+                            break;
+                        case FfnPath::FusedW13Pair:
+                            gpu_.ffn_fused_pair(*f.w13, in_tex, op.width, op.hs);
+                            break;
+                        default:
+                            gpu_.ffn_fused_serial(*f.w13, in_tex, op.width, op.hs);
+                            break;
+                    }
+                    if (op.mark_after) mark("ffn", op.layer);
+                    break;
+                }
             }
         }
+
+        h = slot_tex(exec_plan_.final_hidden);
         if (!want_logits) return h;
         GLuint xf = gpu_.rmsnorm(h, gpu_.rms_final_tex_, gpu_.xf_);
-        if (pass_dup("rms_final")) replay("rms_final", -1, [&]{ xf = gpu_.rmsnorm(h, gpu_.rms_final_tex_, gpu_.xf_); });
+        if (d.dup_rms_final) replay("rms_final", -1, [&]{ xf = gpu_.rmsnorm(h, gpu_.rms_final_tex_, gpu_.xf_); });
         mark("rms_final", -1);
         return xf;
     }

@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-186 switches: 33 permanent, 129 probe, 24 retired; 16 legacy spellings are translated.
+187 switches: 33 permanent, 130 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -194,6 +194,7 @@ same table with what *this* environment resolved to).
 | `MOE_DUMP` | value | the route of every MoE layer/position |
 | `MOE_FIXED` | value | pin every MoE layer to one expert and skip the router (a different model) |
 | `PASS_DUP` | value | replay one fixed per-token pass (embed, rms_att, rms_ffn, logits); dup_env() |
+| `PLAN_DUMP` | `=1` | print the compiled ExecPlan op list and Tier 1/2 lowering at session setup |
 | `PPL_DUMP` | value | one `position token nll` line per scored token |
 | `QKV_DUMP` | value | hash every qkv matvec row; 2 also prints the first two |
 | `RMS_DUMP` | value | prints the 32 rms partial sums as the shader wrote them (RMS_DUMP=<layer> for one layer) |

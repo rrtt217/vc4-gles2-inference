@@ -17,91 +17,106 @@
 #include <unordered_map>
 #include <vector>
 
-GLuint GPU::ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
-        // The old non-paired q8 path (q24 matvec_to_row + swiglu_2row) has been
-        // observed to miscompute w1/w3 for hidden=1408; the paired q16 path is
-        // correct and also faster.  FFN_PAIR=0 keeps the old path for A/B.
-        static const bool pair_env = !(env_zero("FFN_PAIR"));
-        if (pair_env && w1.type == WeightType::INT8 && w3.type == WeightType::INT8)
-            return ffn_pair_chunk(w1, w3, x, hidden, ffn_pair_a_, ffn_h_a_, hs);
+GLuint GPU::ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
+        return ffn_pair_chunk(w1, w3, x, hidden, ffn_pair_a_, ffn_h_a_, hs);
+    }
+
+GLuint GPU::ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
         if (ffn_ab_.tex == 0 || ffn_ab_.w != hidden || ffn_ab_.h != 2) ffn_ab_ = make_target(hidden, 2);
         matvec_to_row(w1, x, ffn_ab_, 0);
         matvec_to_row(w3, x, ffn_ab_, 1);
         return swiglu_2row(ffn_ab_, hidden, hs);
     }
 
+GLuint GPU::ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
+        // The old non-paired q8 path (q24 matvec_to_row + swiglu_2row) has been
+        // observed to miscompute w1/w3 for hidden=1408; the paired q16 path is
+        // correct and also faster.  FFN_PAIR=0 keeps the old path for A/B.
+        static const bool pair_env = !(env_zero("FFN_PAIR"));
+        if (pair_env && w1.type == WeightType::INT8 && w3.type == WeightType::INT8)
+            return ffn_split_pair(w1, w3, x, hidden, hs);
+        return ffn_split_serial(w1, w3, x, hidden, hs);
+    }
+
+GLuint GPU::ffn_fused_pair(const Mat& w13, GLuint x, int hidden, int hs){
+        const int aw = x_texels(hidden, ffn_fmt_);
+        if (ffn_pair_a_.tex == 0 || ffn_pair_a_.w != hidden) ffn_pair_a_ = make_target(hidden, 1);
+        if (ffn_h_a_.tex == 0 || ffn_h_a_.w != aw) ffn_h_a_ = make_target(aw, 1);
+        const bool wr = w13.has_row_scale();
+        // Split the FFN family: pair_fused (the matvec strip can reach) and
+        // the pointwise swiglu (it cannot).  The parent LAYER_PROFILE mark
+        // already owns the monitor, so close its region, bracket each draw,
+        // then re-arm the parent for its tail.  Off unless LAYER_PROFILE
+        // and PERFCNT ask for it.
+        static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
+        auto sub_pt = Clock::now();
+        long sub_d0 = (long)draws();
+        auto sub_begin = [&](const char*) {
+            if (!subprof) return;
+            sync();
+            unsigned long long i, f, e, q;
+            pc_stage_end(i, f, e, q);   // close the parent/previous region
+            pc_stage_begin();
+            sub_pt = Clock::now();
+            sub_d0 = (long)draws();
+        };
+        auto sub_end = [&](const char* name) {
+            if (!subprof) return;
+            sync();
+            const auto now = Clock::now();
+            const double ms = elapsed_ms(sub_pt, now);
+            unsigned long long i = 0, f = 0, e = 0, q = 0;
+            const bool have = pc_stage_end(i, f, e, q);
+            const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
+            fprintf(stderr, "PROF_FFN %s wall=%.4f draws=%ld", name, ms,
+                    (long)draws() - sub_d0);
+            if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
+                              (double)f * to, (double)e * to, (double)i * to, q);
+            fprintf(stderr, "\n");
+            pc_stage_begin();           // re-arm the parent for its tail
+            sub_pt = now;
+            sub_d0 = (long)draws();
+        };
+        sub_begin("pair_fused");
+        GLuint p = x_q8_pair_fused(hidden, w13.cols, wr);
+        bind_fbo(ffn_pair_a_.fbo);
+        viewport(0, 0, hidden, 1);
+        use_program(p);
+        bind_tex(0, w13.tex);
+        set_sampler(p, "W", 0);
+        bind_tex(1, x);
+        set_sampler(p, "X", 1);
+        uniform1f(uloc(p, "ws"), w13.scale);
+        if (wr) { bind_tex(2, w13.row_scale_tex); set_sampler(p, "WS", 2); }
+        setup_attrib(p);
+        draw_tri();
+        sub_end("pair_fused");
+        GLuint ps = x_swiglu_pair(hidden, hs);
+        bind_fbo(ffn_h_a_.fbo);
+        viewport(0, 0, aw, 1);
+        use_program(ps);
+        bind_tex(0, ffn_pair_a_.tex);
+        set_sampler(ps, "A", 0);
+        setup_attrib(ps);
+        draw_tri();
+        sub_end("swiglu_pair");
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return ffn_h_a_.tex;
+    }
+
+GLuint GPU::ffn_fused_serial(const Mat& w13, GLuint x, int hidden, int hs){
+        matvec_to(w13, x, ffn_a_);
+        return swiglu_fused(ffn_a_, hidden, hs);
+    }
+
 GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
         // q8 W13 uses the paired q16 path: the old q24 path miscomputes
         // fused-W13 FFN.  q4/i16 keep the q24 path.
-        if (wf_can(w13.type, WStage::FfnFusedW13)) {
-            const int aw = x_texels(hidden, ffn_fmt_);
-            if (ffn_pair_a_.tex == 0 || ffn_pair_a_.w != hidden) ffn_pair_a_ = make_target(hidden, 1);
-            if (ffn_h_a_.tex == 0 || ffn_h_a_.w != aw) ffn_h_a_ = make_target(aw, 1);
-            const bool wr = w13.has_row_scale();
-            // Split the FFN family: pair_fused (the matvec strip can reach) and
-            // the pointwise swiglu (it cannot).  The parent LAYER_PROFILE mark
-            // already owns the monitor, so close its region, bracket each draw,
-            // then re-arm the parent for its tail.  Off unless LAYER_PROFILE
-            // and PERFCNT ask for it.
-            static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
-            auto sub_pt = Clock::now();
-            long sub_d0 = (long)draws();
-            auto sub_begin = [&](const char*) {
-                if (!subprof) return;
-                sync();
-                unsigned long long i, f, e, q;
-                pc_stage_end(i, f, e, q);   // close the parent/previous region
-                pc_stage_begin();
-                sub_pt = Clock::now();
-                sub_d0 = (long)draws();
-            };
-            auto sub_end = [&](const char* name) {
-                if (!subprof) return;
-                sync();
-                const auto now = Clock::now();
-                const double ms = elapsed_ms(sub_pt, now);
-                unsigned long long i = 0, f = 0, e = 0, q = 0;
-                const bool have = pc_stage_end(i, f, e, q);
-                const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
-                fprintf(stderr, "PROF_FFN %s wall=%.4f draws=%ld", name, ms,
-                        (long)draws() - sub_d0);
-                if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
-                                  (double)f * to, (double)e * to, (double)i * to, q);
-                fprintf(stderr, "\n");
-                pc_stage_begin();           // re-arm the parent for its tail
-                sub_pt = now;
-                sub_d0 = (long)draws();
-            };
-            sub_begin("pair_fused");
-            GLuint p = x_q8_pair_fused(hidden, w13.cols, wr);
-            bind_fbo(ffn_pair_a_.fbo);
-            viewport(0, 0, hidden, 1);
-            use_program(p);
-            bind_tex(0, w13.tex);
-            set_sampler(p, "W", 0);
-            bind_tex(1, x);
-            set_sampler(p, "X", 1);
-            uniform1f(uloc(p, "ws"), w13.scale);
-            if (wr) { bind_tex(2, w13.row_scale_tex); set_sampler(p, "WS", 2); }
-            setup_attrib(p);
-            draw_tri();
-            sub_end("pair_fused");
-            GLuint ps = x_swiglu_pair(hidden, hs);
-            bind_fbo(ffn_h_a_.fbo);
-            viewport(0, 0, aw, 1);
-            use_program(ps);
-            bind_tex(0, ffn_pair_a_.tex);
-            set_sampler(ps, "A", 0);
-            setup_attrib(ps);
-            draw_tri();
-            sub_end("swiglu_pair");
-            if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
-            else layer_finish("NF_FFN");
-            ffn_sync();
-            return ffn_h_a_.tex;
-        }
-        matvec_to(w13, x, ffn_a_);
-        return swiglu_fused(ffn_a_, hidden, hs);
+        if (wf_can(w13.type, WStage::FfnFusedW13))
+            return ffn_fused_pair(w13, x, hidden, hs);
+        return ffn_fused_serial(w13, x, hidden, hs);
     }
 
 GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
@@ -152,9 +167,49 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         ffn_sync();
 }
 
-void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+void GPU::ffn_chunked_t3(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                         GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        ha = ffn_t3_pair_chunk(w1a, w3a, x, n1, ffn_ab_a_, ffn_h_a_, hs);
+        hb = ffn_t3_pair_chunk(w1b, w3b, x, n2, ffn_ab_b_, ffn_h_b_, hs);
+    }
+
+void GPU::ffn_chunked_fused_i8(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                               GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        ha = ffn_pair_swiglu_chunk(w1a, w3a, x, n1, ffn_h_a_, hs);
+        hb = ffn_pair_swiglu_chunk(w1b, w3b, x, n2, ffn_h_b_, hs);
+    }
+
+void GPU::ffn_chunked_fused_i4(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                               GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        ha = ffn_pair_i4_swiglu_chunk(w1a, w3a, x, n1, ffn_h_a_, hs);
+        hb = ffn_pair_i4_swiglu_chunk(w1b, w3b, x, n2, ffn_h_b_, hs);
+    }
+
+void GPU::ffn_chunked_pair(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
         CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        ha = ffn_pair_chunk(w1a, w3a, x, n1, ffn_pair_a_, ffn_h_a_, hs);
+        hb = ffn_pair_chunk(w1b, w3b, x, n2, ffn_pair_b_, ffn_h_b_, hs);
+    }
+
+void GPU::ffn_chunked_serial(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                             GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        if (ffn_ab_a_.tex == 0 || ffn_ab_a_.w != n1) ffn_ab_a_ = make_target(n1, 2);
+        if (ffn_ab_b_.tex == 0 || ffn_ab_b_.w != n2) ffn_ab_b_ = make_target(n2, 2);
+        matvec_to_row(w1a, x, ffn_ab_a_, 0);
+        matvec_to_row(w3a, x, ffn_ab_a_, 1);
+        ha = swiglu_2row(ffn_ab_a_, n1, ffn_h_a_, hs);
+        matvec_to_row(w1b, x, ffn_ab_b_, 0);
+        matvec_to_row(w3b, x, ffn_ab_b_, 1);
+        hb = swiglu_2row(ffn_ab_b_, n2, ffn_h_b_, hs);
+    }
+
+void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                           GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
         static const bool pair_env = !(env_zero("FFN_PAIR"));
         // The paired shader assumes int8 weights; q4/i16 keep the old path.
         // It also assumes the *q16 pair* hidden layout: `matvec_i4_pair` and
@@ -172,8 +227,7 @@ void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, cons
         // rows of `ab` and swiglu_pair2row reads them.
         if (w1a.type == WeightType::T3 && w3a.type == WeightType::T3 &&
             ffn_fmt_ == XFormat::I16_2) {
-                ha = ffn_t3_pair_chunk(w1a, w3a, x, n1, ffn_ab_a_, ffn_h_a_, hs);
-                hb = ffn_t3_pair_chunk(w1b, w3b, x, n2, ffn_ab_b_, ffn_h_b_, hs);
+                ffn_chunked_t3(w1a, w3a, w1b, w3b, x, n1, n2, ha, hb, hs);
                 return;
         }
         const bool pair = pair_env && ffn_fmt_ == XFormat::I16_2 &&
@@ -196,12 +250,10 @@ void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, cons
                 // the adapter picks the text and the table only says it exists.
                 switch (w1a.type) {
                     case WeightType::INT8:
-                        ha = ffn_pair_swiglu_chunk(w1a, w3a, x, n1, ffn_h_a_, hs);
-                        hb = ffn_pair_swiglu_chunk(w1b, w3b, x, n2, ffn_h_b_, hs);
+                        ffn_chunked_fused_i8(w1a, w3a, w1b, w3b, x, n1, n2, ha, hb, hs);
                         break;
                     case WeightType::INT4:
-                        ha = ffn_pair_i4_swiglu_chunk(w1a, w3a, x, n1, ffn_h_a_, hs);
-                        hb = ffn_pair_i4_swiglu_chunk(w1b, w3b, x, n2, ffn_h_b_, hs);
+                        ffn_chunked_fused_i4(w1a, w3a, w1b, w3b, x, n1, n2, ha, hb, hs);
                         break;
                     case WeightType::INT16:
                     case WeightType::INT6:
@@ -211,18 +263,10 @@ void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, cons
                 return;
             }
 
-            ha = ffn_pair_chunk(w1a, w3a, x, n1, ffn_pair_a_, ffn_h_a_, hs);
-            hb = ffn_pair_chunk(w1b, w3b, x, n2, ffn_pair_b_, ffn_h_b_, hs);
+            ffn_chunked_pair(w1a, w3a, w1b, w3b, x, n1, n2, ha, hb, hs);
             return;
         }
-        if (ffn_ab_a_.tex == 0 || ffn_ab_a_.w != n1) ffn_ab_a_ = make_target(n1, 2);
-        if (ffn_ab_b_.tex == 0 || ffn_ab_b_.w != n2) ffn_ab_b_ = make_target(n2, 2);
-        matvec_to_row(w1a, x, ffn_ab_a_, 0);
-        matvec_to_row(w3a, x, ffn_ab_a_, 1);
-        ha = swiglu_2row(ffn_ab_a_, n1, ffn_h_a_, hs);
-        matvec_to_row(w1b, x, ffn_ab_b_, 0);
-        matvec_to_row(w3b, x, ffn_ab_b_, 1);
-        hb = swiglu_2row(ffn_ab_b_, n2, ffn_h_b_, hs);
+        ffn_chunked_serial(w1a, w3a, w1b, w3b, x, n1, n2, ha, hb, hs);
     }
 
 GLuint GPU::swiglu_2row(Target& src, int hidden, int hs){
