@@ -4,9 +4,10 @@
 // three separate languages have to agree on that number:
 //
 //   tools/mmcf_grid.py     LOGITS_GRID: how many T_LOGITS rows per tile
-//   src/gpu.cpp            the logits target width, the read-back stride, and
-//                          token = tile * kLogitsGrid + idx
-//   shaders_attn.cpp       the L texture divisor in the four Top-K kernels
+//   src/gpu/gpu.cpp        the logits target width, the read-back stride, and
+//   + gpu_logits.cpp       token = tile * kLogitsGrid + idx
+//   src/shaders/shaders_attn.cpp
+//                          the L texture divisor in the four Top-K kernels
 //
 // None of them can see the others: a change in one place is a wrong token id,
 // not a compile error, a link error or a GL error.  Measured before the
@@ -16,7 +17,7 @@
 // is the speaker...".
 //
 // This probe builds the kernels, reads the packer, and fails if any of the
-// three disagrees with src/logits_grid.h.
+// three disagrees with src/core/logits_grid.h.
 //
 // Build (no GL, no model):
 //   make -C engine probes/logits_grid_probe
@@ -25,8 +26,8 @@
 // --grid overrides what the *host* is assumed to use, which is how the probe
 // demonstrates the hazard: with --grid 1024 the builders still bake the header
 // value and the run fails.
-#include "shaders.h"
-#include "logits_grid.h"
+#include "shaders/shaders.h"
+#include "core/logits_grid.h"
 
 #include <cctype>
 #include <cstdio>
@@ -176,8 +177,8 @@ int main(int argc, char** argv) {
     ok = ok && py_ok && py == kLogitsGrid;
 
     printf("\nremaining literals (should be none in C++):\n");
-    const int a = census("src/gpu.cpp");
-    const int b = census("src/shaders_attn.cpp");
+    const int a = census("src/gpu/gpu.cpp") + census("src/gpu/gpu_logits.cpp");
+    const int b = census("src/shaders/shaders_attn.cpp");
     const int c = census("tools/mmcf_grid.py");
     const int d = census("tools/mmcf_hf.py");
     const int e = census("tools/mmcf_pack.py");

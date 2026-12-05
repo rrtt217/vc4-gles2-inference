@@ -11,7 +11,7 @@ and the two disagreed by a full 256 q16 units.  A copy that is not *seen*
 drifts.
 
 The check is textual on purpose: it is the text that is the codec.  Every
-occurrence of a layout fingerprint in `src/shaders_*.cpp` has to be either
+occurrence of a layout fingerprint in `src/shaders/shaders_*.cpp` has to be either
 absent or named in the registry below with its owner.  A new copy does not
 fail silently; it fails here, with the line, until it moves to xformat or its
 entry says why it is a different layout.
@@ -28,7 +28,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "src")
+SHADERS = os.path.join(ROOT, "src", "shaders")
 
 # A line-level registry: (file suffix, regex on the line, owner/reason).
 # Keep this list short; it is the debt list of codec bodies outside xformat.
@@ -36,19 +36,19 @@ REGISTRY = [
     # Weight layouts: the packer writes them (mmcf_pack / mmcf_format), and
     # the kernels that read them are the weight format's own.  Their owner is
     # docs/quantization.md, not an XFormat stream.
-    ("src/shaders_common.cpp", r"65280\.0\+c\.g\*255",
+    ("src/shaders/shaders_common.cpp", r"65280\.0\+c\.g\*255",
      "the q4/q6 weight scale plane (a q16 pair from the packer)"),
-    ("src/shaders_q4.cpp", r"65280\.0\*15\.0",
+    ("src/shaders/shaders_q4.cpp", r"65280\.0\*15\.0",
      "the same weight scale plane with the q4 15-level factor"),
     # Non-stream bit tricks: the T3 sign-magnitude weight decode builds +-1.0
     # from sign bits, and the exp polynomial builds 2^k from its exponent.
-    ("src/shaders_common.cpp", r"uintBitsToFloat\(uint\(int\(k\)\+127\)",
+    ("src/shaders/shaders_common.cpp", r"uintBitsToFloat\(uint\(int\(k\)\+127\)",
      "the exp poly's exponent-table trick, not a codec"),
-    ("src/shaders_t3.cpp", r"uintBitsToFloat\(0x3F800000u",
+    ("src/shaders/shaders_t3.cpp", r"uintBitsToFloat\(0x3F800000u",
      "the T3 weight decode's sign-magnitude bit-cast, not a stream"),
     # Stream layouts not yet moved: these are the next slice, and they are
     # named here so the debt is visible rather than silent.
-    ("src/shaders_rwkv.cpp", r"bcWr|uintBitsToFloat\(u\)|>>24|<<24",
+    ("src/shaders/shaders_rwkv.cpp", r"bcWr|uintBitsToFloat\(u\)|>>24|<<24",
      "the RWKV state's bit-cast f32/bf16 (docs/rwkv7.md owns the state)"),
 ]
 
@@ -69,12 +69,12 @@ FINGERPRINTS = [
 
 def main():
     verbose = "--verbose" in sys.argv[1:]
-    files = sorted(f for f in os.listdir(SRC)
+    files = sorted(f for f in os.listdir(SHADERS)
                    if f.startswith("shaders_") and f.endswith(".cpp"))
     bad = []
     for fn in files:
-        path = os.path.join(SRC, fn)
-        rel = "src/" + fn
+        path = os.path.join(SHADERS, fn)
+        rel = "src/shaders/" + fn
         with open(path) as f:
             lines = f.readlines()
         for no, line in enumerate(lines, 1):
@@ -95,7 +95,7 @@ def main():
         for rel, no, what, line in bad:
             print("  %s:%d  %s" % (rel, no, what))
             print("    %s" % line[:150])
-        print("  the layouts live in src/xformat.cpp (x_scaled_glsl, x_glsl, "
+        print("  the layouts live in src/core/xformat.cpp (x_scaled_glsl, x_glsl, "
               "x_codec_glsl);\n  if this is a different layout, add it to "
               "gate/check_codecs.py's registry with its owner")
         return 1

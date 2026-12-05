@@ -7,7 +7,7 @@ The document has one generated region, between the two marker comments:
     ...
     <!-- END generated: switches -->
 
-Everything between them is produced by this script from engine/src/switches.cpp;
+Everything between them is produced by this script from engine/src/core/switches.cpp;
 everything outside is prose a person owns (the rules, the deep dives with the
 measured numbers, the environment-only variables).  So the inventory cannot
 drift from the code — `--check` (called by docs_check.sh) fails when it does —
@@ -27,7 +27,7 @@ BEGIN = "<!-- BEGIN generated: switches"
 END = "<!-- END generated: switches"
 
 HEAD = """<!-- BEGIN generated: switches -- `engine/gate/gen_test_hooks.py --write`
-     rewrites this block from `engine/src/switches.cpp`.  Do not edit it by
+     rewrites this block from `engine/src/core/switches.cpp`.  Do not edit it by
      hand: the registry is the inventory, and `--check` (step 0 of the gate)
      fails when this text and the registry disagree. -->
 

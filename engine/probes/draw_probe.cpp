@@ -52,7 +52,7 @@
 // next to the wall time.  It is the distinction this probe's null-draw number
 // cannot make on its own: a 1216x1 null draw at 0.49 ms issue+finish is mostly
 // submit and finish, and the counter says how little of that is QPU.
-#include "gpu.h"
+#include "gpu/gpu.h"
 #include "perfcnt.h"
 
 #include <GLES2/gl2.h>

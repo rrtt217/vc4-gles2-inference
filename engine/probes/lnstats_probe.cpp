@@ -26,9 +26,9 @@
 // row (one 5959 dim in a 512-wide row, sd ~263).
 //
 // build: make -C engine probes/lnstats_probe
-#include "shaders.h"
-#include "shaders_internal.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "shaders/shaders_internal.h"
+#include "core/xformat.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>

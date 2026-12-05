@@ -17,7 +17,7 @@
 #include "perfcnt.h"
 #include "matvec_bench.h"
 
-#include "shaders.h"
+#include "shaders/shaders.h"
 
 #include <cstdio>
 #include <cstdlib>

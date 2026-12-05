@@ -14,8 +14,8 @@
 #include <vector>
 
 #include "checks.h"
-#include "constrain.h"
-#include "tokenizer.h"
+#include "constrain/constrain.h"
+#include "frontend/tokenizer.h"
 
 namespace {
 constexpr int EOS = 256, CJK_ONE = 257, CJK_TWO = 258, ASCII_X = 262, VOCAB = 263;

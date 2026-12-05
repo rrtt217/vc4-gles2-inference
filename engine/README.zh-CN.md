@@ -19,9 +19,9 @@
 
 | 路径 | 用途 |
 |---|---|
-| `src/` | EGL/GLES2 引擎、模型、session、tokenizer、CLI |
-| `src/xformat.*` | 激活纹理布局和 GLSL X 宏 |
-| `src/shaders*.cpp` | GLSL 源码构建 |
+| `src/` | EGL/GLES2 引擎（`core/`、`gpu/`、`shaders/`、`constrain/`、`frontend/`，入口 `engine.cpp`） |
+| `src/core/xformat.*` | 激活纹理布局和 GLSL X 宏 |
+| `src/shaders/shaders*.cpp` | GLSL 源码构建 |
 | `tools/` | MMCF 打包器/查看器和 numpy 参考前向（host python） |
 | `third_party/jinja/` | 内置的 llama.cpp Jinja 引擎（MIT），渲染容器的 chat 模板 |
 | `gate/` | 无需 GPU 的判定检查：文档、开关注册表、着色器摘要、q16 负轨、draw cap、target 台账、容器布局 |

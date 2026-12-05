@@ -63,8 +63,8 @@ def enum_members(text, enum):
 
 def main():
     verbose = "-v" in sys.argv
-    common = read(os.path.join(SRC, "common.h"))
-    wf = read(os.path.join(SRC, "weight_format.h"))
+    common = read(os.path.join(SRC, "core", "common.h"))
+    wf = read(os.path.join(SRC, "core", "weight_format.h"))
     fail = 0
 
     def bad(msg):
@@ -100,9 +100,9 @@ def main():
     # The split gave every format one TU: the row and the file must agree, or
     # the table claims a format whose kernels live somewhere else (or nowhere).
     for name in row_name:
-        path = os.path.join(ENGINE, "src", "shaders_%s.cpp" % name)
+        path = os.path.join(ENGINE, "src", "shaders", "shaders_%s.cpp" % name)
         if not os.path.isfile(path):
-            bad("WeightFormat %r has no src/shaders_%s.cpp" % (name, name))
+            bad("WeightFormat %r has no src/shaders/shaders_%s.cpp" % (name, name))
 
     # The wire mapping: one case per matrix dtype, no case for f32/blob, and the
     # type each case names is the row the packer's name belongs to.

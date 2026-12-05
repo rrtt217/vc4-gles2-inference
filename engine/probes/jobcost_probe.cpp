@@ -26,8 +26,8 @@
 #include "matvec_bench.h"
 #include "perfcnt.h"
 
-#include "shaders.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
 
 #include <GLES2/gl2.h>
 

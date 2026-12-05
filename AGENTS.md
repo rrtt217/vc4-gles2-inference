@@ -72,7 +72,7 @@ the file format in [`docs/model-formats.md`](docs/model-formats.md) and
 | Tool | Use it when |
 |---|---|
 | `mmcf_pack.py` | converting an HF directory (safetensors + config) or a legacy checkpoint (Q8M1/Q8M2, Q4M1, I16M1/I16M2) into an MMCF container |
-| `mmcf_format.py` | the layout in one place: magic, header, record format, TLV, CRC, the dtype/kind/template tables.  Imported by the three tools above rather than copied into each; `gate/test_mmcf_format.py` round-trips every container in `models/` through it and compares its constants with `engine/src/model.cpp` |
+| `mmcf_format.py` | the layout in one place: magic, header, record format, TLV, CRC, the dtype/kind/template tables.  Imported by the three tools above rather than copied into each; `gate/test_mmcf_format.py` round-trips every container in `models/` through it and compares its constants with `engine/src/core/model.cpp` |
 | `mmcf_dump.py` | answering "what does the engine actually read from this file" — the whole metadata block, from the file alone (`--check` verifies every CRC) |
 | `store_audit.py` | the model store before a cleanup: every container with its version, size and tracked references, every source payload, every derived checkpoint (`--check` verifies CRCs) |
 | `mmcf_requant_q8.py` | rebuilding the q8 matrices of a container from its i16 sibling (`--clip P` for a percentile scale) |
@@ -421,7 +421,7 @@ Pick the tool that answers the question before writing a new probe:
 | want another GLSL text without a rebuild? | `GLSL_DUMP=<dir>` seeds every program's text; `GLSL_OVERRIDE=<key>=<file>` compiles it (`docs/test-hooks.md`); port the winner back and rebaseline `shader_hashes.sh` |
 
 `docs/test-hooks.md` lists the environment switches and
-[`engine/src/switches.cpp`](engine/src/switches.cpp) is the inventory: one row
+[`engine/src/core/switches.cpp`](engine/src/core/switches.cpp) is the inventory: one row
 per switch with its canonical name, the spellings it replaced, its type, its
 closed set of values, whether it is permanent or a probe, and the axis it moves.
 `./engine_mm3 --dump-switches` prints that table with what the environment
@@ -601,7 +601,7 @@ Update the document that owns the fact:
 | a checkpoint format or the loader | `docs/model-formats.md` |
 | a converter or the q4/q8 numerics | `docs/quantization.md` |
 | a timing or a regression baseline | `docs/benchmarks.md` |
-| an environment switch | its row in `engine/src/switches.cpp` **and** `docs/test-hooks.md` |
+| an environment switch | its row in `engine/src/core/switches.cpp` **and** `docs/test-hooks.md` |
 | a command a human will copy | the README for that component **and** this file |
 | a GPU or format change | `docs/engine-internals.md`, `docs/engine-layout.md` |
 
@@ -632,7 +632,7 @@ machine's override, not in prose.  It is step 0 of the gate.
 A command in a document that no longer runs is a bug in the document, not a
 detail.  `engine/gate/docs_check.sh` is the mechanical half of that rule; it
 is step 0 of `scripts/regression.sh`, and it runs in under a second: it compares
-the switch registry (`engine/src/switches.cpp`) with the source and with
+the switch registry (`engine/src/core/switches.cpp`) with the source and with
 `docs/test-hooks.md`, checks that every in-tree path a document tells you to run
 still exists (`engine/tools`, `engine/scripts`, `engine/probes`, `engine/src`,
 `engine/*.cpp`, `minimind3`, `server`, `templates`), and refuses to let a document
@@ -683,7 +683,7 @@ The engine is split into `engine/src/` modules; see `docs/engine-layout.md`.
 Shader text belongs in `shaders_*.cpp` (one TU per weight format, plus the
 shared prelude, the block-level row passes, the model-specific languages and
 attention), and activation layout knowledge belongs in `xformat.h/.cpp`.
-A weight format is a row in `engine/src/weight_format.h`: a new one adds a row
+A weight format is a row in `engine/src/core/weight_format.h`: a new one adds a row
 and a `shaders_<name>.cpp`, and the GPU's exhaustive switches (which `-Wswitch`
 and `wf_no_kernel` enforce) must name it.  Dispatch asks `wf_can(type, stage)`
 and `wf_accepts(type, format)`, never a hand-written `WeightType` list, and a
@@ -694,7 +694,7 @@ calling `getenv` twice in one expression (`getenv(X) ? atoi(getenv(X)) : d` is
 both slow in a per-layer loop and the shape where the two reads can disagree);
 `env_flag` means "set and not 0", which is the convention `docs/test-hooks.md`
 documents.  Every one of them has a row in
-`engine/src/switches.cpp` — that table is the inventory, the place a rename is
+`engine/src/core/switches.cpp` — that table is the inventory, the place a rename is
 declared and the place a probe is given an owner — and a switch read through the
 registry's own `sw_enum`/`sw_str` accessors is seen by the same checks. Do not reintroduce per-shader
 activation-layout strings.  JSON (the worker event stream, tool arguments and

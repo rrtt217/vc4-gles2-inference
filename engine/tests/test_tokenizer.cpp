@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "checks.h"
-#include "tokenizer.h"
+#include "frontend/tokenizer.h"
 
 namespace {
 

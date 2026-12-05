@@ -17,8 +17,8 @@
 #include <vector>
 
 #include "checks.h"
-#include "grammar.h"
-#include "tokenizer.h"
+#include "constrain/grammar.h"
+#include "frontend/tokenizer.h"
 
 namespace {
 

@@ -12,8 +12,8 @@
 // never another kernel.
 #include "checks.h"
 
-#include "kernel_gen.h"
-#include "shaders.h"
+#include "shaders/kernel_gen.h"
+#include "shaders/shaders.h"
 
 #include <algorithm>
 #include <cstdio>

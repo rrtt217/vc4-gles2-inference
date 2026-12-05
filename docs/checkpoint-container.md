@@ -311,7 +311,7 @@ output row, the row's scale *divided by the matrix unit* the record's own
 `scale` field carries (`f32` there is the largest row scale).  The engine
 uploads it as one 24-bit value per row and every q8 kernel multiplies the row's
 dot product by it instead of by a single `ws`
-(`wrow_scale()` in `engine/src/shaders_common.cpp`).  A container either has a plane
+(`wrow_scale()` in `engine/src/shaders/shaders_common.cpp`).  A container either has a plane
 for every q8 matrix or for none: a matrix that keeps its per-matrix scale while
 the file says otherwise is silently wrong, which is why the reader refuses a
 plane whose `rows` or byte count does not match its matrix.
@@ -343,7 +343,7 @@ nor a q8 embedding is refused.
 
 The vocabulary (`0x20`) is stored as several tiles of at most **1536 rows**
 (`LOGITS_GRID` in `engine/tools/mmcf_grid.py`, `kLogitsGrid` in
-`engine/src/logits_grid.h`), and the last tile is short: MiniMind3's 6400 rows
+`engine/src/core/logits_grid.h`), and the last tile is short: MiniMind3's 6400 rows
 are 4 x 1536 + 256.  The engine renders one tile per target row and maps
 `token = tile * 1536 + index`, so the stride is a property of the file, not of
 the engine build; `Model::load` refuses a file whose tiles do not fit the grid
@@ -374,7 +374,7 @@ limit (2048 on VC4).
 The Python side of this layout lives in `engine/tools/mmcf_format.py` (one copy
 for `mmcf_pack.py`, `mmcf_dump.py` and `mmcf_requant_q8.py`), and
 `engine/gate/test_mmcf_format.py` round-trips every container in `models/`
-through it and checks its constants against `engine/src/model.cpp`.
+through it and checks its constants against `engine/src/core/model.cpp`.
 
 dtypes: `0` f32, `1` i16, `2` q8u8 (biased, so the upload is a copy), `3` q8i8,
 `4` q4, `5` blob, `6` q6 (the 6-bit embedding body `mmcf_hf.py --head-q6` writes:
@@ -731,7 +731,7 @@ Reusing them is not cosmetic: the q4 group planes, the per-row q8 scale plane
 (`part` 1/2/3) and the upload path all key on the id, so the four largest
 matrices of an RWKV model get q8, q4 and `--q8-row-scale` without a second
 code path.  `Model` puts them in `qkv`, `wo`, `w1` and `w2` for the same
-reason (`engine/src/model.h`).
+reason (`engine/src/core/model.h`).
 
 ### Metadata key 17: the head input's scale (added 2026-11-16, P0b)
 

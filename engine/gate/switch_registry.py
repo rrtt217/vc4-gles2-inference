@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The switch registry, parsed once, for the tools that check or render it.
 
-`engine/src/switches.cpp` is the inventory (see the comment at the top of it and
+`engine/src/core/switches.cpp` is the inventory (see the comment at the top of it and
 `docs/test-hooks.md` for the rules).  Nothing here is authoritative: this module
 only reads that file, so the gate can compare it with the source and the
 documentation, and `gen_test_hooks.py` can render it into the document.
@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.dirname(HERE)
 ROOT = os.path.dirname(ENGINE)
 SRC = os.path.join(ENGINE, "src")
-SWITCHES_CPP = os.path.join(SRC, "switches.cpp")
+SWITCHES_CPP = os.path.join(SRC, "core", "switches.cpp")
 
 ROW = re.compile(
     r'\{"([A-Z][A-Z_0-9]+)",\s*"([^"]*)",\s*SwKind::(\w+),\s*"([^"]*)",\s*'
@@ -88,7 +88,7 @@ class Row:
 
 
 def load():
-    """(rows in registry order, renames) from engine/src/switches.cpp."""
+    """(rows in registry order, renames) from engine/src/core/switches.cpp."""
     text = open(SWITCHES_CPP, encoding="utf-8").read()
     rows = [Row(*m.groups()) for m in ROW.finditer(text)]
     renames = [m.groups() for m in RENAME.finditer(text)]

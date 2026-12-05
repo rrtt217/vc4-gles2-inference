@@ -11,9 +11,9 @@
 #include <vector>
 
 #include "checks.h"
-#include "gbnf.h"
-#include "schema.h"
-#include "tokenizer.h"
+#include "constrain/gbnf.h"
+#include "constrain/schema.h"
+#include "frontend/tokenizer.h"
 
 namespace {
 constexpr int EOS = 256, MARK = 257, EMPTY = 258, VOCAB = 259;

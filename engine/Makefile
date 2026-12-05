@@ -26,15 +26,15 @@ JINJA := $(TP)/jinja/lexer.cpp $(TP)/jinja/parser.cpp $(TP)/jinja/runtime.cpp \
 # target that still listed the old file failed to link (2026-11-15).  The same
 # rule now covers the shader builders: one TU per weight format plus the shared
 # prelude, so a new shader file is linked without every probe being edited.
-SHADERLIB := $(wildcard $(SRC)/shaders*.cpp)
-GPULIB := $(wildcard $(SRC)/gpu*.cpp) $(SHADERLIB) $(SRC)/glsl_io.cpp \
-          $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp
-CORE := $(SRC)/engine.cpp $(SRC)/common.cpp $(SRC)/xformat.cpp $(SRC)/switches.cpp \
-        $(SRC)/kernel_gen.cpp $(SHADERLIB) $(SRC)/dump_shaders.cpp $(SRC)/glsl_io.cpp \
-        $(wildcard $(SRC)/gpu*.cpp) \
-        $(SRC)/tokenizer.cpp $(SRC)/model.cpp $(SRC)/session.cpp $(SRC)/prefix_cache.cpp $(SRC)/lineedit.cpp $(SRC)/lineedit_layout.cpp \
-        $(SRC)/sampling.cpp $(SRC)/grammar.cpp $(SRC)/gbnf.cpp $(SRC)/gbnf_full.cpp $(SRC)/schema.cpp $(SRC)/constrain.cpp $(SRC)/tools.cpp $(SRC)/ppl.cpp $(SRC)/cli.cpp $(SRC)/chat_format.cpp $(SRC)/prefix_build.cpp $(SRC)/app.cpp $(SRC)/worker.cpp $(SRC)/chat.cpp $(SRC)/chattmpl.cpp $(JINJA)
-HEADERS := $(wildcard $(SRC)/*.h)
+SHADERLIB := $(wildcard $(SRC)/shaders/shaders*.cpp)
+GPULIB := $(wildcard $(SRC)/gpu/gpu*.cpp) $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/gpu/glsl_io.cpp \
+          $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp
+CORE := $(SRC)/engine.cpp $(SRC)/core/common.cpp $(SRC)/core/xformat.cpp $(SRC)/core/switches.cpp \
+        $(SRC)/shaders/kernel_gen.cpp $(SHADERLIB) $(SRC)/shaders/dump_shaders.cpp $(SRC)/gpu/glsl_io.cpp \
+        $(wildcard $(SRC)/gpu/gpu*.cpp) \
+        $(SRC)/frontend/tokenizer.cpp $(SRC)/core/model.cpp $(SRC)/core/session.cpp $(SRC)/core/prefix_cache.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp \
+        $(SRC)/frontend/sampling.cpp $(SRC)/constrain/grammar.cpp $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/gbnf_full.cpp $(SRC)/constrain/schema.cpp $(SRC)/constrain/constrain.cpp $(SRC)/frontend/tools.cpp $(SRC)/frontend/ppl.cpp $(SRC)/frontend/cli.cpp $(SRC)/frontend/chat_format.cpp $(SRC)/frontend/prefix_build.cpp $(SRC)/frontend/app.cpp $(SRC)/frontend/worker.cpp $(SRC)/frontend/chat.cpp $(SRC)/frontend/chattmpl.cpp $(JINJA)
+HEADERS := $(wildcard $(SRC)/*.h $(SRC)/*/*.h)
 # Incremental build: one object per translation unit, dependencies from -MMD.
 # Each toolchain gets its own tree -- a native, a cross and an armv6 object
 # differ in ABI and flags, and reusing one is a wrong binary that links.  -B
@@ -217,20 +217,20 @@ probes/vc4_topk_probe: probes/vc4_topk_probe.cpp
 # No GL, no model: the logits grid is a text and source question.  The attention
 # TU calls exp_poly_source(), which lives in shaders_common.cpp, so this links
 # the common seam and the switch registry it reads.
-probes/logits_grid_probe: probes/logits_grid_probe.cpp $(SRC)/shaders_attn.cpp \
-                          $(SRC)/shaders_common.cpp $(SRC)/shaders.h $(SRC)/xformat.cpp \
-                          $(SRC)/xformat.h $(HEADERS)
+probes/logits_grid_probe: probes/logits_grid_probe.cpp $(SRC)/shaders/shaders_attn.cpp \
+                          $(SRC)/shaders/shaders_common.cpp $(SRC)/shaders/shaders.h $(SRC)/core/xformat.cpp \
+                          $(SRC)/core/xformat.h $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/logits_grid_probe.cpp \
-	  $(SRC)/shaders_attn.cpp $(SRC)/shaders_common.cpp $(SRC)/xformat.cpp \
-	  $(SRC)/common.cpp $(SRC)/switches.cpp
+	  $(SRC)/shaders/shaders_attn.cpp $(SRC)/shaders/shaders_common.cpp $(SRC)/core/xformat.cpp \
+	  $(SRC)/core/common.cpp $(SRC)/core/switches.cpp
 
-probes/matvec_probe: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/matvec_probe: probes/matvec_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(SRC)/core/common.h $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
 # The board build.  matvec_probe prices the q8 decode, and the decode cost is a
 # VC4 question: a laptop run answers a different driver's question.
-probes/matvec_probe_pi: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/matvec_probe_pi: probes/matvec_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(SRC)/core/common.h | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 probes/i8fmt_probe: probes/i8fmt_probe.cpp
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
@@ -241,36 +241,36 @@ probes/i8fmt_probe: probes/i8fmt_probe.cpp
 probes/i8fmt_probe_pi: probes/i8fmt_probe.cpp | check-cross
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
-probes/texsize_probe: probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/texsize_probe: probes/texsize_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(SRC)/core/common.h $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/texsize_probe.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
 # Does a per-row q8 scale plane reach the shader?  Links the engine's own
 # shader builders, so the fragment program under test is the shipped one.
-probes/wrow_probe: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/wrow_probe: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
 # Do the conv block's fetches work on this driver?  Links the engine's own
 # shader builders, so sections B and C run the shipped text.
-probes/conv_probe: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/conv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/conv_probe: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
-probes/conv_probe_pi: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/conv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/conv_probe_pi: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # What does the v5 LayerNorm's (mean, invstd) q16 pair cost as the residual
 # spread moves, and does (mean, sd) + a per-row 2^-k hold.  Links the shipped
 # ln_stats_q16/ln_apply_q16 so section A is the engine's own text.
-probes/lnstats_probe: probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/lnstats_probe: probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
-probes/rwkv_probe: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/rwkv_probe: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
-probes/rwkv_probe_pi: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/rwkv_probe_pi: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
-probes/wrow_probe_pi: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/wrow_probe_pi: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # Standalone VC4 format probes: no engine sources, cross-built for the Pi.
 probes/q4fmt_probe_pi: probes/q4fmt_probe.cpp | check-cross
@@ -375,67 +375,67 @@ probes/lanefill_probe_pi: probes/lanefill_probe.cpp probes/egl_surfaceless.h | c
 
 # What do the per-position attention passes cost as draws (qk-norm, qrot,
 # stats) against a null draw measured the same way.
-probes/attpass_probe: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/attpass_probe_pi: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/attpass_probe: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/attpass_probe_pi: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # Does the matvec loop want to be strip-mined?  K column iterations merged into
 # K independent accumulator chains, engine decode, same pairs.
-probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/strip_probe_pi: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/strip_probe_pi: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # Uniform indirect read against a texture fetch plus a q16 decode: is the
 # design record's "raw f32 for the small vectors" one instruction or a fallback?
 probes/uniform_indirect_probe: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 probes/uniform_indirect_probe_pi: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # The fixed cost of one GPU job: one wide target with K viewports against K
 # target/FBO pairs, with the same total fragment count and the same real text.
 probes/thread_ab_probe: probes/thread_ab_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 probes/thread_ab_probe_pi: probes/thread_ab_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
-probes/pairswiglu4_probe: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/pairswiglu4_probe_pi: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
-probes/jobcost_probe: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/jobcost_probe_pi: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
+probes/pairswiglu4_probe: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/pairswiglu4_probe_pi: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
+probes/jobcost_probe: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/jobcost_probe_pi: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # The instruction audit: the seven matvec specs the runtime asks for, timed a
 # draw each, and (VC4_DEBUG=qpu) their QPU listings parsed into nop / alu / tmu
 # / uniform counts.  kernel_gen.cpp is linked for kg_matvec_budget, the hand
 # number the measurements are compared with.
-probes/instr_audit_probe: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/instr_audit_probe_pi: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/instr_audit_probe: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/instr_audit_probe_pi: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 # The interleaved two-row target on the engine's own pair kernel text.
-probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/row2_real_probe_pi: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/row2_real_probe_pi: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # The activation codec inside the real q8 matvec: q16 pair vs I8_4 vs a
 # u8 stream whose scale is folded into the weights (zero decode).
-probes/u8act_probe: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/u8act_probe_pi: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/u8act_probe: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/u8act_probe_pi: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # Four output rows a fragment, now that the output can be u8 (a texel holds
 # four rows), with and without the -128 bias folded out of the loop.
-probes/rows4_probe: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/rows4_probe_pi: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/rows4_probe: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/rows4_probe_pi: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # The streaming rate for weight bytes: fetch-only, no decode, footprint far past
 # the caches.  The decode budget's missing number.
@@ -446,10 +446,10 @@ probes/wband_probe_pi: probes/wband_probe.cpp probes/egl_surfaceless.h | check-c
 
 # What each XFormat's encode and decode cost per value, from the engine's own
 # emitted codecs, with an exact round-trip check.  ES3 for the bit-cast arms.
-probes/codec_probe: probes/codec_probe.cpp probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/codec_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
-probes/codec_probe_pi: probes/codec_probe.cpp probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/codec_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/codec_probe: probes/codec_probe.cpp probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/codec_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/codec_probe_pi: probes/codec_probe.cpp probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/codec_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 # What the q16 activation decode costs, and whether the sign fix can be made
 # cheaper without changing a byte.  Runs inside the real matvec loop.
@@ -552,73 +552,73 @@ warncheck:
 # driven through a pty: no GPU, no model, no terminal.  It is part of `check`
 # because where the cursor lands is arithmetic no build warning can catch -- the
 # old relative `ESC[nD` move was wrong on every wrapped line and looked fine.
-test_lineedit: tests/test_lineedit.cpp $(SRC)/lineedit.cpp $(SRC)/lineedit_layout.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_lineedit.cpp $(SRC)/lineedit.cpp $(SRC)/lineedit_layout.cpp -lutil -pthread
+test_lineedit: tests/test_lineedit.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_lineedit.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp -lutil -pthread
 
 # The tokenizer's .tok blob, BPE rank, special-token atomicity, the user/template
 # split and decode: a synthetic blob, so no model and no GPU.  It is a unit test
 # rather than a golden string because a tokenizer that splits a marker still
 # answers plausibly -- the failure is an id that means something else.
-test_tokenizer: tests/test_tokenizer.cpp tests/checks.h $(SRC)/tokenizer.cpp \
-                $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_tokenizer.cpp $(SRC)/tokenizer.cpp \
-	  $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+test_tokenizer: tests/test_tokenizer.cpp tests/checks.h $(SRC)/frontend/tokenizer.cpp \
+                $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_tokenizer.cpp $(SRC)/frontend/tokenizer.cpp \
+	  $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
 # The CPU half of the X formats: x_pack's bytes are what the GLSL decoders undo,
 # so a change to one without the other is a numerics bug the shader digest cannot
 # see.  No GPU, no model.
 # The generator golden: with the shipped axes its text must equal the hand
 # written builder byte for byte (kernel_gen.h).
-test_kernel_gen: tests/test_kernel_gen.cpp tests/checks.h $(SRC)/kernel_gen.cpp \
-                $(SRC)/kernel_gen.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp \
-                $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_kernel_gen.cpp $(SRC)/kernel_gen.cpp \
-	  $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+test_kernel_gen: tests/test_kernel_gen.cpp tests/checks.h $(SRC)/shaders/kernel_gen.cpp \
+                $(SRC)/shaders/kernel_gen.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp \
+                $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_kernel_gen.cpp $(SRC)/shaders/kernel_gen.cpp \
+	  $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
-test_xformat: tests/test_xformat.cpp tests/checks.h $(SRC)/xformat.cpp \
-              $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_xformat.cpp $(SRC)/xformat.cpp \
-	  $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+test_xformat: tests/test_xformat.cpp tests/checks.h $(SRC)/core/xformat.cpp \
+              $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_xformat.cpp $(SRC)/core/xformat.cpp \
+	  $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
 # The JSON constraint's byte automaton: valid/invalid/prefix JSON, tokens that
 # span construct boundaries, and the EOS-only-when-done rule.  A synthetic byte
 # vocabulary, so no model and no GPU.  It is a unit test because a grammar that
 # admits one illegal byte still answers plausibly -- the failure is a downstream
 # JSON parse error the engine would never see.
-test_grammar: tests/test_grammar.cpp tests/checks.h $(SRC)/grammar.cpp \
-              $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_grammar.cpp $(SRC)/grammar.cpp \
-	  $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+test_grammar: tests/test_grammar.cpp tests/checks.h $(SRC)/constrain/grammar.cpp \
+              $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_grammar.cpp $(SRC)/constrain/grammar.cpp \
+	  $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
 # The generic grammar matcher and the JSON-Schema compiler: the JSON grammar must
 # reproduce test_grammar's corpus, and compiled schemas must accept/reject the
 # right instances.  Synthetic byte vocabulary, no model, no GPU.  Links the
 # vendored json.cpp for common_json (schema parsing).
-test_schema: tests/test_schema.cpp tests/checks.h $(SRC)/gbnf.cpp $(SRC)/schema.cpp \
-             $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(TP)/jinja/json.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_schema.cpp $(SRC)/gbnf.cpp $(SRC)/schema.cpp \
-	  $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(TP)/jinja/json.cpp -lm
+test_schema: tests/test_schema.cpp tests/checks.h $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/schema.cpp \
+             $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(TP)/jinja/json.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_schema.cpp $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/schema.cpp \
+	  $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(TP)/jinja/json.cpp -lm
 
 # Full GBNF: the general multi-stack matcher and text parser, on ambiguous and
 # repeated grammars the LL(1) matcher cannot handle.  Synthetic byte vocab, no
 # model, no GPU.
-test_gbnf_full: tests/test_gbnf_full.cpp tests/checks.h $(SRC)/gbnf_full.cpp \
-                $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_gbnf_full.cpp $(SRC)/gbnf_full.cpp \
-	  $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+test_gbnf_full: tests/test_gbnf_full.cpp tests/checks.h $(SRC)/constrain/gbnf_full.cpp \
+                $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_gbnf_full.cpp $(SRC)/constrain/gbnf_full.cpp \
+	  $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
-test_constraint: tests/test_constraint.cpp tests/checks.h $(SRC)/constrain.cpp \
-                 $(SRC)/gbnf.cpp $(SRC)/gbnf_full.cpp $(SRC)/schema.cpp $(SRC)/grammar.cpp \
-                 $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp \
+test_constraint: tests/test_constraint.cpp tests/checks.h $(SRC)/constrain/constrain.cpp \
+                 $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/gbnf_full.cpp $(SRC)/constrain/schema.cpp $(SRC)/constrain/grammar.cpp \
+                 $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp \
                  $(TP)/jinja/json.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_constraint.cpp $(SRC)/constrain.cpp \
-	  $(SRC)/gbnf.cpp $(SRC)/gbnf_full.cpp $(SRC)/schema.cpp $(SRC)/grammar.cpp \
-	  $(SRC)/tokenizer.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(TP)/jinja/json.cpp -lm
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_constraint.cpp $(SRC)/constrain/constrain.cpp \
+	  $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/gbnf_full.cpp $(SRC)/constrain/schema.cpp $(SRC)/constrain/grammar.cpp \
+	  $(SRC)/frontend/tokenizer.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(TP)/jinja/json.cpp -lm
 
 # The weight-format contract: row order, caps, slice alignment, the wire dtype
 # mapping and mat_bytes' arithmetic.  Header-only, so no GPU and no model.
-test_weight_format: tests/test_weight_format.cpp tests/checks.h $(SRC)/weight_format.h \
-                    $(SRC)/common.h $(SRC)/xformat.h
+test_weight_format: tests/test_weight_format.cpp tests/checks.h $(SRC)/core/weight_format.h \
+                    $(SRC)/core/common.h $(SRC)/core/xformat.h
 	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_weight_format.cpp
 
 clean:

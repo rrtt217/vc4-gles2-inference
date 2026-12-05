@@ -5,7 +5,7 @@ Two rules, both of them mechanical, both of them about the same mistake -- a
 reference document that carries history instead of state:
 
   **R1 -- commands use the canonical switch spelling.**  `KV_PACK=16` still
-  works (the registry translates it, see `engine/src/switches.cpp`), but a
+  works (the registry translates it, see `engine/src/core/switches.cpp`), but a
   command in a document is the *teaching* copy: a reader who learns it from
   there writes the superseded name.  So inside a fenced code block, or on a line
   that is a shell command, only the axis spelling is allowed.  The legacy table

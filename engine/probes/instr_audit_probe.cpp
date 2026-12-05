@@ -35,8 +35,8 @@
 #include "matvec_bench.h"
 #include "perfcnt.h"
 
-#include "kernel_gen.h"
-#include "xformat.h"
+#include "shaders/kernel_gen.h"
+#include "core/xformat.h"
 
 #include <GLES2/gl2.h>
 

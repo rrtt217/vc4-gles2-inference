@@ -225,7 +225,7 @@ u = hi * 65280.0 + lo * 255.0;      // 0 .. 65535
 if (u >= 32767.5) u -= 65536.0;     // fold the negative rail
 ```
 
-One body: `x_q16raw_at` in `engine/src/xformat.cpp` (with the scaled
+One body: `x_q16raw_at` in `engine/src/core/xformat.cpp` (with the scaled
 instantiations in `x_scaled_glsl`), and every reader is a macro or a call to
 it -- the `x_i16` family, the pair and two-position readers, the attention's
 decoders, the q4 kernels' `dA`/`dB`.  The threshold is 32767.5 and only

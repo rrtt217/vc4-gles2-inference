@@ -12,7 +12,7 @@ Five rules before using this list:
 - **Prefer an in-binary switch to a second build.**  Two builds add enough
   variance to hide a 1 ms effect on the Pi.
 - **The registry is the inventory.**  Every switch the engine reads has a row in
-  `engine/src/switches.cpp`: canonical name, the spellings it replaced, type,
+  `engine/src/core/switches.cpp`: canonical name, the spellings it replaced, type,
   the closed set of values, whether it is permanent or a probe, and the *axis*
   it moves.  `./engine_mm3 --dump-switches` prints that table with what this
   environment resolved to (no GPU, no model), and `gate/check_switches.py`
@@ -50,7 +50,7 @@ documented configuration surface, `probe` is a diagnostic or a pricing arm
 (candidates for retirement), `retired` is gone.
 
 <!-- BEGIN generated: switches -- `engine/gate/gen_test_hooks.py --write`
-     rewrites this block from `engine/src/switches.cpp`.  Do not edit it by
+     rewrites this block from `engine/src/core/switches.cpp`.  Do not edit it by
      hand: the registry is the inventory, and `--check` (step 0 of the gate)
      fails when this text and the registry disagree. -->
 
@@ -667,7 +667,7 @@ conclusion from its output.
   at twice the width: four weights per texel, sampled as n/15 with the 15 folded
   into the group scale, so the kernel decodes nothing.  **Default on.**  The
   surface is allocated here and imported as a T-tiled dma-buf EGLImage
-  (`engine/src/gpu_dmabuf.cpp`), because `glTexImage2D` cannot produce a
+  (`engine/src/gpu/gpu_dmabuf.cpp`), because `glTexImage2D` cannot produce a
   two-byte surface on this driver at all -- `st_ChooseTextureFormat` adds
   `PIPE_BIND_RENDER_TARGET` for `GL_RGBA4`, vc4 cannot render to B4G4R4A4, and
   `find_supported_format` then takes DEFAULT_RGBA_FORMATS, so the upload stores

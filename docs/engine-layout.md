@@ -5,56 +5,58 @@ responsibility, not by line count:
 
 | File | Responsibility |
 |---|---|
-| `src/common.h/.cpp` | shared types (`Mat`, `Target`), q16 helpers, signals, file helpers |
-| `src/xformat.h/.cpp` | **the only activation-layout definition** (I16_1, I16_2, I8_4, and the P2 pair-of-positions target) and its GLSL macros |
-| `src/weight_format.h` | **the only weight-format definition**: one row per `WeightType` with its scale modes, slice alignment, accepted activation formats and the pipeline stages (`WStage`) it has a kernel for, plus the container dtype mapping |
-| `src/logits_grid.h` | **the only vocabulary-grid definition**: tile rows, the packed half-width, the matvec strip threshold |
-| `src/shaders.h` | the builder API: pure `(rows, cols, formats…) -> std::string` functions; no GL, no weight type |
-| `src/shaders_internal.h` + `src/shaders_common.cpp` | the prelude every builder emits, and the decode text more than one format shares |
-| `src/shaders_q8.cpp`, `_i16`, `_q4`, `_q6`, `_t3` | one weight format's builders and its private decode (the weight-format boundary) |
-| `src/shaders_block.cpp` | row-elementwise block passes: RMSNorm/LayerNorm, SwiGLU/swish/squared ReLU, bias add, the hybrid conv, the P2 layout split |
-| `src/shaders_rwkv.cpp` | RWKV-7's private f32 bit-cast codec, gates, norms and WKV recurrence |
-| `src/shaders_attn.cpp` | attention (self and cross), KV and logits shader builders |
-| `src/dump_shaders.h/.cpp` | the `--dump-shaders` matrix: every builder's emitted GLSL, digested |
-| `src/glsl_io.h/.cpp` | runtime GLSL text: `GLSL_DUMP` seeds `<dir>/<key>.glsl`, `GLSL_OVERRIDE` compiles a named program's file (the kernel experiment without a rebuild) |
-| `src/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes.  142 lines; it was 2674 before the 2026-11-14 split |
-| `src/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context, the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
-| `src/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
-| `src/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
-| `src/gpu_select.cpp` | **the `x_*` selectors**: builder text to a cached program, and the key policy (causal, rope_none, qbatch, the formats and the row-scale flag all change the text) |
-| `src/gpu_matvec.cpp` | the projection drivers: `matvec_to`/`from`/`add`/`bias`, the read-back `matvec`/`matvec_s`, and `draw` |
-| `src/gpu_logits.cpp` | the vocabulary projection: tiles to logits, candidates, the greedy argmax and their read-back |
-| `src/gpu_p2.cpp` | the two-position prefill (P2): the gate/w2 matvecs and the pair split |
-| `src/gpu_attn.cpp` | the attention block: qkv draws, RoPE, scores, softmax, KV writes and their probes |
-| `src/gpu_ffn.cpp` | FFN: split/fused SwiGLU, the 2-row packing, the pair variants |
-| `src/gpu_row.cpp` | the row-pass drivers: LayerNorm, bias add, swish and RMSNorm (one fullscreen draw a row) |
-| `src/gpu_conv.cpp` | the hybrid (LFM2.5) conv block |
-| `src/gpu_rwkv.cpp` | RWKV-7's private GPU loop: the bit-cast state, gates and WKV recurrence |
-| `src/gpu_rwkv_prefill.cpp` | RWKV-7's chunked prefill: one draw for a batch of projections plus the read-back |
-| `src/gpu_upload.cpp` | staging: host vectors and Mats into textures, and the container's bias/LayerNorm rows |
-| `src/gpu_diag.cpp` | the dump path (`STAGE_DUMP`, `ATT_DUMP`, the row hashes) |
-| `src/gpu_dmabuf.cpp` | the dma-buf import that makes the q4 4-bit view cost +1.2% instead of +61% |
-| `src/gpu_internal.h` | the seam between them: bind cache, draw cap, scene ledger, measurement hooks, shared program-layer symbols |
-| `src/gpu.h` | EGL context, textures, targets, program cache (keyed by name **and** shader text -- the name alone collides across models), GPU passes |
-| `src/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
-| `src/session.h/.cpp` | KV cache, RoPE, attention, transformer forward, prefix cache |
-| `src/tokenizer.h/.cpp` | llama2.c tokenizer and byte-level BPE, embedded-blob loader |
-| `src/sampling.h/.cpp` | sampling, penalties, top-p/min-p |
-| `src/grammar.h/.cpp` | constrained decoding: a byte-level JSON pushdown automaton that masks the vocabulary above the logits boundary (the worker's `response_format` column); architecture-agnostic, no GPU or numerics change |
-| `src/gbnf.h/.cpp` | a generic deterministic (LL(1)) grammar matcher and its token-mask wrapper, sharing the `Constraint` contract with the JSON automaton; the json_schema tier runs on it |
-| `src/gbnf_full.h/.cpp` | full GBNF: a text parser and llama.cpp's general multi-stack NFA matcher over Unicode code points (partial UTF-8 across tokens is legal while it can still fit), for arbitrary user grammars via the `grammar` response_format type; ambiguous alternatives, repetition, left-recursion guard |
-| `src/schema.h/.cpp` | JSON Schema -> grammar compiler (type/properties/required/items/enum, closed objects); trie-factors string sets so the matcher stays deterministic |
-| `src/constrain.h/.cpp` | the CLI/REPL constraint surface: one spec the four flags and `/constrain` fill (JSON object, JSON Schema, GBNF, a literal list compiled to a GBNF root rule) and the holder that installs the matching tier and resets it per reply.  The matchers themselves stay in the three rows above |
-| `src/chattmpl.h/.cpp` | renders the container's Jinja chat template; returns the prompt split into template text and caller text.  Also parses the worker's message request (column 11) |
-| `src/tools.h/.cpp` | tool JSON, restricted arithmetic, built-in handlers |
-| `src/app.h/.cpp` | the live engine state (container, GL context, tokenizer, chat template, system prompt) and the four steps that make a loaded container runnable: `prepare_model`, `setup_from_model`, `upload_weights`, `load_prefix_cache_any`.  Startup and `/model` share them, which is why they are one object.  `Options` is held **by reference**: `setup_from_model` decides the template flags and `main` reads them back |
-| `src/cli.h/.cpp` | `Options` and the one argument parser (the usage text lives here too) |
-| `src/ppl.cpp` | `--ppl`: one sliding window at a time, BOS included, the gate's number |
-| `src/prefix_build.cpp` | `--build-prefix-cache`: render the header, prefill, save the KV plus the sidecar |
-| `src/chat.h/.cpp` | the chat path: `run_turn`/`run_tool_turn` (the template, the tool rounds, the marker mask, the prefix-cache reuse), `repl()` (the `--chat` REPL with `/model`) and `complete()` (one prefill, one decode loop).  `main()` is 135 lines of wiring around these |
-| `src/worker.h/.cpp` | the `--worker` protocol: request line, JSONL events, control ops (`load`/`cancel`/`stats`), its own stdin reader (a cancel must be seen mid-request) and `proc_meminfo_kb` for the diagnostics |
-| `src/chat_format.h/.cpp` | strip a tool-call block, split a `<think>` block, render tool calls for the template |
-| `src/lineedit.h/.cpp` + `src/lineedit_layout.h/.cpp` | the REPL's line editor: raw-mode key decoding (UTF-8 and column aware, never byte counts), history, a buffer that may contain newlines, and the terminal's paste frame (`ESC[?2004h` answered by `ESC[200~ ... ESC[201~`).  The layout arithmetic -- rows, cursor position, vertical moves -- is pure in `lineedit_layout`, so `tests/test_lineedit.cpp` checks it (and the editor itself, through a pty) in `make check` |
+| `src/core/common.h/.cpp` | shared types (`Mat`, `Target`), q16 helpers, signals, file helpers |
+| `src/core/xformat.h/.cpp` | **the only activation-layout definition** (I16_1, I16_2, I8_4, and the P2 pair-of-positions target) and its GLSL macros |
+| `src/core/weight_format.h` | **the only weight-format definition**: one row per `WeightType` with its scale modes, slice alignment, accepted activation formats and the pipeline stages (`WStage`) it has a kernel for, plus the container dtype mapping |
+| `src/core/logits_grid.h` | **the only vocabulary-grid definition**: tile rows, the packed half-width, the matvec strip threshold |
+| `src/core/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
+| `src/core/session.h/.cpp` + `src/core/prefix_cache.cpp` | KV cache, RoPE, attention, transformer forward, prefix cache |
+| `src/core/switches.h/.cpp` | the environment switch registry (canonical names, legacy aliases, kinds, axes) |
+| `src/shaders/shaders.h` | the builder API: pure `(rows, cols, formats…) -> std::string` functions; no GL, no weight type |
+| `src/shaders/shaders_internal.h` + `src/shaders/shaders_common.cpp` | the prelude every builder emits, and the decode text more than one format shares |
+| `src/shaders/shaders_q8.cpp`, `_i16`, `_q4`, `_q6`, `_t3` | one weight format's builders and its private decode (the weight-format boundary) |
+| `src/shaders/shaders_block.cpp` | row-elementwise block passes: RMSNorm/LayerNorm, SwiGLU/swish/squared ReLU, bias add, the hybrid conv, the P2 layout split |
+| `src/shaders/shaders_rwkv.cpp` | RWKV-7's private f32 bit-cast codec, gates, norms and WKV recurrence |
+| `src/shaders/shaders_attn.cpp` | attention (self and cross), KV and logits shader builders |
+| `src/shaders/kernel_gen.h/.cpp` | declarative kernel generator for tile matvec layouts (`kg_matvec_*`) |
+| `src/shaders/dump_shaders.h/.cpp` | the `--dump-shaders` matrix: every builder's emitted GLSL, digested |
+| `src/gpu/glsl_io.h/.cpp` | runtime GLSL text: `GLSL_DUMP` seeds `<dir>/<key>.glsl`, `GLSL_OVERRIDE` compiles a named program's file (the kernel experiment without a rebuild) |
+| `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes.  142 lines; it was 2674 before the 2026-11-14 split |
+| `src/gpu/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context, the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
+| `src/gpu/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
+| `src/gpu/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
+| `src/gpu/gpu_select.cpp` | **the `x_*` selectors**: builder text to a cached program, and the key policy (causal, rope_none, qbatch, the formats and the row-scale flag all change the text) |
+| `src/gpu/gpu_matvec.cpp` | the projection drivers: `matvec_to`/`from`/`add`/`bias`, the read-back `matvec`/`matvec_s`, and `draw` |
+| `src/gpu/gpu_logits.cpp` | the vocabulary projection: tiles to logits, candidates, the greedy argmax and their read-back |
+| `src/gpu/gpu_p2.cpp` | the two-position prefill (P2): the gate/w2 matvecs and the pair split |
+| `src/gpu/gpu_attn.cpp` | the attention block: qkv draws, RoPE, scores, softmax, KV writes and their probes |
+| `src/gpu/gpu_ffn.cpp` | FFN: split/fused SwiGLU, the 2-row packing, the pair variants |
+| `src/gpu/gpu_row.cpp` | the row-pass drivers: LayerNorm, bias add, swish and RMSNorm (one fullscreen draw a row) |
+| `src/gpu/gpu_conv.cpp` | the hybrid (LFM2.5) conv block |
+| `src/gpu/gpu_rwkv.cpp` | RWKV-7's private GPU loop: the bit-cast state, gates and WKV recurrence |
+| `src/gpu/gpu_rwkv_prefill.cpp` | RWKV-7's chunked prefill: one draw for a batch of projections plus the read-back |
+| `src/gpu/gpu_upload.cpp` | staging: host vectors and Mats into textures, and the container's bias/LayerNorm rows |
+| `src/gpu/gpu_diag.cpp` | the dump path (`STAGE_DUMP`, `ATT_DUMP`, the row hashes) |
+| `src/gpu/gpu_dmabuf.cpp` | the dma-buf import that makes the q4 4-bit view cost +1.2% instead of +61% |
+| `src/gpu/gpu_internal.h` | the seam between them: bind cache, draw cap, scene ledger, measurement hooks, shared program-layer symbols |
+| `src/gpu/gpu.h` | EGL context, textures, targets, program cache (keyed by name **and** shader text -- the name alone collides across models), GPU passes |
+| `src/frontend/tokenizer.h/.cpp` | llama2.c tokenizer and byte-level BPE, embedded-blob loader |
+| `src/frontend/sampling.h/.cpp` | sampling, penalties, top-p/min-p |
+| `src/constrain/grammar.h/.cpp` | constrained decoding: a byte-level JSON pushdown automaton that masks the vocabulary above the logits boundary (the worker's `response_format` column); architecture-agnostic, no GPU or numerics change |
+| `src/constrain/gbnf.h/.cpp` | a generic deterministic (LL(1)) grammar matcher and its token-mask wrapper, sharing the `Constraint` contract with the JSON automaton; the json_schema tier runs on it |
+| `src/constrain/gbnf_full.h/.cpp` | full GBNF: a text parser and llama.cpp's general multi-stack NFA matcher over Unicode code points (partial UTF-8 across tokens is legal while it can still fit), for arbitrary user grammars via the `grammar` response_format type; ambiguous alternatives, repetition, left-recursion guard |
+| `src/constrain/schema.h/.cpp` | JSON Schema -> grammar compiler (type/properties/required/items/enum, closed objects); trie-factors string sets so the matcher stays deterministic |
+| `src/constrain/constrain.h/.cpp` | the CLI/REPL constraint surface: one spec the four flags and `/constrain` fill (JSON object, JSON Schema, GBNF, a literal list compiled to a GBNF root rule) and the holder that installs the matching tier and resets it per reply.  The matchers themselves stay in the three rows above |
+| `src/frontend/chattmpl.h/.cpp` | renders the container's Jinja chat template; returns the prompt split into template text and caller text.  Also parses the worker's message request (column 11) |
+| `src/frontend/tools.h/.cpp` | tool JSON, restricted arithmetic, built-in handlers |
+| `src/frontend/app.h/.cpp` | the live engine state (container, GL context, tokenizer, chat template, system prompt) and the four steps that make a loaded container runnable: `prepare_model`, `setup_from_model`, `upload_weights`, `load_prefix_cache_any`.  Startup and `/model` share them, which is why they are one object.  `Options` is held **by reference**: `setup_from_model` decides the template flags and `main` reads them back |
+| `src/frontend/cli.h/.cpp` | `Options` and the one argument parser (the usage text lives here too) |
+| `src/frontend/ppl.h/.cpp` | `--ppl`: one sliding window at a time, BOS included, the gate's number |
+| `src/frontend/prefix_build.h/.cpp` | `--build-prefix-cache`: render the header, prefill, save the KV plus the sidecar |
+| `src/frontend/chat.h/.cpp` | the chat path: `run_turn`/`run_tool_turn` (the template, the tool rounds, the marker mask, the prefix-cache reuse), `repl()` (the `--chat` REPL with `/model`) and `complete()` (one prefill, one decode loop).  `main()` is 135 lines of wiring around these |
+| `src/frontend/worker.h/.cpp` | the `--worker` protocol: request line, JSONL events, control ops (`load`/`cancel`/`stats`), its own stdin reader (a cancel must be seen mid-request) and `proc_meminfo_kb` for the diagnostics |
+| `src/frontend/chat_format.h/.cpp` | strip a tool-call block, split a `<think>` block, render tool calls for the template |
+| `src/frontend/lineedit.h/.cpp` + `src/frontend/lineedit_layout.h/.cpp` | the REPL's line editor: raw-mode key decoding (UTF-8 and column aware, never byte counts), history, a buffer that may contain newlines, and the terminal's paste frame (`ESC[?2004h` answered by `ESC[200~ ... ESC[201~`).  The layout arithmetic -- rows, cursor position, vertical moves -- is pure in `lineedit_layout`, so `tests/test_lineedit.cpp` checks it (and the editor itself, through a pty) in `make check` |
 | `src/engine.cpp` | the entry point: worker protocol, chat loop, capability/template handling, and the wiring around the modules above |
 
 The sibling directories are **not** linked into `engine_mm3`:
@@ -142,7 +144,7 @@ repeat the decode inline on purpose, so the repetition is generated from the
 shared `k*` constants in `shaders_common.cpp` or the format TU that owns them
 rather than copied: one definition, same bytes.
 
-Which weight kernels exist is not part of that text: `src/weight_format.h` answers
+Which weight kernels exist is not part of that text: `src/core/weight_format.h` answers
 `wf_can(type, stage)`, and the GPU adapter is the only code that includes both it
 and `shaders.h`.  A stage the table grants and the adapter lacks a case for
 stops the run; a case with no stage bit only leaves a path unused.  Neither
@@ -160,7 +162,7 @@ for the model rather than a document.
 The vocabulary grid is the one constant that is not a C++ detail: the packer
 splits the logits matrix at the same stride, the host uses it as the read-back
 stride and the token formula, and the four Top-K kernels divide by it.  It lives
-in `src/logits_grid.h` and `probes/logits_grid_probe` checks all three languages
+in `src/core/logits_grid.h` and `probes/logits_grid_probe` checks all three languages
 (`make -C engine probes/logits_grid_probe`, no GL needed).  Those kernels only
 run when `--top-k-candidates` is set, so neither greedy output nor PPL would notice a
 mismatch - measured, see the header's comment.

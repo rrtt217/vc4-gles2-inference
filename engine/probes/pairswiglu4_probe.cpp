@@ -20,10 +20,10 @@
 #include "matvec_bench.h"
 #include "perfcnt.h"
 
-#include "kernel_gen.h"
-#include "shaders.h"
-#include "shaders_internal.h"
-#include "xformat.h"
+#include "shaders/kernel_gen.h"
+#include "shaders/shaders.h"
+#include "shaders/shaders_internal.h"
+#include "core/xformat.h"
 
 #include <GLES2/gl2.h>
 

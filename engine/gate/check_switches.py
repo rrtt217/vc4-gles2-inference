@@ -87,7 +87,7 @@ def main():
                   "argument: %s" % ", ".join(sorted(hint)))
 
     if fail:
-        print("\nsee engine/src/switches.cpp: the registry is the inventory, and "
+        print("\nsee engine/src/core/switches.cpp: the registry is the inventory, and "
               "docs/test-hooks.md is rendered from it.")
         return 1
     print("switches: ok (%d rows, %d renames, %d reads)" % (len(rows), len(renames), len(reads)))

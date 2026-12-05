@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline oracle for the ATT_DUMP probe in engine/src/gpu.cpp.
+"""Offline oracle for the ATT_DUMP probe in engine/src/gpu/gpu_diag.cpp.
 
 The attention block on the VC4 path is five dependent passes (qrot, kv_rope,
 score, stats, v).  ATT_DUMP prints the exact integers each one consumed and

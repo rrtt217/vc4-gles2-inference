@@ -7,7 +7,7 @@
 # visible error.  Adding a Target member without listing it in reset_targets()
 # is a two-line mistake; this check costs milliseconds, needs no GPU or model,
 # and does not sort - collation order would make the comparison locale-dependent.
-# It searches src/*.cpp, not one file: a translation unit split must not be able to
+# It searches src/gpu/*.cpp, not one file: a translation unit split must not be able to
 # hide the ledger (gpu_state.cpp holds the function since 2026-11-14).
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -15,16 +15,16 @@ cd "$(dirname "$0")/.." || exit 1
 # A trailing comment must not hide a member: `Target foo;  // why` used to fall
 # out of the ledger (the pattern was end-anchored) and the check stayed green
 # (2026-11-17, found by an outside review of the gate design).
-members=$(sed 's|//.*||' src/gpu.h |
+members=$(sed 's|//.*||' src/gpu/gpu.h |
           sed -n 's/^[[:space:]]*Target \([a-z_0-9_][a-z_0-9_, ]*\);[[:space:]]*$/\1/p' |
           tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
-reset=$(sed -n '/^void GPU::reset_targets/,/^    }$/p' src/*.cpp |
+reset=$(sed -n '/^void GPU::reset_targets/,/^    }$/p' src/gpu/*.cpp |
         sed -n 's/^[[:space:]]*\([a-z_0-9_]*\) = Target();$/\1/p')
-containers=$(sed 's|//.*||' src/gpu.h |
+containers=$(sed 's|//.*||' src/gpu/gpu.h |
              sed -n 's/^[[:space:]]*\(std::\)\{0,1\}vector<Target> \([a-z_0-9_]*\);.*$/\2/p'
-            sed 's|//.*||' src/gpu.h |
+            sed 's|//.*||' src/gpu/gpu.h |
              sed -n 's/^[[:space:]]*[a-z_:]*map<[^>]*Target[^>]*> \([a-z_0-9_]*\);.*$/\1/p')
-cleared=$(sed -n '/^void GPU::reset_targets/,/^    }$/p' src/*.cpp |
+cleared=$(sed -n '/^void GPU::reset_targets/,/^    }$/p' src/gpu/*.cpp |
           sed -n 's/^[[:space:]]*\([a-z_0-9_]*\)\.clear();$/\1/p')
 
 # membership test without sort/comm: collation differs between locales

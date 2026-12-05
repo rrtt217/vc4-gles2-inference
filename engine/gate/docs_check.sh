@@ -42,14 +42,14 @@ DOCS=$(python3 gate/docset.py --all) || exit 1
 # rendered, so "the doc is stale" is a mechanical verdict, not a review)
 if ! python3 gate/gen_test_hooks.py --check; then fail=1; fi
 
-# Every switch the engine reads has a row in src/switches.cpp (the inventory),
+# Every switch the engine reads has a row in src/core/switches.cpp (the inventory),
 # the row has to be read somewhere, a retired row must not be read, and the row
 # has to be documented.  This replaced a grep loop in 2026-11-17: the grep could
 # only ask "does the doc mention this name", never "is this name a whole switch".
 if ! python3 gate/check_switches.py $VERBOSE; then fail=1; fi
 # The codec layouts live in xformat; a shader that types one is drift.
 if ! python3 gate/check_codecs.py $VERBOSE; then fail=1; fi
-n=$(grep -cE '^ *\{"[A-Z][A-Z_0-9]+",.*SwKind::' src/switches.cpp)
+n=$(grep -cE '^ *\{"[A-Z][A-Z_0-9]+",.*SwKind::' src/core/switches.cpp)
 
 # 2. files a document tells you to run must exist
 # Both spellings a document uses: `engine/gate/x.sh` from the repository root,
@@ -62,7 +62,7 @@ n=$(grep -cE '^ *\{"[A-Z][A-Z_0-9]+",.*SwKind::' src/switches.cpp)
 # could mean: `tools/`, `src/` and `scripts/` also name host-side helpers and
 # upstream llama.cpp files in these documents, and a path check that fires on a
 # legitimate mention is a check people learn to ignore.
-refs=$(grep -rhoE "(engine/(tools|scripts|probes|src|gate|eval|tests)|engine|minimind3|server|templates|gate|eval|tests)/[A-Za-z0-9_.-]+\.(py|sh|jinja|cpp|h|awk|txt)" \
+refs=$(grep -rhoE "(engine/(tools|scripts|probes|src|gate|eval|tests)|engine|minimind3|server|templates|gate|eval|tests)/([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(py|sh|jinja|cpp|h|awk|txt)" \
         $DOCS 2>/dev/null | sort -u)
 [ "$VERBOSE" = "-v" ] && say "  $(printf '%s\n' "$refs" | wc -l) in-tree paths referenced"
 for f in $refs; do

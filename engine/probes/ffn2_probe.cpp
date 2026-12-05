@@ -53,8 +53,8 @@
 // alone is 23.6 of the 41.8.  With 8 layers (dim 768, hidden 2432) that caps the
 // prefill win near 1.10x, for a gate quantised to 1/127 of its row range.  B=2
 // stays the exact default (step 5) and this probe is the evidence.
-#include "gpu.h"
-#include "xformat.h"
+#include "gpu/gpu.h"
+#include "core/xformat.h"
 
 #include <GLES2/gl2.h>
 #include <algorithm>

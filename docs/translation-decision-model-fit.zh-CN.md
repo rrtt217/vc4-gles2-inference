@@ -22,19 +22,19 @@
 
 | 约束 | 现状 | 对候选模型的影响 |
 |---|---|---|
-| 只有 decoder-only causal attention | `Session::attention` 只回看 `t <= pos`（[session.cpp:364](../engine/src/session.cpp)） | BERT/Marian encoder 的**双向** attention 需要新的“整段编码”调度，不能只改 mask |
+| 只有 decoder-only causal attention | `Session::attention` 只回看 `t <= pos`（[core/session.cpp:364](../engine/src/core/session.cpp)） | BERT/Marian encoder 的**双向** attention 需要新的“整段编码”调度，不能只改 mask |
 | prefill 逐 token | `session.step()` 一次一个位置 | encoder 成本 = N × 单 token；没有 batch prefill |
 | 归一化只有 RMSNorm | 无 LayerNorm、无 bias | Marian/BERT 全部线性层和 LayerNorm 都带 bias |
 | FFN 只有 SwiGLU/融合 W13 | 没有非门控 FFN | Marian 是 `swish(W1x)`，BERT 是 `GELU(W1x)` |
 | 位置编码只有 RoPE | 无正弦/可学习绝对位置 | Marian 用固定正弦，BERT 用 learned position |
 | 只有 self-attention | 无 cross-attention | Marian decoder 的核心结构缺失 |
-| `Mat` 没有 bias | 见 [common.h](../engine/src/common.h) | qkv/wo/FFN/LN 的 bias 都要补 |
+| `Mat` 没有 bias | 见 [core/common.h](../engine/src/core/common.h) | qkv/wo/FFN/LN 的 bias 都要补 |
 | logits 按 1536 行分 tile | 65k 词表 = 43 个 tile | OPUS 每 token 有 33M MAC 花在 logits 上 |
 | tied embedding 只支持 legacy | Q8 格式仍单独存 logits | OPUS tied 权重会被复制一份 33 MB |
 | EOS 硬编码为 1/2 | [engine.cpp:262](../engine/src/engine.cpp)、`:380`、`:455`、`:550` | OPUS 的 EOS 是 0，而 token 2 是逗号，会**在逗号处停止** |
 | 单模型 | 一个 `Model`/`Session` | 翻译 + 判断同时驻留需要多模型或共享 encoder |
 | 纹理上限 2048 | `GL_MAX_TEXTURE_SIZE=2048` | Marian FFN 2048 行刚好；BERT 3072 行必须切块 |
-| Q4 要求 `cols % 32 == 0` | [model.cpp:48](../engine/src/model.cpp) | Marian 512、BERT 768/3072 都满足 |
+| Q4 要求 `cols % 32 == 0` | [core/model.cpp:48](../engine/src/core/model.cpp) | Marian 512、BERT 768/3072 都满足 |
 | tokenizer 只有 BPE | 无 SentencePiece unigram、无 WordPiece | OPUS/BERT 的 tokenizer 都要补 |
 
 已经测过的基线（Pi Zero，q8，greedy，见 [benchmarks.md](benchmarks.md)）：

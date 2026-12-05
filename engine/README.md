@@ -20,9 +20,9 @@ This README is the quick start. Deep notes are in [../docs/](../docs/):
 
 | Path | Purpose |
 |---|---|
-| `src/` | EGL/GLES2 engine, model, session, tokenizer, CLI |
-| `src/xformat.*` | activation layout and GLSL X macros |
-| `src/shaders*.cpp` | GLSL source builders |
+| `src/` | EGL/GLES2 engine (`core/`, `gpu/`, `shaders/`, `constrain/`, `frontend/`, entry `engine.cpp`) |
+| `src/core/xformat.*` | activation layout and GLSL X macros |
+| `src/shaders/shaders*.cpp` | GLSL source builders |
 | `tools/` | MMCF packer/inspector and numpy reference forwards (host python) |
 | `third_party/jinja/` | vendored llama.cpp Jinja engine (MIT), renders the container's chat template |
 | `gate/` | pass/fail checks that need no GPU: documents, the switch registry, shader digests, the q16 rail, the draw cap, the target ledger, the container layout |

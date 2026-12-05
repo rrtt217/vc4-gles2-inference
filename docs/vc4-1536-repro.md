@@ -191,7 +191,7 @@ Build a second Pi binary with the other constant (keep the 1536 one):
 ```bash
 # laptop: a throwaway branch, because vlab builds from its checkout
 git switch -c grid2048
-sed -i 's/constexpr int kLogitsGrid = 1536;/constexpr int kLogitsGrid = 2048;/' engine/src/logits_grid.h
+sed -i 's/constexpr int kLogitsGrid = 1536;/constexpr int kLogitsGrid = 2048;/' engine/src/core/logits_grid.h
 git commit -am "temp: grid 2048 for the Pi A/B"
 git push origin grid2048
 

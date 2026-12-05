@@ -17,8 +17,8 @@
 //
 // build: make -C engine probes/rwkv_probe  /  probes/rwkv_probe_pi
 // run:   ./rwkv_probe [gles2|es3]   (default es3: the MESA override RWKV_GPU asks)
-#include "shaders.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>

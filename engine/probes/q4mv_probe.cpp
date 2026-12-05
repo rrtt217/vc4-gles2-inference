@@ -12,7 +12,7 @@
 // i.e. the vc4 backend dropped the loop and the result was wrong.  The engine
 // no longer has that path; the probe stays as a kernel-level timing and
 // determinism check and as the evidence for that result.
-#include "gpu.h"
+#include "gpu/gpu.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>

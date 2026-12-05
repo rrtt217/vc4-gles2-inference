@@ -15,8 +15,8 @@
 #include <thread>
 #include <vector>
 
-#include "lineedit.h"
-#include "lineedit_layout.h"
+#include "frontend/lineedit.h"
+#include "frontend/lineedit_layout.h"
 
 namespace {
 

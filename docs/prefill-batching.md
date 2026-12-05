@@ -67,7 +67,7 @@ small-grid occupancy artifact.
 ## The shipped design
 
 `PREFILL_BATCH=n` (0 = off, the default; 2..16, currently capped at 16 in
-`engine/src/session.cpp` and `engine/src/switches.cpp`) runs the prefill in groups of
+`engine/src/core/session.cpp` and `engine/src/core/switches.cpp`) runs the prefill in groups of
 n positions, three phases a layer:
 
 1. **stage**, per position: rmsnorm, the qkv draw, the KV write, the rotated Q

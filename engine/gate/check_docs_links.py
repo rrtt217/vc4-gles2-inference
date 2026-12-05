@@ -139,7 +139,7 @@ def check_doc_to_source():
     if not hooks.exists():
         return 0
     src = " ".join(p.read_text(encoding="utf-8", errors="replace")
-                   for p in (ROOT / "engine/src").glob("*.cpp"))
+                   for p in (ROOT / "engine/src").rglob("*.cpp"))
     # A switch is read through `getenv("X")`, through one of the common.h
     # helpers, or through the switch registry's own accessors (sw_enum("ACT")).
     # The registry's reader set is the same definition, so use it instead of a

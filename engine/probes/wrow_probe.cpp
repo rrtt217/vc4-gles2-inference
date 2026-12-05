@@ -28,8 +28,8 @@
 //   B2  the same with wrow=false, as the control
 //
 // build: make -C engine probes/wrow_probe  /  probes/wrow_probe_pi
-#include "shaders.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>

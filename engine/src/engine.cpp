@@ -33,31 +33,31 @@
 #define GL_COLOR_ATTACHMENT1 0x8CE1
 #endif
 
-#include "common.h"
-#include "switches.h"
-#include "dump_shaders.h"
-#include "shaders.h"
-#include "xformat.h"
-#include "gpu.h"
-#include "app.h"
-#include "chat.h"
-#include "worker.h"
-#include "chat_format.h"
-#include "prefix_build.h"
-#include "cli.h"
-#include "ppl.h"
-#include "model.h"
-#include "chattmpl.h"
+#include "core/common.h"
+#include "core/switches.h"
+#include "shaders/dump_shaders.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
+#include "gpu/gpu.h"
+#include "frontend/app.h"
+#include "frontend/chat.h"
+#include "frontend/worker.h"
+#include "frontend/chat_format.h"
+#include "frontend/prefix_build.h"
+#include "frontend/cli.h"
+#include "frontend/ppl.h"
+#include "core/model.h"
+#include "frontend/chattmpl.h"
 #include "jinja/json.h"
 #include <algorithm>
 #include <filesystem>
 #include <poll.h>
 #include <unistd.h>
-#include "session.h"
-#include "tokenizer.h"
-#include "sampling.h"
-#include "tools.h"
-#include "lineedit.h"
+#include "core/session.h"
+#include "frontend/tokenizer.h"
+#include "frontend/sampling.h"
+#include "frontend/tools.h"
+#include "frontend/lineedit.h"
 
 
 // Informational stderr lines (template, tokenizer, specials, rope, cache) are

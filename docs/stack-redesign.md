@@ -278,11 +278,11 @@ unreachable on the stock driver; the last two were measured as a loss in
 ## Source review: a rebuild is worth it, a rewrite is not
 
 Read after the design was written, on 2026-11-30: the shader text
-(`engine/src/shaders_q8.cpp`, `engine/src/xformat.cpp`), the layer loop
-(`engine/src/session.cpp`), the attention block (`engine/src/gpu_attn.cpp`),
-the draw and upload paths (`engine/src/gpu_matvec.cpp`,
-`engine/src/gpu_state.cpp`, `engine/src/gpu_upload.cpp`) and the seams
-(`engine/src/weight_format.h`, `engine/src/xformat.h`). A second, independent
+(`engine/src/shaders/shaders_q8.cpp`, `engine/src/core/xformat.cpp`), the layer loop
+(`engine/src/core/session.cpp`), the attention block (`engine/src/gpu/gpu_attn.cpp`),
+the draw and upload paths (`engine/src/gpu/gpu_matvec.cpp`,
+`engine/src/gpu/gpu_state.cpp`, `engine/src/gpu/gpu_upload.cpp`) and the seams
+(`engine/src/core/weight_format.h`, `engine/src/core/xformat.h`). A second, independent
 read of the pass structure and the seams was done by a separate agent; its
 draw count and its notes on the seam are folded in, and every number below
 was checked against the source.
@@ -328,18 +328,18 @@ was checked against the source.
 ### What the tree already has
 
 - The seam a new kernel family needs: the capability table in
-  `engine/src/weight_format.h` with the adapter's exhaustive switches, the
-  XFormat contract in `engine/src/xformat.h`, and the program cache in
-  `engine/src/gpu_select.cpp`.
+  `engine/src/core/weight_format.h` with the adapter's exhaustive switches, the
+  XFormat contract in `engine/src/core/xformat.h`, and the program cache in
+  `engine/src/gpu/gpu_select.cpp`.
 - The dmabuf import of the design's container, already in the tree for the q4
-  textures (`engine/src/gpu_dmabuf.cpp`).
+  textures (`engine/src/gpu/gpu_dmabuf.cpp`).
 - Everything a rewrite would put at risk and that the gain does not need:
   the container toolchain (about 8000 lines in `engine/tools`), the server
   (about 3300 lines), the evaluations, the gate, and the model families that
   are not dense decoders: RWKV-7, the conv hybrid, the encoder-decoder, the
   ternary and the gated blocks. Each family has its own layer loop
   (`forward`, `forward_gpu_hidden`, `forward_rwkv`, `encdec_step` in
-  `engine/src/session.cpp`) and shares only the codecs and the draw layer.
+  `engine/src/core/session.cpp`) and shares only the codecs and the draw layer.
 - The seam's limits, so that nothing is promised it cannot keep: it is keyed by
   weight format (`wf_can`, `wf_accepts`), there is no model-level field that
   selects a backend, and the family choices live in `session.cpp` (`pair_ok`,

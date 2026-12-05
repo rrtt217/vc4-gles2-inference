@@ -12,7 +12,7 @@ ways:
      the tools disagree about (dtype, the v2 reserved bytes, v3's `aux`) shows up
      here instead of as "the dump tool prints something odd for one model".
   2. **cross-language**: the magic, the header size and both record sizes match
-     what `engine/src/model.cpp` reads.  Nothing else checks that the packer and
+     what `engine/src/core/model.cpp` reads.  Nothing else checks that the packer and
      the engine agree on the layout, and a packer that writes 64-byte records
      where the engine reads 48 produces a container nobody can load.
 
@@ -41,8 +41,8 @@ def containers():
 
 
 def cpp_constants():
-    """The layout as `engine/src/model.cpp` reads it (names checked 2026-11-14)."""
-    src = (ROOT / "engine/src/model.cpp").read_text(encoding="utf-8", errors="replace")
+    """The layout as `engine/src/core/model.cpp` reads it (names checked 2026-11-14)."""
+    src = (ROOT / "engine/src/core/model.cpp").read_text(encoding="utf-8", errors="replace")
     out = {}
     for name in ("MMCF_REC_V2", "MMCF_REC_V3"):
         m = re.search(r"\b%s\s*=\s*(\d+)" % name, src)
@@ -181,7 +181,7 @@ def check_cpp():
     cpp = cpp_constants()
     missing = [k for k, v in cpp.items() if v is None]
     if missing:
-        return False, ["could not read %s out of engine/src/model.cpp" % ", ".join(missing)]
+        return False, ["could not read %s out of engine/src/core/model.cpp" % ", ".join(missing)]
     checks = (("the magic", cpp["magic"], struct.unpack("<I", fmt.MAGIC)[0]),
               ("MMCF_REC_V2", cpp["MMCF_REC_V2"], fmt.REC_SIZE_V2),
               ("MMCF_REC_V3", cpp["MMCF_REC_V3"], fmt.REC_SIZE_V3),

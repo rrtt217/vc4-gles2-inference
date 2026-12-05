@@ -9,7 +9,7 @@
 #include <cstdio>
 
 #include "checks.h"
-#include "weight_format.h"
+#include "core/weight_format.h"
 
 namespace {
 

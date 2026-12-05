@@ -26,8 +26,8 @@
 //   C  mul_act(1024) vs a CPU reference (the shipped text)
 //
 // build: make -C engine probes/conv_probe  /  probes/conv_probe_pi
-#include "shaders.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>

@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "checks.h"
-#include "gbnf_full.h"
-#include "tokenizer.h"
+#include "constrain/gbnf_full.h"
+#include "frontend/tokenizer.h"
 
 namespace {
 constexpr int EOS = 256, CJK_ONE = 257, CJK_TWO = 258, CJK_MID = 259,

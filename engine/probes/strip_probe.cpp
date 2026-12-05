@@ -19,9 +19,9 @@
 #include "perfcnt.h"
 #include "matvec_bench.h"
 
-#include "shaders.h"
-#include "shaders_internal.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "shaders/shaders_internal.h"
+#include "core/xformat.h"
 
 #include <algorithm>
 #include <cstdio>

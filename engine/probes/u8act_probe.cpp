@@ -21,8 +21,8 @@
 #include "perfcnt.h"
 #include "matvec_bench.h"
 
-#include "shaders.h"
-#include "xformat.h"
+#include "shaders/shaders.h"
+#include "core/xformat.h"
 
 #include <cmath>
 #include <cstdio>
