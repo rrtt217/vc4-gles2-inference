@@ -136,10 +136,11 @@ struct KMatvec {
     // Only the four inline I16_2 q8 bodies the runtime runs are rewritten; any
     // other format keeps the shipped text, so the flag is a no-op there.
     bool lean = false;              // the running-float coordinate + the -128 fold, both
-    // Q4_LEAN (off by default): the coordinate half of the q4 4x4 bodies.  The
-    // group plane has no zero point, so the q8 -128 fold has no q4 form; what
-    // ports is the running float for the group / weight / activation
-    // coordinates, which the texel-exactness check licenses the same way.
+    // Q4_LEAN (on by default; Q4_LEAN=0 restores the shipped body): the
+    // coordinate half of the q4 4x4 bodies.  The group plane has no zero point,
+    // so the q8 -128 fold has no q4 form; what ports is the running float for
+    // the group / weight / activation coordinates, which the texel-exactness
+    // check licenses the same way.
     bool q4_lean = false;
     bool lowreg = false;            // PairSwiglu: two activation temps, one weight vec4
     // The dA/dB form where the builder has that choice (PairSwiglu, Add,

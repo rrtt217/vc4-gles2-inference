@@ -66,7 +66,8 @@ small-grid occupancy artifact.
 
 ## The shipped design
 
-`PREFILL_BATCH=n` (0 = off, the default; 2..16) runs the prefill in groups of
+`PREFILL_BATCH=n` (0 = off, the default; 2..16, currently capped at 16 in
+`engine/src/session.cpp` and `engine/src/switches.cpp`) runs the prefill in groups of
 n positions, three phases a layer:
 
 1. **stage**, per position: rmsnorm, the qkv draw, the KV write, the rotated Q
@@ -138,6 +139,18 @@ token 12, layer 5, in the attention output), while q4's pair is exact on the
 same prompt.  q8's extra stage is the row-pair qkv kernel (`qkv_pair 1`); the
 drift predates this work (it reproduces at f1bbf44 with the norm fusion forced
 on both arms), and `--ppl` and the pinned strings do not see it.
+
+**2026-12-05 update:** Since `MV_LOOP_STRIP=2` and `MV_LEAN=1` shipped on the
+serial FFN/w2 kernels while the P2 kernels remained handwritten `K=1` non-lean,
+`PREFILL_PAIR=1` vs `0` on q8 is now a reassociation rather than a 1-LSB drift:
+6206/6400 logits differ (`mean |d|` 0.0395, `max |d|` 0.1758, cosine 0.999892)
+with identical argmax and greedy reply on the canonical prompt (and up to
+~6295/6400 differing, `mean |d|` 0.0687, on longer prompts).  Moreover, `--ppl`
+never calls `step_pair()` (it calls `step()` at every position, and `step_group()`
+only during warm-up when `PREFILL_BATCH` is enabled), so pair prefill numerics
+are not pinned by `--ppl`; `engine/scripts/regression.sh` gates the shipped pair
+prefill path through the `prefill-pair` logits comparison and the chat golden
+strings.
 
 The pair path's rule is the one to keep, because it caught a real defect:
 its first wiring rounded the matvec to q16 and added the residual in a

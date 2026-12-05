@@ -112,10 +112,11 @@ double lean_worst_drift(int cols4, int K, int iters) {
     return worst;
 }
 
-// The q4 4x4 coordinate hoist (Q4_LEAN, off by default).  Same licence as the
-// q8 lean: the emitted coordinate is compared with the shipped expression in
-// binary32, and the two must land in the same texel.  The q4 group plane has
-// no zero point, so this is the coordinate half only.
+// The q4 4x4 coordinate hoist (Q4_LEAN, on by default; Q4_LEAN=0 restores the
+// shipped body).  Same licence as the q8 lean: the emitted coordinate is
+// compared with the shipped expression in binary32, and the two must land in
+// the same texel.  The q4 group plane has no zero point, so this is the
+// coordinate half only.
 struct LeanQ4Note {
     int cols, step, k, iters;
     bool ok;

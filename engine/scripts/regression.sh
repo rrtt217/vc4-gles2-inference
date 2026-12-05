@@ -50,6 +50,10 @@
 #                      /dev/dri) is not a machine the pins apply to.  The engine
 #                      says so on stderr and the gate stops: a green ACCEPT from a
 #                      software run would be a lie (2026-11-15).
+#   3c. prefill-pair - compares PREFILL_PAIR=1 against PREFILL_PAIR=0 LOGITS_OUT
+#                      on the canonical q8 prompt (same argmax, cos >= 0.999,
+#                      mean |d| <= 0.15), so the shipped pair prefill path is
+#                      numerically gated even though --ppl stays serial.
 #
 #   4. ppl           - the q8 baseline and the q4 baseline are compared against
 #                      PPL_EXPECT / Q4_PPL_EXPECT (default 1% tolerance) when
@@ -361,6 +365,50 @@ echo "default system prompt OK"
 
 check_prefix q8 "$Q8_EXPECT" "$q8" Q8_EXPECT
 covered "text-q8"
+pf1=$(mktemp "${TMPDIR:-/tmp}/regression.XXXXXX") || exit 1
+pf0=$(mktemp "${TMPDIR:-/tmp}/regression.XXXXXX") || { rm -f "$pf1"; exit 1; }
+if ! MODEL="$Q8" GPU_LAYER=1 KV=q16 LOGITS_OUT="$pf1" PREFILL_PAIR=1 \
+    "$BIN" --chat --system "$SYS" --prompt "$PROMPT" --gen 1 --greedy >/dev/null 2>&1 || \
+   ! MODEL="$Q8" GPU_LAYER=1 KV=q16 LOGITS_OUT="$pf0" PREFILL_PAIR=0 \
+    "$BIN" --chat --system "$SYS" --prompt "$PROMPT" --gen 1 --greedy >/dev/null 2>&1; then
+    echo "prefill-pair FAIL: engine exited nonzero while dumping LOGITS_OUT" >&2
+    rm -f "$pf1" "$pf0"
+    exit 1
+fi
+if ! python3 - "$pf1" "$pf0" <<'PY'
+import math, struct, sys
+b1 = open(sys.argv[1], "rb").read()
+b0 = open(sys.argv[2], "rb").read()
+if not b1 or len(b1) != len(b0) or len(b1) % 4 != 0:
+    print(f"prefill-pair FAIL: bad logits sizes {len(b1)} vs {len(b0)}", file=sys.stderr)
+    sys.exit(1)
+n = len(b1) // 4
+a = struct.unpack(f"<{n}f", b1)
+b = struct.unpack(f"<{n}f", b0)
+if any(not math.isfinite(x) or not math.isfinite(y) for x, y in zip(a, b)):
+    print("prefill-pair FAIL: non-finite logits", file=sys.stderr)
+    sys.exit(1)
+arg1 = max(range(n), key=a.__getitem__)
+arg0 = max(range(n), key=b.__getitem__)
+dot = sum(x * y for x, y in zip(a, b))
+na = math.sqrt(sum(x * x for x in a))
+nb = math.sqrt(sum(y * y for y in b))
+cos = dot / (na * nb) if na > 0 and nb > 0 else 0.0
+diffs = [abs(x - y) for x, y in zip(a, b)]
+mean_d = sum(diffs) / n
+max_d = max(diffs)
+nz = sum(1 for d in diffs if d != 0.0)
+if arg1 != arg0 or cos < 0.999 or mean_d > 0.15:
+    print(f"prefill-pair FAIL: argmax={arg1}/{arg0} cos={cos:.6f} mean|d|={mean_d:.6f} max|d|={max_d:.6f} ({nz}/{n} differ)", file=sys.stderr)
+    sys.exit(1)
+print(f"prefill-pair OK: argmax={arg1} cos={cos:.6f} mean|d|={mean_d:.6f} max|d|={max_d:.6f} ({nz}/{n} differ)")
+PY
+then
+    rm -f "$pf1" "$pf0"
+    exit 1
+fi
+rm -f "$pf1" "$pf0"
+covered "prefill-pair"
 q4=$(text "$Q4" "$PROMPT" 16 "$SYS")
 check_prefix q4 "$Q4_EXPECT" "$q4" Q4_EXPECT
 covered "text-q4"
@@ -589,5 +637,5 @@ else
 fi
 # Fixed-scope statements: these are not gated here, whatever the flags say.
 echo "rwkv loop:  $RWKV_LOOP (the RWKV pins are whoever exported them)"
-echo "not covered: ACT8 arms (diagnostic only)"
+echo "not covered: ACT8 arms (diagnostic only); --ppl stays serial (pair prefill is gated by prefill-pair logits and chat strings, not PPL); PREFILL_BATCH"
 echo "ACCEPT"

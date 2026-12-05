@@ -468,26 +468,26 @@ static void matrix_q8_add() {
                            XFormat::F32, XFormat::BF16};
     struct AShape { int rows, cols; };
     const AShape shapes[] = {{896, 896}, {576, 576}, {384, 384}};
-    int rows = 0, bad = 0;
-    auto row = [&](const char* name, const string& gen, const string& ship,
-                   XFormat act, XFormat res, XFormat out, int inl) {
-        ++rows;
-        if (!matrix_one(name, gen, ship, act, res, out, inl)) ++bad;
-    };
+    string pinned;
+    int rows = 0;
     for (const AShape& sh : shapes) for (XFormat a : acts) for (XFormat r : ios)
         for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr) {
             KMatvec s = kg_q8_add(sh.rows, sh.cols, wr != 0);
             s.act = a;
             s.res = r;
             s.out = o;
-            row("Q8Add", kg_matvec(s),
-                matvec_q8_add(sh.rows, sh.cols, a, r, o, wr != 0), a, r, o, 1);
+            ++rows;
+            pinned += "Q8Add:";
+            pinned += kg_matvec(s);
+            pinned += '\n';
         }
-    if (bad)
-        checks::fail(__FILE__, __LINE__, to_string(bad) + " of " + to_string(rows) +
-                                          " q8 add rows are not byte-identical");
-    else
-        printf("ok    q8 add matrix: %d rows byte-identical\n", rows);
+    const string h = sha256_hex(pinned);
+    const char* want = "a09eb6df32c190b4edf0ef3908f6fa4830220eb54dffd1b68fea24304642cc7e";
+    if (h != want) {
+        printf("Q8ADDSHA %d rows %s\n", rows, h.c_str());
+        checks::fail(__FILE__, __LINE__, "q8 add matrix pin is stale: " + h);
+    }
+    printf("ok    q8 add matrix: %d rows, %s\n", rows, h.c_str());
 }
 
 // The q4 4x4 single-row residual add (matvec_i4_add_4x4): the unpacked-RES arm

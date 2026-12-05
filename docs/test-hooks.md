@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-187 switches: 33 permanent, 130 probe, 24 retired; 16 legacy spellings are translated.
+186 switches: 33 permanent, 129 probe, 24 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -78,7 +78,7 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `ATTN_FUSE` <br><sub>`1`</sub> | `=1` | dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6).  On since 2026-12-02: -8.8 ms a token, q8 PPL 270.9168 -> 270.2206; =0 restores the two-draw block |
+| `ATTN_FUSE` | `=1` | dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6).  On since 2026-12-02: -8.8 ms a token, q8 PPL 270.9168 -> 270.2206; =0 restores the two-draw block |
 | `ATT_SCORE_GRID` <br><sub>`ATT_SCALE`</sub> | N | score/(max) grid: round(score*N), so +-32768/N range and 1/N step (1024) |
 | `ATT_SUM` | `linear\|log2` | the sum's domain: linear grid (default) or log2(sum)*2048 — a trade, see the doc |
 | `ATT_SUM_GRID` <br><sub>`ATT_SUM_SCALE`</sub> | N | the linear sum grid in the same (max,sum) texel (32 = step 1/32) |
@@ -123,7 +123,7 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `GPU_ATTN` | `=1` | GPU attention with a CPU FFN |
 | `GPU_LAYER` | `=1` | hidden state, attention, RMSNorm and FFN all on the GPU |
-| `MV_LEAN` <br><sub>`1`</sub> | `=1` | the generated q8 matvec body's two 2026-12-02 rewrites, off by default: one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only |
+| `MV_LEAN` | `=1` | the generated q8 matvec body's two 2026-12-02 rewrites, on by default since 2026-12-02 (MV_LEAN=0 restores the non-lean body): one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only |
 | `CONV_SKIP` | value | the LFM2 conv layers become identity copies |
 | `CPU_FFN` | value | force the FFN onto the CPU (overrides GPU_LAYER's FFN) |
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
@@ -132,10 +132,7 @@ same table with what *this* environment resolved to).
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text) |
 | `NO_SHADER_SELFTEST` | value | skip the startup shader self-test |
-| `QKV_R3` | `=1` | the qkv projection's third lane: three output rows a fragment, rows 3t and 3t+1 in the colour texel exactly as x_q8_pair_logits_k1 writes them and 3t+2 as (q16 + 32768) / 65535 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; the four shaders that read the plane (kv_rope_write, kv_vscale, att_qnorm_scale, att_qrot) fetch the third row through a second sampler, and the batch/prefill plane, the v5 bias front, NOROPE, a non-I16_2 activation and a row count that does not divide by 3 keep the shipped pair projection |
 | `QKV_R3` | `=1` | the qkv projection's third output row: rows 3t and 3t+1 in the colour texel exactly as x_q8_pair_logits_k1 writes them, row 3t+2 in gl_FragDepth through a DEPTH_COMPONENT24 attachment that is never cleared; the four readers (kv_rope_write, kv_vscale, att_qnorm_scale, att_qrot) fetch the lane through a second sampler on the unit their own program declares.  The batch/prefill plane, the v5 bias front, NOROPE, a non-I16_2 activation and a row count that does not divide by 3 keep the shipped pair projection.  Off by default: measured twice, once through a fence bug and once clean, it loses |
-| `RMS_CONSUME` | `=1` | 2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone |
-| `ROW2` | `=1` | 2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%) |
 
 ### Cost attribution
 
@@ -210,15 +207,11 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `Q4_LEAN` <br><sub>`1`</sub> | `=1` | the q4 4x4 bodies' coordinate hoist: a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port, and off is the shipped builder's text byte for byte |
+| `Q4_LEAN` | `=1` | the q4 4x4 bodies' coordinate hoist, on by default since 2026-12-03 (Q4_LEAN=0 restores the shipped builder's text byte for byte): a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port |
 | `Q4_SHIFT` | `0\|1` | Q4_SHIFT=0 forces the float nibble decode instead of the ESSL 3.00 shift |
-| `Q4_BFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the four byte floors, which the generator now owns |
 | `Q4_FMT` | `rgba4\|0` | bind an INT4 matrix as GL_RGBA4 (dma-buf); Q4_FMT=0 keeps the packed view |
-| `Q4_HFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it built the high nibble from the texel, and the generator spells only the shipped byte decode |
 | `Q4_IMPORT_CHECK` | value | after the first imported q4 surface, verify texel (0,0) end to end |
 | `Q4_INLINE` | value | inline the q4 group decode into the kernel body |
-| `Q4_MV4` | value | 2026-12-03 retired with the packed-nibble q4 builders: it selected the vec4 tap form of matvec_i4_pair_swiglu, and the generator owns that body now (spelled only as it shipped) |
-| `Q4_NOUNPACK` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the nibble unpack with a constant scale, and the generator spells only the shipped decode |
 | `Q4_SCOPE` | `all\|attn\|ffn` | which parts Q4_WEIGHTS converts |
 | `Q4_SHIFT_NO_MESA` | value | skip the MESA ES 3.00 version override that Q4_SHIFT needs |
 | `Q4_SHIFT_VERBOSE` | value | report the q4 decode choice at startup |
@@ -332,11 +325,17 @@ same table with what *this* environment resolved to).
 | `Q4_4X4_ONEROW` | value | dead: stage-removal arm, one row of the 4-bit gate (-> 5.71 ms) |
 | `Q4_4X4_ONEW` | value | dead: stage-removal arm, one matrix of the 4-bit gate (8.18 -> 6.31 ms) |
 | `Q4_ADD_FIX` | `res\|drop\|pipe\|unif` | dead: four priced arms of the 4x4 residual add (res +3% frag, drop pricing only, pipe +2% ns/wt, unif -0.4% text); the body is the generator's |
+| `Q4_BFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the four byte floors, which the generator now owns |
 | `Q4_GATE_NESTED` | value | dead: the pre-2026-11-16 nested gate; the flat body is the generator's |
+| `Q4_HFAST` | value | 2026-12-03 retired with the packed-nibble q4 builders: it built the high nibble from the texel, and the generator spells only the shipped byte decode |
+| `Q4_MV4` | value | 2026-12-03 retired with the packed-nibble q4 builders: it selected the vec4 tap form of matvec_i4_pair_swiglu, and the generator owns that body now (spelled only as it shipped) |
 | `Q4_NOMIN` | value | dead: pricing arm that dropped the min term (wrong output) |
+| `Q4_NOUNPACK` | value | 2026-12-03 retired with the packed-nibble q4 builders: it priced the nibble unpack with a constant scale, and the generator spells only the shipped decode |
 | `Q4_QKV_FLAT` | value | dead: flat qkv loop, -12.5 ms/token against nested on the board; the nested body is the generator's |
+| `RMS_CONSUME` | `=1` | 2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone |
 | `ROPE_HALF` | value | dead: the container carries the rope configuration |
 | `ROPE_THETA` | value | dead: the container carries the rope configuration |
+| `ROW2` | `=1` | 2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%) |
 
 ### Legacy spellings
 

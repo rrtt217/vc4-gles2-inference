@@ -1023,14 +1023,17 @@ and five interleaved token pairs at `--gen 256` read a paired median **+1.7 ms**
 its qkv is INT4, the pair family never applies (`qkv_pair 0 qkv3 0`) and its
 pairs read 163.273/163.401 and 162.965/165.335.
 
-**What that makes the crossover.**  The win and the overhead are both per draw,
-so no draw *count* makes the mechanism pay -- a *tile size* does:
-`overhead / 0.657 ns` = **1.5M weights a draw**.  1536x768 is 1.18M, i.e. 0.78 ms
-of win against ~1.0 ms of cost, which is one number for both failed arms.  The
-logits read-back's 0.13 ms a plane is per *pass* -- a fifth of a tile -- so it
-decides nothing.  The only shape in the engine above the line is the FFN down
-projection (768x2432 = 1.87M weights, 1.23 ms of win a draw), and there the
-reader would be the next rmsnorm.
+**What that makes the crossover (2026-12-05: withdrawn).**  The win and the
+overhead are both per draw, so no draw *count* makes the mechanism pay -- a
+*tile size* was claimed to: `overhead / 0.657 ns` = **1.5M weights a draw**
+(1536x768 is 1.18M, i.e. 0.78 ms of win against ~1.0 ms of cost).  **Retracted:**
+that arithmetic treated per-draw overhead as a single constant; superseded by
+the 2026-12-04 draw model (`probes/draw_model_probe`) and block profile below
+(where the qkv readers' multi-fetch cost alone outweighs the kernel win 5x).
+The logits read-back's 0.13 ms a plane is per *pass* -- a fifth of a tile -- so it
+decides nothing.  The only shape in the engine above the old 1.5M line was the
+FFN down projection (768x2432 = 1.87M weights, 1.23 ms of win a draw), and
+there the reader would be the next rmsnorm.
 Extending the FFN gate from four lanes to six by the same trick is a separate
 measurement: six is untested, and eight was the 1.94x loss.
 
@@ -1143,3 +1146,33 @@ replace:
 - the idle law holds for a fetch-bound body too (`25.8 us + 2.60 us a tile`
   against `24.1 + 2.04` for a compute-bound one), so warp starvation is not a
   mechanism this machine offers.
+
+### Remaining hand-written matvec builders (2026-12-05)
+
+Thirteen live `matvec_*` builders remain outside `kernel_gen` (`matvec_q8_add`
+was retired after pinning its 750-row `Q8Add` matrix by SHA-256 in
+`test_kernel_gen`):
+
+- **`shaders_q8.cpp` (6)**: `matvec_q8_pair`, `matvec_q8_gate2`,
+  `matvec_q8_p2`, `matvec_q8_gate2_p2`, `matvec_q8_p2_add_p2`,
+  `matvec_q8_p2_add` (reachable via `FFN_MERGE`, `PREFILL_PAIR`, `PREFILL_BATCH`,
+  or `RES=i16_1`).
+- **`shaders_t3.cpp` (5)**: `matvec_t3`, `matvec_t3_add`,
+  `matvec_t3_gate2_p2`, `matvec_t3_p2_add`, `matvec_t3_p2_add_p2`.
+- **`shaders_q6.cpp` (1)**: `matvec_q6`.
+- **`shaders_q4.cpp` (1)**: `matvec_i4_add_4x4` (`kg_q4_add4` already exists in
+  `kernel_gen`, while `gpu_select.cpp` still calls `matvec_i4_add_4x4`).
+
+Recorded as out of scope for now: no further generator migration is planned
+unless prefill, `t3`, or `q6` work resumes.
+
+### Open unattributed measurements (2026-12-05)
+
+Two measured idle excesses have no named mechanism yet; neither blocks any
+shipping decision and both are recorded here rather than left implicit:
+
+1. **`qkv` third-lane idle excess**: **+0.93 ms/layer** inside the `qkv`
+   region (`BLOCK_PROFILE=1` above) with no neighbour to blame (`QKV_R3` is off
+   and closed by the readers' fragment cost alone).
+2. **Prefill idle excess**: **8.2 vs 4.19 ms/position** (2x the `24 us + 2
+   us/tile` QPU idle floor, 2.4% of prefill wall).

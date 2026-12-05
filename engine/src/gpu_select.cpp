@@ -89,11 +89,11 @@ static std::string mv_gen(const KMatvec& s, std::string& key, const std::string&
 // every format byte-identical.  K=1 is the byte-identical text (the matrix in
 // test_kernel_gen); the strip axis is the emitter's and is a measured arm, not
 // this default.
-// Q4_LEAN (probe, off by default): the coordinate half of the lean body on
-// the three 4x4 families.  The q4 group plane has no zero point, so the q8
-// -128 fold has no q4 form; what ports is the running float the emitter
-// asserts texel-exact.  Off, the text is byte-identical to the builder's, so
-// the digest table and the matrix pin are the gate.
+// Q4_LEAN (on by default; Q4_LEAN=0 restores the shipped body): the coordinate
+// half of the lean body on the three 4x4 families.  The q4 group plane has no
+// zero point, so the q8 -128 fold has no q4 form; what ports is the running
+// float the emitter asserts texel-exact.  Off, the text is byte-identical to
+// the builder's, so the digest table and the matrix pin are the gate.
 static bool q4_lean() {
     // On since 2026-12-03: -19.05 ms a token (paired median, 5 of 5 pairs) and
     // byte-exact on both machines, so it costs no numerics.  Q4_LEAN=0 restores

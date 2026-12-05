@@ -513,6 +513,10 @@ check: test warncheck
 	sh gate/check_target_reset.sh
 	python3 gate/check_weight_formats.py
 	python3 gate/test_mmcf_format.py
+	# The `passed 126  failed 0` (or N/N) count in server/selftest.py is whatever
+	# the server test suite currently asserts -- not a pinned criterion, so do
+	# not chase it.  The pinned gate numbers are the digest count and byte total
+	# in gate/shader_hashes.txt.
 	python3 ../server/selftest.py
 
 # The compiled tests, built and run without warncheck's forced engine rebuild:

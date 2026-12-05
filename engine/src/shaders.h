@@ -214,13 +214,8 @@ std::string matvec_t3_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of
 std::string matvec_t3_gate2_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_p2_add(int rows, int cols, XFormat rf, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
-// One draw for a whole batch of matvec inputs (RWKV-7 chunked prefill, P1):
-// matvec_q8's text with the input row taken from gl_FragCoord.y, so fragment
-// (row r, batch b) is matvec_q8's result for row r of input b.
+// q8 FFN gate+up pair and the two-position prefill builders.
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-// BiCrossGate: up(x) with the gate's projection store folded in, so the block's
-// `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
-// falls back to the two-pass path otherwise.
 std::string matvec_q8_gate2(int rows, int cols);
 std::string matvec_q8_p2(int rows, int cols, bool wrow = false);
 std::string rms_stats2(int dim, XFormat rf);
@@ -229,12 +224,7 @@ std::string rms_norm_pair2(int dim, XFormat rf, bool use_eps_uniform, bool fused
 std::string matvec_q8_gate2_p2(int rows, int cols, bool wrow = false);
 std::string matvec_q8_p2_add_p2(int rows, int cols, bool wrow = false);
 std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
-// The same two-position family for q4, in the 4-bit view (Q4_FMT=rgba4, the
-// chunked FFN's default).  The packed nibble view has no P2 kernels; pair_ok()
-// asks for fmt4 rather than pretend.
 std::string p2_split(int rows, XFormat rf);
-std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                          bool wrow = false);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.

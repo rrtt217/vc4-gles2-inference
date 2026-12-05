@@ -17,6 +17,7 @@ parser and one definition of "the source reads this switch".
 
 usage: engine/gate/check_switches.py [-v]
 """
+import re
 import sys
 
 import switch_registry as reg
@@ -27,7 +28,6 @@ DOC = reg.ROOT + "/docs/test-hooks.md"
 def main():
     verbose = "-v" in sys.argv
     rows, renames = reg.load()
-    by_name = {r.name: r for r in rows}
     reads = reg.reads()
     doc = open(DOC, encoding="utf-8").read()
     fail = 0
@@ -37,11 +37,23 @@ def main():
         fail = 1
         print("FAIL  " + msg)
 
+    seen = set()
+    for r in rows:
+        if r.name in seen:
+            bad("duplicate registry row %s" % r.name)
+        seen.add(r.name)
+    by_name = {r.name: r for r in rows}
+
     # --- the rules inside the registry ---------------------------------------
     for r in rows:
+        for a in r.aliases:
+            if not re.fullmatch(r"[A-Z][A-Z_0-9]+", a):
+                bad("registry row %s: alias '%s' is not a switch name" % (r.name, a))
+        if (r.status == "retired") != (r.axis == "retired"):
+            bad("registry row %s: status=%s disagrees with axis=%s" % (r.name, r.status, r.axis))
         if r.values and not reg_re_fullmatch(r.values):
             bad("registry row %s: values '%s' is not a|b|c or lo..hi" % (r.name, r.values))
-        if r.status == "Retired" and reads.get(r.name):
+        if r.status == "retired" and reads.get(r.name):
             bad("registry says %s is retired, src still reads it (%s)"
                 % (r.name, reads[r.name][0]))
         if not reads.get(r.name) and r.status != "retired":
@@ -53,7 +65,7 @@ def main():
         if not t:
             bad("rename %s -> %s, which is not a registry row" % (legacy, target))
             continue
-        if t.status == "Retired":
+        if t.status == "retired":
             bad("rename %s -> %s, which is retired" % (legacy, target))
         if not becomes and value and t.values and value not in t.values.split("|"):
             bad("rename %s=%s keeps a value the target axis does not accept (%s)"
