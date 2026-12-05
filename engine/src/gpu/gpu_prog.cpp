@@ -53,7 +53,10 @@ double GPU::shader_time_ms(){
 string g_prog_key = "?";
 static Clock::time_point g_run_t0;
 
-void gpu_set_run_t0(Clock::time_point t){ g_run_t0 = t; }
+void gpu_set_run_t0(Clock::time_point t){
+        g_run_t0 = t;
+        timing_set_proc_t0(t);
+    }
 
 double run_time_ms(){
         return elapsed_ms(g_run_t0, Clock::now());
@@ -205,11 +208,11 @@ GLuint GPU::link_program(const string& fs_in){
         // once per language and attach the shared object: 19 links otherwise
         // run the same full-screen-quad vertex shader through the compiler 19
         // times.  (The ESSL 3.00 form exists only for the q4 shift kernels.)
+        const bool tm = shader_time_on();
+        const auto link_t0 = Clock::now();
         static GLuint vs_obj[2] = {0, 0};
         GLuint& vs_use = vs_obj[needs_es3 ? 1 : 0];
         if (!vs_use) vs_use = compile_shader(GL_VERTEX_SHADER, vs);
-        const bool tm = shader_time_on();
-        const double t0 = tm ? shader_time_ms() : 0.0;
         GLuint p = glCreateProgram();
         glAttachShader(p, vs_use);
         glAttachShader(p, compile_shader(GL_FRAGMENT_SHADER, fs));
@@ -219,10 +222,11 @@ GLuint GPU::link_program(const string& fs_in){
             char log[8192]; glGetProgramInfoLog(p, sizeof(log), nullptr, log);
             cerr << "program link failed:\n" << log << "\n"; exit(1);
         }
+        const double ms = elapsed_ms(link_t0, Clock::now());
+        timing_add_shader_ms(ms);
         if (tm) {
             static int count = 0;
             static double total = 0.0;
-            const double ms = shader_time_ms() - t0;
             ++count; total += ms;
             fprintf(stderr, "SHADER_TIME #%02d at %8.1f ms  link %6.1f ms  src %5zu B  h=%08zx  key=%s  cum %7.1f ms\n",
                     count, shader_time_ms(), ms, fs.size(),

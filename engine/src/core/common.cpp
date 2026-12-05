@@ -26,6 +26,26 @@ double elapsed_ms(Clock::time_point a, Clock::time_point b) {
     return chrono::duration<double, milli>(b - a).count();
 }
 
+static Clock::time_point g_timing_proc_t0 = Clock::now();
+static double g_timing_shader_ms = 0.0;
+static bool g_timing_first_prefill_seen = false;
+
+void timing_set_proc_t0(Clock::time_point t) {
+    g_timing_proc_t0 = t;
+    g_timing_shader_ms = 0.0;
+    g_timing_first_prefill_seen = false;
+}
+
+double timing_proc_ms() { return elapsed_ms(g_timing_proc_t0, Clock::now()); }
+void timing_add_shader_ms(double ms) { g_timing_shader_ms += ms; }
+double timing_shader_ms() { return g_timing_shader_ms; }
+
+bool timing_claim_first_prefill() {
+    if (g_timing_first_prefill_seen) return false;
+    g_timing_first_prefill_seen = true;
+    return true;
+}
+
 bool read_text_file(const string& path, string& out) {
     ifstream f(path, ios::binary);
     if (!f) return false;

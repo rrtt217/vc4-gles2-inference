@@ -425,11 +425,13 @@ conclusion from its output.
 
 - `PAIR_PROFILE=1` — the same for the two-position prefill pair.
 
-- `TIMING=1` — prefill and decode to stderr.  The line is printed on every way
+- `TIMING=1` — prefill and decode to stderr:
+  `TIMING prefill=<s>s decode_avg=<ms>ms/token gen=<n> prefill_tok=<m> prefill_avg=<ms>ms/token shader=<ms>ms [ttft=<ms>ms] [startup=<ms>ms] [cut=prefill|decode|context]`.
+  `prefill=` is the pure prefill loop time (template rendering, tokenization, and lazy shader compile/link time `shader=` are excluded) and `prefill_avg=` is `prefill / prefill_tok`.  `ttft=` is turn start to the first non-EOS token (omitted if no token was emitted), and `startup=` is process start to the first prefill (first turn only).  The line is printed on every way
   out of a turn, including the interrupted ones: Ctrl-C during prefill, Ctrl-C
   or SIGTERM during decode, and a context that filled up all used to return
   before the print, so the runs worth measuring were the ones with no numbers.
-  An interrupted turn appends `cut=prefill|decode|context` after `gen=`, which
+  An interrupted turn appends `cut=prefill|decode|context`, which
   makes a short `gen=` unambiguous.  Covers chat turns, tool turns and the
   plain `--prompt` path.
 

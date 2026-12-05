@@ -5,10 +5,12 @@
 // fixed-point conventions used by every kernel.
 #include <GLES2/gl2.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -149,6 +151,14 @@ extern volatile sig_atomic_t g_stop;
 void install_stop_handlers();
 double elapsed_ms(Clock::time_point a, Clock::time_point b);
 
+// Process-wide timing accumulators for TurnTiming (no GPU dependency so CPU-only
+// unit tests can link common.cpp without gpu_prog.cpp).
+void timing_set_proc_t0(Clock::time_point t);
+double timing_proc_ms();
+void timing_add_shader_ms(double ms);
+double timing_shader_ms();
+bool timing_claim_first_prefill();
+
 // TIMING has to survive every way a turn can end: Ctrl-C during prefill, Ctrl-C
 // during decode, a context that filled up, or the normal stop.  The early
 // returns that mark an interruption are exactly the runs someone wants numbers
@@ -160,7 +170,12 @@ double elapsed_ms(Clock::time_point a, Clock::time_point b);
 // the only code that sees every exit, so it copies the numbers here rather than
 // letting the caller re-derive them (and miss the interrupted turns).
 struct TurnReport {
-        double prefill_s = 0;
+        double prefill_s = 0;            // pure prefill (excluding prep & shader compile)
+        double prefill_ms_per_token = 0;
+        int prefill_tokens = 0;
+        double shader_ms = 0;
+        double ttft_ms = 0;              // turn start to first generated token (0 if none)
+        double startup_ms = -1;          // process start to first prefill (>=0 on first turn)
         double decode_ms_per_token = 0;
         int generated = 0;
         const char* cut = nullptr;   // nullptr = the turn ended on its own
@@ -174,34 +189,77 @@ struct TurnReport {
 
 struct TurnTiming {
         Clock::time_point start = Clock::now();
+        Clock::time_point prefill_start {};
         Clock::time_point decode_start {};
+        Clock::time_point first_tok_time {};
+        int prefill_tokens = 0;
         int generated = 0;
+        bool prefilling = false;
         bool decoding = false;
+        bool has_first_token = false;
+        double shader_start_ms = 0.0;
+        double shader_end_ms = 0.0;
+        double startup_ms = -1.0;
         TurnReport* out = nullptr;   // optional: set `out->...` at the end
         const char* cut = nullptr;
 
+        void begin_prefill(int tokens) {
+                prefill_start = Clock::now();
+                prefill_tokens = tokens;
+                prefilling = true;
+                shader_start_ms = timing_shader_ms();
+                if (timing_claim_first_prefill())
+                        startup_ms = timing_proc_ms();
+        }
         void begin_decode() {
                 decode_start = Clock::now();
                 decoding = true;
+                shader_end_ms = timing_shader_ms();
+        }
+        void mark_first_token() {
+                if (!has_first_token) {
+                        first_tok_time = Clock::now();
+                        has_first_token = true;
+                }
         }
         ~TurnTiming() {
                 const auto now = Clock::now();
-                const double prefill = elapsed_ms(start, decoding ? decode_start : now) / 1000.0;
+                const double sh_ms = prefilling
+                                         ? ((decoding ? shader_end_ms : timing_shader_ms()) - shader_start_ms)
+                                         : 0.0;
+                const double prefill_wall_ms = prefilling
+                                                   ? elapsed_ms(prefill_start, decoding ? decode_start : now)
+                                                   : 0.0;
+                const double pure_prefill_ms = std::max(0.0, prefill_wall_ms - sh_ms);
+                const double prefill = pure_prefill_ms / 1000.0;
+                const double prefill_avg = (prefill_tokens > 0)
+                                               ? pure_prefill_ms / prefill_tokens
+                                               : 0.0;
                 const double avg = (decoding && generated)
                                        ? elapsed_ms(decode_start, now) / generated
                                        : 0.0;
+                const double ttft_ms = has_first_token ? elapsed_ms(start, first_tok_time) : 0.0;
                 if (out) {
                         out->prefill_s = prefill;
+                        out->prefill_ms_per_token = prefill_avg;
+                        out->prefill_tokens = prefill_tokens;
+                        out->shader_ms = sh_ms;
+                        out->ttft_ms = ttft_ms;
+                        out->startup_ms = startup_ms;
                         out->decode_ms_per_token = avg;
                         out->generated = generated;
                         out->cut = cut;
                 }
                 const char* on = getenv("TIMING");
                 if (!on || !*on) return;
-                cerr << "TIMING prefill=" << prefill << "s decode_avg=" << avg
-                     << "ms/token gen=" << generated;
-                if (cut) cerr << " cut=" << cut;
-                cerr << "\n";
+                fprintf(stderr,
+                        "TIMING prefill=%.3fs decode_avg=%.2fms/token gen=%d"
+                        " prefill_tok=%d prefill_avg=%.2fms/token shader=%.1fms",
+                        prefill, avg, generated, prefill_tokens, prefill_avg, sh_ms);
+                if (has_first_token) fprintf(stderr, " ttft=%.1fms", ttft_ms);
+                if (startup_ms >= 0.0) fprintf(stderr, " startup=%.1fms", startup_ms);
+                if (cut) fprintf(stderr, " cut=%s", cut);
+                fprintf(stderr, "\n");
         }
 };
 

@@ -287,6 +287,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     // still has to run (minus the cached prefix) and carries the link count on
     // the same line.  The object is scope-bound so the early returns below --
     // Ctrl-C, context full -- cannot leave half a line on stderr.
+    tt.begin_prefill((int)(tokens.size() - (size_t)skip));
     ProgressScope pref("prefill", tokens.size() - (size_t)skip, "tok");
     for (size_t i = skip; i < tokens.size(); ++i) {
         if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
@@ -377,6 +378,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
             session.step(next, pos++, false);
             break;
         }
+        tt.mark_first_token();
         // A token may carry only the first bytes of a multi-byte character.
         // Emitting those bytes would put ill-formed UTF-8 into the reply,
         // and the reply goes back into the template on the next turn, where
@@ -532,6 +534,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
         if (getenv("CHAT_CACHE"))
             fprintf(stderr, "CHAT_CACHE round=%d cached=%d prefill=%zu prompt=%zu\n",
                     round, skip, tokens.size() - (size_t)skip, tokens.size());
+        tt.begin_prefill((int)(tokens.size() - (size_t)skip));
         for (size_t i = skip; i < tokens.size(); ++i) {
             if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
             bool last = (i + 1 == tokens.size());
@@ -585,6 +588,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                 session.step(next, pos++, false);
                 break;
             }
+            tt.mark_first_token();
             pending += app.tokenizer.decode({next}, prev);
             string chunk = utf8_take(pending);
             if (!chunk.empty()) {
@@ -1195,6 +1199,7 @@ TurnTiming tt;
 tt.out = &last_turn;
 auto start = Clock::now();
 if (getenv("SHADER_TIME")) fprintf(stderr, "STARTUP %7.1f ms  first step\n", run_time_ms());
+tt.begin_prefill((int)tokens.size());
 logits = prefill_once();
 if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); cout << "\n[interrupted]\n"; return 0; }
 double prefill = chrono::duration<double>(Clock::now() - start).count();
@@ -1255,6 +1260,7 @@ for (int i = 0; i < app.opt.gen; ++i) {
         stop_id = next;
         break;
     }
+    tt.mark_first_token();
     cout << app.tokenizer.decode({next}, tokens.empty() ? 1 : tokens.back()); cout.flush();
     tokens.push_back(next);
     recent.push_back(next);

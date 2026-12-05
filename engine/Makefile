@@ -522,7 +522,7 @@ check: test warncheck
 # The compiled tests, built and run without warncheck's forced engine rebuild:
 # `make test` is the fast loop (a few seconds), and `check` runs it first so a
 # broken unit fails before the minute-long build.
-test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen test_exec_plan
+test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen test_exec_plan test_timing
 	./test_lineedit
 	./test_tokenizer
 	./test_xformat
@@ -533,6 +533,7 @@ test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gb
 	./test_weight_format
 	./test_kernel_gen
 	./test_exec_plan
+	./test_timing
 
 # Warnings from src/ are a defect: -Wall -Wextra is on by default and this makes a
 # clean build an assertion rather than a hope.  Warnings from third_party/ are
@@ -630,9 +631,12 @@ test_exec_plan: tests/test_exec_plan.cpp tests/checks.h $(SRC)/core/exec_plan.cp
 	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_exec_plan.cpp $(SRC)/core/exec_plan.cpp \
 	  $(SRC)/core/model.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
 
+test_timing: tests/test_timing.cpp tests/checks.h $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_timing.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp -lm
+
 clean:
 	rm -rf build
-	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen test_exec_plan
+	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen test_exec_plan test_timing
 	rm -f probes/vc4_probe probes/vc4_ffn_probe probes/vc4_topk_probe probes/load_probe_pi
 	rm -f probes/matvec_probe probes/texsize_probe probes/q4fmt_probe_pi probes/glsl_probe_pi probes/q4mv_probe_pi probes/draw_probe_pi probes/packunpack_probe probes/packunpack_probe_pi probes/logits_grid_probe probes/wrow_probe probes/wrow_probe_pi probes/conv_probe probes/conv_probe_pi probes/t3mv_probe probes/t3mv_probe_pi probes/t3dec_probe probes/t3dec_probe_pi probes/t3lut_probe probes/t3lut_probe_pi probes/t3act_probe probes/t3act_probe_pi probes/rmsfuse_probe probes/rmsfuse_probe_pi probes/att_batch_probe probes/att_batch_probe_pi probes/att_out_probe probes/att_out_probe_pi \
 	rm -f probes/sumorder_probe probes/sumorder_probe_pi probes/q4mv_probe probes/progbinary_probe_pi probes/ffn2_probe_pi probes/rgba4444_probe probes/rgba4444_probe_pi
