@@ -27,7 +27,7 @@ container and the packer.
 | Feng30M | Llama-shaped | see `models/feng30m` |
 | TinyBrainBot-100M-v5.1 | Llama-shaped, tied embedding | `<\|user\|>`/`<\|assistant\|>` markers, no system turn; **q8 is not usable, use q4 or i16** |
 | TinyChat15M, stories15M/42M/260K | llama2.c TinyStories family | base completion models, not chat models |
-| SmolLM2-135M | Llama-shaped, tied embedding, 30 layers | `RMS_STORE=f32` required (lane sums 26884); `docs/model-formats.md`'s rail section and `models/README.md` |
+| SmolLM2-135M | Llama-shaped, tied embedding, 30 layers | `RMS_STORE=f32` required (lane sums 26884); `docs/model-formats.md`'s rail section and [`smollm2-135m.md`](smollm2-135m.md) |
 | LFM2.5-230M | hybrid: 8 conv + 6 attention layers | key 14, conv tensors `0x17`-`0x19`; `docs/lfm2.5-230m.md` |
 | BitCPM-CANN-0.5B | MiniCPM4-0.5B, **per-row ternary** weights | the only container with a rope table (key 18) and a tokenizer prefix byte (key 10); the source is a torch zip, not safetensors; `docs/bitcpm.md` |
 
