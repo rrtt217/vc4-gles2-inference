@@ -6,6 +6,8 @@
 #include "shaders.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -63,7 +65,16 @@ public:
     void pc_stage_begin();
     // Returns false when the counters are off or the region was not readable.
     bool pc_stage_end(unsigned long long& idle, unsigned long long& frag,
-                      unsigned long long& exec, unsigned long long& quads);
+                      unsigned long long& exec, unsigned long long& quads,
+                      unsigned long long& tmu);
+    // The four-column form every other caller uses; the TMU-wait column is
+    // opt-in (PC_TMU=1), because adding a counter to the selection moves the
+    // totals on this driver.
+    bool pc_stage_end(unsigned long long& idle, unsigned long long& frag,
+                      unsigned long long& exec, unsigned long long& quads) {
+        unsigned long long tmu = 0;
+        return pc_stage_end(idle, frag, exec, quads, tmu);
+    }
     // QPU-equivalents of clock the counters are summed over, and the clock in
     // MHz: the divisor that turns cycles into milliseconds.  Measured on the
     // board (12 and 300); see probes/perfcnt.h for how.
@@ -196,6 +207,13 @@ public:
     void p2_split(GLuint xp2, Target& out, int which);
     GLuint ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs = 0);
 
+    // FFN_MERGE (J4/J5): the whole 2-chunk FFN as two draws -- one gate/up
+    // block and one down+residual block.  Both reproduce the two-draw chain's
+    // rounding, so the output is bit-identical to the chunked path.
+    GLuint ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                             GLuint x, int n1, int n2, int hs);
+    void matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint residual,
+                           Target& out, XFormat xf);
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
 
@@ -230,7 +248,13 @@ public:
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
                         bool hybrid = false, const std::vector<uint8_t>* layer_type = nullptr,
-                        bool rope_none = false);
+                        bool rope_none = false,
+                        // QKV_R3: the caller's read of the container (every qkv
+                        // Mat is int8, its row count divides by 3, no row-scale
+                        // plane).  init_attention ANDs it with what the
+                        // configuration needs -- I16_2 activations, no bias
+                        // front, rope present -- and stores the answer.
+                        bool qkv_triple = false);
 
     // One block, two callers.  `kv` overrides the K/V plane the three passes
     // read (0 = this layer's cache); `stage_kv` false skips `kv_rope_write`,
@@ -273,6 +297,10 @@ public:
     void alloc_cross_kv(int n);
     void alloc_cross_proj();
     void alloc_enc_h_batch();
+    // FFN_MERGE (probe switch): the two chunk pairs in one draw each.  The text
+    // is the generator's and has no strip axis.
+    GLuint x_ffn_merged_swiglu(int n1, int n2, int cols, int hs);
+    GLuint x_matvec_add_merged(int rows, int cols_half, XFormat xf);
     // One q8 projection draw for every position (matvec_q8_batch); the
     // per-position form is matvec_to_row.
     void cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out);
@@ -306,7 +334,10 @@ public:
     Target qkv_batch_, qkv_bias_batch_;
     GLuint enc_qkv_src_ = 0;
     void alloc_qkv_batch();
-    void att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row);
+    // `triple` is the caller's answer to "is dst the three-row plane?": only
+    // the decode path's qkv_target_ is (att_qkv_triple_), while the encoder's
+    // batch plane stays two rows a fragment.
+    void att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple);
     void att_qkv_batch(const Mat& qkv, GLuint x, int row);
     void kv_write_batch(int layer, int n);
     bool enc_front_batch_ok() const;
@@ -476,6 +507,7 @@ public:
     std::vector<int> qkv_values(int rows);
     unsigned long long qkv_hash(int rows);
     bool needs_finish() const;
+    mutable int needs_finish_cache_ = -1;   // -1 unknown, 0/1 after the renderer string is set
     bool rms_fused() const;
     int max_target_dim() const { return max_target_dim_; }
     // GL_MAX_TEXTURE_IMAGE_UNITS: how many samplers one draw may bind.
@@ -491,6 +523,26 @@ public:
 private:
     AttnConfig att_cfg(int segk = 0, bool accumulate = false) const;
     GLuint x_prog(const string& key, const string& src);
+    // Integer-key front for the attention programs: the key and the shader
+    // text are built only on a miss, so a steady decode step does no string
+    // concatenation and no GLSL source generation for a program it already
+    // has.  The u64 must contain every input the text depends on.
+    static uint64_t key64(uint64_t h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+    template <class KeyF, class SrcF>
+    GLuint x_prog_cached(uint64_t k, KeyF keyf, SrcF srcf) {
+        // GLSL_OVERRIDE deliberately replaces a key's text; the integer cache
+        // must not hide that, so the override path keeps going through x_prog.
+        static const bool bypass = getenv("GLSL_OVERRIDE") != nullptr;
+        if (bypass) return x_prog(keyf(), srcf());
+        auto it = prog_u64_.find(k);
+        if (it != prog_u64_.end()) return it->second;
+        GLuint p = x_prog(keyf(), srcf());
+        prog_u64_.emplace(k, p);
+        return p;
+    }
     GLuint x_q8(int rows, int cols, bool wrow = false);
     GLuint x_q8_batch(int rows, int cols, bool wrow);
     GLuint x_q6(int rows, int cols, bool wrow = false);
@@ -554,6 +606,21 @@ private:
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
+    // LOGITS_R3: the same head with a third row a fragment, carried in
+    // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
+    // for a spec the emitter refuses -- every shape outside kg_supported's
+    // triple-logits rule -- which is the caller's signal to keep the pair
+    // family rather than draw a kernel it does not have.
+    GLuint x_q8_triple_logits(int rows, int cols, bool wrow = false);
+    // The qkv front's own entry: the same kernel, pinned to strip 1.  The
+    // attention block used to call the builder directly, which is why qkv never
+    // took the strip when the default moved to 2; this keeps its text (and the
+    // PPL pins) at K=1 while putting it behind the generator like the rest.
+    GLuint x_q8_pair_logits_k1(int rows, int cols, bool wrow);
+    // QKV_R3: the triple family at the qkv front's pinned strip (K=1), which
+    // is the only form the board measured (probes/three_lane_probe's draws
+    // mode: 1.94 against 2.72 ms a 1536x768 tile).
+    GLuint x_q8_triple_logits_k1(int rows, int cols);
     GLuint x_top2_fast_packed(int rows, int chunk);
     GLuint x_top2_packed(int rows, int chunk);
     GLuint x_top1_group(int n);
@@ -562,6 +629,18 @@ private:
     bool logits_pair_ok(const vector<Mat>& tiles) const;
     void logits_pass(const vector<Mat>& tiles, GLuint x);
     vector<float> read_logits_full(const vector<Mat>& tiles);
+    // The logits plane's row mapping, in one place because the draw and the
+    // read-back must agree: with LOGITS_R3 on, a tile whose row count divides by
+    // 3 is drawn three rows a fragment and read back as rows 3t, 3t+1 from the
+    // colour texel and 3t+2 from the depth texel.  Every other tile -- an odd
+    // vocabulary (void1 259, opus/minecraft 489), a tile with a row scale, a
+    // non-I16_2 activation -- keeps the shipped two-row family.
+    bool logits_r3_tile(const Mat& m) const;
+    bool logits_r3_any(const vector<Mat>& tiles) const;
+    // Whether the last logits pass drew any three-row tile (the read-back's
+    // switch, and what makes the top-k and argmax paths fall back to the full
+    // read-back: they sample the colour plane as a two-rows-a-texel texture).
+    bool logits_r3_ = false;
 
     // Counter state.  Function pointers resolved through eglGetProcAddress:
     // GL_AMD_performance_monitor exports none through libGLESv2.
@@ -574,6 +653,17 @@ private:
     EGLDisplay dpy_ = EGL_NO_DISPLAY;
     EGLContext ctx_ = EGL_NO_CONTEXT;
     unordered_map<string, GLuint> programs_;
+    // PROG_CACHE (probe, off by default): the fixed builders rebuild their
+    // GLSL text and re-hash it on every call, so the 42 vocabulary tiles of a
+    // 64402-row head generate the same program's text 42 times a token.  Keyed
+    // by the builder key -- which already carries rows, cols, activation
+    // format, strip and lean, and is therefore a pure function of the text --
+    // so a hit returns the program x_prog would have returned.  Bypassed when
+    // GLSL_OVERRIDE/GLSL_DUMP is set: those probes own what a key builds.
+    unordered_map<string, GLuint> prog_cache_;
+    // The attention integer front: x_prog_cached() stores the same GLuint the
+    // string-keyed cache would, keyed by the full input set (see key64()).
+    unordered_map<uint64_t, GLuint> prog_u64_;
     // Which shader text each key in programs_ was built from.  A key alone is
     // not enough: the same key produces different GLSL for another model or
     // format plan, and the entry used to be returned without looking at the
@@ -590,8 +680,119 @@ private:
     GLuint uloc_prog_ = 0;
     vector<ULocRec>* uloc_tab_ = nullptr;
     GLint uloc(GLuint prog, const char* name);
-    void draw_tri();
     long draws_ = 0;
+    // ---- PROFILE_CPU ------------------------------------------------------
+    // Where a token's CPU time goes.  tri() is the one draw entry: it issues
+    // exactly the glDrawArrays(GL_TRIANGLES,0,3) + draws_ the call sites had,
+    // and only adds clock reads when the switch is on.  A CpuScope brackets a
+    // family entry so the time inside it (bind + uniform + attrib + draw) is
+    // attributed to matvec / attn / ffn / rms / logits / other.
+public:
+    enum CpuCat { CPU_MATVEC = 0, CPU_ATTN, CPU_FFN, CPU_RMS, CPU_LOGITS, CPU_OTHER, CPU_CATS };
+    static unsigned long long cpu_ns_now();
+    bool cpu_prof() const { return cpu_prof_on_; }
+    void draw_tri();
+    // GL_AUDIT=1 (gpu_state.cpp): the self-sampling audit, default off.  A draw
+    // that samples its own attachment breaks the job every draw; the audit is
+    // the run-time proof that no shipped draw does.
+    void audit_draw();
+    void audit_begin() { audit_on_ = true; }
+    void audit_report() const;
+    // TARGET_LOG=1 (gpu_state.cpp): target/texture/FBO constructions per run.
+    void target_log_report() const;
+    bool audit_on() const { return audit_on_; }
+    bool audit_on_ = false;
+    long audit_draws_ = 0, audit_hits_ = 0;
+    unordered_map<string, long> audit_rows_;   // (program|unit|plane) -> draws
+    void cpu_prof_report() const;
+    struct CpuScope {
+        CpuScope(GPU* g_, int c_);
+        ~CpuScope();
+        GPU* g; int c; int prev; unsigned long long t0;
+    };
+    // The third counter: time inside glFlush()/glFinish().  It is inside the
+    // family scopes, so it is part of "submit", but it is not CPU encode work
+    // and it is not glDrawArrays -- a separate column is the only way to see it.
+    // Decode boundary: the prompt's steps are a different mix of draws, so the
+    // per-step table starts counting at begin_decode().
+    void cpu_prof_decode_begin();
+    bool cpu_prof_warm_ = false;   // the first two steps are the warm-up
+    void ffn_flush();
+    unsigned long long cpu_finish_ns_ = 0;
+    long cpu_finish_calls_ = 0;
+    unsigned long long cpu_cat_finish_ns_[CPU_CATS] = {};
+    long cpu_cat_finish_calls_[CPU_CATS] = {};
+    unsigned long long cpu_step_finish_ns_ = 0;
+    long cpu_step_finish_calls_ = 0;
+    unsigned long long cpu_step_cat_finish_ns_[CPU_CATS] = {};
+    long cpu_step_cat_finish_calls_[CPU_CATS] = {};
+    bool cpu_prof_on_ = false;   // PROFILE_CPU, latched at renderer setup
+    long cpu_cat_ = CPU_OTHER;
+    unsigned long long cpu_draw_ns_ = 0;       // time inside glDrawArrays
+    long cpu_prof_draws_ = 0;
+    unsigned long long cpu_cat_scope_ns_[CPU_CATS] = {};
+    unsigned long long cpu_cat_draw_ns_[CPU_CATS] = {};
+    long cpu_cat_draws_[CPU_CATS] = {};
+    long cpu_cat_calls_[CPU_CATS] = {};
+    int cpu_scope_depth_ = 0;
+    // Only the step() deltas are reported: the startup draws (bias uploads,
+    // the CLI prefix-cache build) are not part of a token.
+    long cpu_prof_steps_ = 0;
+    // PROF_ATTN_SPLIT: attention entry setup split.  Reset at decode begin so
+    // the numbers are the decode loop's.  a = key+x_prog, b = uloc, c = the
+    // explicit coordinate/rope work, d = the residual (bind/uniform/finish).
+    unsigned long long attn_key_ns_ = 0;
+    unsigned long long attn_uloc_ns_ = 0;
+    unsigned long long attn_coord_ns_ = 0;
+    unsigned long long attn_fbo_ns_ = 0;
+    unsigned long long cpu_step_wall_ns_ = 0;
+    unsigned long long cpu_step_draw_ns_ = 0;
+    long cpu_step_draws_ = 0;
+    unsigned long long cpu_step_scope_ns_[CPU_CATS] = {};
+    long cpu_step_scope_calls_[CPU_CATS] = {};
+    unsigned long long cpu_step_cat_draw_ns_[CPU_CATS] = {};
+    long cpu_step_cat_draws_[CPU_CATS] = {};
+    // The GL calls the state setters actually issue (the caches in gpu_gl.cpp
+    // mean a call site is not a GL call).  One counter a class, per category.
+    enum GlCall { GL_BIND = 0, GL_UNIF, GL_PROG, GL_VIEW, GL_ATTR, GL_CALLS };
+    unsigned long long gl_calls_[CPU_CATS][GL_CALLS] = {};
+    unsigned long long cpu_step_gl_calls_[CPU_CATS][GL_CALLS] = {};
+    // Inline so the default path is the shipped gl* call plus one predictable
+    // branch: the instrumented build must not cost the unprofiled run anything
+    // (measured before this change: +0.5-1.3% wall, 2026-12-01).
+    // setup is split into the GL calls and everything else (engine maths and
+    // the string/key work): the wrappers time their own gl* call, and the
+    // residual is what the report calls "math+str".
+    unsigned long long cpu_cat_gl_ns_[CPU_CATS] = {};
+    unsigned long long cpu_step_cat_gl_ns_[CPU_CATS] = {};
+    void viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+        if (!cpu_prof_on_) { glViewport(x, y, w, h); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glViewport(x, y, w, h);
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_VIEW];
+    }
+    void uniform1f(GLint loc, GLfloat v) {
+        if (!cpu_prof_on_) { glUniform1f(loc, v); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glUniform1f(loc, v);
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
+    void uniform1i(GLint loc, GLint v) {
+        if (!cpu_prof_on_) { glUniform1i(loc, v); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glUniform1i(loc, v);
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
+    void uniform2f(GLint loc, GLfloat a, GLfloat b) {
+        if (!cpu_prof_on_) { glUniform2f(loc, a, b); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glUniform2f(loc, a, b);
+        cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+        ++gl_calls_[cpu_cat_][GL_UNIF];
+    }
     long syncs_ = 0;
     void note_sync() { ++syncs_; }
     GLint aloc(GLuint prog, const char* name);
@@ -612,6 +813,10 @@ private:
     vector<ULocRec>* aloc_tab_ = nullptr;
     struct SampRec { const char* name; int unit; };
     unordered_map<GLuint, vector<SampRec>> sampler_set_;
+    // The per-program vector for the program used last; a draw sets several
+    // samplers on one program, so this removes the repeated hash lookup.
+    GLuint sampler_prog_ = 0;
+    vector<SampRec>* sampler_tab_ = nullptr;
     unordered_map<int, GLuint> input_textures_;
     unordered_map<int, GLuint> input_textures2_;  // pair-of-positions activation
     unordered_map<int, Target> targets_;
@@ -625,7 +830,7 @@ private:
     // output and the up-projection it multiplies.  Registered in
     // reset_targets() like every other member (gate/check_target_reset.sh).
     Target bic_ac_, bic_g_, bic_up_, bic_m_, bic_q_;
-    Target ffn_ab_a_, ffn_ab_b_, ffn_h_a_, ffn_h_b_;
+    Target ffn_ab_a_, ffn_ab_b_, ffn_h_a_, ffn_h_b_, ffn_hm_;
     Target ln_stat_;   // v5: row 0 (mean, sd)*2^-k, row 1 k
     Target ln_partial_; // v5: 64 lanes, sum(x) then sum(x^2), f32 bit-cast
     Target qkv_biased_;  // v5: the biased qkv, swapped with qkv_target_
@@ -676,6 +881,11 @@ private:
     // True when this position needs the generic (multi-segment) path.
     bool seg_split() const { return att_nseg_ > 1; }
     void bind_seg(int base_unit, const char* base, const std::vector<GLuint>& tex, GLuint prog);
+    // QKV_R3: bind the qkv plane under `name` and, when the plane is the
+    // three-row one, its depth attachment under `name` + "D" at `depth_unit`.
+    // One helper because four shaders read the plane and each of them must
+    // bind the same two textures, on the units its own program declares.
+    void bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit);
     Target hidden_a_, hidden_b_, xb_, xbf_, xf_, rms_stats_, rms_stats2_, rms_partial_, rms_partial2_, ffn_pair_a_, ffn_pair_b_;
     // Prefill pair (7c): two hidden streams, their post-attention scratch and
     // the FFN chunk-0 intermediate.  pp_a_ is also the layer output slot, so
@@ -706,9 +916,19 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rope_tex_ = 0;
     int att_dim_ = 0, att_kv_dim_ = 0, att_heads_ = 0, att_kv_heads_ = 0;
     int att_head_dim_ = 0, att_seq_ = 0;
+    // Bumped by init_attention; the attention integer program keys include it,
+    // so a model swap cannot reuse a program built from another config.
+    uint64_t att_cfg_epoch_ = 0;
     bool att_rope_half_ = false;
     bool att_qk_norm_ = false;
     bool att_qkv_pair_ = false;  // qkv target holds two q16 per texel
+    // QKV_R3: the qkv target holds three q16 rows a texel's fragment -- .rg,
+    // .ba and the depth store -- so its width is (rows + 2)/3 and every reader
+    // that samples it goes through qkv_read's triple form.  Decided once, in
+    // init_attention, because the target's attachments are chosen there and
+    // every program's text depends on it.
+    bool att_qkv_triple_ = false;
+    Target qkv_lane_stale_;   // QKV_R3_STALE: a depth plane the live draw never writes
     // The KV cache's layout: codec, values a texel, row width, grid and the
     // 8-bit per-head V grid.  Built once from `KV` in init_attention; this is
     // the only place those facts live.
@@ -857,7 +1077,14 @@ private:  // matvec input (qkv/wo/gate/logits)
     // LayerNorm's affine needs.
     static GLuint make_q16_pair2_texture(const vector<float>& x);
 
-    Target make_target(int w, int h);
+    // depth = true also attaches a DEPTH_COMPONENT24 texture of the same size
+    // (the third lane of the logits plane).  The depth attachment is free; what
+    // is not free is a depth clear, which no caller here does (every fragment
+    // writes every texel it owns).
+    Target make_target(int w, int h, bool depth = false);
+    // The DEPTH_COMPONENT24 texture a depth-carrying target attaches; it is in
+    // the scene ledger, so release_scene() owns it.
+    GLuint make_depth_texture(int w, int h);
 
     Target& target_for(int rows);
 
@@ -960,6 +1187,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     void draw(const Mat& m, GLuint x, Target& t, int row = 0);
 
     vector<int32_t> read_i32(Target& t, int w, int h);
+    // The depth attachment, as the 24-bit integers the driver stores.  Mesa
+    // returns them in the high three bytes of the word on both machines
+    // measured (probes/store_ceiling_probe), so the low 24 bits are normalised
+    // here and no caller has to know.
+    vector<uint32_t> read_depth(Target& t, int w, int h);
     // A readback of the projection store: f32 reads the floats, i24 the
     // offset-binary layout at 1/256 (what read_i32 decodes).
     vector<float> read_proj(Target& t, int w, int h);

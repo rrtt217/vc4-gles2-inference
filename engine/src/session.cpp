@@ -212,10 +212,21 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // Decided before the format block below because the v5 qkv bias is
         // uploaded in the qkv target's own layout, which this flag picks.
         bool qkv_pair = true;
-        for (const Mat& m : m_.qkv)
+        // QKV_R3: the three-row plane needs the int8 pair family (a t3 qkv
+        // writes both rows of its pair in one texel, so it has no third lane),
+        // a row count that divides by 3 -- a fragment writes rows 3t, 3t+1 and
+        // 3t+2 -- and no row-scale plane (the family's two wsr fetches carry two
+        // scales).  Off by default; init_attention ANDs this with the
+        // configuration's own conditions.
+        bool qkv_triple = env_flag("QKV_R3");
+        for (const Mat& m : m_.qkv) {
             if ((m.type != WeightType::INT8 && m.type != WeightType::T3) || (m.rows & 1))
                 qkv_pair = false;
+            if (m.type != WeightType::INT8 || (m.rows % 3) != 0 || m.has_row_scale())
+                qkv_triple = false;
+        }
         if (env_zero("QKV_PAIR")) qkv_pair = false;
+        if (!qkv_pair) qkv_triple = false;
         if (gpu_layer_) {
             // A stream's format is checked against the weight-format table, not
             // a hand-written "model family" list: `act_mask` owns which kernels
@@ -406,7 +417,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                                 m_.seq, m_.rope_half, m_.qk_norm, m_.layers,
                                 m_.q_norm, m_.k_norm, rope_cos_, rope_sin_, qkv_pair,
                                 m_.hybrid, m_.hybrid ? &m_.layer_type : nullptr,
-                                /*rope_none=*/m_.is_encdec());
+                                /*rope_none=*/m_.is_encdec(), qkv_triple);
         // What this run actually asked the kernels for.  One line, because every
         // investigation here starts with "which stream is this texture in".
         if (gpu_attn_) {
@@ -421,11 +432,14 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
             // wins over the switch, so the answer comes from the format itself,
             // and the one case where the two inputs disagree says so.
             const char* rms = x_format_name(rms_store_format());
+            // qkv3 is QKV_R3's effective answer: the container's read ANDed
+            // with the plane's conditions, so a run that asked for the third
+            // lane and did not get it says so here rather than in a profile.
             fprintf(stderr, "formats: act %s res %s ffn %s proj %s | kv %s width %d | "
-                            "qkv_pair %d | rms %s%s\n",
+                            "qkv_pair %d qkv3 %d | rms %s%s\n",
                     x_format_name(gpu_.act_fmt_), x_format_name(gpu_.res_fmt_),
                     x_format_name(gpu_.ffn_fmt_), x_format_name(gpu_.proj_fmt_), kvs,
-                    gpu_.kv_.texels, (int)gpu_.att_qkv_pair_, rms,
+                    gpu_.kv_.texels, (int)gpu_.att_qkv_pair_, (int)gpu_.att_qkv_triple_, rms,
                     rms_store_f32_from_container() ? " (container key 19)" : "");
             // The parse above is inside `if (gpu_layer_)`; saying so is the
             // difference between "the axis was applied" and "the axis was
@@ -1797,7 +1811,39 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             }
             const FfnMats f = ffn_mats(m_, l, expert);
             const int hs = m_.hid_shift(l);   // FFN hidden store scale (key 15)
-            if (m_.ffn_chunked) {
+            // FFN_MERGE (J4/J5): the two chunk pairs collapse to one gate/up
+            // draw and one down+residual draw.  The merged add reproduces the
+            // chunked path's two-step rounding exactly; the gate/up fuses the
+            // swiglu inline, so the arm is its own number (PPL 271.8210 against
+            // the chunked 272.5036 on Xe, SEQ=768, same greedy text).  A
+            // wr/other-format FFN keeps the chunked path (the merged text has no
+            // row-scale or non-q16 form).
+            static const bool ffn_merge_on = env_flag("FFN_MERGE");
+            const bool ffn_merge = ffn_merge_on && m_.ffn_chunked &&
+                gpu_.ffn_fmt_ == XFormat::I16_2 && gpu_.act_fmt_ == XFormat::I16_2 &&
+                gpu_.res_fmt_ == XFormat::I16_2 &&
+                f.w1a->type == WeightType::INT8 && f.w3a->type == WeightType::INT8 &&
+                f.w1b->type == WeightType::INT8 && f.w3b->type == WeightType::INT8 &&
+                f.w2a->type == WeightType::INT8 && f.w2b->type == WeightType::INT8 &&
+                !f.w1a->has_row_scale() && !f.w2a->has_row_scale() &&
+                (m_.ffn_chunk & 1) == 0 && ((f.width - m_.ffn_chunk) & 1) == 0;
+            if (ffn_merge) {
+                GLuint hm = gpu_.ffn_merged_swiglu(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
+                                                   m_.ffn_chunk, f.width - m_.ffn_chunk, hs);
+                if (getenv("FFN_DUMP") && l == 0) {
+                    gpu_.sync();
+                    gpu_.dump_target(gpu_.ffn_hm_, "hm", 8);
+                }
+                mark("ffn", l);
+                // The residual sits in hidden_b_ (x1), so the merged output
+                // lands in hidden_a_ (reading and writing one texture in a draw
+                // is a feedback loop).
+                gpu_.matvec_add_merged(*f.w2a, *f.w2b, hm, x1, gpu_.hidden_a_, gpu_.ffn_fmt_);
+                mark("w2", l);
+                h = gpu_.hidden_a_.tex;
+                if (getenv("HIDDEN_DUMP"))
+                    gpu_.dump_cpu_row(read_hidden(gpu_.hidden_a_), gpu_.act_fmt_, "hidA", 4096);
+            } else if (m_.ffn_chunked) {
                 GLuint ha, hb;
                 gpu_.ffn_split_chunked(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
                                        m_.ffn_chunk, f.width - m_.ffn_chunk, ha, hb, hs);
@@ -2104,6 +2150,81 @@ vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_l
 }
 
 vector<float> Session::step(int token, int pos, bool want_logits){
+        // PROFILE_CPU: one line a step with the split this measurement exists
+        // for -- how much of the wall went into issuing the draws (inside
+        // glDrawArrays) and how much into the family scopes around them.  The
+        // destructor runs on every return path, so no path is missed.
+        struct StepProf {
+                GPU& g; Clock::time_point t0; long d0; unsigned long long n0, f0; int pos;
+                unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS], cf0[GPU::CPU_CATS],
+                                   cg0[GPU::CPU_CATS];
+                long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS], cfc0[GPU::CPU_CATS];
+                unsigned long long g0[GPU::CPU_CATS][GPU::GL_CALLS];
+                StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
+                        n0(gg.cpu_draw_ns_), f0(gg.cpu_finish_ns_), pos(p) {
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                s0[c] = gg.cpu_cat_scope_ns_[c];
+                                cd0[c] = gg.cpu_cat_draw_ns_[c];
+                                cc0[c] = gg.cpu_cat_draws_[c];
+                                cl0[c] = gg.cpu_cat_calls_[c];
+                                cf0[c] = gg.cpu_cat_finish_ns_[c];
+                                cfc0[c] = gg.cpu_cat_finish_calls_[c];
+                                cg0[c] = gg.cpu_cat_gl_ns_[c];
+                                for (int k = 0; k < GPU::GL_CALLS; ++k) g0[c][k] = gg.gl_calls_[c][k];
+                        }
+                }
+                ~StepProf() {
+                        if (!g.cpu_prof()) return;
+                        const auto now = Clock::now();
+                        const double wall = elapsed_ms(t0, now);
+                        const long d = (long)g.draws() - d0;
+                        const unsigned long long n = g.cpu_draw_ns_ - n0;
+                        unsigned long long s = 0;
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) s += g.cpu_cat_scope_ns_[c] - s0[c];
+                        const unsigned long long f = g.cpu_finish_ns_ - f0;
+                        if (!g.cpu_prof_warm_ && g.cpu_prof_steps_ < 2) {
+                                // The first steps pay the lazy shader compiles;
+                                // their own lines, never averaged in.
+                                cerr << "PROFILE_CPU_COLD pos=" << pos
+                                     << " wall=" << wall << "ms submit=" << (double)s / 1e6
+                                     << "ms draw=" << (double)n / 1e6
+                                     << "ms finish=" << (double)f / 1e6 << "ms\n";
+                                ++g.cpu_prof_steps_;
+                                return;
+                        }
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                g.cpu_step_scope_ns_[c] += g.cpu_cat_scope_ns_[c] - s0[c];
+                                g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
+                                g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
+                                g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
+                                for (int k = 0; k < GPU::GL_CALLS; ++k)
+                                        g.cpu_step_gl_calls_[c][k] += g.gl_calls_[c][k] - g0[c][k];
+                        }
+                        ++g.cpu_prof_steps_;
+                        g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);
+                        g.cpu_step_draw_ns_ += n;
+                        g.cpu_step_draws_ += d;
+                        g.cpu_step_finish_ns_ += f;
+                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                                g.cpu_step_cat_finish_ns_[c] += g.cpu_cat_finish_ns_[c] - cf0[c];
+                                g.cpu_step_cat_gl_ns_[c] += g.cpu_cat_gl_ns_[c] - cg0[c];
+                                g.cpu_step_cat_finish_calls_[c] += g.cpu_cat_finish_calls_[c] - cfc0[c];
+                        }
+                        // The per-step counters are for the report; the calls
+                        // accumulator is per category over the whole run, so
+                        // the step table reads it from the cumulative one.
+                        const double submit = (double)s / 1e6;
+                        cerr << "PROFILE_CPU pos=" << pos
+                             << " wall=" << wall << "ms"
+                             << " draw=" << (double)n / 1e6 << "ms"
+                             << " submit=" << submit << "ms"
+                             << " outside=" << (wall - submit) << "ms"
+                             << " (" << (wall > 0 ? 100.0 * (wall - submit) / wall : 0) << "%)"
+                             << " draws=" << d
+                             << " per_draw=" << (d ? (double)n / (double)d / 1e3 : 0.0) << "us"
+                             << "\n";
+                }
+        } sp(gpu_, pos);
         // RWKV-7 runs its own loop.  There is no attention block to fuse and no
         // KV row to write per position, so the position only matters to the
         // caller's context limit; the block's history is the per-head state.

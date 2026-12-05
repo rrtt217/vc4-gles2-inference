@@ -40,6 +40,9 @@ constexpr XFormat kLnPairFmt = XFormat::I16_2;
 void set_rms_store_f32(bool on);
 bool rms_store_f32_from_container();
 XFormat rms_store_format();
+// The S_ST/S_LD aliases for the rms partial-sum plane: a consumer that folds the
+// normalisation into its own kernel reads the same 32 partials (shaders_block.cpp).
+std::string rms_store_alias_glsl();
 
 // The KV cache's layout, built once from the `KV` value.  A codec is an
 // encoding *and* the number of values a texel holds: i24 and f32 one, q16 and
@@ -68,6 +71,13 @@ struct AttnConfig {
     bool rope_half = false;
     bool qk_norm = false;
     bool qkv_pair = false;  // qkv matvec writes two q16 rows per texel
+    // QKV_R3: the qkv matvec writes three q16 rows a fragment -- rows 3t and
+    // 3t+1 in the colour texel and 3t+2 in the fragment's depth store, which
+    // the reader samples through a second sampler (QKVD, RD).  The plane is
+    // (dim + 2*kv_dim + 2)/3 texels wide.  Only the shapes init_attention
+    // admits set it, so every other program's text is the shipped one
+    // (gate/shader_hashes.sh).
+    bool qkv_triple = false;
     // Every key is visible: a bidirectional pass (the encoder) or a
     // cross-attention.  Emitting nothing when it is true is what keeps every
     // decoder-only program's text byte-identical (gate/shader_hashes.sh).
@@ -192,32 +202,20 @@ std::string att_cross_kv(const AttnConfig& c, bool v_half, XFormat xf, bool bias
 std::string att_cross_kv_batch(const AttnConfig& c, bool v_half, XFormat xf, bool bias);
 std::string att_helpers(const AttnConfig& c);
 
-std::string matvec_q8(int rows, int cols, XFormat xf, XFormat of, bool wrow = false);
 // The 2-bit ternary body (dtype 7, --quant t3).  ESSL 3.00: the text carries a
 // `//T3` marker that link_program() keys on, exactly like the q4 nibble split's
 // "&15".  Sixteen weights a texel, four a byte, bit 0 magnitude and bit 1 sign.
 std::string matvec_t3(int rows, int cols, XFormat xf, XFormat of, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow, int t3_th, int t3_tiles);
-std::string matvec_t3_pair(int rows, int cols, XFormat xf, bool wrow, int t3_th, int t3_tiles);
-std::string matvec_t3_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool wrow, int t3_th, int t3_tiles);
 // The t3 two-position family (WStage::P2/P2Add): one row for both positions,
 // using the half of the body texel that row owns.  The gate fuses w1/w3 and
 // the SwiGLU, which the serial t3 gate does in three draws.
 std::string matvec_t3_gate2_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_p2_add(int rows, int cols, XFormat rf, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
-// One draw for a whole batch of matvec inputs (RWKV-7 chunked prefill, P1):
-// matvec_q8's text with the input row taken from gl_FragCoord.y, so fragment
-// (row r, batch b) is matvec_q8's result for row r of input b.
-std::string matvec_q8_batch(int rows, int cols, XFormat xf, XFormat of, bool wrow = false);
+// q8 FFN gate+up pair and the two-position prefill builders.
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, bool wrow = false, int hs = 0);
-// BiCrossGate: up(x) with the gate's projection store folded in, so the block's
-// `mul2` pass disappears.  I16_2 activations and an I16_2 store only; the block
-// falls back to the two-pass path otherwise.
-std::string matvec_q8_ffn_mulgate(int rows, int cols, XFormat xf, XFormat proj, bool wrow = false);
 std::string matvec_q8_gate2(int rows, int cols);
 std::string matvec_q8_p2(int rows, int cols, bool wrow = false);
 std::string rms_stats2(int dim, XFormat rf);
@@ -226,42 +224,14 @@ std::string rms_norm_pair2(int dim, XFormat rf, bool use_eps_uniform, bool fused
 std::string matvec_q8_gate2_p2(int rows, int cols, bool wrow = false);
 std::string matvec_q8_p2_add_p2(int rows, int cols, bool wrow = false);
 std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
-// The same two-position family for q4, in the 4-bit view (Q4_FMT=rgba4, the
-// chunked FFN's default).  The packed nibble view has no P2 kernels; pair_ok()
-// asks for fmt4 rather than pretend.
-std::string matvec_i4_gate2_p2_4x4(int rows, int cols);
-std::string matvec_i4_p2_add_4x4(int rows, int cols, XFormat rf);
-std::string matvec_i4_p2_add_p2_4x4(int rows, int cols);
 std::string p2_split(int rows, XFormat rf);
-std::string matvec_q8_pair_fused(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_pair_logits(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                          bool wrow = false);
-std::string matvec_q8_add_xrow(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool wrow = false);
-std::string matvec_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool inl = true, bool wrow = false, bool bias = false,
-                               const char* xrow = "0.5");
-std::string matvec_i16(int rows, int cols, XFormat xf, XFormat of);
-std::string matvec_i16_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
-std::string matvec_i4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.
 std::string matvec_q6(int rows, int cols, XFormat xf, XFormat of, bool wrow);
-std::string matvec_i4_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
-std::string matvec_i4_4x4(int rows, int cols, XFormat xf, XFormat of, bool inl = true);
+// Q4_FMT=rgba4's single-row residual add (reached with RES=unpacked).  The
+// other 4x4 builders are the generator's now.
 std::string matvec_i4_add_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of);
-std::string matvec_i4_pair(int rows, int cols, XFormat xf);
-std::string matvec_i4_pair_swiglu(int rows, int cols, XFormat xf, bool inl = true, int hs = 0);
-// Q4_FMT=rgba4: the same gate with the weights bound as 4-bit texels, four per
-// texel and zero decode.  A separate builder so the packed text (and its
-// shader hash) cannot move.
-std::string matvec_i4_pair_swiglu_4x4(int rows, int cols, XFormat xf, bool inl = true, int hs = 0);
-std::string matvec_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                               bool inl = true);
-std::string matvec_i4_add_pair_4x4(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
-                                   bool inl = true);
 
 // `hs` is the container's per-layer FFN-hidden scale exponent (metadata key
 // 15): the hidden is written as value * 2^-hs so it fits the q16 activation

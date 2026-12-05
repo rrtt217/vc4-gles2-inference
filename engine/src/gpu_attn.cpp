@@ -12,10 +12,35 @@
 #include "switches.h"
 #include "xformat.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+
+namespace {
+// PROF_ATTN_SPLIT's a and c terms.  Both are RAII and both cost nothing when
+// PROFILE_CPU is off: one bool check at construction, which the branch
+// predictor folds away in the unprofiled run.
+struct AttnKeyScope {
+        GPU* g; bool on; unsigned long long t0;
+        explicit AttnKeyScope(GPU* g_) : g(g_), on(g_->cpu_prof()) {
+                if (on) t0 = GPU::cpu_ns_now();
+        }
+        ~AttnKeyScope() {
+                if (on) g->attn_key_ns_ += GPU::cpu_ns_now() - t0;
+        }
+};
+struct AttnCoordScope {
+        GPU* g; bool on; unsigned long long t0;
+        explicit AttnCoordScope(GPU* g_) : g(g_), on(g_->cpu_prof()) {
+                if (on) t0 = GPU::cpu_ns_now();
+        }
+        ~AttnCoordScope() {
+                if (on) g->attn_coord_ns_ += GPU::cpu_ns_now() - t0;
+        }
+};
+}  // namespace
 
 // Default-off probe (ATTN_DUP=qkv,rope,qknorm,qrot,score,stats,v or all):
 // replay one attention pass per layer.  Every shader involved is deterministic
@@ -23,6 +48,17 @@
 // the same texels and the output stays byte-identical.  The end-to-end delta is
 // the true marginal cost of that pass, unlike the LAYER_PROFILE laps, whose glFinish
 // also retires the draw issued before the lap started.
+// ATTN_FUSE (stage 1): the qk-norm scale folded into the rotated-Q pass.  The
+// qknorm draw has exactly one consumer (att_qrot; att_kv_rope derives the K
+// scale in its own kernel), so the dense decoder can drop the draw and let
+// qrot compute the head's sum of squares.  The shader builder reads the same
+// switch (shaders_attn.cpp), so the text and the dispatch cannot disagree.
+// On since 2026-12-02: folding the scale into the rotated-Q pass removes a
+// link from the attention chain (7 draws -> 6), worth 8.8 ms a token, and the
+// scale has one consumer so the fold is a reassociation the PPL gate accepted
+// (q8 270.9168 -> 270.2206).  ATTN_FUSE=0 restores the two-draw block.
+static bool qknorm_inline_on() { static const bool on = !env_zero("ATTN_FUSE"); return on; }
+
 static bool attn_dup(const char* name){
     static const std::string env = getenv("ATTN_DUP") ? getenv("ATTN_DUP") : "";
     if (env.empty()) return false;
@@ -53,12 +89,36 @@ void GPU::bind_seg(int base_unit, const char* base, const vector<GLuint>& tex, G
         }
 }
 
+// QKV_R3: the plane and its depth lane, on the units the program declares.
+// `name` is QKV for the rope and V-grid readers and R for the qk-norm and qrot
+// ones; the depth sampler is that name + D, which is what qkv_read emits.
+void GPU::bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit) {
+        bind_tex(unit, qkv_target_.tex);
+        set_sampler(prog, name, unit);
+        if (!att_qkv_triple_) return;
+        const string dname = string(name) + "D";
+        // QKV_R3_STALE=1: the readers sample a DEPTH plane the live qkv draw does
+        // not write -- allocated once, never updated -- so their fenced resource
+        // set is the pair side's while the decode path is unchanged.  A timing
+        // arm only: the values it reads are stale by construction.
+        static const bool stale = getenv("QKV_R3_STALE") != nullptr;
+        if (stale) {
+                if (!qkv_lane_stale_.depth)
+                        qkv_lane_stale_ = make_target(qkv_target_.w, qkv_target_.h, true);
+                bind_tex(depth_unit, qkv_lane_stale_.depth);
+        } else {
+                bind_tex(depth_unit, qkv_target_.depth);
+        }
+        set_sampler(prog, dname.c_str(), depth_unit);
+}
+
 void GPU::att_geometry_line() const {
         fprintf(stderr, "attn: dim %d seq %d heads %d head_dim %d nseg %d seg %d "
-                        "kv_width %d kv_bits %d kv_fmt %d qkv_pair %d qkv_pair_ok %d rope_none %d causal %d\n",
+                        "kv_width %d kv_bits %d kv_fmt %d qkv_pair %d qkv_triple %d "
+                        "rope_none %d causal %d\n",
                 att_dim_, att_seq_, att_heads_, att_head_dim_, att_nseg_, att_seg_,
                 kv_.texels, kv_.bits, (int)kv_.codec,
-                (int)att_qkv_pair_, (int)att_qkv_pair_,
+                (int)att_qkv_pair_, (int)att_qkv_triple_,
                 (int)att_rope_none_, (int)att_causal_);
 }
 
@@ -66,7 +126,10 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
                         int seq, bool rope_half, bool qk_norm, int layers,
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
-                        bool hybrid, const vector<uint8_t>* layer_type, bool rope_none){
+                        bool hybrid, const vector<uint8_t>* layer_type, bool rope_none,
+                        bool qkv_triple){
+        // A new model/config invalidates every attention integer key below.
+        ++att_cfg_epoch_;
         // v5: no rotation at all.  The causal/rope flags are AttnConfig, so the
         // builders emit NOROPE only for this caller.
         att_rope_none_ = rope_none;
@@ -129,7 +192,20 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         }
         const int half = head_dim / 2;
         const int qkv_rows = dim + 2 * kv_dim;
-        qkv_target_ = make_target(att_qkv_pair_ ? (qkv_rows + 1) / 2 : qkv_rows, 1);
+        const int qkv_pairs = (qkv_rows + 1) / 2;
+        // QKV_R3: the caller's container read, ANDed with what the plane and
+        // its readers need.  The three-row store is the q8 pair store's text
+        // with a third chain, so it needs I16_2 activations; the depth sampler
+        // is bound by four shaders and each of them is the shipped text with
+        // qkv_read's triple form, which the batch/prefill plane, the v5 bias
+        // front and NOROPE's Q-from-qkv shortcut do not go through.
+        att_qkv_triple_ = qkv_triple && att_qkv_pair_ && att_qkv_bias_ == 0 &&
+                          !rope_none && act_fmt_ == XFormat::I16_2 &&
+                          (dim % 4) == 0 && (qkv_rows % 3) == 0;
+        const int qkv_triples = (qkv_rows + 2) / 3;
+        qkv_target_ = make_target(att_qkv_triple_ ? qkv_triples
+                                                  : (att_qkv_pair_ ? qkv_pairs : qkv_rows),
+                                  1, att_qkv_triple_);
         // Long context: how many seq-sized textures the driver's limit forces.
         // `seg` is the positions a texture holds, `nseg` how many textures the
         // cache is cut into; nseg == 1 is the shipped layout and every kernel
@@ -237,35 +313,75 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
 
     }
 
-void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row){
+void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
             const bool wr = qkv.has_row_scale();
+            // QKV_R3: three rows a fragment into the depth-carrying plane.
+            // The target's width is the plane's layout, so a matrix that
+            // cannot take the third lane while the plane is the three-row one
+            // is a wrong answer either way -- refuse instead of drawing a
+            // pair into a triple plane (or the reverse).
+            const bool triple_ok = !wr && qkv.rows % 3 == 0 &&
+                                   (qkv.rows + 2) / 3 == dst.w;
+            if (triple && !triple_ok) {
+                cerr << "QKV_R3: the qkv plane is three rows a fragment, but this "
+                        "matrix is not (" << qkv.rows << " rows, row scale " << (int)wr
+                     << "); the plane and the kernel must agree\n";
+                exit(2);
+            }
+            triple = triple && triple_ok;
             const int pairs = (qkv.rows + 1) / 2;
+            const int triples = (qkv.rows + 2) / 3;
             // A t3 qkv holds both rows of the pair in one texel, so its
             // kernel fetches once where the q8 one fetches twice; both write
             // x_st2q, which is why the rope/qk-norm readers do not care.
-            GLuint p = qkv.type == WeightType::T3
-                           ? x_t3_pair(qkv, wr)
-                           : x_prog("xqkvp_" + to_string(qkv.rows) + "_" +
-                                    to_string(qkv.cols) + "_" + x_format_name(act_fmt_) +
-                                    (wr ? "_wr" : ""),
-                                    matvec_q8_pair_logits(qkv.rows, qkv.cols, act_fmt_, wr));
+            GLuint p;
+            {
+                AttnKeyScope ks(this);
+                if (qkv.type == WeightType::T3) {
+                    p = x_t3_pair(qkv, wr);
+                } else if (triple) {
+                    p = x_q8_triple_logits_k1(qkv.rows, qkv.cols);
+                } else {
+                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
+                }
+            }
             bind_fbo(dst.fbo);
-            glViewport(0, row, pairs, 1);
+            // The depth state is load-bearing, not decoration (probes/three_lane_probe):
+            // with the test disabled the driver drops every depth store and the
+            // third row is simply missing, with no error.  GL_ALWAYS rather than a
+            // real test because the row whose code is -32768 must reach the store,
+            // and there is no depth clear -- every fragment writes every texel it
+            // owns, and a clear is 0.9-1.0 ms a draw.
+            if (triple) {
+                // The consumers left this plane's own depth texture on the lane's
+                // sampler unit (4), and this draw's FBO has it attached: a texture
+                // may not be sampled while it is the draw's depth attachment, and
+                // the last one this pass wrote was the previous layer's.  Unbind it
+                // -- the readers re-bind it after the draw.
+                bind_tex(4, 0);
+                glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+            }
+            viewport(0, row, triple ? triples : pairs, 1);
             use_program(p);
             bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
             bind_tex(1, x); set_sampler(p, "X", 1);
-            glUniform1f(uloc(p, "ws"), qkv.scale);
+            uniform1f(uloc(p, "ws"), qkv.scale);
             if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            draw_tri();
+            // The state belongs to this draw alone: every other pass draws into
+            // a colour-only target, and leaving the test on across the block
+            // would make the driver store a depth plane nothing writes.
+            if (triple) glDisable(GL_DEPTH_TEST);
         } else {
             matvec_to_row(qkv, x, dst, row);
         }
 }
 
 void GPU::att_qkv_draw(const Mat& qkv, GLuint x){
-        att_qkv_draw_to(qkv, x, qkv_target_, 0);
+        att_qkv_draw_to(qkv, x, qkv_target_, 0, att_qkv_triple_);
         // v5: a block whose projection carries a bias (Marian biases q/k/v
         // separately).  The add writes into a second target and the two swap, so
         // kv_rope_write and att_qrot_stage keep reading `qkv_target_` and none of
@@ -295,7 +411,10 @@ void GPU::alloc_qkv_batch(){
 
 void GPU::att_qkv_batch(const Mat& qkv, GLuint x, int row){
         alloc_qkv_batch();
-        att_qkv_draw_to(qkv, x, qkv_batch_, row);
+        // The batch plane is the pair layout whatever the decode path does:
+        // its readers take the row from gl_FragCoord.y and there is one draw a
+        // position, so a third lane there would be a second mechanism.
+        att_qkv_draw_to(qkv, x, qkv_batch_, row, false);
         if (att_qkv_bias_) {
                 // The same rounding chain as att_qkv_draw: projection into the
                 // plane row, then this bias pass into the second plane row.  It
@@ -321,7 +440,7 @@ void GPU::kv_write_batch(int layer, int n){
         if (!enc_front_batch_ok() || n <= 0 || enc_qkv_src_ == 0) return;
         GLuint p = x_kv_batch(n);
         bind_fbo(kv_part(layer, 0).fbo);
-        glViewport(0, 0, kv_.texels, n);
+        viewport(0, 0, kv_.texels, n);
         use_program(p);
         const int u_qkv = uloc(p, "QKV");
         if (u_qkv != 0) forget_state();
@@ -335,18 +454,45 @@ void GPU::kv_write_batch(int layer, int n){
                 set_sampler(p, "KN", u_kn < 0 ? 1 : u_kn);
         }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
 GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                             GLuint kv, bool stage_kv){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (qkv_target_.tex == 0 || kv_cache_.empty()) return 0;
         // Per-pass attribution: the block is five dependent draws and the whole
         // thing used to be one number in the profile.
         const bool prof = env_set("LAYER_PROFILE");
+        // BLOCK_PROFILE=1: the same marks, but each one closes a hardware-counter
+        // region instead of reading a clock, so the block's timeline carries the
+        // QPU's own columns -- idle above all -- with a draw's name attached.
+        // LAYER_PROFILE's wall cannot separate "this stage worked" from "this
+        // stage waited"; the counters can, and the difference between the pair
+        // and the lane arms lives in exactly that gap.
+        static const bool blk = env_set("BLOCK_PROFILE");
+        const bool blk_c = blk && pc_available();
+        if (blk_c) pc_stage_begin();
         auto tp = Clock::now();
         auto lap = [&](const char* name) {
+            if (blk_c) {
+                glFinish();
+                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
+                if (pc_stage_end(idle, frag, exec, quads, tmu)) {
+                    const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+                    auto now = Clock::now();
+                    cerr << "BLK " << name << " wall=" << elapsed_ms(tp, now)
+                         << " idle=" << (double)idle * to_ms
+                         << " frag=" << (double)frag * to_ms
+                         << " exec=" << (double)exec * to_ms
+                         << " tmu=" << (double)tmu * to_ms
+                         << " quads=" << quads << "\n";
+                    tp = now;
+                }
+                pc_stage_begin();
+                if (!prof) return;
+            }
             if (!prof) return;
             glFinish();
             auto now = Clock::now();
@@ -360,19 +506,28 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         const bool dup_c = dup_prof && pc_available();
         auto dup_price = [&](const char* name, auto&& fn) {
             if (!dup_prof) { fn(); return; }
-            unsigned long long idle = 0, frag = 0, exec = 0, quads = 0;
+            unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
             const auto t0 = Clock::now();
             sync();
             if (dup_c) pc_stage_begin();
             fn();
             sync();
             const double ms = elapsed_ms(t0, Clock::now());
-            const bool have = dup_c && pc_stage_end(idle, frag, exec, quads);
+            const bool have = dup_c && pc_stage_end(idle, frag, exec, quads, tmu);
             if (have) {
                 const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+                // The same columns the PROF stage line prints, because a
+                // replay's wall is only interpretable next to them: gpu is the
+                // QPU's fragment-shading cycles, exec the ones that retired an
+                // instruction, idle the ones it had nothing to issue, and quads
+                // the TMU's text quads.  A wall that rises while gpu falls has
+                // to land in idle, in quads, or outside the QPU altogether.
                 cerr << "DUPA " << name << " wall=" << ms
                      << " gpu=" << ((double)frag * to_ms)
-                     << " exec=" << ((double)exec * to_ms) << "\n";
+                     << " exec=" << ((double)exec * to_ms)
+                     << " idle=" << ((double)idle * to_ms)
+                     << " quads=" << quads
+                     << " tmu=" << ((double)tmu * to_ms) << "\n";
             } else {
                 cerr << "DUPA " << name << " wall=" << ms << "\n";
             }
@@ -390,15 +545,17 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // (QKV_DUMP=1 hashes every layer/position, 2 also prints the first two
         // positions).  This is how a 1-LSB scheduling difference is caught: the
         // row-pair family has produced one before.
-        if (getenv("QKV_DUMP") && layer < 8) {
-            const char* d = getenv("QKV_DUMP");
+        static const char* qkv_dump = getenv("QKV_DUMP");
+        if (qkv_dump && layer < 8) {
+            const char* d = qkv_dump;
             if (atoi(d) >= 2 && pos < 2) {
                 const vector<int> v = qkv_values(qkv.rows);
                 cerr << "QKVV " << layer << " " << pos;
                 for (int x : v) cerr << " " << x;
                 cerr << "\n";
             } else {
-                cerr << "QKVD " << layer << " " << pos << " " << qkv_hash(qkv.rows) << "\n";
+                const unsigned long long h = qkv_hash(qkv.rows);
+                cerr << "QKVD " << layer << " " << pos << " " << h << "\n";
             }
         }
         if (stage_kv && kv_.vstep) { kv_vscale(layer, pos); lap("vscale"); }
@@ -416,7 +573,8 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         lap("probs");
         att_v(layer, pos, kv);
         if (attn_dup("v")) dup_price("v", [&]{ att_v(layer, pos, kv); });
-        if (getenv("ATT_DUMP") && pos == atoi(getenv("ATT_DUMP"))) dump_attention(layer, pos, kv);
+        static const char* att_dump = getenv("ATT_DUMP");
+        if (att_dump && pos == atoi(att_dump)) dump_attention(layer, pos, kv);
         lap("v");
         return att_out_.tex;
     }
@@ -433,19 +591,20 @@ void GPU::kv_vscale(int layer, int pos){
         // always agree.  It is per layer: the head max is a property of this
         // layer qkv, and one shared plane would be overwritten by the next
         // layer before the previous layer attention is read back.
-        GLuint p = x_vscale();
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_vscale(); }
         bind_fbo(vs_targets_[layer].fbo);
-        glViewport(0, pos, att_kv_heads_, 1);
+        viewport(0, pos, att_kv_heads_, 1);
         use_program(p);
         // This kernel reads one sampler, QKV, and nothing else: the rope table
         // was never one of its inputs, so asking for RT here only produced a
         // "uniform not found" line on the q8 KV step path.
         const int u_qkv = uloc(p, "QKV");
-        if (u_qkv != 0) forget_state();
-        bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
-        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+        const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
+        if (u_qkv != 0 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
+        bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
@@ -462,18 +621,21 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             stp = nw;
         };
         // Position-only work first: qk-norm factor per head, then the rotated q.
-        if (att_qk_norm_) {
+        // ATTN_FUSE: the scale has one consumer (this qrot), so the fused form
+        // computes it inside that kernel and the draw is gone (7 -> 6 draws).
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qknorm_inline_on();
+        if (att_qk_norm_ && !qn_inline) {
             if (qscale_target_.tex == 0 || qscale_target_.w != att_heads_)
                 qscale_target_ = make_target(att_heads_, 1);
-            GLuint pq = x_qnorm();
+            GLuint pq;
+            { AttnKeyScope ks(this); pq = x_qnorm(); }
             auto go = [&]{
                 bind_fbo(qscale_target_.fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(pq);
-                bind_tex(0, qkv_target_.tex);
-                set_sampler(pq, "R", 0);
+                bind_qkv_plane(pq, "R", 0, att_qkv_triple_ ? uloc(pq, "RD") : 4);
                 setup_attrib(pq);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 att_finish();
             };
             go();
@@ -494,33 +656,39 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             // The rope table is segmented with the KV cache, so the rotated-Q pass
             // reads the plane for *this* position's segment.  A one-segment session
             // is segment 0 and the shipped text, so this is the identical call.
-            const int qseg = seg_of(pos);
-            GLuint pr = x_qrot(qseg);
+            int qseg;
+            { AttnCoordScope cs(this); qseg = seg_of(pos); }
+            GLuint pr;
+            { AttnKeyScope ks(this); pr = x_qrot(qseg); }
             auto go_qrot = [&]{
                 bind_fbo(qrot_target_.fbo);
-                glViewport(0, 0, att_dim_ / 2, 1);
+                viewport(0, 0, att_dim_ / 2, 1);
                 use_program(pr);
                 // NOROPE: the compiler drops RT and pos, so the host does not ask
                 // for them (a "uniform not found" here reads like a typo).
                 const int u_r = uloc(pr, "R");
                 const int u_rt = att_rope_none_ ? -1 : uloc(pr, "RT");
-                if (u_r != 0 || u_rt != 1) forget_state();
-                bind_tex(u_r < 0 ? 0 : u_r, qkv_target_.tex);
-                set_sampler(pr, "R", u_r < 0 ? 0 : u_r);
+                const int u_rd = att_qkv_triple_ ? uloc(pr, "RD") : 4;
+                if (u_r != 0 || u_rt != 1 || (att_qkv_triple_ && u_rd != 4)) forget_state();
+                bind_qkv_plane(pr, "R", u_r < 0 ? 0 : u_r, u_rd < 0 ? 4 : u_rd);
                 if (!att_rope_none_) {
                     bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[qseg]);
                     set_sampler(pr, "RT", u_rt < 0 ? 1 : u_rt);
                 }
                 if (att_qk_norm_) {
-                    const int u_qn = uloc(pr, "QN"), u_qs = uloc(pr, "QS");
+                    const int u_qn = uloc(pr, "QN");
                     bind_tex(u_qn < 0 ? 2 : u_qn, q_norm_tex_[layer]);
                     set_sampler(pr, "QN", u_qn < 0 ? 2 : u_qn);
-                    bind_tex(u_qs < 0 ? 3 : u_qs, qscale_target_.tex);
-                    set_sampler(pr, "QS", u_qs < 0 ? 3 : u_qs);
+                    // The fused text has no QS: the scale is computed in qval.
+                    if (!qn_inline) {
+                        const int u_qs = uloc(pr, "QS");
+                        bind_tex(u_qs < 0 ? 3 : u_qs, qscale_target_.tex);
+                        set_sampler(pr, "QS", u_qs < 0 ? 3 : u_qs);
+                    }
                 }
-                if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
+                if (!att_rope_none_) uniform1f(uloc(pr, "pos"), (float)pos);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 att_finish();
             };
             go_qrot();
@@ -528,6 +696,10 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             slap("qrot");
         }
 
+        const float invsqrt = [&] {
+            AttnCoordScope cs(this);
+            return 1.0f / sqrtf((float)att_head_dim_);
+        }();
         auto go_score = [&]{
             // Long context: one program and one draw a segment.  Segment k's
             // grid is `seg/2` wide and its fragments are the global positions
@@ -537,23 +709,26 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             for (int k = 0; k < att_nseg_; ++k) {
                 // Only the self-attention's projection is wider than dim/2;
                 // the cross one can reuse the shipped score text.
-                GLuint p = x_score(k, q_direct && qkv_target_.w != att_dim_ / 2);
+                const bool q_plane = q_direct && (
+                                                  qkv_target_.w != att_dim_ / 2);
+                GLuint p;
+                { AttnKeyScope ks(this); p = x_score(k, q_plane); }
                 // The last slice can be shorter than `seg` when the window does
                 // not divide evenly.  Drawing its full width would score pairs
                 // that hold no position, which then feed the stats scan and the
                 // value pass as if they were real.
                 const int rows = std::min(att_seg_, att_seq_ - k * att_seg_);
                 bind_fbo(score_parts_[k].fbo);
-                glViewport(0, 0, (rows + 1) / 2, att_heads_);
+                viewport(0, 0, (rows + 1) / 2, att_heads_);
                 use_program(p);
                 bind_tex(0, q_direct ? qkv_target_.tex : qrot_target_.tex);
                 set_sampler(p, "Q", 0);
                 bind_tex(1, (kv && k == 0) ? kv : kv_part(layer, k).tex);
                 set_sampler(p, "KV", 1);
-                glUniform1f(uloc(p, "pos"), (float)pos);
-                glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+                uniform1f(uloc(p, "pos"), (float)pos);
+                uniform1f(uloc(p, "invsqrt"), invsqrt);
                 setup_attrib(p);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
             }
             att_finish();
         };
@@ -565,15 +740,16 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
 void GPU::att_stats(int pos){
         if (att_nseg_ == 1) {
                 // The shipped form, unchanged: one draw into att_stats_ itself.
-                GLuint p0 = x_stats();
+                GLuint p0;
+                { AttnKeyScope ks(this); p0 = x_stats(); }
                 bind_fbo(att_stats_.fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(p0);
                 bind_tex(0, att_scores_.tex);
                 set_sampler(p0, "S", 0);
-                glUniform1f(uloc(p0, "pos"), (float)pos);
+                uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 att_finish();
                 return;
         }
@@ -590,20 +766,21 @@ void GPU::att_stats(int pos){
                 if (k >= (int)stats_parts_.size()) stats_parts_.resize(att_nseg_);
                 if (stats_parts_[k].tex == 0 || stats_parts_[k].w != att_heads_)
                     stats_parts_[k] = make_target(att_heads_, 1);
-                GLuint p = x_stats(k);
+                GLuint p;
+                { AttnKeyScope ks(this); p = x_stats(k); }
                 bind_fbo(stats_parts_[k].fbo);
-                glViewport(0, 0, att_heads_, 1);
+                viewport(0, 0, att_heads_, 1);
                 use_program(p);
                 bind_tex(0, score_parts_[k].tex);
                 set_sampler(p, "S", 0);
-                glUniform1f(uloc(p, "use_gmax"), use_gmax ? 1.0f : 0.0f);
+                uniform1f(uloc(p, "use_gmax"), use_gmax ? 1.0f : 0.0f);
                 if (use_gmax) {
                         bind_tex(1, stats_gmax_.tex);
                         set_sampler(p, "GM", 1);
                 }
-                glUniform1f(uloc(p, "pos"), (float)pos);
+                uniform1f(uloc(p, "pos"), (float)pos);
                 setup_attrib(p);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
             }
             att_finish();
         };
@@ -688,24 +865,25 @@ void GPU::att_stats_fold(bool final){
 void GPU::att_probs(int pos){
         GLuint p = x_prob();
         bind_fbo(att_probs_.fbo);
-        glViewport(0, 0, att_seq_ / 2, att_heads_);
+        viewport(0, 0, att_seq_ / 2, att_heads_);
         use_program(p);
         bind_tex(0, att_scores_.tex);
         set_sampler(p, "S", 0);
         bind_tex(1, att_stats_.tex);
         set_sampler(p, "ST", 1);
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
     }
 
 void GPU::att_v(int layer, int pos, GLuint kv){
         // q16 score/stats layout has one packed texel per head; fused decode is mandatory.
         if (att_nseg_ == 1) {
-                GLuint p0 = x_v();
+                GLuint p0;
+                { AttnKeyScope ks(this); p0 = x_v(); }
                 bind_fbo(att_out_.fbo);
-                glViewport(0, 0, att_out_.w, 1);
+                viewport(0, 0, att_out_.w, 1);
                 use_program(p0);
                 bind_tex(0, att_scores_.tex);
                 set_sampler(p0, "S", 0);
@@ -717,9 +895,9 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                         bind_tex(3, vs_targets_[layer].tex);
                         set_sampler(p0, "VS", 3);
                 }
-                glUniform1f(uloc(p0, "pos"), (float)pos);
+                uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 att_finish();
                 return;
         }
@@ -731,9 +909,10 @@ void GPU::att_v(int layer, int pos, GLuint kv){
             if (k >= (int)v_parts_.size()) v_parts_.resize(att_nseg_);
             if (v_parts_[k].tex == 0 || v_parts_[k].w != att_out_.w)
                 v_parts_[k] = make_target(att_out_.w, 1);
-            GLuint p = x_v(k, false);
+            GLuint p;
+            { AttnKeyScope ks(this); p = x_v(k, false); }
             bind_fbo(v_parts_[k].fbo);
-            glViewport(0, 0, att_out_.w, 1);
+            viewport(0, 0, att_out_.w, 1);
             use_program(p);
             bind_tex(0, score_parts_[k].tex);
             set_sampler(p, "S", 0);
@@ -745,9 +924,9 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 bind_tex(3, vs_part(layer, k).tex);
                 set_sampler(p, "VS", 3);
             }
-            glUniform1f(uloc(p, "pos"), (float)pos);
+            uniform1f(uloc(p, "pos"), (float)pos);
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            draw_tri();
         }
         att_finish();
         att_v_fold();
@@ -790,13 +969,14 @@ void GPU::att_v_fold(){
         for (int base = 0; base < att_nseg_; base += per_round, ++round) {
                 const int n = std::min(per_round, att_nseg_ - base);
                 const bool add = round > 0;
-                GLuint fp = x_v_fold(n, add);
+                GLuint fp;
+                { AttnKeyScope ks(this); fp = x_v_fold(n, add); }
                 const bool last = (base + n >= att_nseg_);
                 Target& dst = last ? att_out_
                                    : ((round & 1) ? v_fold_tmp2_ : v_fold_tmp_);
                 const Target& src = (round & 1) ? v_fold_tmp_ : v_fold_tmp2_;
                 bind_fbo(dst.fbo);
-                glViewport(0, 0, att_out_.w, 1);
+                viewport(0, 0, att_out_.w, 1);
                 use_program(fp);
                 forget_state();
                 for (int k = 0; k < n; ++k) {
@@ -808,9 +988,9 @@ void GPU::att_v_fold(){
                         bind_tex(n, src.tex);
                         set_sampler(fp, "ACC", n);
                 }
-                glUniform1f(uloc(fp, "VW"), (float)att_out_.w);
+                uniform1f(uloc(fp, "VW"), (float)att_out_.w);
                 setup_attrib(fp);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 att_finish();
         }
 }
@@ -820,13 +1000,15 @@ void GPU::kv_rope_write(int layer, int pos){
         // its offset inside that segment.  The rope table and the V step plane
         // carry the same cut, so every sampler this kernel reads is bound for
         // the segment it is writing.
-        const int sg = seg_of(pos);
+        int sg, off;
+        { AttnCoordScope cs(this); sg = seg_of(pos); off = seg_off(pos); }
         // The program is the one for *this* segment: SEGK is a compile-time
         // constant in its text, so the rope table's y and the V step plane's y
         // are both `pos - SEGK*SEG`.  Asking for segment 0's program while
         // writing segment k's row is how every position past the first segment
         // read the wrong rope pair (a silent, plausible-looking wrong number).
-        GLuint p = x_kv_rope(sg);
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_kv_rope(sg); }
         bind_fbo(kv_part(layer, sg).fbo);
         // The viewport's y is where the row goes, and the kernel's rope/V-step
         // fetch must read the *same* row of its segment-sized plane.  A
@@ -834,7 +1016,7 @@ void GPU::kv_rope_write(int layer, int pos){
         // text, so this is the identical call; a split session writes into the
         // segment's own texture at the offset, and SEGK in the text makes the
         // rope table agree.
-        glViewport(0, seg_off(pos), kv_.texels, 1);
+        viewport(0, off, kv_.texels, 1);
         use_program(p);
         // Bind every sampler to the unit the *program* declares.  The shipped
         // text puts QKV on unit 0 and RT on 1; a segmented text declares its
@@ -852,9 +1034,11 @@ void GPU::kv_rope_write(int layer, int pos){
         // prints "uniform not found", which for a *deliberately* removed fetch
         // reads like a typo.  The host knows, so it does not ask.
         const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
-        if (u_qkv != 0 || u_rt != 1) forget_state();
-        bind_tex(u_qkv < 0 ? 0 : u_qkv, qkv_target_.tex);
-        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+        // QKV_R3 adds one sampler (the third row's depth plane) on unit 4,
+        // which is past the four this kernel already declares.
+        const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
+        if (u_qkv != 0 || u_rt != 1 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
+        bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
         if (!att_rope_none_) {
                 bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
                 set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
@@ -874,9 +1058,9 @@ void GPU::kv_rope_write(int layer, int pos){
         // plane it reads are segment-sized.  Handing it the global position
         // read past the end of both planes for every position past the first
         // segment.
-        if (!att_rope_none_) glUniform1f(uloc(p, "pos"), (float)seg_off(pos));
+        if (!att_rope_none_) uniform1f(uloc(p, "pos"), (float)off);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
     }
 
@@ -901,27 +1085,29 @@ void GPU::att_stage(const Mat& qkv, GLuint x, int layer, int pos, int b, int n){
 void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         if (qrot_batch_.tex == 0 || qrot_batch_.w != att_dim_ / 2 || qrot_batch_.h != n)
             qrot_batch_ = make_target(att_dim_ / 2, n);
-        if (att_qk_norm_) {
+        // The prefill stage shares the qrot builder, so the same ATTN_FUSE form
+        // has to drop the qknorm draw here as well (the dense family only: the
+        // v5 front has no rope and is excluded by the shader's own condition).
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qknorm_inline_on();
+        if (att_qk_norm_ && !qn_inline) {
             if (qscale_target_.tex == 0 || qscale_target_.w != att_heads_)
                 qscale_target_ = make_target(att_heads_, 1);
             GLuint pq = x_qnorm();
             bind_fbo(qscale_target_.fbo);
-            glViewport(0, 0, att_heads_, 1);
+            viewport(0, 0, att_heads_, 1);
             use_program(pq);
-            bind_tex(0, qkv_target_.tex);
-            set_sampler(pq, "R", 0);
+            bind_qkv_plane(pq, "R", 0, att_qkv_triple_ ? uloc(pq, "RD") : 4);
             setup_attrib(pq);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            draw_tri();
             att_finish();
         }
         GLuint pr = x_qrot();
         bind_fbo(qrot_batch_.fbo);
         // The qrot kernel reads gl_FragCoord.x only, so rendering at y = b
         // stages row b with the serial text unchanged.
-        glViewport(0, b, att_dim_ / 2, 1);
+        viewport(0, b, att_dim_ / 2, 1);
         use_program(pr);
-        bind_tex(0, qkv_target_.tex);
-        set_sampler(pr, "R", 0);
+        bind_qkv_plane(pr, "R", 0, att_qkv_triple_ ? uloc(pr, "RD") : 4);
         if (!att_rope_none_) {
                 bind_tex(1, rope_tex_);
                 set_sampler(pr, "RT", 1);
@@ -929,12 +1115,14 @@ void GPU::att_qrot_stage(int layer, int pos, int b, int n){
         if (att_qk_norm_) {
             bind_tex(2, q_norm_tex_[layer]);
             set_sampler(pr, "QN", 2);
-            bind_tex(3, qscale_target_.tex);
-            set_sampler(pr, "QS", 3);
+            if (!qn_inline) {   // the fused text computes rq in qval
+                bind_tex(3, qscale_target_.tex);
+                set_sampler(pr, "QS", 3);
+            }
         }
-        if (!att_rope_none_) glUniform1f(uloc(pr, "pos"), (float)pos);
+        if (!att_rope_none_) uniform1f(uloc(pr, "pos"), (float)pos);
         setup_attrib(pr);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
@@ -988,9 +1176,9 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         if (wrow) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         // Both divisors are the textures' own dimensions: the X plane is a row
         // of the activation layout, the outputs land in rows 0..n-1 of `out`.
-        glUniform1f(uloc(p, "xh"), (float)out.h);
-        glUniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
-        glUniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "xh"), (float)out.h);
+        uniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
+        uniform1f(uloc(p, "ws"), m.scale);
         setup_attrib(p);
         // VC4's 1024-fragment draw cap: a batch of n rows shrinks the strip so
         // width*n stays inside it (the RWKV chunked path's rule).  On a
@@ -1000,8 +1188,8 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         if (needs_finish()) strip = std::max(1, std::min(strip, kDrawCap / n));
         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                 const int w = std::min(std::max(1, strip), m.rows - x0);
-                glViewport(x0, 0, w, n);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                viewport(x0, 0, w, n);
+                draw_tri();
         }
         layer_finish("NF_MAT");
 }
@@ -1018,15 +1206,15 @@ void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuin
         // Rows 0..n-1 of both planes; the row is gl_FragCoord.y in the shader,
         // and NB is the shared height (att_seq_), not n, because the KV plane
         // is addressed with the compile-time SEQ.
-        glViewport(v_half ? half : 0, 0, half, n);
+        viewport(v_half ? half : 0, 0, half, n);
         use_program(p);
         bind_tex(0, proj);
         set_sampler(p, "XS", 0);
         if (bias) { bind_tex(1, bias); set_sampler(p, "BS", 1); }
-        glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
-        glUniform1f(uloc(p, "NB"), (float)att_seq_);
+        uniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
+        uniform1f(uloc(p, "NB"), (float)att_seq_);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
 }
 
 // One half of one row of the cross plane.  The viewport is where the values go --
@@ -1040,14 +1228,14 @@ void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
                               "_" + x_format_name(proj_fmt_),
                           ::att_cross_kv(att_cfg(), v_half, proj_fmt_, bias != 0));
         bind_fbo(cross_kv_[layer].fbo);
-        glViewport(v_half ? half : 0, b, half, 1);
+        viewport(v_half ? half : 0, b, half, 1);
         use_program(p);
         bind_tex(0, x);
         set_sampler(p, "XS", 0);
         if (bias) { bind_tex(1, bias); set_sampler(p, "BS", 1); }
-        glUniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
+        uniform1f(uloc(p, "XOFF"), v_half ? (float)half : 0.0f);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
 }
 
 void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
@@ -1056,7 +1244,7 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
             scores_batch_ = make_target(att_seq_ / 2, att_heads_ * n);
         GLuint p = x_score_batch(n, q_tex != 0);
         bind_fbo(scores_batch_.fbo);
-        glViewport(0, 0, att_seq_ / 2, att_heads_ * n);
+        viewport(0, 0, att_seq_ / 2, att_heads_ * n);
         use_program(p);
         bind_tex(0, q_tex ? q_tex : qrot_batch_.tex);
         set_sampler(p, "Q", 0);
@@ -1065,17 +1253,17 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
         // The bidirectional build has no clip to make, so the compiler prunes
         // `pos` out and uloc() prints "uniform not found" -- which is the
         // warning a typo produces, so a deliberate absence has to be silent.
-        if (att_causal_) glUniform1f(uloc(p, "pos"), (float)pos0);
-        glUniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+        if (att_causal_) uniform1f(uloc(p, "pos"), (float)pos0);
+        uniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
 void GPU::att_stats_row(int pos, int b, int n){
         GLuint p = x_stats_row(n);
         bind_fbo(att_stats_.fbo);
-        glViewport(0, 0, att_heads_, 1);
+        viewport(0, 0, att_heads_, 1);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1084,10 +1272,10 @@ void GPU::att_stats_row(int pos, int b, int n){
         // keys enter the softmax either way).  Gating this on `causal` left the
         // uniform at its default of 0, so every query saw exactly one key and
         // the encoder's attention returned V of position 0.
-        glUniform1f(uloc(p, "pos"), (float)pos);
-        glUniform1f(uloc(p, "qrow0"), (float)b);
+        uniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
@@ -1102,13 +1290,13 @@ void GPU::att_stats_batch(int pos, int n){
         alloc_stats_batch();
         GLuint p = x_stats_batch(n);
         bind_fbo(stats_batch_.fbo);
-        glViewport(0, 0, att_heads_, n);
+        viewport(0, 0, att_heads_, n);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
@@ -1123,7 +1311,7 @@ void GPU::att_v_batch(int layer, int pos, int n){
         alloc_enc_ctx();
         GLuint p = x_v_batch(n);
         bind_fbo(enc_ctx_.fbo);
-        glViewport(0, 0, enc_ctx_.w, n);
+        viewport(0, 0, enc_ctx_.w, n);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1135,16 +1323,16 @@ void GPU::att_v_batch(int layer, int pos, int n){
                 bind_tex(3, vs_targets_[layer].tex);
                 set_sampler(p, "VS", 3);
         }
-        glUniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "pos"), (float)pos);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }
 
 void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         GLuint p = x_v_row(n, stats_batched);
         bind_fbo(att_out_.fbo);
-        glViewport(0, 0, att_out_.w, 1);
+        viewport(0, 0, att_out_.w, 1);
         use_program(p);
         bind_tex(0, scores_batch_.tex);
         set_sampler(p, "S", 0);
@@ -1161,9 +1349,9 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         // keys enter the softmax either way).  Gating this on `causal` left the
         // uniform at its default of 0, so every query saw exactly one key and
         // the encoder's attention returned V of position 0.
-        glUniform1f(uloc(p, "pos"), (float)pos);
-        glUniform1f(uloc(p, "qrow0"), (float)b);
+        uniform1f(uloc(p, "pos"), (float)pos);
+        uniform1f(uloc(p, "qrow0"), (float)b);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         att_finish();
 }

@@ -91,7 +91,7 @@ GLuint GPU::conv_mul(GLuint a, XFormat af, GLuint b, XFormat bf, Target& out){
         GLuint p = x_prog(string("conv_mul_") + x_format_name(af) + "_" + x_format_name(bf),
                           mul_act(att_dim_, act_fmt_, af, bf));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, a);
         set_sampler(p, "A", 0);
@@ -131,7 +131,7 @@ GLuint GPU::conv3(GLuint s0, GLuint s1, GLuint g, GLuint ktex, Target& out){
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("conv3", conv3_act(att_dim_, act_fmt_));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, s0);
         set_sampler(p, "S0", 0);
@@ -152,7 +152,7 @@ GLuint GPU::conv_copy(GLuint src, Target& out){
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("conv_copy", copy_act(att_dim_, act_fmt_));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, src);
         set_sampler(p, "A", 0);

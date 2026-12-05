@@ -50,6 +50,11 @@ static std::string rms_store_glsl() {
 static string encs_glsl() { return x_codec_glsl(rms_store_fmt()) + rms_store_glsl(); }
 }  // namespace
 
+// For a consumer outside this TU (the q8 matvec that folds the rms coefficient
+// into its activation decode): the same aliases, so the partial plane has one
+// decoder in the tree.
+string rms_store_alias_glsl() { return rms_store_glsl(); }
+
 XFormat rms_store_format() { return rms_store_fmt(); }
 
 void set_rms_store_f32(bool on) { g_rms_f32_container = on; }
@@ -465,6 +470,9 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
     // every other format's text contains, and the emitted text is the
     // numerics (gate/shader_hashes.txt), so it stays exactly as it was.
     return head(residual) + encs_glsl() + x_residual_glsl(residual) +
+           // An f32 store needs x_f32enc in scope; every other store format
+           // reaches the encoders through rms_store_glsl above.
+           (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
            (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
         "uniform sampler2D X,W,S;uniform float dummy;" + (use_eps_uniform ? "uniform float eps;" : string()) + body;
 }

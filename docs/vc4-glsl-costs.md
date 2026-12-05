@@ -216,9 +216,12 @@ hoisting the fetch at the call site instead.
 
 - **The GL pipeline has one colour attachment.  The hardware does not.**  On
   the GL path `GL_MAX_DRAW_BUFFERS` and `GL_MAX_COLOR_ATTACHMENTS` both read
-  **1**; a two-attachment FBO reports COMPLETE but `glDrawBuffers(2, ...)`
-  returns `GL_INVALID_OPERATION`, and `gl_FragData[1]` fails to compile with
-  "array index must be < 1".  `GL_EXT_draw_buffers` *is* in the extension string
+  **1**; `glDrawBuffers(2, ...)` returns `GL_INVALID_VALUE` (measured on Mesa
+  26.2.2 by `probes/store_ceiling_probe`; this line said
+  `GL_INVALID_OPERATION`), and `gl_FragData[1]` fails to compile with "array
+  index must be < 1".  A "two-attachment FBO reports COMPLETE" only because the
+  second `glFramebufferTexture2D` itself fails with `GL_INVALID_OPERATION`,
+  leaving a one-attachment FBO that is complete.  `GL_EXT_draw_buffers` *is* in the extension string
   and both entry points resolve, so the query is the only way to know.
   That is the **render pipeline's** shape, not the QPU's: the architecture guide
   describes a single tile colour buffer ("only the tile color buffer is written

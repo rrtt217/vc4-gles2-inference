@@ -419,3 +419,92 @@ how the conv-gate problem was localised; on the GPU side the fused path has
 `CONV_DEBUG=1` instead.  [`test-hooks.md`](test-hooks.md) lists every switch, and
 `refs/llamacpp/scripts/bisect_stages.py` (local, gitignored) is the reader for
 that dump.
+
+## Where a token goes on the board (2026-12-02)
+
+Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512`, PPL **19.9663** (nll 2.9940, 334 tokens),
+greedy `The capital of France is Paris.`, and `--gen 32` five times:
+551.54 / 545.79 / 561.61 / 559.40 / 594.17 ms a token, median **559.40**, min
+545.79.  The laptop at the same SEQ reads 19.4016, so the machine costs 2.9%.
+
+**536 ms of that is the step; the rest is turn overhead.**  `TIMING` measures
+559 because it includes ~4.3 ms of sampler, tokenizer and text after `step()`.
+
+    wall 536.2 = frag 466.4 (87.0%) + CPU/round trip 69.8 (13.0%)
+    frag       = exec 326.1 (60.8%) + idle 35.7 (6.7%) + stall 104.6 (19.5%)
+
+MiniMind3 is 74.3% frag and 25.7% CPU, so **this model is GPU-bound** and the
+draw-cutting levers that paid there are worth less here.  What scales with the
+model: weight bytes 2.0x, draws 1.93x (260 against 135), exec 3.27x, fragment
+time 3.41x, stall 4.49x, CPU round trip 1.47x.
+
+| stage | frag | exec | class |
+|---|---:|---:|---|
+| head (42 tiles) | 119.1 | 94.3 | **fetch-bound** |
+| ffn gate | 107.8 | 79.6 | TMU-latency (20% stall) |
+| w2 | 101.0 | 51.9 | TMU-latency (37% stall) |
+| conv (8 layers) | 80.0 | 60.6 | issue-bound |
+| attention (6 layers) | 34.3 | 28.1 | issue-bound |
+
+### The head is bandwidth, and it is the floor
+
+64402 rows tiled 42 times, **65.9 MB of weights a token at 553 MB/s = ~120 ms**
+(the board's measured fetch ceiling is 0.8-1.0 GB/s).  QPU idle inside those
+draws is 0.25 ms of 119, and each tile samples a *different* weight texture, so
+neither a viewport merge nor a bigger-tile repack can pay: 2048-row tiles would
+give 32 jobs, ~7 ms of CPU and 0 ms of GPU.  qkv never pairs on this model --
+`QKV_PAIR=1` leaves the formats line at `qkv_pair 0` and the draw count at 260,
+because the pair kernel is INT8/T3 only -- so the q4 qkv is unpaired at every
+geometry.
+
+### Three things measured and closed
+
+- **The 210 ms "outside" is 57% the head's `glFinish`** (119.8 ms waiting on
+  42 tiles that are still shading), plus **71.5 ms from the conv block's three
+  elementwise draws** (issued with raw `glDrawArrays`, so they are in no scope
+  and their exposure is the *dependency*, not the accounting), 6.9 ms of logits
+  read-back and 11.9 ms of embedding/bind.  Routing the conv draws through
+  `draw_tri` moves the `draw` column and **not the wall** -- do not "fix" it
+  for speed.
+- **`PROG_CACHE`** (off by default): the logits selector regenerates the whole
+  GLSL and hashes it on every one of the 42 tiles, 0.5-0.7 ms a tile,
+  **27.4 -> 2.9 ms of CPU a token**, bit-exact, 5 of 5 arms.  The wall does not
+  move because it hides under the head's fragment time; it is worth keeping only
+  as a preview of what a CPU-bound configuration would need.
+- **The w2/wo stall is the TMU result latency of the X and W fetches**, and
+  scheduling cannot cut it: 15 of 16 loads have a load-to-use distance of **one
+  instruction**, and the driver had already hoisted the residual fetch 56
+  instructions ahead.  Hoisting the residual in source loses 3% of fragment time;
+  prefetching the next group's P pair loses 2%; hoisting the loop-invariant
+  uniforms shortens the text by 0.4% and moves neither exec nor stall.  Cutting
+  it needs **fewer fetches per MAC**, which is the structural change the missing
+  MRT refuses (see the four-row result in benchmarks.md).
+
+### The conv block, kernel by kernel (2026-12-02)
+
+Per layer on the board (`CONV_PROF=1 LAYER_PROFILE=1 PERFCNT=1`, ms): in_proj
+is three 1280-row draws at **3.55 / 3.94 / 3.94** (frag 2.26 each), out_proj
+**4.76** (frag 3.03), and the three elementwise passes -- the `B*x` gate
+multiply, the 3-tap convolution and the `C*conv` multiply -- are **1.59 / 1.48 /
+1.54 with a fragment time of 0.06 each**.  Eight layers: wall 166.4, frag 80.0,
+exec 60.6, idle 9.3, stall 10.0.
+
+That 0.06 ms of work against 1.5 ms of wall is the whole story of the block:
+the three elementwise passes are **pure latency**, not arithmetic, which is why
+`CONV_SKIP` removed 79.4 ms of wall by removing 80 ms of fragment time -- they
+are almost entirely exposed.
+
+**Folding one of them was tried and is not a win.**  `CONV_FOLD` moved the
+`C*conv` multiply into the convolution's own draw (a fifth sampler, so the
+separate draw disappears): draws 260 -> 252, the conv stage 7 -> 6 draws, frag
+10.0 unchanged, exec 7.57 unchanged, and the wall A/B read 537.5 / 539.8 / 564.7
+against 535.1 / 541.0 / 635.4 -- no resolvable change.  The board PPL moved
+19.9663 -> 19.4311 while the laptop stayed at 19.4016 exactly, so the fold is
+bit-identical on the Intel path and a rail change on VC4.  A numerics change
+with no time against it is not worth a switch, so the code was reverted and only
+this measurement is kept.
+
+At 0.06 ms of fragment time a pass, the conv block's elementwise work is below
+anything this project can measure end to end; what costs is the **in_proj and
+out_proj matvecs** (7.49 and 4.76 ms a layer), and they are the same
+fetch-latency-bound shape as qkv.

@@ -12,7 +12,9 @@
 #include "xformat.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 GLuint GPU::ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs){
@@ -36,27 +38,64 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
             if (ffn_pair_a_.tex == 0 || ffn_pair_a_.w != hidden) ffn_pair_a_ = make_target(hidden, 1);
             if (ffn_h_a_.tex == 0 || ffn_h_a_.w != aw) ffn_h_a_ = make_target(aw, 1);
             const bool wr = w13.has_row_scale();
+            // Split the FFN family: pair_fused (the matvec strip can reach) and
+            // the pointwise swiglu (it cannot).  The parent LAYER_PROFILE mark
+            // already owns the monitor, so close its region, bracket each draw,
+            // then re-arm the parent for its tail.  Off unless LAYER_PROFILE
+            // and PERFCNT ask for it.
+            static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
+            auto sub_pt = Clock::now();
+            long sub_d0 = (long)draws();
+            auto sub_begin = [&](const char*) {
+                if (!subprof) return;
+                sync();
+                unsigned long long i, f, e, q;
+                pc_stage_end(i, f, e, q);   // close the parent/previous region
+                pc_stage_begin();
+                sub_pt = Clock::now();
+                sub_d0 = (long)draws();
+            };
+            auto sub_end = [&](const char* name) {
+                if (!subprof) return;
+                sync();
+                const auto now = Clock::now();
+                const double ms = elapsed_ms(sub_pt, now);
+                unsigned long long i = 0, f = 0, e = 0, q = 0;
+                const bool have = pc_stage_end(i, f, e, q);
+                const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
+                fprintf(stderr, "PROF_FFN %s wall=%.4f draws=%ld", name, ms,
+                        (long)draws() - sub_d0);
+                if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
+                                  (double)f * to, (double)e * to, (double)i * to, q);
+                fprintf(stderr, "\n");
+                pc_stage_begin();           // re-arm the parent for its tail
+                sub_pt = now;
+                sub_d0 = (long)draws();
+            };
+            sub_begin("pair_fused");
             GLuint p = x_q8_pair_fused(hidden, w13.cols, wr);
             bind_fbo(ffn_pair_a_.fbo);
-            glViewport(0, 0, hidden, 1);
+            viewport(0, 0, hidden, 1);
             use_program(p);
             bind_tex(0, w13.tex);
             set_sampler(p, "W", 0);
             bind_tex(1, x);
             set_sampler(p, "X", 1);
-            glUniform1f(uloc(p, "ws"), w13.scale);
+            uniform1f(uloc(p, "ws"), w13.scale);
             if (wr) { bind_tex(2, w13.row_scale_tex); set_sampler(p, "WS", 2); }
             setup_attrib(p);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            draw_tri();
+            sub_end("pair_fused");
             GLuint ps = x_swiglu_pair(hidden, hs);
             bind_fbo(ffn_h_a_.fbo);
-            glViewport(0, 0, aw, 1);
+            viewport(0, 0, aw, 1);
             use_program(ps);
             bind_tex(0, ffn_pair_a_.tex);
             set_sampler(ps, "A", 0);
             setup_attrib(ps);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-            if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+            draw_tri();
+            sub_end("swiglu_pair");
+            if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
             else layer_finish("NF_FFN");
             ffn_sync();
             return ffn_h_a_.tex;
@@ -65,8 +104,57 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
         return swiglu_fused(ffn_a_, hidden, hs);
     }
 
+GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        const int aw = x_texels(n1 + n2, ffn_fmt_);
+        if (ffn_hm_.tex == 0 || ffn_hm_.w != aw) ffn_hm_ = make_target(aw, 1);
+        GLuint p = x_ffn_merged_swiglu(n1, n2, w1a.cols, hs);
+        bind_fbo(ffn_hm_.fbo);
+        viewport(0, 0, aw, 1);
+        use_program(p);
+        bind_tex(0, w1a.tex); set_sampler(p, "W1A", 0);
+        bind_tex(1, w3a.tex); set_sampler(p, "W2A", 1);
+        bind_tex(2, w1b.tex); set_sampler(p, "W1B", 2);
+        bind_tex(3, w3b.tex); set_sampler(p, "W2B", 3);
+        bind_tex(4, x);       set_sampler(p, "X", 4);
+        uniform1f(uloc(p, "ws1a"), w1a.scale);
+        uniform1f(uloc(p, "ws2a"), w3a.scale);
+        uniform1f(uloc(p, "ws1b"), w1b.scale);
+        uniform1f(uloc(p, "ws2b"), w3b.scale);
+        setup_attrib(p);
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return ffn_hm_.tex;
+}
+
+void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint residual,
+                            Target& out, XFormat xf){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
+        const int rw = (w2a.rows + 1) / 2;
+        if (out.tex == 0 || out.w != rw) out = make_target(rw, 1);
+        GLuint p = x_matvec_add_merged(w2a.rows, w2a.cols, xf);
+        bind_fbo(out.fbo);
+        viewport(0, 0, rw, 1);
+        use_program(p);
+        bind_tex(0, w2a.tex); set_sampler(p, "WA", 0);
+        bind_tex(1, w2b.tex); set_sampler(p, "WB", 1);
+        bind_tex(2, x);       set_sampler(p, "X", 2);
+        bind_tex(3, residual);set_sampler(p, "R", 3);
+        uniform1f(uloc(p, "wsa"), w2a.scale);
+        uniform1f(uloc(p, "wsb"), w2b.scale);
+        setup_attrib(p);
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_MAT");
+        ffn_sync();
+}
+
 void GPU::ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         static const bool pair_env = !(env_zero("FFN_PAIR"));
         // The paired shader assumes int8 weights; q4/i16 keep the old path.
         // It also assumes the *q16 pair* hidden layout: `matvec_i4_pair` and
@@ -146,12 +234,12 @@ GLuint GPU::swiglu_2row(Target& src, int hidden, Target& out, int hs){
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         GLuint p = x_swiglu_2row(hidden, hs);
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -162,13 +250,13 @@ GLuint GPU::swiglu_split(Target& a, Target& b){
         if (ffn_h_.tex == 0 || ffn_h_.w != aw) ffn_h_ = make_target(aw, 1);
         GLuint p = x_swiglu(a.w, false);
         bind_fbo(ffn_h_.fbo);
-        glViewport(0, 0, ffn_h_.w, 1);
+        viewport(0, 0, ffn_h_.w, 1);
         use_program(p);
         bind_tex(0, a.tex); set_sampler(p, "A", 0);
         bind_tex(1, b.tex); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return ffn_h_.tex;
@@ -179,43 +267,81 @@ GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
         if (ffn_h_.tex == 0 || ffn_h_.w != aw) ffn_h_ = make_target(aw, 1);
         GLuint p = x_swiglu(hidden, true, hs);
         bind_fbo(ffn_h_.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return ffn_h_.tex;
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int aw = x_texels(rows, ffn_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
         GLuint p = x_q8_pair_swiglu(rows, w1.cols, wr, hs);
+        // The dense FFN on MiniMind is this pair_swiglu chunk, not the
+        // pair_fused + pointwise-swiglu pair: SHADER_TIME shows xq8ps_1216_768,
+        // and both FFN draws are chunks of it.  Bracket the chunk's setup+draw
+        // so the family's stall can be attributed.  Off unless LAYER_PROFILE
+        // and PERFCNT ask for it.
+        static const bool subprof = env_set("LAYER_PROFILE") && pc_available();
+        auto sub_pt = Clock::now();
+        long sub_d0 = (long)draws();
+        auto sub_begin = [&]() {
+            if (!subprof) return;
+            sync();
+            unsigned long long i, f, e, q;
+            pc_stage_end(i, f, e, q);   // close the parent/previous region
+            pc_stage_begin();
+            sub_pt = Clock::now();
+            sub_d0 = (long)draws();
+        };
+        auto sub_end = [&]() {
+            if (!subprof) return;
+            sync();
+            const auto now = Clock::now();
+            const double ms = elapsed_ms(sub_pt, now);
+            unsigned long long i = 0, f = 0, e = 0, q = 0;
+            const bool have = pc_stage_end(i, f, e, q);
+            const double to = 1.0 / (pc_qpus() * (double)pc_mhz() * 1000.0);
+            fprintf(stderr, "PROF_FFN pair_swiglu wall=%.4f draws=%ld", ms,
+                    (long)draws() - sub_d0);
+            if (have) fprintf(stderr, " frag=%.4f exec=%.4f idle=%.4f quads=%llu",
+                              (double)f * to, (double)e * to, (double)i * to, q);
+            fprintf(stderr, "\n");
+            pc_stage_begin();           // re-arm the parent for its tail
+            sub_pt = now;
+            sub_d0 = (long)draws();
+        };
+        sub_begin();
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(p);
         bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
         bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
         bind_tex(2, x); set_sampler(p, "X", 2);
-        glUniform1f(uloc(p, "ws1"), w1.scale);
-        glUniform1f(uloc(p, "ws2"), w3.scale);
+        uniform1f(uloc(p, "ws1"), w1.scale);
+        uniform1f(uloc(p, "ws2"), w3.scale);
         if (wr) {
             bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
             bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
         }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        sub_end();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         if (out.tex == 0 || out.w != rows) out = make_target(rows, 1);
         GLuint p = x_q8_gate2(rows, w1.cols);
         bind_fbo(out.fbo);
@@ -223,21 +349,22 @@ GLuint GPU::ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int 
         bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
         bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
         bind_tex(2, x2); set_sampler(p, "X", 2);
-        glUniform1f(uloc(p, "ws1"), w1.scale);
-        glUniform1f(uloc(p, "ws2"), w3.scale);
+        uniform1f(uloc(p, "ws1"), w1.scale);
+        uniform1f(uloc(p, "ws2"), w3.scale);
         setup_attrib(p);
         for (int x0 = 0; x0 < rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, rows - x0);
-            glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            viewport(x0, 0, w, 1);
+            draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
     }
 
 GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, int rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         if (out.tex == 0 || out.w != rows) out = make_target(rows, 1);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
         // The weight half is the table's answer, the adapter names the text:
@@ -265,11 +392,11 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
         if (w1.type == WeightType::INT4) {
             bind_tex(3, w1.q4_param_tex); set_sampler(p, "P1", 3);
             bind_tex(4, w3.q4_param_tex); set_sampler(p, "P2", 4);
-            glUniform1f(uloc(p, "ps1"), w1.q4_param_scale);
-            glUniform1f(uloc(p, "ps2"), w3.q4_param_scale);
+            uniform1f(uloc(p, "ps1"), w1.q4_param_scale);
+            uniform1f(uloc(p, "ps2"), w3.q4_param_scale);
         } else {
-            glUniform1f(uloc(p, "ws1"), w1.scale);
-            glUniform1f(uloc(p, "ws2"), w3.scale);
+            uniform1f(uloc(p, "ws1"), w1.scale);
+            uniform1f(uloc(p, "ws2"), w3.scale);
             if (wr) {
                 bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
                 bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
@@ -278,10 +405,10 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
         setup_attrib(p);
         for (int x0 = 0; x0 < rows; x0 += kDrawCap) {
             const int w = min(kDrawCap, rows - x0);
-            glViewport(x0, 0, w, 1);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            viewport(x0, 0, w, 1);
+            draw_tri();
         }
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -289,14 +416,30 @@ GLuint GPU::ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, 
 
 // Paired gate matvec + swiglu for one FFN chunk.
 GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, Target& pair_buf, Target& out, int hs){
+        const bool i4 = (w1.type == WeightType::INT4);
+        // The two-pass q4 gate is the packed-nibble matvec_i4_pair, which reads
+        // cols/8 RGBA8 texels; the default Q4_FMT=rgba4 view uploads cols/4
+        // RGBA4 texels, so FFN_FUSE=0 on a 4-bit matrix used to answer with the
+        // wrong layout: PPL 29854.5577 against 327.7156 on the packed view
+        // (2026-12-03, MiniMind3 q4).  Refuse rather than answer with garbage;
+        // FFN_FUSE=0 keeps its q8 arm, and the q4 two-pass path exists only
+        // with Q4_FMT=0.  The fused 4x4 gate is the default and the only q4
+        // gate kernel on the board.
+        if (i4 && w1.fmt4) {
+                fprintf(stderr, "FFN_FUSE=0 has no q4 gate kernel for the 4-bit "
+                                "view (the packed matvec_i4_pair reads another "
+                                "texture layout); set Q4_FMT=0 to A/B the q4 "
+                                "two-pass path.  Refusing instead of answering "
+                                "with the wrong layout.\n");
+                abort();
+        }
         if (pair_buf.tex == 0 || pair_buf.w != hidden) pair_buf = make_target(hidden, 1);
         const int aw = x_texels(hidden, ffn_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
-        const bool i4 = (w1.type == WeightType::INT4);
         const bool wr = !i4 && w1.has_row_scale() && w3.has_row_scale();
         GLuint pp = i4 ? x_i4_pair(hidden, w1.cols) : x_q8_pair(hidden, w1.cols, wr);
         bind_fbo(pair_buf.fbo);
-        glViewport(0, 0, hidden, 1);
+        viewport(0, 0, hidden, 1);
         use_program(pp);
         bind_tex(0, w1.tex);
         set_sampler(pp, "W1", 0);
@@ -309,29 +452,29 @@ GLuint GPU::ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, T
             set_sampler(pp, "P1", 3);
             bind_tex(4, w3.q4_param_tex);
             set_sampler(pp, "P2", 4);
-            glUniform1f(uloc(pp, "ps1"), w1.q4_param_scale);
-            glUniform1f(uloc(pp, "ps2"), w3.q4_param_scale);
+            uniform1f(uloc(pp, "ps1"), w1.q4_param_scale);
+            uniform1f(uloc(pp, "ps2"), w3.q4_param_scale);
         } else {
-            glUniform1f(uloc(pp, "ws1"), w1.scale);
-            glUniform1f(uloc(pp, "ws2"), w3.scale);
+            uniform1f(uloc(pp, "ws1"), w1.scale);
+            uniform1f(uloc(pp, "ws2"), w3.scale);
             if (wr) {
                 bind_tex(3, w1.row_scale_tex); set_sampler(pp, "WS1", 3);
                 bind_tex(4, w3.row_scale_tex); set_sampler(pp, "WS2", 4);
             }
         }
         setup_attrib(pp);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
 
         GLuint ps = x_swiglu_pair(hidden, hs);
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(ps);
         bind_tex(0, pair_buf.tex);
         set_sampler(ps, "A", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -354,13 +497,13 @@ void GPU::matvec_pair_to_row(const Mat& m, GLuint x, Target& out, int row){
         bind_tex(1, x);     set_sampler(p, "X", 1);
         // The pair kernel names its scale uniform "ws" and reads the row plane
         // through wsr2() like every other wrow kernel.
-        glUniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "ws"), m.scale);
         if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
         setup_attrib(p);
         for (int x0 = 0; x0 < tw; x0 += kDrawCap) {
                 const int w = min(kDrawCap, tw - x0);
-                glViewport(x0, row, w, 1);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                viewport(x0, row, w, 1);
+                draw_tri();
         }
         layer_finish("NF_MAT");
 }
@@ -372,12 +515,12 @@ GLuint GPU::swiglu_pair2row(Target& src, int hidden, Target& out, int hs){
                           (hs ? "_h" + to_string(hs) : ""),
                           ::swiglu_pair2row(hidden, ffn_fmt_, hs));
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(p);
         bind_tex(0, src.tex); set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
@@ -399,14 +542,48 @@ GLuint GPU::ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden
         return swiglu_pair2row(ab, hidden, out, hs);
 }
 
+// The skip_env switches are process constants and layer_finish runs on every
+// decode draw.  Cache by name without spelling getenv("NF_...") here: the
+// switch inventory only knows the registry's names, and the dynamic getenv
+// this replaces was invisible to it.
+static bool env_flag_cached(const char* name) {
+        if (!name) return false;
+        static std::unordered_map<std::string, bool> cache;
+        auto it = cache.find(name);
+        if (it != cache.end()) return it->second;
+        const bool v = getenv(name) != nullptr;
+        cache.emplace(name, v);
+        return v;
+}
+
 void GPU::layer_finish(const char* skip_env){
-        bool skip = skip_env && getenv(skip_env);
-        if (skip_env && layer_fast_finish_ && !getenv("LAYER_SAFE_FINISH")) {
-            string s(skip_env);
-            if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT") skip = true;
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
+        struct Fin { GPU* g; bool on; unsigned long long t; ~Fin() {
+            if (!on) return;
+            const unsigned long long d = cpu_ns_now() - t;
+            g->cpu_finish_ns_ += d; ++g->cpu_finish_calls_;
+            g->cpu_cat_finish_ns_[g->cpu_cat_] += d; ++g->cpu_cat_finish_calls_[g->cpu_cat_];
+        } } fin{this, prof, t0};
+        bool skip = skip_env && env_flag_cached(skip_env);
+        if (skip_env && layer_fast_finish_) {
+            static const bool safe_finish = getenv("LAYER_SAFE_FINISH") != nullptr;
+            if (!safe_finish) {
+                string s(skip_env);
+                if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT") skip = true;
+            }
         }
         if (skip) return;
         if (needs_finish()) { glFlush(); glFinish(); }
+    }
+
+void GPU::ffn_flush() {
+        if (!cpu_prof()) { glFlush(); return; }
+        const unsigned long long t0 = cpu_ns_now();
+        glFlush();
+        const unsigned long long d = cpu_ns_now() - t0;
+        cpu_finish_ns_ += d; ++cpu_finish_calls_;
+        cpu_cat_finish_ns_[cpu_cat_] += d; ++cpu_cat_finish_calls_[cpu_cat_];
     }
 
 GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
@@ -414,18 +591,18 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         GLuint p = x_i4_pair_swiglu(rows, w1.cols, hs, w1.fmt4);
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(p);
         bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
         bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
         bind_tex(2, x); set_sampler(p, "X", 2);
         bind_tex(3, w1.q4_param_tex); set_sampler(p, "P1", 3);
         bind_tex(4, w3.q4_param_tex); set_sampler(p, "P2", 4);
-        glUniform1f(uloc(p, "ps1"), w1.q4_param_scale);
-        glUniform1f(uloc(p, "ps2"), w3.q4_param_scale);
+        uniform1f(uloc(p, "ps1"), w1.q4_param_scale);
+        uniform1f(uloc(p, "ps2"), w3.q4_param_scale);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        draw_tri();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;

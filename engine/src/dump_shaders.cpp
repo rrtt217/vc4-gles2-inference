@@ -3,6 +3,7 @@
 #include "dump_shaders.h"
 
 #include "gpu.h"
+#include "kernel_gen.h"
 #include "shaders.h"
 
 #include <algorithm>
@@ -73,35 +74,72 @@ vector<Case> cases() {
 
     // --- q8 matvec family: the shapes the engine actually asks for
     // (qkv 1536, logits 6400, FFN 2432, hidden 768; cols = dim 768).
-    add(v, "matvec_q8_1536x768_i16_2", [] { return matvec_q8(1536, 768, I16_2, I24_1); });
+    add(v, "matvec_q8_1536x768_i16_2", [] { KMatvec s = kg_q8_single_row(1536, 768, I24_1, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
     add(v, "matvec_q8_1536x768_i16_2_projf32",
-        [] { return matvec_q8(1536, 768, I16_2, XFormat::F32); });
-    add(v, "matvec_q8_6400x768_i16_2", [] { return matvec_q8(6400, 768, I16_2, I24_1); });
-    add(v, "matvec_q8_2432x768_i8_4", [] { return matvec_q8(2432, 768, I8_4, I24_1); });
-    add(v, "matvec_q8_2432x768_i16_1", [] { return matvec_q8(2432, 768, I16_1, I24_1); });
+        [] { KMatvec s = kg_q8_single_row(1536, 768, XFormat::F32, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_6400x768_i16_2", [] { KMatvec s = kg_q8_single_row(6400, 768, I24_1, false); s.act=I16_2; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_2432x768_i8_4", [] { KMatvec s = kg_q8_single_row(2432, 768, I24_1, false); s.act=I8_4; s.strip=1; return kg_matvec(s); });
+    add(v, "matvec_q8_2432x768_i16_1", [] { KMatvec s = kg_q8_single_row(2432, 768, I24_1, false); s.act=I16_1; s.strip=1; return kg_matvec(s); });
     // The chunked prefill's batched kernel (P1, task-13): matvec_q8's text with
     // the input row from gl_FragCoord.y.  Its own line in the golden file, so a
     // change to either kernel's arithmetic is visible in both.
     add(v, "matvec_q8_batch_768x768_i16_2",
-        [] { return matvec_q8_batch(768, 768, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 768, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     // No per-row-scale (wrow) entry: its unsigned scale decode carries no rail
     // fold and check_q16_decode.sh counts decodes against folds per line, which
     // is also why matvec_q8's own wrow form is not registered here.  The wrow
     // text is wrow_scale()'s, shared verbatim with that kernel.
     add(v, "matvec_q8_batch_64x768_i16_2",
-        [] { return matvec_q8_batch(64, 768, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(64, 768, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_batch_768x3072_i16_2",
-        [] { return matvec_q8_batch(768, 3072, I16_2, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 3072, I16_2, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_batch_768x768_i24_1",
-        [] { return matvec_q8_batch(768, 768, XFormat::I24_1, I24_1); });
+        [] { KMatvec s = kg_q8_batch(768, 768, XFormat::I24_1, I24_1, false); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "matvec_q8_pair_2432x768_i16_2", [] { return matvec_q8_pair(2432, 768, I16_2); });
     add(v, "matvec_q8_pair_2432x768_i8_4", [] { return matvec_q8_pair(2432, 768, I8_4); });
-    add(v, "matvec_q8_pair_logits_6400x768_i16_2",
-        [] { return matvec_q8_pair_logits(6400, 768, I16_2); });
-    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl",
-        [] { return matvec_q8_pair_swiglu(2432, 768, I16_2, true); });
-    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_gen",
-        [] { return matvec_q8_pair_swiglu(2432, 768, I16_2, false); });
+    add(v, "matvec_q8_pair_logits_6400x768_i16_2", [] {
+        KMatvec s = kg_q8_pair_logits(6400, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
+    });
+    // An odd vocabulary tile had no entry, and the gate refused the count, so
+    // the table could not see why void1/opus/minecraft died.  Count reads 211.
+    add(v, "matvec_q8_pair_logits_259x640_i16_2", [] {
+        KMatvec s = kg_q8_pair_logits(259, 640, false); s.strip = 1; return kg_matvec(s);
+    });
+    // The third lane (LOGITS_R3) is off by default, and the digest set is the
+    // text the shipped paths emit: with the switch unset this table stays at
+    // 211 programs / 11325 bytes.  With it set, the three-row body is digested
+    // too, so a change to it is a text change like any other.
+    // QKV_R3 is off by default too, and the digest set is the shipped text:
+    // with the switch unset this table stays at 211 programs / 11325 bytes.
+    // With it set, the qkv triple kernel and one consumer of the plane are
+    // digested, so a change to either is a text change like any other.
+    if (env_flag("QKV_R3")) {
+        add(v, "matvec_q8_triple_logits_qkv_1536x768_k1", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 1; s.lean = true;
+            return kg_matvec(s);
+        });
+    }
+    if (env_flag("LOGITS_R3")) {
+        add(v, "matvec_q8_triple_logits_1536x768_i16_2", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 2; s.lean = true;
+            return kg_matvec(s);
+        });
+        add(v, "matvec_q8_triple_logits_1536x768_i16_2_plain", [] {
+            KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 1;
+            return kg_matvec(s);
+        });
+    }
+    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_inl", [] {
+        KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0); s.strip = 1; s.lean = true; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_pair_swiglu_2432x768_i16_2_gen", [] {
+        KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0); s.inline_decode = false; s.strip = 1;
+        return kg_matvec(s);
+    });
     add(v, "matvec_q8_gate2_2432x768", [] { return matvec_q8_gate2(2432, 768); });
     add(v, "matvec_q8_p2_768x768", [] { return matvec_q8_p2(768, 768); });
     add(v, "matvec_q8_gate2_p2_2432x768", [] { return matvec_q8_gate2_p2(2432, 768); });
@@ -110,16 +148,57 @@ vector<Case> cases() {
         [] { return matvec_q8_p2_add(768, 768, I16_1); });
     add(v, "p2_split_768_i16_1", [] { return p2_split(768, I16_1); });
     add(v, "p2_split_768_i16_2", [] { return p2_split(768, I16_2); });
-    add(v, "matvec_q8_pair_fused_2432x768_i16_2",
-        [] { return matvec_q8_pair_fused(2432, 768, I16_2); });
-    add(v, "matvec_q8_add_768x768_i16_2_i16_1",
-        [] { return matvec_q8_add(768, 768, I16_2, I16_1, I16_1); });
-    add(v, "matvec_q8_add_768x768_i8_4_i16_1",
-        [] { return matvec_q8_add(768, 768, I8_4, I16_1, I16_1); });
-    add(v, "matvec_q8_add_pair_768x768_i16_2_inl",
-        [] { return matvec_q8_add_pair(768, 768, I16_2, I16_2, I16_2, true); });
-    add(v, "matvec_q8_add_pair_768x768_i16_2_gen",
-        [] { return matvec_q8_add_pair(768, 768, I16_2, I16_2, I16_2, false); });
+    add(v, "matvec_q8_pair_fused_2432x768_i16_2", [] {
+        KMatvec s = kg_q8_pair_fused(2432, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_q8_add(768, 768, false); s.act=I16_2; s.strip=1; return kg_matvec(s);
+    });
+    // The context-row add had no entry at all (the 2026-12-03 gap list missed
+    // it): a kernel the encoder-decoder's u_enc_wo draws, invisible to the
+    // table.  It has one now, which is why the count reads 208.
+    add(v, "matvec_q8_add_xrow_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_q8_add_xrow(768, 768, false); s.act = I16_2; s.res = I16_1;
+        s.out = I16_1; s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_768x768_i8_4_i16_1", [] {
+        KMatvec s = kg_q8_add(768, 768, false); s.act=I8_4; s.strip=1; return kg_matvec(s);
+    });
+    // The generic arm had NO entry: the table only ever pinned the inline
+    // (I16_2, I16_1, I16_1) triple, which is why the first q8 campaign could
+    // delete the builder and leave every q24 residual dead.  One entry, so the
+    // form is visible; the count reads 209.
+    add(v, "matvec_q8_add_896x896_i16_2_i24_1", [] {
+        KMatvec s = kg_q8_add(896, 896, false); s.act = I16_2; s.res = I24_1;
+        s.out = I24_1; s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_pair_768x768_i16_2_inl", [] {
+        KMatvec s = kg_q8_add_pair(768, 768, false, false); s.strip = 1; s.lean = true; return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_pair_768x768_i16_2_gen", [] {
+        KMatvec s = kg_q8_add_pair(768, 768, false, false); s.inline_decode = false; s.strip = 1;
+        return kg_matvec(s);
+    });
+    // The row-scale form had no entry: its gate was false, so the table could
+    // not see the arm feng q8 and void1 q8r draw every layer.  Count reads 210.
+    add(v, "matvec_q8_add_pair_448x448_i16_2_wr", [] {
+        KMatvec s = kg_q8_add_pair(448, 448, true, false); s.strip = 1;
+        return kg_matvec(s);
+    });
+    // The FFN_MERGE families (probe switch, off by default) had no entry at all:
+    // two kernels the switch runs every layer and the digest table could not
+    // see.  They are the generator's now, at K=1 (their main is two chunk
+    // loops, so they have no strip axis).
+    add(v, "matvec_q8_pair_swiglu_merged_1216x1216x768_i16_2", [] {
+        KMatvec s = kg_q8_pair_swiglu_merged(1216, 1216, 768, I16_2, 0); s.strip = 1;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_q8_add_pair_merged_768x1216_i16_2", [] {
+        KMatvec s = kg_q8_add_pair_merged(768, 1216, I16_2, I16_2, I16_2); s.strip = 1;
+        return kg_matvec(s);
+    });
 
     // --- 2-bit ternary weights (dtype 7).  Two shapes: the FFN gate's 4096 rows
     // tile into four, the qkv's 1280 into two, and the residual add takes both
@@ -131,11 +210,13 @@ vector<Case> cases() {
     add(v, "matvec_t3_add_1024x1024_i16_2_i16_1",
         [] { return matvec_t3_add(1024, 1024, I16_2, I16_1, I16_1, true, 1024, 1); });
     add(v, "matvec_t3_pair_1280x1024_i16_2_t640x1",
-        [] { return matvec_t3_pair(1280, 1024, I16_2, true, 640, 1); });
+        [] { KMatvec s = kg_t3_pair(1280, 1024, I16_2, true, 640, 1); s.strip = 1;
+             return kg_matvec(s); });
     add(v, "swiglu_pair2row_4096_i16_2",
         [] { return swiglu_pair2row(4096, I16_2, 0); });
     add(v, "matvec_t3_add_pair_1024x1024_i16_2_i16_2",
-        [] { return matvec_t3_add_pair(1024, 1024, I16_2, I16_2, I16_2, true, 512, 1); });
+        [] { KMatvec s = kg_t3_add_pair(1024, 1024, I16_2, I16_2, I16_2, true, 512, 1);
+             s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_t3_gate2_p2_1280x1024_t640x1",
         [] { return matvec_t3_gate2_p2(1280, 1024, true, 640, 1); });
     add(v, "matvec_t3_p2_add_1024x1024_i16_2_t512x1",
@@ -144,40 +225,64 @@ vector<Case> cases() {
         [] { return matvec_t3_p2_add_p2(1024, 1024, true, 512, 1); });
 
     // --- i16 weights (legacy precision, still loadable)
-    add(v, "matvec_i16_6400x768_i16_2", [] { return matvec_i16(6400, 768, I16_2, I24_1); });
+    add(v, "matvec_i16_6400x768_i16_2", [] { KMatvec s = kg_i16_row(6400, 768, I16_2, I24_1); s.strip=1; return kg_matvec(s); });
     add(v, "matvec_i16_add_1536x768_i16_2_i16_1",
-        [] { return matvec_i16_add(1536, 768, I16_2, I16_1, I16_1); });
+        [] { KMatvec s = kg_i16_add(1536, 768, I16_2, I16_1, I16_1); s.strip=1; return kg_matvec(s); });
 
     // --- q4
-    add(v, "matvec_i4_6400x768_i16_2_inl", [] { return matvec_i4(6400, 768, I16_2, I24_1, true); });
-    add(v, "matvec_i4_6400x768_i16_2_gen", [] { return matvec_i4(6400, 768, I16_2, I24_1, false); });
-    add(v, "matvec_i4_add_768x768_i16_2_i16_1",
-        [] { return matvec_i4_add(768, 768, I16_2, I16_1, I16_1); });
-    add(v, "matvec_i4_pair_2432x768_i16_2",
-        [] { return matvec_i4_pair(2432, 768, I16_2); });
-    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_inl",
-        [] { return matvec_i4_pair_swiglu(2432, 768, I16_2, true); });
-    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_gen",
-        [] { return matvec_i4_pair_swiglu(2432, 768, I16_2, false); });
-    add(v, "matvec_i4_add_pair_768x768_i16_2_inl",
-        [] { return matvec_i4_add_pair(768, 768, I16_2, I16_2, I16_2, true); });
-    add(v, "matvec_i4_add_pair_768x768_i16_2_gen",
-        [] { return matvec_i4_add_pair(768, 768, I16_2, I16_2, I16_2, false); });
+    add(v, "matvec_i4_6400x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_row(6400, 768, I16_2, I24_1, true, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_6400x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_row(6400, 768, I16_2, I24_1, false, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_768x768_i16_2_i16_1", [] {
+        KMatvec s = kg_q4_add(768, 768, I16_2, I16_1, I16_1, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_2432x768_i16_2", [] {
+        KMatvec s = kg_q4_pair(2432, 768, I16_2, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_pair_swiglu(2432, 768, I16_2, true, 0, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_pair_swiglu_2432x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_pair_swiglu(2432, 768, I16_2, false, 0, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_pair_768x768_i16_2_inl", [] {
+        KMatvec s = kg_q4_add_pair(768, 768, I16_2, I16_2, I16_2, true, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "matvec_i4_add_pair_768x768_i16_2_gen", [] {
+        KMatvec s = kg_q4_add_pair(768, 768, I16_2, I16_2, I16_2, false, gpu_q4_shift()); s.strip = 1;
+        return kg_matvec(s); });
     // The q4 two-position family (4-bit view only), the same shapes as q8's.
     add(v, "matvec_i4_gate2_p2_2432x768",
-        [] { return matvec_i4_gate2_p2_4x4(2432, 768); });
+        [] { KMatvec s = kg_q4_p2_gate(2432, 768); s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_i4_p2_add_768x768_i16_1",
-        [] { return matvec_i4_p2_add_4x4(768, 768, I16_1); });
+        [] { KMatvec s = kg_q4_p2_add(768, 768, I16_1); s.strip = 1; return kg_matvec(s); });
     add(v, "matvec_i4_p2_add_p2_768x768",
-        [] { return matvec_i4_p2_add_p2_4x4(768, 768); });
-    // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path.  The gate is the
-    // flat 8-wide form (byte-identical to the nested, ~43% faster on VC4).
-    add(v, "matvec_i4_pair_swiglu_4x4_1216x768_i16_2",
-        [] { return matvec_i4_pair_swiglu_4x4(1216, 768, I16_2, true, 0); });
-    add(v, "matvec_i4_pair_swiglu_4x4_2432x768_i16_2",
-        [] { return matvec_i4_pair_swiglu_4x4(2432, 768, I16_2, true, 0); });
-    add(v, "matvec_i4_4x4_1536x768_i16_2",
-        [] { return matvec_i4_4x4(1536, 768, I16_2, I24_1, true); });
+        [] { KMatvec s = kg_q4_p2_add_p2(768, 768); s.strip = 1; return kg_matvec(s); });
+    // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path, from the
+    // generator at K=1: the text is the shipped builders' byte for byte (the
+    // matrix in test_kernel_gen), and the strip axis is the emitter's.
+    add(v, "matvec_i4_pair_swiglu_4x4_1216x768_i16_2", [] {
+        KMatvec s = kg_q4_pair_swiglu4(1216, 768, I16_2, true, 0); s.strip = 1; s.q4_lean = true;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_i4_pair_swiglu_4x4_2432x768_i16_2", [] {
+        KMatvec s = kg_q4_pair_swiglu4(2432, 768, I16_2, true, 0); s.strip = 1; s.q4_lean = true;
+        return kg_matvec(s);
+    });
+    add(v, "matvec_i4_4x4_1536x768_i16_2", [] {
+        KMatvec s = kg_q4_row4(1536, 768, I16_2, I24_1, true); s.strip = 1; s.q4_lean = true;
+        return kg_matvec(s);
+    });
+    // The live residual add (w2/wo).  It had no entry, which is the gap the
+    // 2026-12-03 q4 campaign closed: a kernel the runtime draws every token and
+    // the digest table could not see.
+    add(v, "matvec_i4_add_pair_4x4_768x1216_i16_2", [] {
+        KMatvec s = kg_q4_add_pair4(768, 1216, I16_2, I16_2, I16_2, true); s.strip = 1; s.q4_lean = true;
+        return kg_matvec(s);
+    });
     add(v, "matvec_i4_add_4x4_768x1216_i16_2_i16_1",
         [] { return matvec_i4_add_4x4(768, 1216, I16_2, I16_1, I16_1); });
 
@@ -262,13 +367,12 @@ vector<Case> cases() {
     // the kernel BICROSS_FUSE=0 exists to compare against, and the reason it is
     // digested is that a fused kernel that drifts is a wrong FFN two stages
     // later with nothing in between to see.
-    add(v, "q8_mulgate_1152x384_i16_i24", [] { return matvec_q8_ffn_mulgate(1152, 384,
-                                                                          XFormat::I16_2,
-                                                                          XFormat::I24_1); });
-    add(v, "q8_mulgate_1152x384_i16_i24_wr", [] { return matvec_q8_ffn_mulgate(1152, 384,
-                                                                             XFormat::I16_2,
-                                                                             XFormat::I24_1,
-                                                                             true); });
+    add(v, "q8_mulgate_1152x384_i16_i24", [] {
+        KMatvec s = kg_q8_ffn_mulgate(1152, 384, I16_2, I24_1, false); s.strip = 1;
+        return kg_matvec(s); });
+    add(v, "q8_mulgate_1152x384_i16_i24_wr", [] {
+        KMatvec s = kg_q8_ffn_mulgate(1152, 384, I16_2, I24_1, true); s.strip = 1;
+        return kg_matvec(s); });
 
     // --- attention, one tag per layout the container can ask for
     AttnConfig c = attn_base();

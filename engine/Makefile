@@ -30,7 +30,7 @@ SHADERLIB := $(wildcard $(SRC)/shaders*.cpp)
 GPULIB := $(wildcard $(SRC)/gpu*.cpp) $(SHADERLIB) $(SRC)/glsl_io.cpp \
           $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp
 CORE := $(SRC)/engine.cpp $(SRC)/common.cpp $(SRC)/xformat.cpp $(SRC)/switches.cpp \
-        $(SHADERLIB) $(SRC)/dump_shaders.cpp $(SRC)/glsl_io.cpp \
+        $(SRC)/kernel_gen.cpp $(SHADERLIB) $(SRC)/dump_shaders.cpp $(SRC)/glsl_io.cpp \
         $(wildcard $(SRC)/gpu*.cpp) \
         $(SRC)/tokenizer.cpp $(SRC)/model.cpp $(SRC)/session.cpp $(SRC)/prefix_cache.cpp $(SRC)/lineedit.cpp $(SRC)/lineedit_layout.cpp \
         $(SRC)/sampling.cpp $(SRC)/grammar.cpp $(SRC)/gbnf.cpp $(SRC)/gbnf_full.cpp $(SRC)/schema.cpp $(SRC)/constrain.cpp $(SRC)/tools.cpp $(SRC)/ppl.cpp $(SRC)/cli.cpp $(SRC)/chat_format.cpp $(SRC)/prefix_build.cpp $(SRC)/app.cpp $(SRC)/worker.cpp $(SRC)/chat.cpp $(SRC)/chattmpl.cpp $(JINJA)
@@ -232,6 +232,15 @@ probes/matvec_probe: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.c
 probes/matvec_probe_pi: probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/matvec_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
 
+probes/i8fmt_probe: probes/i8fmt_probe.cpp
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+
+# I8_4's byte<->float round trip: is the int8 activation format the same on
+# VC4 as on Xe?  It is not (2026-12-01): the store rounds where Xe truncates
+# and the sample comes back one step high above the 128 offset.
+probes/i8fmt_probe_pi: probes/i8fmt_probe.cpp | check-cross
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/texsize_probe: probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(SRC)/common.h $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/texsize_probe.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
 
@@ -299,9 +308,140 @@ probes/vc4_draw_drop_probe: probes/vc4_draw_drop_probe.cpp probes/egl_surfaceles
 probes/vc4_draw_drop_probe_pi: probes/vc4_draw_drop_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
+# Which of the terms around a draw costs what (FBO switch, program switch,
+# uniform write, dependency), and what a merge of independent stages into one
+# job saves.  The engine's 1.25 ms a draw is this probe's decomposition.
+probes/draw_terms_probe: probes/draw_terms_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/draw_terms_probe_pi: probes/draw_terms_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# What is one draw's time made of, as a sum of named terms?  The five
+# per-draw numbers this tree has quoted (0.337, 0.72, 0.30, 0.055 and 1.0 ms)
+# are each a different sum of different terms; this probe changes one term at a
+# time around the same draw and prices the tile store, the submit, the
+# dependency wait, the clear and the shader separately.
+probes/draw_model_probe: probes/draw_model_probe.cpp probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/draw_model_probe_pi: probes/draw_model_probe.cpp probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# Can one fragment produce more than four bytes of output?  The store ceiling
+# the closed optimisations rest on, measured instead of inferred: the limits and
+# the extension list, two colour attachments and every shader spelling of a
+# second output, every render-target format the driver might accept, MSAA
+# storage, viewports, glColorMask, framebuffer fetch and gl_FragDepth -- with
+# the EGL context the engine asks for.
+probes/store_ceiling_probe: probes/store_ceiling_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/store_ceiling_probe_pi: probes/store_ceiling_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# Does a third output lane pay when it travels in the depth buffer?  The store
+# ceiling is 4 bytes of colour plus 3 of depth (store_ceiling_probe), so a
+# fragment can carry three q16 rows instead of two: colour keeps x_p2_stq(s0,s1)
+# and the third accumulator goes out as gl_FragDepth.  Renders it into an RGBA8
+# + DEPTH_COMPONENT24 FBO and compares all three rows against the shipped
+# two-row kernel and a CPU dot, then prices 2 rows against 3 on the board,
+# including the depth attachment's own cost (with and without the attachment,
+# with and without a clear before each draw) and the readback.
+probes/three_lane_probe: probes/three_lane_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/three_lane_probe_pi: probes/three_lane_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# Does the q16 encoder want to stay in the integer domain?  `floor` is five
+# instructions on this ISA (ntq_ffloor: FTOI + ITOF + FSUB + predicated FSUB +
+# MOV, because FTOI truncates toward zero), so the printed encoder spends about
+# twenty a value: the probe proves an integer tail byte-identical over all 65536
+# codes, and prices it in the four elementwise bodies it lives in (rms_norm's
+# lane scan, the swiglu, the rope writer, the residual add) on the board.
+probes/enc16_probe: probes/enc16_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/enc16_probe_pi: probes/enc16_probe.cpp probes/egl_surfaceless.h probes/matvec_bench.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
 probes/draw_cost_probe: probes/draw_cost_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
 probes/draw_cost_probe_pi: probes/draw_cost_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# Does a one-row-tall target half-fill the QPU?  The same matvec body, the same
+# fragment count, only the row placement changes (rows x 1, rows/2 x 2, rows/4 x 4).
+probes/lanefill_probe: probes/lanefill_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/lanefill_probe_pi: probes/lanefill_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
+
+# What do the per-position attention passes cost as draws (qk-norm, qrot,
+# stats) against a null draw measured the same way.
+probes/attpass_probe: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/attpass_probe_pi: probes/attpass_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/attpass_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# Does the matvec loop want to be strip-mined?  K column iterations merged into
+# K independent accumulator chains, engine decode, same pairs.
+probes/strip_probe: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/strip_probe_pi: probes/strip_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/strip_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# Uniform indirect read against a texture fetch plus a q16 decode: is the
+# design record's "raw f32 for the small vectors" one instruction or a fallback?
+probes/uniform_indirect_probe: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/uniform_indirect_probe_pi: probes/uniform_indirect_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/uniform_indirect_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# The fixed cost of one GPU job: one wide target with K viewports against K
+# target/FBO pairs, with the same total fragment count and the same real text.
+probes/thread_ab_probe: probes/thread_ab_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/thread_ab_probe_pi: probes/thread_ab_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h | check-cross $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/thread_ab_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/pairswiglu4_probe: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/pairswiglu4_probe_pi: probes/pairswiglu4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/pairswiglu4_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+probes/jobcost_probe: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/jobcost_probe_pi: probes/jobcost_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/jobcost_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# The instruction audit: the seven matvec specs the runtime asks for, timed a
+# draw each, and (VC4_DEBUG=qpu) their QPU listings parsed into nop / alu / tmu
+# / uniform counts.  kernel_gen.cpp is linked for kg_matvec_budget, the hand
+# number the measurements are compared with.
+probes/instr_audit_probe: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/instr_audit_probe_pi: probes/instr_audit_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/instr_audit_probe.cpp $(SHADERLIB) $(SRC)/kernel_gen.cpp $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+# The interleaved two-row target on the engine's own pair kernel text.
+probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/row2_real_probe_pi: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# The activation codec inside the real q8 matvec: q16 pair vs I8_4 vs a
+# u8 stream whose scale is folded into the weights (zero decode).
+probes/u8act_probe: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/u8act_probe_pi: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/u8act_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# Four output rows a fragment, now that the output can be u8 (a texel holds
+# four rows), with and without the -128 bias folded out of the loop.
+probes/rows4_probe: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(LDLIBS)
+probes/rows4_probe_pi: probes/rows4_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rows4_probe.cpp $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp $(CROSS_LDLIBS)
+
+# The streaming rate for weight bytes: fetch-only, no decode, footprint far past
+# the caches.  The decode budget's missing number.
+probes/wband_probe: probes/wband_probe.cpp probes/egl_surfaceless.h $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -o $@ $< $(LDLIBS)
+probes/wband_probe_pi: probes/wband_probe.cpp probes/egl_surfaceless.h | check-cross $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -o $@ $< $(CROSS_LDLIBS)
 
 # What each XFormat's encode and decode cost per value, from the engine's own
@@ -373,12 +513,16 @@ check: test warncheck
 	sh gate/check_target_reset.sh
 	python3 gate/check_weight_formats.py
 	python3 gate/test_mmcf_format.py
+	# The `passed 126  failed 0` (or N/N) count in server/selftest.py is whatever
+	# the server test suite currently asserts -- not a pinned criterion, so do
+	# not chase it.  The pinned gate numbers are the digest count and byte total
+	# in gate/shader_hashes.txt.
 	python3 ../server/selftest.py
 
 # The compiled tests, built and run without warncheck's forced engine rebuild:
 # `make test` is the fast loop (a few seconds), and `check` runs it first so a
 # broken unit fails before the minute-long build.
-test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format
+test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen
 	./test_lineedit
 	./test_tokenizer
 	./test_xformat
@@ -387,6 +531,7 @@ test: test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gb
 	./test_gbnf_full
 	./test_constraint
 	./test_weight_format
+	./test_kernel_gen
 
 # Warnings from src/ are a defect: -Wall -Wextra is on by default and this makes a
 # clean build an assertion rather than a hope.  Warnings from third_party/ are
@@ -422,6 +567,14 @@ test_tokenizer: tests/test_tokenizer.cpp tests/checks.h $(SRC)/tokenizer.cpp \
 # The CPU half of the X formats: x_pack's bytes are what the GLSL decoders undo,
 # so a change to one without the other is a numerics bug the shader digest cannot
 # see.  No GPU, no model.
+# The generator golden: with the shipped axes its text must equal the hand
+# written builder byte for byte (kernel_gen.h).
+test_kernel_gen: tests/test_kernel_gen.cpp tests/checks.h $(SRC)/kernel_gen.cpp \
+                $(SRC)/kernel_gen.h $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp \
+                $(SRC)/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_kernel_gen.cpp $(SRC)/kernel_gen.cpp \
+	  $(SHADERLIB) $(SRC)/xformat.cpp $(SRC)/common.cpp $(SRC)/switches.cpp -lm
+
 test_xformat: tests/test_xformat.cpp tests/checks.h $(SRC)/xformat.cpp \
               $(SRC)/common.cpp $(SRC)/switches.cpp $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) $(INCS) -o $@ tests/test_xformat.cpp $(SRC)/xformat.cpp \
@@ -470,7 +623,7 @@ test_weight_format: tests/test_weight_format.cpp tests/checks.h $(SRC)/weight_fo
 
 clean:
 	rm -rf build
-	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format
+	rm -f engine engine_mm3 engine_mm3_pi test_lineedit test_tokenizer test_xformat test_grammar test_schema test_gbnf_full test_constraint test_weight_format test_kernel_gen
 	rm -f probes/vc4_probe probes/vc4_ffn_probe probes/vc4_topk_probe probes/load_probe_pi
 	rm -f probes/matvec_probe probes/texsize_probe probes/q4fmt_probe_pi probes/glsl_probe_pi probes/q4mv_probe_pi probes/draw_probe_pi probes/packunpack_probe probes/packunpack_probe_pi probes/logits_grid_probe probes/wrow_probe probes/wrow_probe_pi probes/conv_probe probes/conv_probe_pi probes/t3mv_probe probes/t3mv_probe_pi probes/t3dec_probe probes/t3dec_probe_pi probes/t3lut_probe probes/t3lut_probe_pi probes/t3act_probe probes/t3act_probe_pi probes/rmsfuse_probe probes/rmsfuse_probe_pi probes/att_batch_probe probes/att_batch_probe_pi probes/att_out_probe probes/att_out_probe_pi \
 	rm -f probes/sumorder_probe probes/sumorder_probe_pi probes/q4mv_probe probes/progbinary_probe_pi probes/ffn2_probe_pi probes/rgba4444_probe probes/rgba4444_probe_pi

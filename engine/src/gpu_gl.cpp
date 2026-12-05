@@ -27,7 +27,7 @@
 
 vector<uint8_t> GPU::read_bytes(Target& t, int w, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -38,12 +38,12 @@ void GPU::check_program_runs(GLuint p, const string& key){
         if (getenv("NO_SHADER_SELFTEST")) return;
         if (probe_.tex == 0) probe_ = make_target(1, 1);
         bind_fbo(probe_.fbo);
-        glViewport(0, 0, 1, 1);
+        viewport(0, 0, 1, 1);
         glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         use_program(p);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         glFinish();
         vector<uint8_t> b = read_bytes(probe_, 1, 1);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -58,9 +58,15 @@ void GPU::check_program_runs(GLuint p, const string& key){
 
 void GPU::bind_tex(int unit, GLuint tex) {
         if (unit < 0 || unit > 7 || g_bound_tex[unit] == tex) return;
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, tex);
         g_bound_tex[unit] = tex;
+        if (prof) {
+            cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+            ++gl_calls_[cpu_cat_][GL_BIND];
+        }
     }
 
 // Bind a texture for a *client upload*.  `bind_tex()` skips the glActiveTexture
@@ -80,29 +86,42 @@ GLuint GPU::bound_tex(int u) { return (u >= 0 && u < 8) ? g_bound_tex[u] : 0; }
 
 void GPU::bind_fbo(GLuint fbo) {
         if (g_cur_fbo == fbo) return;
+        const bool attn_prof = cpu_prof_on_ && cpu_cat_ == CPU_ATTN;
+        const unsigned long long t0 = attn_prof ? cpu_ns_now() : 0;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         g_cur_fbo = fbo;
+        if (attn_prof) attn_fbo_ns_ += cpu_ns_now() - t0;
     }
 
 void GPU::use_program(GLuint prog) {
         if (g_cur_prog == prog) return;
+        const bool prof = cpu_prof();
+        const unsigned long long t0 = prof ? cpu_ns_now() : 0;
         glUseProgram(prog);
         g_cur_prog = prog;
+        if (prof) {
+            cpu_cat_gl_ns_[cpu_cat_] += cpu_ns_now() - t0;
+            ++gl_calls_[cpu_cat_][GL_PROG];
+        }
     }
 
 void GPU::set_sampler(GLuint prog, const char* name, int unit) {
         // Usually a sampler keeps one unit for the life of its program, so the
         // uniform is written once; the q4 kernels re-point R from unit 2 to 3, so
         // the cached unit is verified rather than assumed.
-        auto& v = sampler_set_[prog];
+        if (prog != sampler_prog_ || !sampler_tab_) {
+            sampler_tab_ = &sampler_set_[prog];
+            sampler_prog_ = prog;
+        }
+        auto& v = *sampler_tab_;
         for (auto& e : v) {
             if (e.name != name) continue;
             if (e.unit == unit) return;
             e.unit = unit;
-            glUniform1i(uloc(prog, name), unit);
+            uniform1i(uloc(prog, name), unit);
             return;
         }
-        glUniform1i(uloc(prog, name), unit);
+        uniform1i(uloc(prog, name), unit);
         v.push_back({name, unit});
     }
 
@@ -114,11 +133,20 @@ void GPU::setup_attrib(GLuint prog) {
         if (attrib_ready_ && loc == attrib_p_) return;
         glEnableVertexAttribArray((GLuint)loc);
         glVertexAttribPointer((GLuint)loc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        if (cpu_prof()) ++gl_calls_[cpu_cat_][GL_ATTR];
         attrib_p_ = loc;
         attrib_ready_ = true;
     }
 
 GLint GPU::uloc(GLuint prog, const char* name) {
+        // PROF_ATTN_SPLIT's b term: the lookup itself, only while the attention
+        // family is the current category.  The lambda books it on every return.
+        const bool attn_prof = cpu_prof_on_ && cpu_cat_ == CPU_ATTN;
+        const unsigned long long attn_t0 = attn_prof ? cpu_ns_now() : 0;
+        auto done = [&](GLint loc) {
+                if (attn_prof) attn_uloc_ns_ += cpu_ns_now() - attn_t0;
+                return loc;
+        };
         // The cache key is the name itself, not its address: several callers
         // pass the .c_str() of a temporary ("V" + to_string(k)), and a pointer
         // comparison then either misses every time or, worse, matches a stale
@@ -127,7 +155,7 @@ GLint GPU::uloc(GLuint prog, const char* name) {
             uloc_tab_ = &uloc_cache_[prog];
             uloc_prog_ = prog;
         }
-        for (const auto& e : *uloc_tab_) if (e.name == name) return e.loc;
+        for (const auto& e : *uloc_tab_) if (e.name == name) return done(e.loc);
         GLint loc = glGetUniformLocation(prog, name);
         // -1 is what a misspelt name and a name the compiler dropped both look
         // like, and glUniform* then silently does nothing: the kernel runs with
@@ -136,7 +164,7 @@ GLint GPU::uloc(GLuint prog, const char* name) {
                 fprintf(stderr, "program '%s': uniform '%s' not found (typo, or the "
                                 "compiler removed it)\n", g_prog_key.c_str(), name);
         uloc_tab_->push_back({name, loc});
-        return loc;
+        return done(loc);
     }
 
 void GPU::init_egl(){
@@ -209,8 +237,11 @@ void GPU::init_egl(){
         }
         ctx_ = ctx;
         gpu_dmabuf_init(dpy_);
+        // GL_AUDIT=1: see GPU::audit_draw().  Latching, default off.
+        if (const char* a = getenv("GL_AUDIT"); a && a[0] && strcmp(a, "0") != 0) audit_begin();
         const char* r = (const char*)glGetString(GL_RENDERER);
         renderer_ = r ? r : "";
+        needs_finish_cache_ = -1;   // the renderer string just became known
         // A software rasteriser is not a machine the pins apply to: the golden
         // strings and PPL are per GPU, and llvmpipe means the sandbox lost
         // /dev/dri (2026-11-15).  Say it once, loudly, so a green gate cannot be
@@ -249,7 +280,7 @@ void GPU::init_gl(){
 
 vector<int32_t> GPU::read_i32_rows(Target& t, int w, int y, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -262,10 +293,37 @@ vector<int32_t> GPU::read_i32_rows(Target& t, int w, int y, int h){
         }
         return out;
 }
+// The depth attachment, as the integers the driver stores.  This is the third
+// lane's read-back (LOGITS_R3): the shader wrote (q16 + 32768) / 65535, the
+// store is 24-bit fixed point, and gpu_logits.cpp decodes
+// round(k / (2^24-1) * 65535) - 32768.  Mesa returns the 24-bit value in the
+// high three bytes of the word on both machines measured
+// (probes/store_ceiling_probe), so the low 24 bits are normalised here once and
+// no caller has to know which convention the driver used.
+vector<uint32_t> GPU::read_depth(Target& t, int w, int h){
+        bind_fbo(t.fbo);
+        viewport(0, 0, t.w, t.h);
+        vector<uint32_t> d((size_t)w * h);
+        note_sync();
+        while (glGetError() != GL_NO_ERROR) {}
+        glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, d.data());
+        if (GLenum e = glGetError()) {
+                fprintf(stderr, "read_depth: glReadPixels(GL_DEPTH_COMPONENT, GL_UNSIGNED_INT) "
+                                "refused on %dx%d (0x%04x)\n", w, h, e);
+                exit(1);
+        }
+        bool shifted = false;
+        for (size_t i = 0; i < d.size(); ++i)
+                if (d[i] > 0xffffffu) { shifted = true; break; }
+        if (shifted)
+                for (size_t i = 0; i < d.size(); ++i) d[i] >>= 8;
+        return d;
+}
+
 vector<float> GPU::read_proj(Target& t, int w, int h){
         if (proj_fmt_ == XFormat::F32) {
                 bind_fbo(t.fbo);
-                glViewport(0, 0, t.w, t.h);
+                viewport(0, 0, t.w, t.h);
                 vector<uint8_t> b((size_t)w * h * 4);
                 note_sync();
                 glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -291,7 +349,7 @@ vector<float> GPU::read_proj(Target& t, int w, int h){
 
 vector<int32_t> GPU::read_i32(Target& t, int w, int h){
         bind_fbo(t.fbo);
-        glViewport(0, 0, t.w, t.h);
+        viewport(0, 0, t.w, t.h);
         vector<uint8_t> b((size_t)w * h * 4);
         note_sync();
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
@@ -314,11 +372,11 @@ void GPU::draw_row(GLuint prog, int w, int h){
             // Split into strips; gl_FragCoord.x is absolute, so the shader is
             // unchanged.  Xe drives the wide draw in one piece (its own rounding).
             for (int x0 = 0; x0 < w; x0 += kDrawCap) {
-                glViewport(x0, 0, std::min(kDrawCap, w - x0), h);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                viewport(x0, 0, std::min(kDrawCap, w - x0), h);
+                draw_tri();
             }
         } else {
-            glViewport(0, 0, w, h);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            viewport(0, 0, w, h);
+            draw_tri();
         }
 }

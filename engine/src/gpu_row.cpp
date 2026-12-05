@@ -34,22 +34,22 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                 GLuint ps = x_prog("lnsp_" + to_string(dim) + "_" + x_format_name(res_fmt_),
                                    ln_stats_split(dim, res_fmt_));
                 bind_fbo(ln_partial_.fbo);
-                glViewport(0, 0, 64, 1);
+                viewport(0, 0, 64, 1);
                 use_program(ps);
                 bind_tex(0, x); set_sampler(ps, "X", 0);
                 setup_attrib(ps);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
         }
         layer_finish("NF_LN");
         {
                 GLuint pr = x_prog("lnrd_" + to_string(dim), ln_stats_reduce(dim));
                 bind_fbo(ln_stat_.fbo);
-                glViewport(0, 0, 1, 2);
+                viewport(0, 0, 1, 2);
                 use_program(pr);
                 bind_tex(0, ln_partial_.tex); set_sampler(pr, "S", 0);
-                glUniform1f(uloc(pr, "eps"), eps);
+                uniform1f(uloc(pr, "eps"), eps);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
         }
         layer_finish("NF_LN");
         if (getenv("ENCDEC_DUMP")) {
@@ -81,10 +81,10 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
         // moves (the v5 encoder's cross-KV projection reads row b).
         if (batch) {
                 bind_fbo(batch->fbo);
-                glViewport(0, batch_row, ow, 1);
+                viewport(0, batch_row, ow, 1);
         } else {
                 bind_fbo(out.fbo);
-                glViewport(0, 0, ow, 1);
+                viewport(0, 0, ow, 1);
         }
         use_program(pn);
         bind_tex(0, x); set_sampler(pn, "X", 0);
@@ -92,7 +92,7 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
         bind_tex(2, w); set_sampler(pn, "W", 2);
         bind_tex(3, b); set_sampler(pn, "B", 3);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return batch ? batch->tex : out.tex;
 }
 
@@ -112,12 +112,12 @@ GLuint GPU::bias_add_f(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFo
                               to_string((int)f),
                           bias_add_q16(dim, xf, f));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         ffn_sync();
         return out.tex;
 }
@@ -140,21 +140,21 @@ void GPU::ln_stats_batch(GLuint xbatch, int n){
                                "_" + to_string(att_seq_),
                            ln_stats_split_row(att_dim_, res_fmt_, att_seq_));
         bind_fbo(ln_part_b_.fbo);
-        glViewport(0, 0, 64, n);
+        viewport(0, 0, 64, n);
         use_program(ps);
         bind_tex(0, xbatch); set_sampler(ps, "X", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         layer_finish("NF_LN");
         GLuint pr = x_prog("lnrdr_" + to_string(att_dim_) + "_" + to_string(att_seq_),
                            ln_stats_reduce_row(att_dim_, att_seq_));
         bind_fbo(ln_stat_b_.fbo);
-        glViewport(0, 0, 2, n);
+        viewport(0, 0, 2, n);
         use_program(pr);
         bind_tex(0, ln_part_b_.tex); set_sampler(pr, "S", 0);
-        glUniform1f(uloc(pr, "eps"), rms_eps_);
+        uniform1f(uloc(pr, "eps"), rms_eps_);
         setup_attrib(pr);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         layer_finish("NF_LN");
 }
 
@@ -167,15 +167,15 @@ GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out
                               "_" + x_format_name(act_fmt_) + "_" + to_string(att_seq_),
                           ln_apply_q16_row(att_dim_, res_fmt_, act_fmt_, att_seq_));
         bind_fbo(out.fbo);
-        glViewport(0, out_row, ow, 1);
+        viewport(0, out_row, ow, 1);
         use_program(p);
         bind_tex(0, xbatch); set_sampler(p, "X", 0);
         bind_tex(1, ln_stat_b_.tex); set_sampler(p, "S", 1);
         bind_tex(2, w); set_sampler(p, "W", 2);
         bind_tex(3, b); set_sampler(p, "B", 3);
-        glUniform1f(uloc(p, "xr"), ((float)row + 0.5f) / (float)att_seq_);
+        uniform1f(uloc(p, "xr"), ((float)row + 0.5f) / (float)att_seq_);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -186,12 +186,12 @@ GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
                               to_string((int)f),
                           bias_add_q16_batch(dim, xf, f, out.h));
         bind_fbo(out.fbo);
-        glViewport(0, row, tw, 1);
+        viewport(0, row, tw, 1);
         use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -204,12 +204,12 @@ GLuint GPU::act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat x
                               to_string((int)f),
                           ::act_swish_biased(dim, xf, f));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -220,11 +220,11 @@ GLuint GPU::act_swish(GLuint x, Target& out, int dim, XFormat f){
         GLuint p = x_prog("swish_" + to_string(dim) + "_" + to_string((int)f),
                           ::act_swish(dim, f));
         bind_fbo(out.fbo);
-        glViewport(0, 0, tw, 1);
+        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -243,13 +243,13 @@ GLuint GPU::bicross_act(GLuint q, GLuint x, int dim, int act, int half, Target& 
                               to_string((int)proj_fmt_) + "_" + to_string((int)act_fmt_),
                           ::bicross_act(dim, proj_fmt_, act_fmt_, act_fmt_, act));
         bind_fbo(out.fbo);
-        glViewport(0, 0, ow, 1);
+        viewport(0, 0, ow, 1);
         use_program(p);
         bind_tex(0, q); set_sampler(p, "A", 0);
         bind_tex(1, x); set_sampler(p, "X", 1);
         (void)half;   // one draw fills both halves; the argument keeps the call sites symmetric
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         // Every other FFN kernel ends with this: the next draw reads the target
         // as a texture, and without the sync the gate matvec could sample the
         // pre-draw contents (all zeros on a fresh target, which is what made the
@@ -274,12 +274,12 @@ GLuint GPU::mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, Target& ou
                               to_string((int)bf) + "_" + to_string((int)ffn_fmt_),
                           ::mul2(dim, ffn_fmt_, af, bf));
         bind_fbo(out.fbo);
-        glViewport(0, 0, ow, 1);
+        viewport(0, 0, ow, 1);
         use_program(p);
         bind_tex(0, a); set_sampler(p, "A", 0);
         bind_tex(1, b); set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -292,36 +292,38 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
         const bool wr = up.type == WeightType::INT8 && up.has_row_scale();
         GLuint p = x_q8_ffn_mulgate(n, up.cols, wr);
         bind_fbo(out.fbo);
-        glViewport(0, 0, ow, 1);
+        viewport(0, 0, ow, 1);
         use_program(p);
         bind_tex(0, up.tex); set_sampler(p, "W", 0);
         bind_tex(1, x); set_sampler(p, "X", 1);
         bind_tex(2, gate); set_sampler(p, "G", 2);
-        glUniform1f(uloc(p, "ws"), up.scale);
+        uniform1f(uloc(p, "ws"), up.scale);
         if (wr) { bind_tex(3, up.row_scale_tex); set_sampler(p, "WS", 3); }
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         // The same finish as ffn_pair_swiglu_chunk: this is a fused FFN producer
         // and the down matvec samples it next.
-        if (ffn_flush_wanted(layer_fast_finish_)) glFlush();
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_FFN");
         ffn_sync();
         return out.tex;
 }
 
-GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_texels(att_dim_, act_fmt_);
+GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
+        const int aw = x_texels(att_dim_, act_fmt_);
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         if (rms_stats_.tex == 0) rms_stats_ = make_target(1, 1);
         if (rms_partial_.tex == 0 || rms_partial_.w != RMS_PARTIALS)
             rms_partial_ = make_target(RMS_PARTIALS, 1);
         GLuint ps = x_rms_split();
         bind_fbo(rms_partial_.fbo);
-        glViewport(0, 0, RMS_PARTIALS, 1);
+        viewport(0, 0, RMS_PARTIALS, 1);
         use_program(ps);
         bind_tex(0, x);
         set_sampler(ps, "X", 0);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         // RMS_FUSED folds the 32-way reduce into every normalising fragment:
         // same summation order, so bit-identical, one draw less per rmsnorm.
         // VC4 defaults to the fused reduce (one draw less per rmsnorm, same
@@ -332,12 +334,12 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_te
         if (!fused_reduce) {
             GLuint pr = x_rms_reduce();
             bind_fbo(rms_stats_.fbo);
-            glViewport(0, 0, 1, 1);
+            viewport(0, 0, 1, 1);
             use_program(pr);
             bind_tex(0, rms_partial_.tex);
             set_sampler(pr, "S", 0);
             setup_attrib(pr);
-            glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+            draw_tri();
         }
         layer_finish("NF_RMS");
         // RMS_DUMP=1: the two scalars every layer's normalisation divides by.
@@ -366,9 +368,9 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_te
 
         GLuint pn = x_rms_norm(rms_eps_stated_);
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(pn);
-        if (rms_eps_stated_) glUniform1f(uloc(pn, "eps"), rms_eps_);
+        if (rms_eps_stated_) uniform1f(uloc(pn, "eps"), rms_eps_);
         bind_tex(0, x);
         set_sampler(pn, "X", 0);
         bind_tex(1, w);
@@ -376,23 +378,24 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){        const int aw = x_te
         bind_tex(2, fused_reduce ? rms_partial_.tex : rms_stats_.tex);
         set_sampler(pn, "S", 2);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         layer_finish("NF_RMS");
         return out.tex;
     }
 
 GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         const int aw = att_dim_;   // P2: one texel per value per position
         if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
         if (rms_partial2_.tex == 0 || rms_partial2_.w != 64) rms_partial2_ = make_target(64, 1);
         GLuint ps = x_rms_stats2();
         bind_fbo(rms_partial2_.fbo);
-        glViewport(0, 0, 64, 1);
+        viewport(0, 0, 64, 1);
         use_program(ps);
         bind_tex(0, xa); set_sampler(ps, "XA", 0);
         bind_tex(1, xb); set_sampler(ps, "XB", 1);
         setup_attrib(ps);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         layer_finish("NF_RMS");
         // The split-reduce backend takes its total through rms_stats_reduce;
         // run the same 32-add loop for each position here, so the pair norm's
@@ -403,24 +406,24 @@ GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
                 if (rms_stats2_.tex == 0 || rms_stats2_.w != 2) rms_stats2_ = make_target(2, 1);
                 GLuint pr = x_rms_reduce2();
                 bind_fbo(rms_stats2_.fbo);
-                glViewport(0, 0, 2, 1);
+                viewport(0, 0, 2, 1);
                 use_program(pr);
                 bind_tex(0, rms_partial2_.tex); set_sampler(pr, "S", 0);
                 setup_attrib(pr);
-                glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+                draw_tri();
                 layer_finish("NF_RMS");
         }
         GLuint pn = x_rms_norm_pair2(rms_eps_stated_, fused);
         bind_fbo(out.fbo);
-        glViewport(0, 0, aw, 1);
+        viewport(0, 0, aw, 1);
         use_program(pn);
-        if (rms_eps_stated_) glUniform1f(uloc(pn, "eps"), rms_eps_);
+        if (rms_eps_stated_) uniform1f(uloc(pn, "eps"), rms_eps_);
         bind_tex(0, xa); set_sampler(pn, "XA", 0);
         bind_tex(1, xb); set_sampler(pn, "XB", 1);
         bind_tex(2, w); set_sampler(pn, "W", 2);
         bind_tex(3, fused ? rms_partial2_.tex : rms_stats2_.tex); set_sampler(pn, "S", 3);
         setup_attrib(pn);
-        glDrawArrays(GL_TRIANGLES, 0, 3); ++draws_;
+        draw_tri();
         layer_finish("NF_RMS");
         return out.tex;
     }

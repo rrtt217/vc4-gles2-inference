@@ -87,6 +87,10 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             // prediction is not scored) goes through the group path when it
             // is on, so --ppl exercises it; scored positions stay serial
             // because each needs its own logits.
+            // Note: --ppl deliberately does not call step_pair() (window 0
+            // has 0 warm-up tokens, so single-window SEQ=768 corpora never
+            // enter `!score` anyway).  Pair prefill is gated instead by
+            // scripts/regression.sh's `prefill-pair` logits check.
             if (!score && win.group_ok() && a + j + 2 < next && j + 2 < len) {
                 size_t n = (size_t)win.group_size();
                 n = std::min(n, (size_t)(next - a - j - 1));

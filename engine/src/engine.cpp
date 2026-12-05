@@ -302,7 +302,13 @@ int main(int argc, char** argv) {
     // run that looks constrained and quietly is not.
     if (!chat.seed_constraint()) return 2;
 
-    if (app.opt.chat) return chat.repl();
-    return chat.complete();
-    return 0;
+    // PROFILE_CPU: the per-family table, printed once at the end of the run.
+    // The chat paths return through here so the report is not lost.
+    int rc = app.opt.chat ? chat.repl() : chat.complete();
+    if (app.gpu.cpu_prof()) app.gpu.cpu_prof_report();
+    // GL_AUDIT=1: the summary is printed whether or not a hit was found, so
+    // "0 of N draws self-sampled" is a measurement and not an absence.
+    if (app.gpu.audit_on()) app.gpu.audit_report();
+    if (getenv("TARGET_LOG")) app.gpu.target_log_report();
+    return rc;
 }

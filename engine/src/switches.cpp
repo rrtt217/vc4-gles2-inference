@@ -70,6 +70,10 @@ static const SwitchDef kSwitches[] = {
      "with the greedy fast path, print the chunk winners"},
     {"SHADER_SRC", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "print the GLSL of every program whose key contains the substring"},
+    {"KG_TRACE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Dump,
+     "print the KMatvec spec of every kernel the generator is asked for (one KGSPEC line each)"},
+    {"PROG_CACHE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "cache the vocabulary pair-logits program by its builder key, so the tiles of one head stop regenerating and re-hashing the same GLSL text; off is the shipped path"},
     {"GLSL_DUMP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "write every program this run builds to <dir>/<key>.glsl: the seed for a kernel experiment"},
     {"GLSL_OVERRIDE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
@@ -92,8 +96,16 @@ static const SwitchDef kSwitches[] = {
      "draws per decoded token"},
     {"SYNCCOUNT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
      "host <-> GPU synchronisations per decoded token"},
+    {"PROFILE_CPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls"},
     {"LAYER_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "per-pass marks inside a layer"},
+    {"BLOCK_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "the attention block's own marks, each closing a hardware-counter region instead of reading a clock: per draw, wall against idle/frag/exec/tmu/quads, so which neighbour the QPU waits for has a name"},
+    {"TARGET_LOG", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "at exit, how many targets, textures, depth textures, FBO attachments and reset_targets() calls the run made: a plane rebuilt a draw costs milliseconds and hides in the same bucket as a submit"},
+    {"PC_TMU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "adds waiting-TMU as a fifth hardware counter to the per-stage set; off is the four-counter set the campaign's numbers were taken with, because changing the group's membership moves the totals"},
     {"PERFCNT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "with LAYER_PROFILE or DUP_PROFILE, add the V3D hardware counters to each mark (gpu/exec/idle/quads)"},
     {"LOGITS_PERFCNT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
@@ -106,6 +118,10 @@ static const SwitchDef kSwitches[] = {
      "replay one attention pass; the end-to-end delta is its marginal cost"},
     {"READBACK_TIME", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
      "the per-token logits finish/read-back time"},
+    {"GL_AUDIT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "the self-sampling audit: each draw's declared sampler units against its own FBO's attachments, one row a (program, unit, plane) plus a summary, so 'no draw samples its own target' is a run and not a reading"},
+    {"GL_AUDIT_INJECT", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "with GL_AUDIT, leave the target's colour attachment on a unit the program samples once: the audit's own control, so a clean audit is shown able to fail (the injected draw renders garbage)"},
     {"RWKV_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "the RWKV paths' per-phase timing"},
     {"RWKV_CHUNK_TEST", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
@@ -128,6 +144,20 @@ static const SwitchDef kSwitches[] = {
      "clear the target before every draw (a correctness oracle, not a setting)"},
     {"MATVEC_STRIP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Place,
      "override the fragment budget of the matvec draws"},
+    {"ATTN_FUSE", "", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Att,
+     "dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6).  On since 2026-12-02: -8.8 ms a token, q8 PPL 270.9168 -> 270.2206; =0 restores the two-draw block"},
+    {"FFN_MERGE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "dense decode: the two chunk FFN pairs collapse to one gate/up draw and one down+residual draw (4 draws -> 2); the merged add keeps the two-draw chain's rounding but the gate/up fuses the swiglu inline, so the arm is PPL 271.8210 against the chunked 272.5036 (Xe, SEQ=768, same greedy); off is the shipped chunked FFN"},
+    {"MV_LOOP_STRIP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Place,
+     "column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text)"},
+    {"MV_LEAN", "", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Place,
+     "the generated q8 matvec body's two 2026-12-02 rewrites, on by default since 2026-12-02 (MV_LEAN=0 restores the non-lean body): one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only"},
+    {"QKV_R3_STALE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
+     "with QKV_R3, the four readers sample a depth plane the live qkv draw never writes (allocated once, never updated), so their fenced resource set is the pair side's while the decode path is unchanged; a timing arm only, the values it reads are stale by construction"},
+    {"QKV_R3", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "the qkv projection's third output row: rows 3t and 3t+1 in the colour texel exactly as x_q8_pair_logits_k1 writes them, row 3t+2 in gl_FragDepth through a DEPTH_COMPONENT24 attachment that is never cleared; the four readers (kv_rope_write, kv_vscale, att_qnorm_scale, att_qrot) fetch the lane through a second sampler on the unit their own program declares.  The batch/prefill plane, the v5 bias front, NOROPE, a non-I16_2 activation and a row count that does not divide by 3 keep the shipped pair projection.  Off by default: measured twice, once through a fence bug and once clean, it loses"},
+    {"LOGITS_R3", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "the logits pass's third lane: three vocabulary rows a fragment, rows 3t and 3t+1 in the colour texel exactly as the pair family writes them and 3t+2 as (q16 + 32768) / 65535 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; a tile whose row count does not divide by 3, a row-scale plane and a non-I16_2 activation keep the shipped two-row family, and the top-k and argmax reductions fall back to the full read-back because they sample the colour plane; off is the shipped plane"},
 
     // ---- Act: the activation streams' precision ----------------------------
     // The GPU streams (the uploaded h, the attention output, xb, xbf) are one
@@ -190,7 +220,7 @@ static const SwitchDef kSwitches[] = {
     {"FFN_SYNC", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "sync after the FFN's draws"},
     {"FFN_FUSE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
-     "the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path"},
+     "the fused gate+swiglu (default on); FFN_FUSE=0 restores the two-pass path.  For INT4 that path exists only in the packed view (Q4_FMT=0): a 4-bit matrix refuses rather than read the wrong texture layout"},
     {"FFN_PAIR", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "two output rows per FFN fragment (default on); FFN_PAIR=0 disables"},
     {"QKV_PAIR", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Act,
@@ -226,20 +256,9 @@ static const SwitchDef kSwitches[] = {
      "per texture: dma-buf import or upload, and its logical size"},
     {"Q4_INLINE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "inline the q4 group decode into the kernel body"},
-    {"Q4_MV4", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "the four-output q4 matvec form"},
-    {"Q4_NOUNPACK", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "pricing arm: constant scale/min instead of the group plane (wrong weights)"},
-    {"Q4_NOMIN", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "pricing arm: drop the q4 min term"},
-    {"Q4_BFAST", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "pricing arm: the fast block form of the q4 gate"},
-    {"Q4_HFAST", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "pricing arm: the fast half form of the q4 gate"},
-    {"Q4_GATE_NESTED", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "restore the nested group-loop 4-bit FFN gate (pre-2026-11-16 default)"},
-    {"Q4_QKV_FLAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
-     "the flat-loop form of the q4 qkv matvec"},
+    {"Q4_LEAN", "", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Q4,
+     "the q4 4x4 bodies' coordinate hoist, on by default since 2026-12-03 (Q4_LEAN=0 restores the shipped builder's text byte for byte): a running float for the group, weight and activation coordinates, texel-exact and asserted at emit; the group plane has no zero point, so the q8 -128 fold does not port"},
+
     {"Q4_W2_FLAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Q4,
      "the flat-loop form of the q4 w2/wo matvec-add"},
 
@@ -362,6 +381,29 @@ static const SwitchDef kSwitches[] = {
      "the timezone the tool's date functions render in"},
 
     // ---- Retired: documented as gone; the source must not read them ------
+    // The four q4 4x4-view probes.  Every one of them kept a hand-written body
+    // alive after the generator had the same text, so they went when the three
+    // shipped 4x4 families were routed to the generator (2026-12-03): the q4
+    // matrix showed all 301 format rows byte-identical, the dump entries moved
+    // with them and shader_hashes.txt gained one line (205 programs / 10940 B).
+    // Q4_ADD_FIX named four arms and none won: res (hoist the residual fetch)
+    // cost +3% of fragment time, drop was pricing only (wrong output), pipe
+    // (prefetch the next group's P pair) cost +2% ns/weight, and unif (the
+    // scale constants hoisted out of the loop) cut 0.4% of the text with no
+    // exec change.  Q4_QKV_FLAT was the flat qkv loop: -12.5 ms/token against
+    // nested on the board (2026-11-16) and never the default.  Q4_GATE_NESTED
+    // was the pre-2026-11-16 nested gate, superseded by the flat 8-wide body
+    // and then by the generator's copy of it.  Q4_NOMIN was a pricing arm that
+    // dropped the min term (wrong output); the emitter reproduces neither it
+    // nor the others.
+    {"Q4_ADD_FIX", "", SwKind::Str, "res|drop|pipe|unif", SwStatus::Retired, SwAxis::Retired,
+     "dead: four priced arms of the 4x4 residual add (res +3% frag, drop pricing only, pipe +2% ns/wt, unif -0.4% text); the body is the generator's"},
+    {"Q4_QKV_FLAT", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: flat qkv loop, -12.5 ms/token against nested on the board; the nested body is the generator's"},
+    {"Q4_GATE_NESTED", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: the pre-2026-11-16 nested gate; the flat body is the generator's"},
+    {"Q4_NOMIN", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "dead: pricing arm that dropped the min term (wrong output)"},
     // The 2026-11-16 q4 campaign's nine arms.  Each was a stage removal (ONEW,
     // ONEROW, NOOUT, NOP: wrong results on purpose) or a loop shape on the way
     // to the flat 8-wide gate (FLAT, FLAT8, FLAT8M, FLAT8G, FLAT8B), and the
@@ -397,6 +439,18 @@ static const SwitchDef kSwitches[] = {
      "dead: the container carries the rope configuration"},
     {"ROPE_HALF", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
      "dead: the container carries the rope configuration"},
+    {"RMS_CONSUME", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-01 retired: measured a wash (2 draws saved, per-element fetches added; Xe FFN gate 2.5->3.9ms); the consume path is gone"},
+    {"ROW2", "", SwKind::Flag, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-01 retired: 1.53x on the qkv pass, no measurable token gain (paired median +5.5%)"},
+    {"Q4_MV4", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-03 retired with the packed-nibble q4 builders: it selected the vec4 tap form of matvec_i4_pair_swiglu, and the generator owns that body now (spelled only as it shipped)"},
+    {"Q4_NOUNPACK", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-03 retired with the packed-nibble q4 builders: it priced the nibble unpack with a constant scale, and the generator spells only the shipped decode"},
+    {"Q4_BFAST", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-03 retired with the packed-nibble q4 builders: it priced the four byte floors, which the generator now owns"},
+    {"Q4_HFAST", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-03 retired with the packed-nibble q4 builders: it built the high nibble from the texel, and the generator spells only the shipped byte decode"},
 };
 
 // The legacy spellings, and what they mean now.  Two kinds live here:

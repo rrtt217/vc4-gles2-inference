@@ -88,9 +88,14 @@ Measured 2026-11-28 on both machines, one protocol: `GPU_LAYER=1`, `KV=q16`, cor
 | container | Xe PPL | Pi Zero PPL | size |
 |---|---:|---:|---:|
 | i16 | 70.0440 | 70.1238 | 46.0 MB |
-| q8 | 69.6895 | 69.8373 | 23.1 MB |
+| q8 | 69.6895 | 69.8373 (2026-11-28), **69.7211** (2026-12-03, `977bef0`) | 23.1 MB |
 | q4 | 69.4882 | 69.3326 | 16.9 MB |
 | float32 reference (`ref_forward_pth.py`) | 81.4485 | — | — |
+
+The 2026-12-03 board value is the current build's: `RES=i24` PPL **69.7211**
+(nll 4.2445, 378 tokens, `SEQ=512`), against the laptop's 69.6895 (**0.05%
+apart**) and the container's own 2026-11-28 board value 69.8373.  The greedy
+text is unchanged by the build.
 
 The three precisions produce the same greedy text,
 `我是沅沅，来自湘西龙舟之乡沅陵县。<sep>`, on both machines.  The board tracks

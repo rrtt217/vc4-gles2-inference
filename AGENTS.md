@@ -172,6 +172,10 @@ Build for the target and do not reuse a stale binary:
   that bare `python3`, which is the board's situation too.
   `test_mmcf_format.py` checks only the C++ constants there because `models/` is
   gitignored — it prints SKIP for the round trip when the store is absent.  The
+  `passed 126  failed 0` (N/N) count reported by `server/selftest.py` is an
+  observation of whatever that suite currently asserts, not a pinned gate
+  criterion (do not chase that number; the pinned gate numbers are the shader
+  digest count and byte total in `engine/gate/shader_hashes.txt`).  The
   model-dependent half (golden strings, PPL,
   `swap_matrix.py`) needs the containers and a GL driver, so it stays local —
   run `scripts/regression.sh` before pushing anything that touches numerics.
@@ -470,6 +474,19 @@ These were paid for; do not relearn them.
   old cold windows and the two numbers are not comparable.
 - **Never run the Pi suite while another GPU client holds the model** (the
   server, a benchmark); CMA is single-client on this board.
+- **A probe must match the engine's shape** (fetches per fragment, tile/bin
+  count, and amortization geometry).  Simplified probes under-priced the engine
+  three times (qkv reader multi-fetch 3-5x, ZS store per-tile vs per-draw, strip
+  K=4 / pair amortization) and produced opposite conclusions.
+- **Per-draw cost is a sum of named terms, not a constant.**  Five values
+  quoted across campaigns (0.337, 0.72, 0.30, 0.055, 1.0 ms) were different sums
+  of submit, dependency wait, state change, tile/ZS store, and clear
+  (`engine/probes/draw_model_probe.cpp`); never derive a crossover law from a
+  single per-draw constant (the 1.5M-weight crossover rule is withdrawn).
+- **Commit measured experimental paths off by default.**  Never leave
+  experimental code that produced measurements uncommitted where `git checkout`
+  can wipe it (the qkv third-lane port was lost twice before landing as
+  `QKV_R3`, off by default).
 
 ## Invariants
 

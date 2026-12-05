@@ -44,9 +44,16 @@ static inline EglSurfaceless egl_surfaceless_init(int version = 2) {
         return e;
     }
     eglBindAPI(EGL_OPENGL_ES_API);
+    // version 3 asks for an ES3 context, and an ES3 context needs the ES3
+    // renderable bit: with ES2_BIT the driver refuses and this returns a
+    // context-less display, which reads like "the board has no ES3".
+#ifndef EGL_OPENGL_ES3_BIT
+#define EGL_OPENGL_ES3_BIT 0x00000040
+#endif
+    const EGLint renderable = version >= 3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT;
     const EGLint cfg_attr[] = { EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
                                 EGL_ALPHA_SIZE, 8, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+                                EGL_RENDERABLE_TYPE, renderable, EGL_NONE };
     EGLConfig cfg;
     EGLint n = 0;
     if (!eglChooseConfig(e.dpy, cfg_attr, &cfg, 1, &n) || n == 0) {
