@@ -76,6 +76,15 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 | MiniYuanYuan | BiCrossGate FFN (`key 23`, `0x3D`/`0x3E`), flat tok (`--tok-greedy`); Pi q8 needs `QKV_PAIR=0` (`BICROSS_FUSE=0` restores 2-pass) | [`docs/miniyuanyuan.md`](docs/miniyuanyuan.md) |
 | RWKV-7 | Recurrent v4 (`key 16`/`17`), no KV cache/RoPE/`pair_ok`, separate CPU vs `RWKV_GPU=1` PPL pins | [`docs/rwkv7.md`](docs/rwkv7.md) |
 
+## Session handoff
+
+`/.handoff/` (gitignored, local to one checkout) carries unfinished work between agent sessions; `.bench/` stays for campaign scripts and audit output.
+
+- **Start of session**: `ls .handoff/` and read any note that touches the task before acting; trust `git log`/`git status` over a note when they disagree.
+- **One file per task**: `.handoff/<YYYY-MM-DD>-<area>-<slug>.md` with: goal, branch + HEAD commit, done, next step (first command to run), gate/measurement evidence so far, open questions, files touched.
+- **End of session**: update the note in place (no append-only log); delete it once the work lands — the commit body is the durable record.
+- **Never** cite a handoff note from tracked files or commit messages, and never leave a durable fact only there: promote it to its owning document (see below) before deleting the note.
+
 ## Documentation rules
 
 - **Two tiers only**: `state` (present tense, canonical switch spellings, no dates) and `evidence` (one dated line + commit next to the rule it protects). **No history logs** — Git commits are the history; delete any sentence whose removal changes no tomorrow decision.

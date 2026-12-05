@@ -69,3 +69,5 @@ __pycache__/
 
 # Agent scratch (campaign scripts, audits)
 .bench/
+# Cross-session task handoff notes (convention in AGENTS.md "Session handoff")
+/.handoff/
