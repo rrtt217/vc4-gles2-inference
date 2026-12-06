@@ -2018,15 +2018,29 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
 // byte-identical to routing each position on its own.
 
 int Session::prefill_2d_size() const {
-        const int n = env_int("PREFILL_2D", 0);
-        if (n == 2 || n == 4 || n == 8) return n;
-        return 0;
+        const char* v = getenv("PREFILL_2D");
+        if (v && *v) {
+                const int n = atoi(v);
+                return (n == 2 || n == 4 || n == 8) ? n : 0;
+        }
+        if (env_int("PREFILL_BATCH", 0) >= 2) return 0;
+        return 8;
 }
 
 bool Session::prefill_2d_ok() const {
         if (!gpu_layer_ || !gpu_attn_) return false;
         if (prefill_2d_size() < 2) return false;
         if (m_.is_rwkv() || m_.is_encdec() || m_.is_bicross())
+                return false;
+        // Serial only uses fused gate+up+SwiGLU when `ffn_chunked` is true;
+        // unchunked `SplitPair` quantizes w1 and w3 through `q24` between passes.
+        if (!m_.ffn_chunked) return false;
+        // Serial-only diagnostic hooks and overrides: 2D prefill omits these
+        // probes (`MOE_DUMP` is implemented in `ffn_moe_2d`).
+        if (getenv("CPU_FFN") || getenv("STAGE_DUMP") || getenv("HIDDEN_DUMP") ||
+            getenv("QKV_DUMP") || getenv("ATT_DUMP") || getenv("FFN_DUMP") ||
+            getenv("PASS_DUP") || getenv("MATVEC_DUP") || getenv("ATTN_DUP") ||
+            env_flag("DUP_PROFILE"))
                 return false;
         // All 2D matvec/norm/attention kernels require the q16 pair activation
         // and residual layouts (`batched_y` only emits ACT=i16 and RES=i16).
