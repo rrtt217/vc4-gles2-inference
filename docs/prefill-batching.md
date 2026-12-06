@@ -139,7 +139,10 @@ golden string identical, and `--build-prefix-cache` writing a byte-identical
 Evidence, 2026-12-06 (`1ea6623`, 61-token English prompt; Xe `SEQ=512`, board
 `SEQ=256 KV=q16`):
 - Xe, LFM2.5 QAD q4: prefill 1.171 s -> 0.256 s (19.2 -> 4.2 ms/token), ttft
-  1459 -> 527 ms, draws 14541 -> 2898, PPL 19.4016 on every arm.
+  1459 -> 527 ms, draws 14541 -> 2898, PPL 19.4016 on every arm.  Logits are
+  byte-identical at 9/16/23/32/47/64/100/137-word prompts (every batch
+  remainder, including a last group of 1) and `--ppl` matches at
+  `SEQ=128/192/256/512` (76.2577 / 43.2927 / 29.6840 / 19.4016).
 - Pi Zero (ARMv6/VFPv2, load ~3, five warm samples an arm): warm prefill median
   22.44 s -> 9.43 s (0.368 -> 0.155 s/token, 2.4x); H=4 is 11.4-13.0 s; a single
   cold prefill 28.15 -> 17.16 s; draws 12243 -> 2083; logits identical; no new
