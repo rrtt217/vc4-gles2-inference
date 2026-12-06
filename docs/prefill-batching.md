@@ -183,8 +183,8 @@ Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
   2D arm took 49.9 s against 36.2 s serial on the board: a 2D prefill links none
   of the serial per-token kernels (attention, router, the expert FFN) and the
   first decode token after it links all of them, which is the `shader=` column
-  of `TIMING` (24.9 s against 16.2 s).  This is the same M3c item the dense arm
-  raised; a routed model just pays more of it.
+  of `TIMING` (24.9 s against 16.2 s).  Startup precompilation (`PRECOMPILE=1`,
+  below) eliminates both the prefill and first-decode link stalls.
 
 ### What it refuses
 
@@ -222,9 +222,45 @@ Evidence, 2026-12-06 (`1ea6623`, 61-token English prompt; Xe `SEQ=512`, board
   22.44 s -> 9.43 s (0.368 -> 0.155 s/token, 2.4x); H=4 is 11.4-13.0 s; a single
   cold prefill 28.15 -> 17.16 s; draws 12243 -> 2083; logits identical; no new
   V3D/DRM/CMA error in `dmesg`.
-- The 2D prefill runs none of the serial kernels, so the first decode token after
-  it links them (+280 ms on Xe; the board's ttft above already contains that
-  link).  Promoting the switch to default-on has to answer that first.
+- Under `1ea6623` without precompilation, the 2D prefill runs none of the serial
+  kernels, so the first decode token after it links them (+280 ms on Xe; the
+  board's ttft above already contains that link).  Startup precompilation
+  (`PRECOMPILE=1`) resolves that debt.
+
+## Startup precompilation
+
+`PRECOMPILE=1` (default on whenever `PREFILL_2D` is active; explicit `PRECOMPILE=0`
+disables it, `PRECOMPILE=1` enables it even under `PREFILL_2D=0`) links and probes
+the active 2D prefill, serial decode, and logits program sets before `session ready`,
+at session creation, worker `load`, and REPL `/model`.  Commands with no decode phase
+(`--gen 0` and `--build-prefix-cache`) skip precompiling the serial decode program set.
+`GPU::check_program_runs()` binds an explicit zeroed 1x1 texture on unit 0 before its
+probe draw so precompiling residual-add, row-permutation, and conv copy kernels before
+any inference draw never samples the probe FBO's sentinel color.
+
+Evidence, 2026-12-06 (`cd0c9bb`, `GPU_LAYER=1 KV=q16 PREFILL_2D=8 --gen 8|16 --greedy`,
+`PRECOMPILE=0` vs `PRECOMPILE=1`):
+- Xe (`--gen 16`): `shader=0.0ms` and 0 post-ready shader links across all tested
+  architectures; precompile adds ~44-99 ms to startup (`--gen 0` links 14 programs in
+  46.7 ms on MiniMind3 q8).  MiniMind3 q8 (`26` programs in `93.7 ms` at `--gen 8`):
+  `shader=19.5ms -> 0.0ms`, `ttft=100.9ms -> 77.9ms`, `decode_avg=13.25 -> 10.49ms/token`;
+  MiniMind3-MoE q4 (`29` programs in `98.9 ms` at `--gen 8`): `shader=28.4ms -> 0.0ms`,
+  `ttft=258.2ms -> 182.8ms`, `decode_avg=16.13 -> 14.58ms/token`; LFM2.5 QAD q4 (`35`
+  programs in `66.3 ms` at `SEQ=512` `--gen 8`, 1 generated token at `--gen 16`):
+  `shader=28.7ms -> 0.0ms`, `ttft=121.7ms -> 103.3ms`, `decode_avg=67.96 -> 32.01ms/token`.
+  `LOGITS_OUT cmp -s` is `EXACT` (`PREFILL_2D=0` vs `PREFILL_2D=8` with `PRECOMPILE=0` or `1`),
+  `GL_AUDIT=1` shows `self_sampled=0`, `swap_matrix.py --gen 8` passes `9/9`, and
+  `regression.sh` (`ALLOW_UNPINNED=1 RWKV=''`) reports `ACCEPT` with `PREFILL_2D=8`
+  on dense and `MiniMind3-MoE q8`.
+- Pi Zero (ARMv6/VFPv2, `--gen 8 --greedy`): 0 shader links after `session ready`
+  (`shader=0.0ms`) on every run, `LOGITS_OUT cmp -s` exact between `PRECOMPILE=0` and `1`,
+  and no new V3D/DRM/CMA error in `dmesg`.  MiniMind3 q8: `24` programs in `6404.9 ms`,
+  `shader=4086.9ms -> 0.0ms`, `ttft=8304.1ms -> 2362.4ms`, `decode_avg=926.96 -> 173.88ms/token`,
+  `startup=16948.1ms -> 14426.1ms`.  MiniMind3-MoE q4: `27` programs in `10901.8 ms`,
+  `shader=7603.8ms -> 0.0ms`, `prefill=10.856s -> 4.187s`, `ttft=18624.6ms -> 4274.4ms`,
+  `decode_avg=831.69 -> 257.43ms/token`, `startup=25692.8ms -> 34935.0ms`.
+  LFM2.5 QAD q4 (`SEQ=256`, 13-token prompt, `gen=1`): `33` programs in `27050.0 ms`,
+  `shader=6988.0ms -> 0.0ms`, `decode_avg=8682.88 -> 1810.11ms/token`.
 
 ## Retired two-position pair (`PREFILL_PAIR`, removed 2026-12-06)
 
