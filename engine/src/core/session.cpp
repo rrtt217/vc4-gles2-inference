@@ -2280,6 +2280,7 @@ void Session::precompile_programs(bool need_decode) {
         if (!gpu_layer_ || m_.is_rwkv() || m_.is_encdec() || !precompile_wanted()) return;
         const auto t0 = Clock::now();
         const size_t n0 = gpu_.program_count();
+        ProgressScope prog("shaders", "prg");
 
         if (prefill_2d_ok()) {
                 const int H = prefill_2d_size();
@@ -2444,6 +2445,7 @@ void Session::precompile_programs(bool need_decode) {
         }
 
         if (!m_.logits_tiles.empty()) gpu_.precompile_logits(m_.logits_tiles);
+        prog.end();
 
         if (getenv("SHADER_TIME")) {
                 const size_t n1 = gpu_.program_count();

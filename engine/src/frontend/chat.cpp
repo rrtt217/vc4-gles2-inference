@@ -533,6 +533,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             fprintf(stderr, "CHAT_CACHE round=%d cached=%d prefill=%zu prompt=%zu\n",
                     round, skip, tokens.size() - (size_t)skip, tokens.size());
         tt.begin_prefill((int)(tokens.size() - (size_t)skip));
+        ProgressScope pref("prefill", tokens.size() - (size_t)skip, "tok");
         for (size_t i = skip; i < tokens.size(); ++i) {
             if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
             bool last = (i + 1 == tokens.size());
@@ -559,7 +560,9 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             } else {
                 logits = session.step(tokens[i], (int)i, last);
             }
+            pref.set(i + 1 - (size_t)skip);
         }
+        pref.end();
         if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
         tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
         cout << "Assistant: "; cout.flush();

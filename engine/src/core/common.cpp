@@ -156,8 +156,17 @@ ProgressScope::ProgressScope(const char* what, uint64_t total, const char* unit)
         g_progress.begin_count(what, total, unit);
 }
 
+ProgressScope::ProgressScope(const char* what, const char* unit) {
+        g_progress.begin_open(what, unit);
+}
+
 void Progress::side_bump(const char* label) {
         if (!on_) return;
+        if (open_ && what_ && label && strcmp(what_, label) == 0) {
+                ++done_;
+                maybe_draw(false);
+                return;
+        }
         side_label_ = label;
         ++side_;
         // Redraw here too, not only on the phase's own `set`.  A link can take a
