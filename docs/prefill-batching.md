@@ -134,7 +134,9 @@ hybrid: it batches only the attention internals.
 The group path's bar, plus the prefix cache as a second copy of the same claim:
 `LOGITS_OUT` byte-identical (`cmp -s`) between every arm, `--ppl` identical, the
 golden string identical, and `--build-prefix-cache` writing a byte-identical
-`.kv` (KV rows *and* conv-state rows) from the serial and the 2D arm.
+`.kv` (KV rows *and* conv-state rows) from the serial and the 2D arm.  A prefill
+that *continues* from a loaded cache -- its first group's history written by the
+serial path -- is byte-identical as well.
 
 Evidence, 2026-12-06 (`1ea6623`, 61-token English prompt; Xe `SEQ=512`, board
 `SEQ=256 KV=q16`):
