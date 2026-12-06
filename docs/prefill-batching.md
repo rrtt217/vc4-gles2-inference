@@ -151,6 +151,41 @@ The one shape it refuses is a routing scheme the serial path does not have --
 `top_k > 1`, an unnormalised gate, or `MOE_FIXED` -- and a router in a format
 without a height-batched projection.
 
+It buys less than the dense gap, and the reason is the routing itself: with
+`H = 8` rows and 4 experts a batch touches 3.6 experts on average, so the FFN
+draws fall from 4 *a row* to 4 *a distinct expert* -- 32 to ~14 a layer instead
+of to 4 -- and the FFN's pixels are unchanged (each expert draws `n_b` rows,
+which sum to H).  The non-FFN passes -- norm, qkv, attention, wo -- are the part
+that drops `H`-fold, and they are about half a routed layer.  `H = 8` is still
+the height to use: `H = 4` touches 2.7 experts for half as many rows, i.e. more
+router syncs and more draws a token (measured: 1.85x against 2.13x on q4).
+
+The lever that would move the rest is the FFN's own draw count: `FFN_MERGE`
+folds a routed expert's four draws into two on the serial path, and `PREFILL_2D`
+refuses that switch today because the 2D path has no merged kernel.
+
+Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
+`GPU_LAYER=1 KV=q16`, `PREFILL_REPEAT=3`, the warm repeats):
+- Xe, q8: 130.8 -> 30.0 ms/token (4.4x), q4: 130.9 -> 36.6 (3.6x); draws
+  25527 -> 5512 (q8) and 26941 -> 5716 (q4), `GL_AUDIT` `self_sampled=0`.
+- Pi Zero (ARMv6/VFPv2, load ~0.5, one process a `PREFILL_REPEAT=3` arm, so the
+  two `prefill_warm` samples share the process): q8 10.20 / 10.46 s ->
+  9.17 / **5.20** s, q4 12.56 / 12.61 s -> 5.92 / **5.90** s -- 2.0x and 2.1x,
+  the q8 arm's first sample still settling.  `H = 4` q4 is 6.82 / 7.22 s.
+  `LOGITS_OUT` `cmp -s` is EXACT at `PREFILL_2D=0` vs 4 and vs 8 on both
+  containers, the 89-token chat prompt prints the same reply, and `dmesg`
+  gained no V3D/DRM/CMA line.
+- Xe, q4 length sweep: logits byte-identical at 11/20/30/45/65/94/128 tokens,
+  i.e. at every batch remainder including 0 and 1.  `--ppl` identical
+  (`SEQ=512`: q8 364.6646, q4 442.3346), and the whole regression runs ACCEPT
+  *under* `PREFILL_2D=8` with its MoE arm on (the dense pins do not move).
+- The cold-startup debt above is the routed model's too.  The first prefill of a
+  2D arm took 49.9 s against 36.2 s serial on the board: a 2D prefill links none
+  of the serial per-token kernels (attention, router, the expert FFN) and the
+  first decode token after it links all of them, which is the `shader=` column
+  of `TIMING` (24.9 s against 16.2 s).  This is the same M3c item the dense arm
+  raised; a routed model just pays more of it.
+
 ### What it refuses
 
 RWKV, the encoder-decoder and BiCrossGate blocks, a segmented KV cache
