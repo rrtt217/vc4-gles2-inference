@@ -388,6 +388,20 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             } else if (last && cand_mode) {
                 cand = session.step_candidates(tokens[i], i, req_top_k, wt, wp);
                 if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
+            } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < (int)tokens.size() &&
+                       i + (cand_mode ? 2 : 1) < app.model.seq) {
+                int n = std::min(session.group_size(),
+                                 (int)tokens.size() - i - (cand_mode ? 1 : 0));
+                n = std::min(n, app.model.seq - i - (cand_mode ? 1 : 0));
+                const bool ends = (i + n == (int)tokens.size());
+                vector<int> span(tokens.begin() + i, tokens.begin() + i + n);
+                if (ends && fast_greedy) {
+                    next_fast = session.step_group_greedy(span, i);
+                } else {
+                    vector<float> lg2 = session.step_group(span, i, ends);
+                    if (ends && !lg2.empty()) logits = std::move(lg2);
+                }
+                i += n - 1;
             } else {
                 logits = session.step(tokens[i], i, last);
             }

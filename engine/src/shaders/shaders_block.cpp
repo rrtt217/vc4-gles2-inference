@@ -235,6 +235,54 @@ string rms_stats_reduce() {
         "gl_FragColor=S_ST(s);}";
 }
 
+static string rms_y1_row(XFormat rf, const string& rw, const string& row_expr) {
+    switch (rf) {
+        case XFormat::I16_2:
+            return "#define YR1(T,I) ((((I)/2)*2)==(I) ? "
+                   "x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg) : "
+                   "x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).ba))\n";
+        case XFormat::I16_1:
+            return "#define YR1(T,I) x_i16(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg)\n";
+        case XFormat::I24_1:
+            return "#define YR1(T,I) x_q24(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::S24_1:
+            return "#define YR1(T,I) x_s24(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::F32:
+            return "#define YR1(T,I) x_f32(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::BF16:
+            return "#define YR1(T,I) ((((I)/2)*2)==(I) ? "
+                   "x_bf16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg) : "
+                   "x_bf16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).ba))\n";
+        case XFormat::I8_4:
+            return {};
+    }
+    return {};
+}
+
+string rms_stats_split_2d(int dim, XFormat residual) {
+    need_dim("rms_stats_split_2d", dim);
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, residual));
+    return head(residual) + x_residual_glsl(residual) +
+        "uniform sampler2D X;uniform float xh,yoff;"
+               + encs_glsl() + rms_y1_row(residual, RW, "ay") +
+        "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+        "int pid=int(gl_FragCoord.x);int per=(" + D + "+31)/32;"
+        "int i0=pid*per;float s=0.0;"
+        "for(int k=0;k<per;k++){int i=i0+k;if(i<" + D + "){"
+        "float v=YR1(X,i);s+=v*v;}}"
+        "gl_FragColor=S_ST(s);}";
+}
+
+string rms_stats_reduce_2d() {
+    return std::string("precision highp float;\n") +
+        "uniform sampler2D S;uniform float xh,yoff;" + encs_glsl() +
+        "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+        "float s=0.0;for(int p=0;p<32;p++){"
+        "s+=S_LD(texture2D(S,vec2((float(p)+0.5)/32.0,ay)));}"
+        "gl_FragColor=S_ST(s);}";
+}
+
 // One elementwise multiply of two conv-block activations, two values per
 // fragment.  A and B are not always the same width: the in_proj gate reads two
 // matvec outputs (24-bit, one value per texel), while the second gate reads a
@@ -372,6 +420,75 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
            (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
            (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
         "uniform sampler2D X,W,S;uniform float dummy;" + (use_eps_uniform ? "uniform float eps;" : string()) + body;
+}
+
+string rms_norm_2d(int dim, XFormat residual, XFormat out, bool fused_reduce,
+                   bool use_eps_uniform) {
+    need_dim("rms_norm_2d", dim);
+    const string eps_src = use_eps_uniform ? "eps" : "1e-5";
+    const string ss_read = fused_reduce
+        ? "float ss=0.0;for(int p=0;p<32;p++){"
+          "ss+=S_LD(texture2D(S,vec2((float(p)+0.5)/32.0,ay)));}"
+        : "float ss=S_LD(texture2D(S,vec2(0.5,ay)));";
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, residual));
+    const string DW = to_string(x_texels(dim, XFormat::I16_2));
+    const string wsplit =
+        "vec4 wc=texture2D(W,vec2((float(t)+0.5)/float(" + DW + "),0.5));"
+        "float w0=x_i16(wc.rg);float w1=x_i16(wc.ba);";
+    string body;
+    switch (out) {
+        case XFormat::I8_4:
+            body =
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);int i0=4*t;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "vec4 wa=texture2D(W,vec2((float(2*t)+0.5)/float(" + DW + "),0.5));"
+                "vec4 wb=texture2D(W,vec2((float(2*t+1)+0.5)/float(" + DW + "),0.5));"
+                "float v0=YR1(X,i0)*inv*x_i16(wa.rg);"
+                "float v1=YR1(X,i0+1)*inv*x_i16(wa.ba);"
+                "float v2=YR1(X,i0+2)*inv*x_i16(wb.rg);"
+                "float v3=YR1(X,i0+3)*inv*x_i16(wb.ba);"
+                "gl_FragColor=x_i8enc4(v0,v1,v2,v3);}";
+            break;
+        case XFormat::F32:
+            body =
+                "vec4 rms_f32enc(float v){return x_f32enc(v);}\n"
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "int tw=t/2;int lo2=t-tw*2;"
+                "vec4 wc=texture2D(W,vec2((float(tw)+0.5)/float(" + DW + "),0.5));"
+                "float w=(lo2==0)?x_i16(wc.rg):x_i16(wc.ba);"
+                "gl_FragColor=rms_f32enc(YR1(X,t)*inv*w);}";
+            break;
+        case XFormat::BF16:
+        case XFormat::I16_2:
+            body =
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
+                "float v0=YR1(X,i0)*inv*w0;"
+                "float v1=0.0;if(i1<" + D + ")v1=YR1(X,i1)*inv*w1;" +
+                (out == XFormat::BF16 ? string("gl_FragColor=x_bf16enc2(v0,v1);}")
+                                      : string("gl_FragColor=x_st2(v0,v1);}"));
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "rms_norm_2d: unsupported output format %s\n",
+                    x_format_name(out));
+            abort();
+    }
+    return head(residual) + encs_glsl() + x_residual_glsl(residual) +
+           rms_y1_row(residual, RW, "ay") +
+           (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
+           (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
+        "uniform sampler2D X,W,S;uniform float dummy,xh,yoff;" +
+        (use_eps_uniform ? "uniform float eps;" : string()) + body;
 }
 
 // ---- post-norm block row passes --------------------------------------------

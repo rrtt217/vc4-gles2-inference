@@ -101,6 +101,12 @@ public:
     int group_size() const;
     vector<float> step_group(const vector<int>& toks, int pos0, bool want_logits);
 
+    // Tier 2 full-layer 2D height-batched prefill (PREFILL_2D=2|4|8).
+    int prefill_2d_size() const;
+    bool prefill_2d_ok() const;
+    vector<float> step_2d(const vector<int>& toks, int pos0, bool want_logits);
+    int step_group_greedy(const vector<int>& toks, int pos0);
+
     CandidateResult step_candidates(int token, int pos, int topk, float temp, float top_p);
 
 private:
@@ -150,6 +156,7 @@ private:
     // matvec: one place, so step() and step_candidates() cannot disagree.
     vector<float> rwkv_head_input(const vector<float>& x);
     vector<float> step_rwkv(int token, bool want_logits);
+    GLuint step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final);
     // A matvec through the GPU, with the input normalised by a power of two so
     // it cannot cross the q16 rail (the token-shift lerps reach 225).  The
     // compensating factor goes into the matrix's read-back scale, *not* into

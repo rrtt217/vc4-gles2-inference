@@ -318,17 +318,20 @@ string att_kv_rope(const AttnConfig& c) {
     // inside the segment (the viewport already put the draw there).  A write
     // kernel therefore fetches y = pos, not pos - SEGK*SEG.
     const string rt = seg_seq_tex(c, "RT"), vs = seg_seq_tex(c, "VS");
-    const string rty = c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)"
+    const string rty = c.p2d ? "(float(int(gl_FragCoord.y))+0.5)/float(SEQ)"
+                      : c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)"
                       : c.nseg > 1 ? "((float(pos)+0.5)/float(SEG))"
                                    : "(pos+0.5)/float(SEQ)";
     // The batch form reads row y of the projection plane (one row a source
     // position) and writes row y of the cache; nothing else moves.
-    const string qkv_row = c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)" : "0.5";
+    const string qkv_row = c.p2d ? "((float(int(gl_FragCoord.y))-pos+0.5)/xh)"
+                          : c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)" : "0.5";
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "RT") + seg_uniforms(c, "VS") +
                           "uniform sampler2D QKV,KN;"
                     : string("uniform sampler2D QKV,RT,KN,VS;")) +
-        "uniform float pos;" + qkv_read(c, "QKV", "QKVQ", qkv_row.c_str()) +
+        (c.p2d ? "uniform float pos,xh;" : "uniform float pos;") +
+        qkv_read(c, "QKV", "QKVQ", qkv_row.c_str()) +
         "void main(){int x=int(gl_FragCoord.x);"
         "if(KVVPT==4){"
         "if(x<KVDIM/4){"
@@ -417,7 +420,8 @@ string att_vscale(const AttnConfig& c) {
     // rope and its range is already about unit RMS, while V head ranges
     // differ by an order of magnitude.
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
-        "uniform sampler2D QKV;" + qkv_read(c, "QKV", "QKVQ") +
+        "uniform sampler2D QKV;" + (c.p2d ? "uniform float pos,xh;" : "") +
+        qkv_read(c, "QKV", "QKVQ", c.p2d ? "((float(int(gl_FragCoord.y))-pos+0.5)/xh)" : "0.5") +
         "void main(){int h=int(gl_FragCoord.x);float mx=0.0;"
         "for(int z=0;z<HEADDIM;z++){"
         "float v=QKVQ(DIM+KVDIM+h*HEADDIM+z);"
@@ -428,7 +432,8 @@ string att_vscale(const AttnConfig& c) {
 
 string att_qnorm_scale(const AttnConfig& c) {
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
-        "uniform sampler2D R;" + qkv_read(c, "R", "RQKVQ") +
+        "uniform sampler2D R;" + (c.p2d ? "uniform float xh;" : "") +
+        qkv_read(c, "R", "RQKVQ", c.p2d ? "((float(int(gl_FragCoord.y))+0.5)/xh)" : "0.5") +
         "void main(){int h=int(gl_FragCoord.x);float ss=0.0;"
         "for(int z=0;z<HEADDIM;z++){"
         "float zq=RQKVQ(h*HEADDIM+z);"
@@ -449,7 +454,8 @@ string att_qrot(const AttnConfig& c) {
     // Segmented: the rope plane for this position's segment, at the offset
     // inside it (the dispatch passes the global `pos`).
     const string rt = seg_seq_tex(c, "RT");
-    const string rty = seg_rope_y(c);
+    const string rty = c.p2d ? "((pos+float(int(gl_FragCoord.y))+0.5)/float(SEQ))"
+                             : seg_rope_y(c);
     // Two head dims per fragment, written as a q16 pair.  The scores pass then
     // decodes two q values per fetch instead of one 24-bit texel each, which is
     // the dominant cost of that loop.  The value grid is unchanged: enc24s(q,256)
@@ -462,9 +468,11 @@ string att_qrot(const AttnConfig& c) {
                       : string("uniform sampler2D R,RT,QN,QS;"));
     const string sig = qn_inline ? "float qval(int h,int i,float rq){"
                                  : "float qval(int h,int i){";
+    const string qs_y = c.p2d ? "(float(int(gl_FragCoord.y))+0.5)/xh" : "0.5";
     const string rq_src = qn_inline
         ? string()
-        : string("float rq=1.0;if(QKNORM==1){rq=dec24s(texture2D(QS,vec2((float(h)+0.5)/float(HEADS),0.5)),65536.0);}");
+        : string("float rq=1.0;if(QKNORM==1){rq=dec24s(texture2D(QS,vec2((float(h)+0.5)/float(HEADS),") +
+                 qs_y + ")),65536.0);}";
     // The fused main() derives rq from the same 64 Q values, in the same order,
     // and puts it through the same store/load pair the qknorm draw used.
     const string main_rq = qn_inline
@@ -475,7 +483,9 @@ string att_qrot(const AttnConfig& c) {
     const string call0 = qn_inline ? "qval(h,i0,rq)" : "qval(h,i0)";
     const string call1 = qn_inline ? "qval(h,i0+1,rq)" : "qval(h,i0+1)";
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) + decl +
-        "uniform float pos;" + qkv_read(c, "R", "RQKVQ") + sig + rq_src +
+        (c.p2d ? "uniform float pos,xh;" : "uniform float pos;") +
+        qkv_read(c, "R", "RQKVQ", c.p2d ? "((float(int(gl_FragCoord.y))+0.5)/xh)" : "0.5") +
+        sig + rq_src +
         "float qv=RQKVQ(h*HEADDIM+i);"
         "int j,ti;int even=i-(i/2)*2;"
         "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
@@ -507,7 +517,8 @@ string att_qrot(const AttnConfig& c) {
 // coalesces its KV fetches (probes/att_out_probe, qN_serial against q1).
 string att_score(const AttnConfig& c) {
     const bool B = c.qbatch > 1;
-    const string open = B ? "int r=int(gl_FragCoord.y);int h=r/QB;int b=r-h*QB;"
+    const string open = B ? (string("int r=int(gl_FragCoord.y);int h=r/QB;int b=r-h*QB;") +
+                             (c.p2d ? "if(float(b)>=qn){gl_FragColor=vec4(0.0,0.0,0.0,0.0);return;}" : ""))
                           : "int h=int(gl_FragCoord.y);";
     const string ypos = B ? "pos+float(b)" : "pos";
     // The Q plane is qrot_batch_ (QB rows) unless the v5 front reads the
@@ -533,7 +544,7 @@ string att_score(const AttnConfig& c) {
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "KV") + "uniform sampler2D Q;"
                     : string("uniform sampler2D Q,KV;")) +
-        "uniform float pos,invsqrt;"
+        (c.p2d ? "uniform float pos,invsqrt,qn;" : "uniform float pos,invsqrt;") +
         "vec4 qe(float v){return vec4(x_q16enc_at(v,SCS),0.0,1.0);}"
         "void main(){int T=int(gl_FragCoord.x);" + open +
         "int t0=T*2;int t1=t0+1;int kvh=h/GROUP;float s0=0.0,s1=0.0;"
@@ -590,6 +601,7 @@ string att_stats(const AttnConfig& c) {
         ? "float mxg=(use_gmax>0.5)?dec24s(texture2D(GM,vec2((float(h)+0.5)/float(HEADS),0.5)),SCS):mx;"
         : string();
     const string mx_var = c.nseg > 1 ? "mxg" : "mx";
+    const string qpos = c.p2d ? "qpos" : "pos";
     return "precision highp float;\n" + att_defs(c) + att_helpers(c) + gm_decl +
         (c.nseg > 1 ? seg_uniforms(c, "S") + ((B && !c.stats_batched) ? "uniform float pos,qrow0;"
                                                 : "uniform float pos;")
@@ -601,21 +613,22 @@ string att_stats(const AttnConfig& c) {
         "vec2 qs(float v,float s){return x_q16enc_at(v,s);}"
         "void main(){int h=int(gl_FragCoord.x);" +
         string(c.stats_batched ? "int bh=int(gl_FragCoord.y);" : "") +
+        (c.p2d ? "float qpos=pos+float(bh);" : "") +
         "float mx=-1e30;"
         // `pos` bounds the scan in *both* modes: causal, it is this query's
         // position; bidirectional, the host sets it to the last *valid* key.
         // Removing the bound instead scans the whole SEQ, and the positions past
         // the sentence are whatever the KV texture held -- they then enter the
         // softmax and the encoder's attention came out 100x too large.
-        "for(int T=" + t_lo + ";T<" + t_hi + ";T++){int t0=T*2;if(float(t0)>pos)break;"
+        "for(int T=" + t_lo + ";T<" + t_hi + ";T++){int t0=T*2;if(float(t0)>" + qpos + ")break;"
         "vec4 c=texture2D(" + st.sampler + ",vec2((float(" + tloc + ")+0.5)/float(" + sdiv + ")," + srow + "));"
-        "mx=max(mx,dec16(c.rg)*SCSI);if(float(t0+1)<=pos)mx=max(mx,dec16(c.ba)*SCSI);}"
+        "mx=max(mx,dec16(c.rg)*SCSI);if(float(t0+1)<=" + qpos + ")mx=max(mx,dec16(c.ba)*SCSI);}"
         + mx_use +
         "float sum=0.0;"
-        "for(int T=" + t_lo + ";T<" + t_hi + ";T++){int t0=T*2;if(float(t0)>pos)break;"
+        "for(int T=" + t_lo + ";T<" + t_hi + ";T++){int t0=T*2;if(float(t0)>" + qpos + ")break;"
         "vec4 c=texture2D(" + st.sampler + ",vec2((float(" + tloc + ")+0.5)/float(" + sdiv + ")," + srow + "));"
         "sum+=" + exp_call(c) + "dec16(c.rg)*SCSI-" + mx_var + ");"
-        "if(float(t0+1)<=pos)sum+=" + exp_call(c) + "dec16(c.ba)*SCSI-" + mx_var + ");}"
+        "if(float(t0+1)<=" + qpos + ")sum+=" + exp_call(c) + "dec16(c.ba)*SCSI-" + mx_var + ");}"
         // The sum's domain is a choice, not a decision (`AttnConfig::sum_log`):
         // the linear grid is a 1/32 step, which is 2% of a peaked softmax's sum
         // (~1.5) and a pure *gain* error on every probability in the head, while
@@ -672,7 +685,9 @@ string att_v(const AttnConfig& c, XFormat out) {
     const string tloc = c.nseg > 1 ? "(T-(SEGK*SEG)/2)" : "T";
     const string sdiv = c.nseg > 1 ? "(SEG+1)/2" : "SEQ/2";
     const string prob_bind = "S,ST,KV,VS";
-    const string strow = VB
+    const string strow = c.p2d
+        ? ("(float(int(gl_FragCoord.y))+0.5)/float(" + to_string(c.stats_rows) + ")")
+        : VB
         ? ("float(gl_FragCoord.y)/float(" + to_string(c.stats_rows) + ")")
         : c.stats_batched
         ? ("(float(qrow0)+0.5)/float(" + to_string(c.stats_rows) + ")")
@@ -740,6 +755,7 @@ string att_v(const AttnConfig& c, XFormat out) {
                           : (out == XFormat::BF16) ? "gl_FragColor=x_bf16enc2(" + accs + ");}"
                           : "gl_FragColor=x_st2(" + accs + ");}";
 
+    const string qpos = c.p2d ? "qpos" : "pos";
     string fs = "precision highp float;\n" + x_glsl(out) +
                 (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
                 att_defs(c) + att_helpers(c) +
@@ -747,17 +763,19 @@ string att_v(const AttnConfig& c, XFormat out) {
                           "uniform sampler2D ST;"
                     : "uniform sampler2D " + prob_bind) +
         (c.accumulate ? ";uniform sampler2D ACC;uniform float ACCW;" : ";") +
-        (B ? ";uniform float pos,qrow0;" : ";uniform float pos;") +
+        ((B && !c.p2d) ? ";uniform float pos,qrow0;" : ";uniform float pos;") +
         "void main(){int t=int(gl_FragCoord.x);int x0=" + to_string(N) + "*t;"
-        "int h=x0/HEADDIM;int i0=x0-h*HEADDIM;int kvh=h/GROUP;" + init + heads_idx +
+        "int h=x0/HEADDIM;int i0=x0-h*HEADDIM;int kvh=h/GROUP;" +
+        string(c.p2d ? "int bh=int(gl_FragCoord.y);float qpos=pos+float(bh);" : "") +
+        init + heads_idx +
         prob_body +
-        "int mxT=int(pos+0.5)/2+1;"
+        "int mxT=int(" + qpos + "+0.5)/2+1;"
         "for(int T=" + t_lo + ";T<" + t_hi + ";T++){if(T>=mxT)break;" +
         "int t0=T*2;int t1=t0+1;"
         "vec4 sp=texture2D(" + sp.sampler + ",vec2((float(" + tloc + ")+0.5)/float(" + sdiv + ")," + srow + "));"
         "float p0=" + exp_call(c) + "dec16(sp.rg)*SCSI-mx)*invs;" + (vstep ? step0 : string("")) +
         loads0 + bodies +
-        "if(float(t1)<=pos){float p1=" + exp_call(c) + "dec16(sp.ba)*SCSI-mx)*invs;" + (vstep ? step1 : string("")) + loads1 +
+        "if(float(t1)<=" + qpos + "){float p1=" + exp_call(c) + "dec16(sp.ba)*SCSI-mx)*invs;" + (vstep ? step1 : string("")) + loads1 +
         "a0+=p1*v1_0;" + (N > 1 ? "a1+=p1*v1_1;" : "") + (N > 2 ? "a2+=p1*v1_2;a3+=p1*v1_3;" : "") + "}}"
         + acc_read + enc;
     return fs;

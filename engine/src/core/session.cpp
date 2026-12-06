@@ -2002,7 +2002,99 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
 // the hid_shift FFN scale all take it.  What it refuses is what has no dense
 // attention block to fuse (RWKV, hybrid conv) or routes per position (MoE).
 
+int Session::prefill_2d_size() const {
+        const int n = env_int("PREFILL_2D", 0);
+        if (n == 2 || n == 4 || n == 8) return n;
+        return 0;
+}
+
+bool Session::prefill_2d_ok() const {
+        if (!gpu_layer_ || !gpu_attn_) return false;
+        if (prefill_2d_size() < 2) return false;
+        if (m_.is_rwkv() || m_.hybrid || m_.is_moe() || m_.is_encdec() || m_.is_bicross())
+                return false;
+        if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
+        if (gpu_.att_nseg_ > 1 || !gpu_.res_pack_ || gpu_.ffn_fmt_ != XFormat::I16_2)
+                return false;
+        if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
+                return false;
+        auto ok_w = [](const Mat& mat) {
+                return mat.type == WeightType::INT8 ||
+                       (mat.type == WeightType::INT4 && mat.fmt4);
+        };
+        for (int l = 0; l < m_.layers; ++l) {
+                if (!ok_w(m_.qkv[l]) || !ok_w(m_.wo[l])) return false;
+                if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
+                const FfnMats f = ffn_mats(m_, l, -1);
+                if (f.w13 != nullptr) return false;
+                if (m_.ffn_chunked) {
+                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b || !f.w2a || !f.w2b)
+                                return false;
+                        if (!ok_w(*f.w1a) || !ok_w(*f.w3a) || !ok_w(*f.w1b) ||
+                            !ok_w(*f.w3b) || !ok_w(*f.w2a) || !ok_w(*f.w2b))
+                                return false;
+                        if ((m_.ffn_chunk & 1) != 0 || ((f.width - m_.ffn_chunk) & 1) != 0)
+                                return false;
+                } else {
+                        if (!f.w1 || !f.w3 || !f.w2) return false;
+                        if (!ok_w(*f.w1) || !ok_w(*f.w3) || !ok_w(*f.w2)) return false;
+                        if ((f.width & 1) != 0) return false;
+                }
+        }
+        return true;
+}
+
+GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final) {
+        const int n = (int)toks.size();
+        const int H = prefill_2d_size();
+        vector<vector<float>> xs(n);
+        for (int b = 0; b < n; ++b) xs[b] = embedding(toks[b]);
+        gpu_.upload_hidden_2d(xs, H);
+        Target* cur = &gpu_.p2d_h_a();
+        Target* nxt = &gpu_.p2d_h_b();
+        for (int l = 0; l < m_.layers; ++l) {
+                if (g_stop) return 0;
+                GLuint xb = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_att_tex_[l], H, n, gpu_.p2d_xb_);
+                GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
+                gpu_.matvec_add_2d(m_.wo[l], attn, cur->tex, *nxt, gpu_.act_fmt_, H, n);
+                std::swap(cur, nxt);
+                GLuint xbf = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_ffn_tex_[l], H, n, gpu_.p2d_xb_);
+                const FfnMats f = ffn_mats(m_, l, -1);
+                const int hs = m_.hid_shift(l);
+                if (m_.ffn_chunked) {
+                        GLuint ha, hb;
+                        gpu_.ffn_split_chunked_2d(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
+                                                  m_.ffn_chunk, f.width - m_.ffn_chunk, H, n,
+                                                  ha, hb, hs);
+                        gpu_.matvec_add_2d(*f.w2a, ha, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                        gpu_.matvec_add_2d(*f.w2b, hb, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                } else {
+                        GLuint hffn = gpu_.ffn_split_2d(*f.w1, *f.w3, xbf, f.width, H, n, hs);
+                        gpu_.matvec_add_2d(*f.w2, hffn, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                }
+        }
+        if (g_stop || !want_final) return 0;
+        return gpu_.rmsnorm_2d(cur->tex, gpu_.rms_final_tex_, H, n, gpu_.xf_, n - 1);
+}
+
+vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logits) {
+        const int n = (int)toks.size();
+        if (n < 2 || !prefill_2d_ok()) {
+                vector<float> lg;
+                for (int b = 0; b < n; ++b)
+                        lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
+                return lg;
+        }
+        GLuint xf = step_2d_final_xf(toks, pos0, want_logits);
+        if (g_stop || !want_logits || !xf) return {};
+        return gpu_.logits_from(m_.logits_tiles, xf);
+}
+
 int Session::group_size() const {
+        if (prefill_2d_ok()) return prefill_2d_size();
         int n = env_int("PREFILL_BATCH", 0);
         if (n < 2) return 0;
         if (n > 16) n = 16;
@@ -2010,6 +2102,7 @@ int Session::group_size() const {
 }
 
 bool Session::group_ok() const {
+        if (prefill_2d_ok()) return true;
         if (!gpu_layer_) return false;
         if (group_size() < 2) return false;
         if (m_.is_rwkv()) return false;
@@ -2020,6 +2113,8 @@ bool Session::group_ok() const {
 
 vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_logits){
         const int n = (int)toks.size();
+        if (prefill_2d_ok() && n >= 2)
+                return step_2d(toks, pos0, want_logits);
         if (n < 2 || !group_ok()) {
             vector<float> lg;
             for (int b = 0; b < n; ++b)
@@ -2195,6 +2290,33 @@ int Session::step_greedy(int token, int pos){
         if (g_stop || lg.empty()) return -1;
         return argmax_token(lg);
     }
+
+int Session::step_group_greedy(const vector<int>& toks, int pos0) {
+        const int n = (int)toks.size();
+        if (n < 2 || !group_ok()) {
+                for (int b = 0; b + 1 < n; ++b) {
+                        if (g_stop) return -1;
+                        step(toks[b], pos0 + b, false);
+                }
+                return g_stop ? -1 : step_greedy(toks[n - 1], pos0 + n - 1);
+        }
+        if (prefill_2d_ok()) {
+                if (!greedy_fast_ok()) {
+                        vector<float> lg = step_2d(toks, pos0, true);
+                        if (g_stop || lg.empty()) return -1;
+                        return argmax_token(lg);
+                }
+                GLuint xf = step_2d_final_xf(toks, pos0, true);
+                if (g_stop || !xf) return -1;
+                int t = gpu_.logits_argmax_from(m_.logits_tiles, xf);
+                if (t >= 0) return t;
+                vector<float> lg = gpu_.read_logits_full(m_.logits_tiles);
+                return argmax_token(lg);
+        }
+        vector<float> lg = step_group(toks, pos0, true);
+        if (g_stop || lg.empty()) return -1;
+        return argmax_token(lg);
+}
 
 CandidateResult Session::step_candidates(int token, int pos, int topk, float temp, float top_p){
         if (m_.is_rwkv()) {

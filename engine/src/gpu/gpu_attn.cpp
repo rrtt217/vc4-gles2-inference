@@ -1360,3 +1360,230 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
         draw_tri();
         att_finish();
 }
+
+void GPU::att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n){
+        if (!wf_accepts(qkv.type, act_fmt_)) wf_no_activation("att_qkv_draw_2d", qkv.type, act_fmt_);
+        const bool pair = att_qkv_pair_ && qkv.type == WeightType::INT8;
+        const int ow = pair ? (qkv.rows + 1) / 2 : qkv.rows;
+        if (p2d_qkv_.tex == 0 || p2d_qkv_.w != ow || p2d_qkv_.h != H)
+                p2d_qkv_ = make_target(ow, H);
+        const bool wr = !pair && wf(qkv.type).wrow && qkv.has_row_scale();
+        const bool wr_pair = pair && qkv.has_row_scale();
+        GLuint p = 0;
+        if (pair) {
+                p = x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
+        } else if (qkv.type == WeightType::INT4) {
+                p = x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4);
+        } else if (qkv.type == WeightType::INT8) {
+                p = x_q8_2d(qkv.rows, qkv.cols, wr);
+        } else {
+                wf_no_kernel("att_qkv_draw_2d", qkv.type);
+        }
+        bind_fbo(p2d_qkv_.fbo);
+        use_program(p);
+        bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x);       set_sampler(p, "X", 1);
+        if (qkv.type == WeightType::INT4) {
+                bind_tex(2, qkv.q4_param_tex); set_sampler(p, "P", 2);
+                uniform1f(uloc(p, "ps"), qkv.q4_param_scale);
+        } else {
+                uniform1f(uloc(p, "ws"), qkv.scale);
+                if (wr || wr_pair) {
+                        bind_tex(2, qkv.row_scale_tex);
+                        set_sampler(p, "WS", 2);
+                }
+        }
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        att_finish();
+}
+
+void GPU::kv_vscale_2d(int layer, int pos0, int n, int H){
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_vscale_2d(); }
+        bind_fbo(vs_part(layer, 0).fbo);
+        viewport(0, pos0, att_kv_heads_, n);
+        use_program(p);
+        bind_tex(0, p2d_qkv_.tex);
+        set_sampler(p, "QKV", 0);
+        uniform1f(uloc(p, "pos"), (float)pos0);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        draw_tri();
+        att_finish();
+}
+
+void GPU::kv_rope_write_2d(int layer, int pos0, int n, int H){
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_kv_rope_2d(); }
+        bind_fbo(kv_part(layer, 0).fbo);
+        use_program(p);
+        const int u_qkv = uloc(p, "QKV");
+        const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
+        if (u_qkv != 0 || (!att_rope_none_ && u_rt != 1)) forget_state();
+        bind_tex(u_qkv < 0 ? 0 : u_qkv, p2d_qkv_.tex);
+        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+        if (!att_rope_none_) {
+                bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[0]);
+                set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
+        }
+        if (att_qk_norm_) {
+                const int u_kn = uloc(p, "KN");
+                bind_tex(u_kn < 0 ? 2 : u_kn, k_norm_tex_[layer]);
+                set_sampler(p, "KN", u_kn < 0 ? 2 : u_kn);
+        }
+        if (kv_.vstep) {
+                const int u_vs = uloc(p, "VS");
+                bind_tex(u_vs < 0 ? 3 : u_vs, vs_part(layer, 0).tex);
+                set_sampler(p, "VS", u_vs < 0 ? 3 : u_vs);
+        }
+        uniform1f(uloc(p, "pos"), (float)pos0);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, kv_.texels);
+        for (int x0 = 0; x0 < kv_.texels; x0 += strip) {
+                const int w = std::min(strip, kv_.texels - x0);
+                viewport(x0, pos0, w, n);
+                draw_tri();
+        }
+        att_finish();
+}
+
+void GPU::att_scores_2d(int layer, int pos0, int n, int H){
+        const int sh = att_heads_ * H;
+        if (p2d_scores_.tex == 0 || p2d_scores_.w != att_seq_ / 2 || p2d_scores_.h != sh)
+                p2d_scores_ = make_target(att_seq_ / 2, sh);
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_score_2d(H); }
+        bind_fbo(p2d_scores_.fbo);
+        use_program(p);
+        bind_tex(0, p2d_qrot_.tex);
+        set_sampler(p, "Q", 0);
+        bind_tex(1, kv_part(layer, 0).tex);
+        set_sampler(p, "KV", 1);
+        uniform1f(uloc(p, "pos"), (float)pos0);
+        uniform1f(uloc(p, "invsqrt"), 1.0f / sqrtf((float)att_head_dim_));
+        uniform1f(uloc(p, "qn"), (float)n);
+        setup_attrib(p);
+        const int sw = std::min(att_seq_ / 2, (pos0 + n + 1) / 2);
+        const int strip = std::min(kDrawCap, sw);
+        for (int x0 = 0; x0 < sw; x0 += strip) {
+                const int w = std::min(strip, sw - x0);
+                viewport(x0, 0, w, sh);
+                draw_tri();
+        }
+        att_finish();
+}
+
+void GPU::att_stats_2d(int pos0, int n, int H){
+        if (p2d_stats_.tex == 0 || p2d_stats_.w != att_heads_ || p2d_stats_.h != H)
+                p2d_stats_ = make_target(att_heads_, H);
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_stats_2d(H); }
+        bind_fbo(p2d_stats_.fbo);
+        viewport(0, 0, att_heads_, n);
+        use_program(p);
+        bind_tex(0, p2d_scores_.tex);
+        set_sampler(p, "S", 0);
+        uniform1f(uloc(p, "pos"), (float)pos0);
+        setup_attrib(p);
+        draw_tri();
+        att_finish();
+}
+
+void GPU::att_v_2d(int layer, int pos0, int n, int H){
+        const int ow = x_texels(att_dim_, act_fmt_);
+        if (p2d_att_out_.tex == 0 || p2d_att_out_.w != ow || p2d_att_out_.h != H)
+                p2d_att_out_ = make_target(ow, H);
+        GLuint p;
+        { AttnKeyScope ks(this); p = x_v_2d(H); }
+        bind_fbo(p2d_att_out_.fbo);
+        use_program(p);
+        bind_tex(0, p2d_scores_.tex);
+        set_sampler(p, "S", 0);
+        bind_tex(1, p2d_stats_.tex);
+        set_sampler(p, "ST", 1);
+        bind_tex(2, kv_part(layer, 0).tex);
+        set_sampler(p, "KV", 2);
+        if (kv_.vstep) {
+                bind_tex(3, vs_part(layer, 0).tex);
+                set_sampler(p, "VS", 3);
+        }
+        uniform1f(uloc(p, "pos"), (float)pos0);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        att_finish();
+}
+
+GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H){
+        CpuScope cs(this, CPU_ATTN);
+        att_qkv_draw_2d(qkv, x, H, n);
+        if (kv_.vstep) kv_vscale_2d(layer, pos0, n, H);
+        kv_rope_write_2d(layer, pos0, n, H);
+
+        static const bool qn_inline_env = !env_zero("ATTN_FUSE");
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qn_inline_env;
+        if (att_qk_norm_ && !qn_inline) {
+                if (p2d_qscale_.tex == 0 || p2d_qscale_.w != att_heads_ || p2d_qscale_.h != H)
+                        p2d_qscale_ = make_target(att_heads_, H);
+                GLuint pqn;
+                { AttnKeyScope ks(this); pqn = x_qnorm_2d(); }
+                bind_fbo(p2d_qscale_.fbo);
+                viewport(0, 0, att_heads_, n);
+                use_program(pqn);
+                bind_tex(0, p2d_qkv_.tex);
+                set_sampler(pqn, "R", 0);
+                uniform1f(uloc(pqn, "xh"), (float)H);
+                setup_attrib(pqn);
+                draw_tri();
+                att_finish();
+        }
+
+        const int qrot_w = att_dim_ / 2;
+        if (p2d_qrot_.tex == 0 || p2d_qrot_.w != qrot_w || p2d_qrot_.h != H)
+                p2d_qrot_ = make_target(qrot_w, H);
+        GLuint pq;
+        { AttnKeyScope ks(this); pq = x_qrot_2d(); }
+        bind_fbo(p2d_qrot_.fbo);
+        use_program(pq);
+        bind_tex(0, p2d_qkv_.tex);
+        set_sampler(pq, "R", 0);
+        if (!att_rope_none_) {
+                bind_tex(1, rope_parts_[0]);
+                set_sampler(pq, "RT", 1);
+        }
+        if (att_qk_norm_) {
+                bind_tex(2, q_norm_tex_[layer]);
+                set_sampler(pq, "QN", 2);
+                if (!qn_inline) {
+                        bind_tex(3, p2d_qscale_.tex);
+                        set_sampler(pq, "QS", 3);
+                }
+        }
+        if (!att_rope_none_) uniform1f(uloc(pq, "pos"), (float)pos0);
+        uniform1f(uloc(pq, "xh"), (float)H);
+        setup_attrib(pq);
+        const int qstrip = std::min(kDrawCap, qrot_w);
+        for (int x0 = 0; x0 < qrot_w; x0 += qstrip) {
+                const int w = std::min(qstrip, qrot_w - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        att_finish();
+
+        att_scores_2d(layer, pos0, n, H);
+        att_stats_2d(pos0, n, H);
+        att_v_2d(layer, pos0, n, H);
+        return p2d_att_out_.tex;
+}

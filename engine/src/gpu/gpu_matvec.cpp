@@ -294,3 +294,46 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
             draw_tri();
         }
     }
+
+void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, int H, int n){
+        CpuScope cs(this, CPU_MATVEC);
+        if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add_2d", m.type, xf);
+        if (!res_pack_ || (m.type != WeightType::INT8 && !(m.type == WeightType::INT4 && m.fmt4)))
+                wf_no_kernel("matvec_add_2d", m.type);
+        const int ow = (m.rows + 1) / 2;
+        if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        GLuint p = (m.type == WeightType::INT4)
+                 ? x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4)
+                 : x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false);
+        if (!p) wf_no_kernel("matvec_add_2d", m.type);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex);
+        set_sampler(p, "W", 0);
+        bind_tex(1, x);
+        set_sampler(p, "X", 1);
+        if (m.type == WeightType::INT4) {
+                bind_tex(2, m.q4_param_tex);
+                set_sampler(p, "P", 2);
+                bind_tex(3, residual);
+                set_sampler(p, "R", 3);
+                uniform1f(uloc(p, "ps"), m.q4_param_scale);
+        } else {
+                bind_tex(2, residual);
+                set_sampler(p, "R", 2);
+                uniform1f(uloc(p, "ws"), m.scale);
+                if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        }
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const char* msv = getenv("MATVEC_STRIP");
+        const int cap = (msv && atoi(msv) > 0) ? atoi(msv) : kDrawCap;
+        const int strip = min(cap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = min(strip, ow - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+}

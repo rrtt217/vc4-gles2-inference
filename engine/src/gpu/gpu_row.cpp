@@ -312,7 +312,7 @@ GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out
 GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){
         CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         const int aw = x_texels(att_dim_, act_fmt_);
-        if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
+        if (out.tex == 0 || out.w != aw || out.h != 1) out = make_target(aw, 1);
         if (rms_stats_.tex == 0) rms_stats_ = make_target(1, 1);
         if (rms_partial_.tex == 0 || rms_partial_.w != RMS_PARTIALS)
             rms_partial_ = make_target(RMS_PARTIALS, 1);
@@ -388,5 +388,67 @@ GLuint GPU::act_sqrelu(GLuint x, Target& out){
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         draw_row(p, out.w);
+        return out.tex;
+}
+
+GLuint GPU::rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row){
+        CpuScope cs(this, CPU_RMS);
+        const int aw = x_texels(att_dim_, act_fmt_);
+        const int out_h = (final_row >= 0) ? 1 : H;
+        const int draw_h = (final_row >= 0) ? 1 : n;
+        const int stat_y0 = (final_row >= 0) ? final_row : 0;
+        if (out.tex == 0 || out.w != aw || out.h != out_h)
+                out = make_target(aw, out_h);
+        if (p2d_rms_stat_.tex == 0 || p2d_rms_stat_.h != H)
+                p2d_rms_stat_ = make_target(1, H);
+        if (p2d_rms_part_.tex == 0 || p2d_rms_part_.w != RMS_PARTIALS || p2d_rms_part_.h != H)
+                p2d_rms_part_ = make_target(RMS_PARTIALS, H);
+
+        GLuint ps = x_rms_split_2d();
+        bind_fbo(p2d_rms_part_.fbo);
+        viewport(0, stat_y0, RMS_PARTIALS, draw_h);
+        use_program(ps);
+        bind_tex(0, x);
+        set_sampler(ps, "X", 0);
+        uniform1f(uloc(ps, "xh"), (float)H);
+        uniform1f(uloc(ps, "yoff"), 0.0f);
+        setup_attrib(ps);
+        draw_tri();
+
+        const bool fused_reduce = rms_fused() && act_fmt_ != XFormat::I8_4;
+        if (!fused_reduce) {
+                GLuint pr = x_rms_reduce_2d();
+                bind_fbo(p2d_rms_stat_.fbo);
+                viewport(0, stat_y0, 1, draw_h);
+                use_program(pr);
+                bind_tex(0, p2d_rms_part_.tex);
+                set_sampler(pr, "S", 0);
+                uniform1f(uloc(pr, "xh"), (float)H);
+                uniform1f(uloc(pr, "yoff"), 0.0f);
+                setup_attrib(pr);
+                draw_tri();
+        }
+        layer_finish("NF_RMS");
+
+        GLuint pn = x_rms_norm_2d(rms_eps_stated_);
+        bind_fbo(out.fbo);
+        use_program(pn);
+        if (rms_eps_stated_) uniform1f(uloc(pn, "eps"), rms_eps_);
+        uniform1f(uloc(pn, "xh"), (float)H);
+        uniform1f(uloc(pn, "yoff"), final_row >= 0 ? (float)final_row : 0.0f);
+        bind_tex(0, x);
+        set_sampler(pn, "X", 0);
+        bind_tex(1, w);
+        set_sampler(pn, "W", 1);
+        bind_tex(2, fused_reduce ? p2d_rms_part_.tex : p2d_rms_stat_.tex);
+        set_sampler(pn, "S", 2);
+        setup_attrib(pn);
+        const int strip = std::min(kDrawCap, aw);
+        for (int x0 = 0; x0 < aw; x0 += strip) {
+                const int sw = std::min(strip, aw - x0);
+                viewport(x0, 0, sw, draw_h);
+                draw_tri();
+        }
+        layer_finish("NF_RMS");
         return out.tex;
 }

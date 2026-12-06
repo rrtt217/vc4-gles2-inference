@@ -170,6 +170,10 @@ struct AttnConfig {
     // The value kernel adds into its destination instead of overwriting it (a
     // segmented session accumulates one slice at a time).
     bool accumulate = false;
+    // Tier 2 2D height-batched prefill (`PREFILL_2D`): multiple query positions
+    // (0..n-1) run in parallel across gl_FragCoord.y with causal offset pos + y.
+    // False leaves every existing shader text byte-identical.
+    bool p2d = false;
 };
 
 // The GLSL that turns `t` (a sequence position, or a pair index for the score
@@ -247,6 +251,10 @@ std::string rms_stats_split(int dim, XFormat residual);
 std::string rms_stats_reduce();
 std::string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
                      bool use_eps_uniform);
+std::string rms_stats_split_2d(int dim, XFormat residual);
+std::string rms_stats_reduce_2d();
+std::string rms_norm_2d(int dim, XFormat residual, XFormat out, bool fused_reduce,
+                        bool use_eps_uniform);
 
 std::string att_kv_rope(const AttnConfig& c);
 std::string att_vscale(const AttnConfig& c);

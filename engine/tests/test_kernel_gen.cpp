@@ -1233,6 +1233,93 @@ int main() {
         check_unsupported("q4_add/res=i8", s);
     }
 
+    // batched_y: 8 supported families under lean/q4_lean on & off and strip=1,2.
+    {
+        auto check_batched = [](const char* name, KMatvec s) {
+            s.batched_y = false;
+            const string serial = kg_matvec(s);
+            if (serial.empty())
+                checks::fail(__FILE__, __LINE__, string(name) + ": serial spec empty");
+            s.batched_y = true;
+            const string bat = kg_matvec(s);
+            if (bat.empty()) {
+                checks::fail(__FILE__, __LINE__, string(name) + ": batched_y unsupported");
+                return;
+            }
+            if (bat.find("uniform float xh;") == string::npos)
+                checks::fail(__FILE__, __LINE__, string(name) + ": missing uniform float xh;");
+            if (bat.find("float ay=(float(int(gl_FragCoord.y))+0.5)/xh;") == string::npos)
+                checks::fail(__FILE__, __LINE__, string(name) + ": missing ay prologue");
+            if (!s.bias && bat.find(",0.5));") != string::npos)
+                checks::fail(__FILE__, __LINE__, string(name) + ": leftover ,0.5)); in batched_y");
+            printf("ok    batched_y %s\n", name);
+        };
+        for (int K : {1, 2}) {
+            for (bool ln : {false, true}) {
+                KMatvec pl = kg_q8_pair_logits(1536, 768, false);
+                pl.strip = K; pl.lean = ln;
+                check_batched(ln ? "pair_logits/lean" : "pair_logits", pl);
+
+                KMatvec ps = kg_q8_pair_swiglu(1216, 768, false, 0);
+                ps.strip = K; ps.lean = ln;
+                check_batched(ln ? "pair_swiglu/lean" : "pair_swiglu", ps);
+
+                KMatvec pf = kg_q8_pair_fused(1216, 768, false);
+                pf.strip = K; pf.lean = ln;
+                check_batched(ln ? "pair_fused/lean" : "pair_fused", pf);
+
+                KMatvec ap = kg_q8_add_pair(768, 1216, false, false);
+                ap.strip = K; ap.lean = ln;
+                check_batched(ln ? "add_pair/lean" : "add_pair", ap);
+            }
+            KMatvec sr = kg_q8_single_row(1536, 768, XFormat::I24_1, false);
+            sr.strip = K;
+            check_batched("single_row", sr);
+
+            for (bool q4l : {false, true}) {
+                KMatvec qr = kg_q4_row4(1536, 768, XFormat::I16_2, XFormat::I24_1, true);
+                qr.strip = K; qr.q4_lean = q4l;
+                check_batched(q4l ? "q4_row4/lean" : "q4_row4", qr);
+
+                KMatvec qs = kg_q4_pair_swiglu4(1216, 768, XFormat::I16_2, true, 0);
+                qs.strip = K; qs.q4_lean = q4l;
+                check_batched(q4l ? "q4_pair_swiglu4/lean" : "q4_pair_swiglu4", qs);
+
+                KMatvec qa = kg_q4_add_pair4(768, 1216, XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, true);
+                qa.strip = K; qa.q4_lean = q4l;
+                check_batched(q4l ? "q4_add_pair4/lean" : "q4_add_pair4", qa);
+            }
+        }
+        // Refused families / formats under batched_y
+        {
+            KMatvec s = kg_t3_row(768, 768, XFormat::I16_2, XFormat::I24_1, false, 768, 1);
+            s.batched_y = true;
+            check_unsupported("batched_y/t3_row", s);
+        }
+        {
+            KMatvec s = kg_i16_row(768, 768, XFormat::I16_2, XFormat::I24_1);
+            s.batched_y = true;
+            check_unsupported("batched_y/i16_row", s);
+        }
+        {
+            KMatvec s = kg_q8_pair_swiglu4(1216, 768, 0);
+            s.batched_y = true;
+            check_unsupported("batched_y/pair_swiglu4", s);
+        }
+        {
+            KMatvec s = kg_q8_pair_logits(1536, 768, false);
+            s.act = XFormat::I8_4;
+            s.batched_y = true;
+            check_unsupported("batched_y/act=i8", s);
+        }
+        {
+            KMatvec s = kg_q8_add_pair(768, 768, false, false);
+            s.res = XFormat::I16_1;
+            s.batched_y = true;
+            check_unsupported("batched_y/add_pair res=i16_1", s);
+        }
+    }
+
     printf("%s\n", checks::g_fail ? "kernel_gen: FAILED" : "kernel_gen: ok");
     return checks::g_fail ? 1 : 0;
 }

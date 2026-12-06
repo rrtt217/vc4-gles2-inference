@@ -298,17 +298,21 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         } else if (last && cand_mode) {
             cand = session.step_candidates(tokens[i], pos++, app.opt.top_k, app.opt.temp, app.opt.top_p);
             if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
-        } else if (session.group_ok() && i + 1 < tokens.size() && pos + 1 < app.model.seq) {
-            // Prefill query batching (PREFILL_BATCH): N positions share one
-            // attention score draw; the residual chain stays serial.  May
-            // include the last prompt token -- then it also returns the logits.
+        } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                   pos + (cand_mode ? 2 : 1) < app.model.seq) {
+            // Prefill batching (PREFILL_2D / PREFILL_BATCH).  May include the
+            // last prompt token unless top-k candidates are requested on it.
             size_t n = (size_t)session.group_size();
-            n = std::min(n, tokens.size() - i);
-            n = std::min(n, (size_t)(app.model.seq - pos));
+            n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+            n = std::min(n, (size_t)(app.model.seq - pos - (cand_mode ? 1 : 0)));
             const bool ends = (i + n == tokens.size());
             vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-            vector<float> lg2 = session.step_group(span, pos, ends);
-            if (ends && !lg2.empty()) logits = std::move(lg2);
+            if (ends && fast_greedy) {
+                next_fast = session.step_group_greedy(span, pos);
+            } else {
+                vector<float> lg2 = session.step_group(span, pos, ends);
+                if (ends && !lg2.empty()) logits = std::move(lg2);
+            }
             pos += (int)n;
             i += n - 1;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
@@ -537,15 +541,20 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             } else if (last && cand_mode) {
                 cand = session.step_candidates(tokens[i], (int)i, app.opt.top_k, app.opt.temp, app.opt.top_p);
                 if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
-            } else if (session.group_ok() && i + 1 < tokens.size() && (int)i + 1 < app.model.seq) {
-                // Prefill query batching; same rule as the chat loop above.
+            } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                       (int)i + (cand_mode ? 2 : 1) < app.model.seq) {
+                // Prefill batching; same rule as the chat loop above.
                 size_t n = (size_t)session.group_size();
-                n = std::min(n, tokens.size() - i);
-                n = std::min(n, (size_t)(app.model.seq - (int)i));
+                n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+                n = std::min(n, (size_t)(app.model.seq - (int)i - (cand_mode ? 1 : 0)));
                 const bool ends = (i + n == tokens.size());
                 vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-                vector<float> lg2 = session.step_group(span, (int)i, ends);
-                if (ends && !lg2.empty()) logits = std::move(lg2);
+                if (ends && fast_greedy) {
+                    next_fast = session.step_group_greedy(span, (int)i);
+                } else {
+                    vector<float> lg2 = session.step_group(span, (int)i, ends);
+                    if (ends && !lg2.empty()) logits = std::move(lg2);
+                }
                 i += n - 1;
             } else {
                 logits = session.step(tokens[i], (int)i, last);
@@ -1155,15 +1164,20 @@ auto prefill_once = [&]() {
         } else if (last && cand_mode) {
             cand = session.step_candidates(tokens[i], (int)i, app.opt.top_k, app.opt.temp, app.opt.top_p);
             if (!cand.complete) { lg = std::move(cand.full); cand_mode = false; }
-        } else if (session.group_ok() && i + 1 < tokens.size() && (int)i + 1 < app.model.seq) {
-            // Prefill query batching; same rule as the chat loop above.
+        } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                   (int)i + (cand_mode ? 2 : 1) < app.model.seq) {
+            // Prefill batching; same rule as the chat loop above.
             size_t n = (size_t)session.group_size();
-            n = std::min(n, tokens.size() - i);
-            n = std::min(n, (size_t)(app.model.seq - (int)i));
+            n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+            n = std::min(n, (size_t)(app.model.seq - (int)i - (cand_mode ? 1 : 0)));
             const bool ends = (i + n == tokens.size());
             vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-            vector<float> lg2 = session.step_group(span, (int)i, ends);
-            if (ends && !lg2.empty()) lg = std::move(lg2);
+            if (ends && fast_greedy) {
+                next_fast = session.step_group_greedy(span, (int)i);
+            } else {
+                vector<float> lg2 = session.step_group(span, (int)i, ends);
+                if (ends && !lg2.empty()) lg = std::move(lg2);
+            }
             i += n - 1;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
             // RWKV-7 chunked prefill; same rule as the chat loop above.

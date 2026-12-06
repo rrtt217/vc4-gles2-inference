@@ -577,3 +577,60 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
         ffn_sync();
         return out.tex;
 }
+
+GLuint GPU::ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
+                                     int H, int n, Target& out, int hs){
+        if (ffn_fmt_ != XFormat::I16_2 || w1.type != w3.type ||
+            (w1.type != WeightType::INT8 && !(w1.type == WeightType::INT4 && w1.fmt4 && w3.fmt4))) {
+                fprintf(stderr, "ffn_pair_swiglu_chunk_2d: unsupported config\n");
+                abort();
+        }
+        const int aw = x_texels(rows, ffn_fmt_);
+        if (out.tex == 0 || out.w != aw || out.h != H) out = make_target(aw, H);
+        const bool i4 = (w1.type == WeightType::INT4);
+        const bool wr = !i4 && w1.has_row_scale() && w3.has_row_scale();
+        GLuint p = i4 ? x_i4_pair_swiglu_2d(rows, w1.cols, hs, w1.fmt4)
+                      : x_q8_pair_swiglu_2d(rows, w1.cols, wr, hs);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
+        bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
+        bind_tex(2, x);      set_sampler(p, "X", 2);
+        if (i4) {
+                bind_tex(3, w1.q4_param_tex); set_sampler(p, "P1", 3);
+                bind_tex(4, w3.q4_param_tex); set_sampler(p, "P2", 4);
+                uniform1f(uloc(p, "ps1"), w1.q4_param_scale);
+                uniform1f(uloc(p, "ps2"), w3.q4_param_scale);
+        } else {
+                uniform1f(uloc(p, "ws1"), w1.scale);
+                uniform1f(uloc(p, "ws2"), w3.scale);
+                if (wr) {
+                        bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
+                        bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
+                }
+        }
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, aw);
+        for (int x0 = 0; x0 < aw; x0 += strip) {
+                const int w = std::min(strip, aw - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return out.tex;
+}
+
+void GPU::ffn_split_chunked_2d(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                               GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb, int hs){
+        CpuScope cs(this, CPU_FFN);
+        ha = ffn_pair_swiglu_chunk_2d(w1a, w3a, x, n1, H, n, p2d_ffn_a_, hs);
+        hb = ffn_pair_swiglu_chunk_2d(w1b, w3b, x, n2, H, n, p2d_ffn_b_, hs);
+}
+
+GLuint GPU::ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n, int hs){
+        CpuScope cs(this, CPU_FFN);
+        return ffn_pair_swiglu_chunk_2d(w1, w3, x, hidden, H, n, p2d_ffn_a_, hs);
+}

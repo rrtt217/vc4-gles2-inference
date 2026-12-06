@@ -761,3 +761,227 @@ GLuint GPU::x_q8_batch(int rows, int cols, bool wrow){
                           (wrow ? "_wr" : "");
         return x_prog(key, mv_gen_k1(kg_q8_batch(rows, cols, act_fmt_, proj_fmt_, wrow), key));
 }
+
+static bool ffn_sw_inline() {
+        static const bool v = !env_zero("FFN_SW_INLINE");
+        return v;
+}
+
+static bool q8_ap_inline() {
+        static const bool v = !env_zero("Q8AP_INLINE");
+        return v;
+}
+
+GLuint GPU::x_q8_2d(int rows, int cols, bool wrow){
+        KMatvec s = kg_q8_single_row(rows, cols, proj_fmt_, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        s.batched_y = true;
+        std::string key = "xq8_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
+                          (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_i4_2d(int rows, int cols, bool fmt4){
+        if (!fmt4) {
+                fprintf(stderr, "x_i4_2d requires fmt4 (RGBA4)\n");
+                abort();
+        }
+        const bool inl = q4_inline("qkv");
+        KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
+        s.batched_y = true;
+        std::string key = "xi44_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
+                          (inl ? "" : "_gen");
+        return x_prog(key, mv_q4_gen(s, key));
+}
+
+GLuint GPU::x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow){
+        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = 1;
+        s.lean = mv_lean();
+        s.batched_y = true;
+        std::string key = "xq8pl1_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_q8_pair_swiglu_2d(int rows, int cols, bool wrow, int hs){
+        const bool inl = ffn_sw_inline();
+        KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
+        s.act = act_fmt_;
+        s.inline_decode = inl;
+        s.strip = mv_strip_k();
+        s.lean = mv_lean();
+        s.batched_y = true;
+        std::string key = "xq8ps_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
+                          (hs ? "_h" + to_string(hs) : "") + (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_i4_pair_swiglu_2d(int rows, int cols, int hs, bool fmt4){
+        if (!fmt4) {
+                fprintf(stderr, "x_i4_pair_swiglu_2d requires fmt4 (RGBA4)\n");
+                abort();
+        }
+        const bool inl = q4_inline("gate");
+        const string key = "xi4ps4_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                           x_format_name(act_fmt_) + string(inl ? "" : "_gen") +
+                           (hs ? "_h" + to_string(hs) : "");
+        KMatvec s = kg_q4_pair_swiglu4(rows, cols, act_fmt_, inl, hs);
+        s.batched_y = true;
+        return x_prog(key, mv_q4_gen(s, key));
+}
+
+GLuint GPU::x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias){
+        const bool inl = q8_ap_inline();
+        KMatvec s = kg_q8_add_pair(rows, cols, wrow, bias);
+        s.act = xf;
+        s.res = rf;
+        s.out = res_fmt_;
+        s.inline_decode = inl;
+        s.strip = mv_strip_k();
+        s.lean = mv_lean();
+        s.batched_y = true;
+        std::string key = "xq8ap_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
+                          (wrow ? "_wr" : "") + (bias ? "_b" : "") +
+                          (res_fmt_ == XFormat::I16_2
+                               ? std::string()
+                               : std::string("_") + x_format_name(res_fmt_)) +
+                          (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
+        if (!fmt4) {
+                fprintf(stderr, "x_i4_add_pair_2d requires fmt4 (RGBA4)\n");
+                abort();
+        }
+        const bool inl = q4_inline("w2");
+        const string key = "xi4ap4_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                           x_format_name(res_fmt_) + (inl ? "" : "_gen");
+        KMatvec s = kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl);
+        s.batched_y = true;
+        return x_prog(key, mv_q4_gen(s, key));
+}
+
+GLuint GPU::x_rms_split_2d(){
+        return x_prog("xrmss_2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_),
+                      rms_stats_split_2d(att_dim_, res_fmt_));
+}
+
+GLuint GPU::x_rms_reduce_2d(){
+        return x_prog("xrmsr_2d", rms_stats_reduce_2d());
+}
+
+GLuint GPU::x_rms_norm_2d(bool use_eps_uniform){
+        const bool fused = rms_fused() && act_fmt_ != XFormat::I8_4;
+        return x_prog("xrmsn_2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
+                          x_format_name(act_fmt_) + (fused ? "_f" : "") +
+                          (use_eps_uniform ? "_e" : ""),
+                      rms_norm_2d(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform));
+}
+
+GLuint GPU::x_kv_rope_2d(){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        uint64_t k = key64(0x517cc1b727220a95ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        k = key64(k, (uint64_t)c.qkv_pair);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.texels);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
+        k = key64(k, (uint64_t)c.kv.vstep);
+        return x_prog_cached(k,
+            [&]{ return std::string("xkv_2d"); },
+            [&]{ return att_kv_rope(c); });
+}
+
+GLuint GPU::x_vscale_2d(){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        uint64_t k = key64(0x517cc1b727220a96ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.qkv_pair);
+        k = key64(k, (uint64_t)c.kv.vstep);
+        return x_prog_cached(k,
+            [&]{ return std::string("xvscale_2d"); },
+            [&]{ return ::att_vscale(c); });
+}
+
+GLuint GPU::x_qnorm_2d(){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        uint64_t k = key64(0x517cc1b727220a97ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.qkv_pair);
+        k = key64(k, (uint64_t)c.qk_norm);
+        return x_prog_cached(k,
+            [&]{ return std::string("xqn_2d"); },
+            [&]{ return att_qnorm_scale(c); });
+}
+
+GLuint GPU::x_qrot_2d(){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        uint64_t k = key64(0x517cc1b727220a98ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        k = key64(k, (uint64_t)c.qkv_pair);
+        return x_prog_cached(k,
+            [&]{ return std::string("xqr_2d"); },
+            [&]{ return att_qrot(c); });
+}
+
+GLuint GPU::x_score_2d(int qb, bool q_from_qkv){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        c.qbatch = qb;
+        c.q_from_qkv = q_from_qkv;
+        c.q_width = q_from_qkv ? p2d_qkv_.w : c.dim / 2;
+        c.q_rows = qb;
+        uint64_t k = key64(0x517cc1b727220a99ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)qb);
+        k = key64(k, (uint64_t)q_from_qkv);
+        k = key64(k, (uint64_t)(uint32_t)c.q_width);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)c.qk_norm);
+        return x_prog_cached(k,
+            [&]{ return "xsc_2d_" + to_string(qb) + (c.causal ? "_c" : "_bi") +
+                        (c.rope_none ? "_nr" : "") + (q_from_qkv ? "_qkvq" : ""); },
+            [&]{ return att_score(c); });
+}
+
+GLuint GPU::x_stats_2d(int qb){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        c.qbatch = qb;
+        c.stats_batched = true;
+        c.stats_rows = qb;
+        uint64_t k = key64(0x517cc1b727220a9aull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)qb);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        return x_prog_cached(k,
+            [&]{ return "xst_2d_" + to_string(qb) + (c.causal ? "_c" : "_bi") +
+                        (c.rope_none ? "_nr" : ""); },
+            [&]{ return ::att_stats(c); });
+}
+
+GLuint GPU::x_v_2d(int qb){
+        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+        c.qbatch = qb;
+        c.v_batch = true;
+        c.stats_batched = true;
+        c.stats_rows = qb;
+        uint64_t k = key64(0x517cc1b727220a9bull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)qb);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        return x_prog_cached(k,
+            [&]{ return "xv_2d_" + to_string(qb) + "_" + x_format_name(act_fmt_) +
+                        (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : ""); },
+            [&]{ return ::att_v(c, act_fmt_); });
+}

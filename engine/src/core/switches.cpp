@@ -291,6 +291,8 @@ static const SwitchDef kSwitches[] = {
      "replay the prefill n times, for timing"},
     {"PREFILL_BATCH", "", SwKind::Int, "0..16", SwStatus::Probe, SwAxis::Prefill,
      "fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial"},
+    {"PREFILL_2D", "", SwKind::Int, "0|2|4|8", SwStatus::Probe, SwAxis::Prefill,
+     "full-layer 2D height-batched prefill for N positions (0 = off; 2, 4, or 8)"},
 
     // ---- Encoder-decoder (MMCF v5) ----------------------------------------
     {"ENCDEC_DUMP", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Encdec,

@@ -190,6 +190,7 @@ public:
     // the SwiGLU output is written *2^-hs and w2's scale was already folded by
     // 2^hs in Model::apply_hidden_scale().  hs = 0 is the historical path.
     GLuint ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
+    GLuint ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n, int hs = 0);
     GLuint ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
@@ -210,6 +211,8 @@ public:
                            Target& out, XFormat xf);
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_split_chunked_2d(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb, int hs = 0);
     void ffn_chunked_t3(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                         GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
     void ffn_chunked_fused_i8(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
@@ -354,6 +357,13 @@ public:
     Target& v5_h(int b, int n);
     Target& grp_tmp();
     Target& grp_w2a();
+    Target& p2d_h_a() { return p2d_h_a_; }
+    Target& p2d_h_b() { return p2d_h_b_; }
+
+    GLuint upload_hidden_2d(const vector<vector<float>>& xs, int H);
+    GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
+    GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
+    void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, int H, int n);
 
     void init_persistent(int dim, int layers, const vector<float>& rms_att,
                         const vector<float>& rms_ffn, const vector<float>& rms_final);
@@ -547,6 +557,23 @@ private:
     }
     GLuint x_q8(int rows, int cols, bool wrow = false);
     GLuint x_q8_batch(int rows, int cols, bool wrow);
+    GLuint x_q8_2d(int rows, int cols, bool wrow = false);
+    GLuint x_i4_2d(int rows, int cols, bool fmt4 = false);
+    GLuint x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow);
+    GLuint x_q8_pair_swiglu_2d(int rows, int cols, bool wrow = false, int hs = 0);
+    GLuint x_i4_pair_swiglu_2d(int rows, int cols, int hs = 0, bool fmt4 = false);
+    GLuint x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool bias = false);
+    GLuint x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_rms_split_2d();
+    GLuint x_rms_reduce_2d();
+    GLuint x_rms_norm_2d(bool use_eps_uniform);
+    GLuint x_kv_rope_2d();
+    GLuint x_vscale_2d();
+    GLuint x_qnorm_2d();
+    GLuint x_qrot_2d();
+    GLuint x_score_2d(int qb, bool q_from_qkv = false);
+    GLuint x_stats_2d(int qb);
+    GLuint x_v_2d(int qb);
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
@@ -841,6 +868,11 @@ private:
     // of a v5 row is the activation stream.
     vector<Target> v5_h_;
     Target grp_tmp_, grp_w2a_;
+    // Tier 2 full-layer 2D height-batched prefill (PREFILL_2D=2|4|8).
+    Target p2d_h_a_, p2d_h_b_;
+    Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
+    Target p2d_qkv_, p2d_qscale_, p2d_qrot_, p2d_scores_, p2d_stats_, p2d_att_out_;
+    Target p2d_ffn_a_, p2d_ffn_b_;
     vector<GLuint> grp_in_;
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;
@@ -1148,6 +1180,14 @@ private:  // matvec input (qkv/wo/gate/logits)
     void att_probs(int pos);
 
     void att_v(int layer, int pos, GLuint kv = 0);
+    void att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n);
+    void kv_vscale_2d(int layer, int pos0, int n, int H);
+    void kv_rope_write_2d(int layer, int pos0, int n, int H);
+    void att_scores_2d(int layer, int pos0, int n, int H);
+    void att_stats_2d(int pos0, int n, int H);
+    void att_v_2d(int layer, int pos0, int n, int H);
+    GLuint ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
+                                    int H, int n, Target& out, int hs);
 
     // Parallel sum of squares: the serial version is one fragment looping DIM
     // times, so every iteration pays full texture latency (~3.5 ms per call).
