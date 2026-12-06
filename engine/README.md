@@ -1,7 +1,8 @@
 # GLES2 inference engine
 
 A small GLES2/EGL inference engine for llama2.c-family, Llama-shaped and
-Qwen3-shaped checkpoints, plus RWKV-7 (the v4 container family).  It runs
+Qwen3-shaped checkpoints, BiCrossGate models (key 23), RWKV-7 (the v4
+container family), and Marian encoder-decoder models (v5, e.g. OPUS-MT).  It runs
 headless on Raspberry Pi Zero (VC4 V3D 2.1) and on desktop GLES2 drivers, and it
 reads exactly one file format: the self-describing
 [MMCF container](../docs/checkpoint-container.md).
@@ -28,13 +29,13 @@ This README is the quick start. Deep notes are in [../docs/](../docs/):
 | `gate/` | pass/fail checks that need no GPU: documents, the switch registry, shader digests, the q16 rail, the draw cap, the target ledger, the container layout |
 | `scripts/` | oracles, measurement and acceptance, which need a GPU and/or a model: `regression.sh`, the benchmarks, `swap_matrix.py`, `check_att.py` |
 | `eval/` | model quality: `bench_mc.py`, `eval_ifeval.py`, `eval_translate.py` and their `data/` |
-| `tests/` | compiled tests (`test_lineedit`, `test_tokenizer`, `test_xformat`), built by the Makefile |
+| `tests/` | 11 compiled C++ tests (`test_lineedit`, `test_tokenizer`, `test_xformat`, `test_grammar`, `test_schema`, `test_gbnf_full`, `test_constraint`, `test_weight_format`, `test_kernel_gen`, `test_exec_plan`, `test_timing`), built by `make test` |
 | `probes/` | standalone VC4 probes, not linked into the engine |
+| `Makefile` | local, Pi and probe build flags |
 
 Each of those five has a `README.md` whose table is the map — one row per file
 with what it answers and what it needs; `gate/check_scripts.py` fails if a file
 has no row.
-| `Makefile` | local, Pi and probe build flags |
 
 ## Build
 
@@ -85,7 +86,7 @@ How to prepare the compiler and the sysroot, and how to verify them:
 Smallest example:
 
 ```bash
-MODEL=$PWD/../models/llama2c/stories15M.i16.mmcf \
+MODEL=$PWD/../models/llama2c/stories15M.q8.mmcf \
 ./engine_mm3 --prompt "One day, Lily" --gen 8
 ```
 
@@ -130,7 +131,7 @@ back for the next line, which is what makes a 7-second Pi start worth waiting
 for.
 
 ```bash
-MODEL=../models/supra2-medium/medium.q8.q24.mmcf \
+MODEL=../models/minimind3/minimind3.q8.mmcf \
 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat --gen 64 --greedy
 ```
 
@@ -418,22 +419,22 @@ the same short English default system prompt as the other chat templates
 (`You are a helpful assistant.`). Override it with `--system`. Add `TIMING=1`
 for prefill/decode timing.
 
-Pi Zero, 16 generated tokens (2026-11-13 campaign on HEAD `71cb1e0`: a discarded
-warm-up plus three timed runs, median; `docs/benchmarks.md` has the protocol
-and the rows not re-measured):
+Pi Zero, MiniMind3 decode (latest per container) and the 2026-11-13 campaign
+on HEAD `71cb1e0` (16 generated tokens, a discarded warm-up plus three timed
+runs, median; `docs/benchmarks.md` has the protocol and all rows):
 
 | model | prefill | decode |
 |---|---:|---:|
-| MiniMind3 q4 | 16.0–35.9 s | **185.7 ms/token** (2026-11-16, flat q4 gate) |
+| MiniMind3 q4 | — | **164.7 ms/token** (2026-12-03, `Q4_LEAN` default on; was 185.7 on 2026-11-16) |
+| MiniMind3 q8 | — | **167.9 ms/token** (2026-12-02, `ATTN_FUSE` + `MV_LEAN` default on; was ~190 on 2026-11-16) |
 | MiniMind2 i16 | 11.8–19.9 s | 216.0 ms/token |
 | MiniMind2 q8 | 7.3–7.9 s | 123.5 ms/token |
 | MiniMind2 q4 | 8.9 s | 153.7 ms/token |
 | TinyChat15M q8 | 3.6–4.5 s | 115.4 ms/token |
 
-MiniMind3 q8 decodes at ~190 ms/token (188.6 on 2026-11-07, compared in the same
-session as the q4 row).  The historical 520.9 ms/token and 42.7 s prefill figures
-predate the q16 attention and q4 paired-residual work; the 32-token plain-prompt
-pair for the two MiniMind3 containers is 195.5 / 291.7 ms/token (2026-11-05), a
+The historical 520.9 ms/token and 42.7 s prefill figures for MiniMind3 predate
+the q16 attention and q4 paired-residual work; the 32-token plain-prompt pair
+for the two MiniMind3 containers is 195.5 / 291.7 ms/token (2026-11-05), a
 different protocol.
 
 The FFN hidden width 2432 exceeds the VC4 2048-pixel FBO limit.

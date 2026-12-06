@@ -420,9 +420,9 @@ how the conv-gate problem was localised; on the GPU side the fused path has
 `refs/llamacpp/scripts/bisect_stages.py` (local, gitignored) is the reader for
 that dump.
 
-## Where a token goes on the board (2026-12-02)
+## Where a token goes on the board
 
-Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512`, PPL **19.9663** (nll 2.9940, 334 tokens),
+Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512` (2026-12-02), PPL **19.9663** (nll 2.9940, 334 tokens),
 greedy `The capital of France is Paris.`, and `--gen 32` five times:
 551.54 / 545.79 / 561.61 / 559.40 / 594.17 ms a token, median **559.40**, min
 545.79.  The laptop at the same SEQ reads 19.4016, so the machine costs 2.9%.
@@ -480,9 +480,9 @@ geometry.
   it needs **fewer fetches per MAC**, which is the structural change the missing
   MRT refuses (see the four-row result in benchmarks.md).
 
-### The conv block, kernel by kernel (2026-12-02)
+### The conv block, kernel by kernel
 
-Per layer on the board (`CONV_PROF=1 LAYER_PROFILE=1 PERFCNT=1`, ms): in_proj
+Per layer on the board (2026-12-02, `CONV_PROF=1 LAYER_PROFILE=1 PERFCNT=1`, ms): in_proj
 is three 1280-row draws at **3.55 / 3.94 / 3.94** (frag 2.26 each), out_proj
 **4.76** (frag 3.03), and the three elementwise passes -- the `B*x` gate
 multiply, the 3-tap convolution and the `C*conv` multiply -- are **1.59 / 1.48 /
@@ -494,7 +494,7 @@ the three elementwise passes are **pure latency**, not arithmetic, which is why
 `CONV_SKIP` removed 79.4 ms of wall by removing 80 ms of fragment time -- they
 are almost entirely exposed.
 
-**Folding one of them was tried and is not a win.**  `CONV_FOLD` moved the
+**Folding one of them was tried and is not a win (2026-12-02).**  `CONV_FOLD` moved the
 `C*conv` multiply into the convolution's own draw (a fifth sampler, so the
 separate draw disappears): draws 260 -> 252, the conv stage 7 -> 6 draws, frag
 10.0 unchanged, exec 7.57 unchanged, and the wall A/B read 537.5 / 539.8 / 564.7

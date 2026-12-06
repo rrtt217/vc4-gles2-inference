@@ -3,7 +3,7 @@
 Two claims are open on the board and cannot be settled on the laptop:
 
 1. **Is a single 1536-fragment draw wrong on VC4?**  `docs/engine-internals.md`
-   §2 and the "do not retry" table in `docs/future-optimization.md` say yes
+   §2 and the measured dead-end table in `docs/engine-internals.md` say yes
    (measured 2026-11-03: garbage tokens).  The width sweep in `30b2882`
    (2026-11-04) measured 768..2040 as byte-identical and only **2048** as wrong.
    Settled 2026-11-08: the first claim is right *in the engine* and the sweep is
@@ -253,7 +253,7 @@ container and the extra binary afterwards.
 | grid 1024: same greedy text, PPL 270.3170 -> 270.5287, 7 tiles | repack on Xe, 2026-11-08 |
 | grid 1300: token ids off by 236, yet greedy and `--top-k 8 --top-k-candidates` output looked correct | repack on Xe, 2026-11-08 |
 | a 2048-fragment draw is wrong; 2040 is exact | width sweep, `30b2882`, Pi Zero |
-| a single 1536 draw is wrong | `future-optimization.md`, 2026-11-03; reproduced 2026-11-08, see below |
+| a single 1536 draw is wrong | `docs/engine-internals.md` §2, 2026-11-03; reproduced 2026-11-08, see below |
 
 ## Results, 2026-11-08 (Pi Zero, Mesa 26.2.2, commit `3c1da83`)
 

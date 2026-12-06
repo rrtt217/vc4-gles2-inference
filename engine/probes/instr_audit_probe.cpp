@@ -2,7 +2,7 @@
 //
 // kernel_gen's kg_matvec_budget() is a planning number: 14 instructions a
 // column-strip step plus 6, for every family and both weight codecs.  The
-// design record (docs/stack-redesign.md) turns that into "about 2.2
+// 2026-11-30 design estimate turns that into "about 2.2
 // instructions a weight" for a q8 matvec, and the wall clock turns out to be
 // about 9.6 QPU cycles a weight -- so either the count or its unit is wrong,
 // and the difference is what makes "obvious" optimisations measure as nothing.

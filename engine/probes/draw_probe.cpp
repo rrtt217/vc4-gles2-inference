@@ -1,7 +1,7 @@
 // What does a draw cost on vc4 before any real work is in it?
 //
 // WORKLOG item 7 (prefill batching) starts with "measure the per-draw overhead
-// with a null shader before committing to batching" (docs/future-optimization.md).
+// with a null shader before committing to batching" (pre-batching null-shader check).
 // This probe prices the three terms a layer is made of:
 //
 //   1. a null draw at 1x1, 384x1 and 1216x1 fragments: per-draw issue cost and

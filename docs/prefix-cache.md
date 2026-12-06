@@ -159,9 +159,9 @@ python3 server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.kv
 The cache header records the packing mode and the `KV_GRID` grid; loading
 with a different `--kv-pack` or `KV_GRID` is rejected.
 
-## Version 4: the hybrid conv history (2026-11-11)
+## Version 4: the hybrid conv history
 
-A hybrid model (LFM2) keeps `k-1` gated rows per conv layer; without them a
+Added 2026-11-11: a hybrid model (LFM2) keeps `k-1` gated rows per conv layer; without them a
 reloaded cache resumes from a state that never existed.  Version 4 adds them
 after the KV rows (and the optional V-step plane): two rows per conv layer,
 `x_texels(dim)` texels each, written in layer order.  Flag bit 32 marks the

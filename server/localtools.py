@@ -4,7 +4,7 @@
 Why this file exists
 --------------------
 A 64M model cannot reliably pick a tool out of three, and it mangles arguments
-(see docs/future-optimization.md, P0 item 2).  Anything deterministic therefore
+(see docs/deterministic-tools.md).  Anything deterministic therefore
 must not go through the model at all: the caller names the tool, we validate the
 arguments, run it, and return short JSON.
 

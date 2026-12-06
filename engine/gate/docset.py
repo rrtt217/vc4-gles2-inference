@@ -35,7 +35,6 @@ HISTORY = (
     "docs/benchmarks.md",
     "docs/swap-drift.md",
     "docs/vc4-1536-repro.md",
-    "docs/translation-decision-model-fit.zh-CN.md",
 )
 
 WALK_SKIP_DIRS = {".git", ".bench", "refs", "node_modules", "__pycache__", ".venv"}
@@ -52,7 +51,10 @@ def _git_files():
         )
     except (OSError, subprocess.CalledProcessError):
         return None
-    return [p for p in done.stdout.decode("utf-8", "replace").split("\0") if p]
+    # Exclude unstaged working-tree deletions of tracked files so git mode
+    # matches _walk() before `git rm` / commit.
+    return [p for p in done.stdout.decode("utf-8", "replace").split("\0")
+            if p and (ROOT / p).exists()]
 
 
 def _walk():

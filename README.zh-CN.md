@@ -44,6 +44,13 @@ OpenAI 兼容 HTTP 服务器和磁盘 KV prefix cache。
   `{0, ±s}`。见 [docs/bitcpm.md](docs/bitcpm.md)。
 - **SmolLM2-135M** — Llama 形状，也是必须 `RMS_STORE=f32` 的那个（见下面的已知限制）。
   见 [docs/smollm2-135m.md](docs/smollm2-135m.md)。
+- **MiniYuanYuan** — BiCrossGate FFN（metadata key 23、tensor 类型 `0x3D`/`0x3E`）、
+  扁平最长匹配分词器（`--tok-greedy`）；Pi q8 约 252 ms/token（VC4 上必须加 `QKV_PAIR=0`）。
+  见 [docs/miniyuanyuan.md](docs/miniyuanyuan.md)。
+- **Encoder-decoder（MMCF v5）** — Marian 检查点（`OPUS-MT` en-zh 77M、`minecraft-en-zh`），
+  双向 encoder + cross-attention + LayerNorm/bias + SentencePiece unigram；
+  OPUS-MT q8 在 Pi Zero 上解码约 375 ms/token。
+  见 [docs/checkpoint-container.md](docs/checkpoint-container.md#v5-encoder-decoder-version-5)。
 - **只有一种文件格式** — 自描述的 **MMCF** 容器。权重自带 tokenizer、
   chat 模板、rope 配置和能力位，所以一个 `MODEL=` 就是全部配置。
   legacy 布局（llama2.c fp32、Q8M1、I16M1、Q8M2/I16M2、Q4M1）只是
@@ -130,13 +137,14 @@ python3 server/server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.k
 
 ## 模型大小和速度
 
-每一行都是 `.mmcf` 容器；打包前的 legacy 文件留在 `models/` 里作为重新打包的源。
+每一行都是 `.mmcf` 容器；容器本身自描述，目前只在 `models/` 中保留了少量重打包源
+（例如 `minimind3/model.safetensors`、`llama2c/minimind2-small.i16`）。
 
 | 模型 | 大小 | Pi decode（每个模型的最新一次） | 说明 |
 |---|---:|---:|---|
 | LFM2.5-230M q4 (QAD) | 169 MB | ~566 ms/token | 混合 conv+attention，`SEQ=256`；板上最紧的一个 |
-| MiniMind3 q8 | 66 MB | ~190 ms/token | 默认中文对话 |
-| MiniMind3 q4 | 45 MB | ~186 ms/token | 内存模式，质量略低；扁平 q4 gate 之后它也是更快的一条 |
+| MiniMind3 q8 | 66 MB | ~168 ms/token | 默认中文对话（2026-12-02 `ATTN_FUSE` + `MV_LEAN` 实测 `167.9 ms/token`） |
+| MiniMind3 q4 | 45 MB | ~165 ms/token | 内存模式，质量略低（2026-12-03 `Q4_LEAN` 实测 `164.7 ms/token`） |
 | MiniMind2 i16 | 58 MB | ~216 ms/token | 参考模型；默认 q16 解码（`Q16_DECODE=exact` 约 327） |
 | MiniMind2 q8 | 29 MB | ~124 ms/token | rope 由容器自带 |
 | MiniMind2 q4 | 21 MB | ~154 ms/token | 内存模式，身份类回答不可靠 |
@@ -147,9 +155,9 @@ python3 server/server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.k
 
 Pi 一列是每个模型最新的一次测量：2026-11-13 在 HEAD `71cb1e0` 上的那轮测试
 （`GPU_LAYER=1 KV=q16`、greedy、`--gen 16`，先丢弃一次预热、再 3 次计时取中位数），
-加上之后单独重测的行（MiniMind3 q4/q8 和 LFM2.5，2026-11-16）。只含 decode。
+加上之后单独重测的行（LFM2.5 2026-11-16、MiniMind3 q8 2026-12-02、MiniMind3 q4 2026-12-03）。只含 decode。
 标"板上没有"的行沿用 [benchmarks.md](docs/benchmarks.md) 里带日期的最后数据；
-矩阵由它拥有——本表没有列的容器（MoE、RWKV-7、BitCPM、SmolLM2）、协议、prefill
+矩阵由它拥有——本表没有列的容器（MoE、RWKV-7、BitCPM、SmolLM2、MiniYuanYuan、OPUS-MT）、协议、prefill
 范围和 q16 解码开关也在那里。prefill 受板子 SD 卡和后台负载影响，不要当作常数引用。
 
 ## 文档
@@ -164,7 +172,6 @@ Pi 一列是每个模型最新的一次测量：2026-11-13 在 HEAD `71cb1e0` �
 - [测试开关](docs/test-hooks.md)
 - [模型质量评测](docs/evaluation.md)：多选知识题、指令遵循、翻译三项基准
 - [源码布局 / 拆分建议](docs/engine-layout.md)
-- [未来优化方向](docs/future-optimization.md)
 - [Agent 说明](AGENTS.md)
 
 深入文档目前以英文为主；项目总览、引擎和服务器快速开始有中文版。

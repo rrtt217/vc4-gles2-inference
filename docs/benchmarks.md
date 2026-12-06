@@ -48,8 +48,8 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | MiniMind2 q8 | **123.5** | 512 | 2026-11-13 | chat prompt |
 | minimind2 q4 | **153.7** | 512 | 2026-11-13 | chat prompt |
 | stories42M q8 | **160.2** | 1024 | 2026-11-13 | `Once upon a time` |
-| **MiniMind3 q4** | **185.7** | 768 | **2026-11-16** | flat 8-wide q4 gate, the default since; 226.7 with `Q4_GATE_NESTED=1` |
-| MiniMind3 q8 | ~190 | 768 | 2026-11-16 | the same session's comparison; measured 188.6 on 2026-11-07 |
+| **MiniMind3 q4** | **164.7** | 768 | **2026-12-03** | `Q4_LEAN` default on (`417f753`, `--gen 256`, 5 interleaved pairs, -19.05 ms vs 183.8; was 185.7 on 2026-11-16) |
+| **MiniMind3 q8** | **167.9** | 768 | **2026-12-02** | `ATTN_FUSE` + `MV_LEAN` default on (`--gen 64`, 167.93 / 171.79 ms/token vs 184.9 before the two flips; was ~190 on 2026-11-16) |
 | feng q8 | **192.1** | 512 | 2026-11-13 | chat prompt |
 | feng q8r | **192.8** | 512 | 2026-11-13 | chat prompt |
 | vertex15 q4 | **196.9** | 512 | 2026-11-13 | stops at EOS after 7 tokens |
@@ -68,10 +68,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | pocket 0.3B | **1168** | — | 2026-11-18 | `RMS_STORE=f32`; the default i24 rms store answers `杭州是中国中国中国…` |
 | BitCPM-CANN-0.5B t3 | **1288** | — | 2026-11-20 | 2-bit matvec, 167.5 MB file; signbit weight decode (`6fee221`), median of 3, was 1323 |
 
-**MiniMind3 q4 is now faster than q8** (185.7 against ~190): the q4 gate is
-about half the token's work, so the flat 8-wide kernel moved it past q8 rather
-than leaving it 1.18x behind.  Any note that still quotes 304.4 for MiniMind3 q4
-predates 2026-11-16.
+**MiniMind3 q4 is faster than q8** (164.7 against 167.9): `Q4_LEAN` removes 19.05 ms/token on top of the flat 8-wide q4 gate (`185.7`, itself down from 304.4 before 2026-11-16), keeping q4 ahead of q8 (`ATTN_FUSE` + `MV_LEAN`).
 
 The 2026-11-13 rows were taken under protocol v1 (a discarded warm-up after
 `drop_caches`, then three timed runs 20 s apart, median, `GPU_LAYER=1 KV=q16`,
@@ -701,7 +698,7 @@ design ("qkv is q4, which cannot read x8_4").
 with `no function with name 'x_f32enc'`, because `rms_norm` emitted
 `x_codec_glsl(BF16)` unconditionally and never the F32 encoder its own f32 body
 calls.  One line in `shaders_block.cpp` now emits it when `out == F32`; the
-digest table did not move (204 programs / 10 877 bytes), because no dumped entry
+digest table did not move (204 programs / 10 877 bytes at the time; current gate table is 211 / 11325), because no dumped entry
 uses that store format, and `ACT=f32` runs on both machines for the first time.
 
 ### Four weight rows a fragment: the decode amortises, the wall time does not
@@ -828,8 +825,7 @@ lowering, not the GLSL form.
 
 ### The two rewrites in the engine, end to end
 
-The probe's `both` text is now the emitter's, behind `MV_LEAN` (probe switch,
-default off, so the strip K=2 path and every shader digest are untouched).  It
+The probe's `both` text is now the emitter's, behind `MV_LEAN` (off by default at introduction on 2026-12-02; flipped default-on later the same day in the section immediately below).  It
 rewrites the inline I16_2 body of the four q8 families the runtime reaches --
 PairLogits, AddPair, PairSwiglu, PairFused -- and only those: the generic X4Q
 forms, the u8 four-row swiglu, the lowreg form and the q4/i16/t3 codecs keep
@@ -862,8 +858,8 @@ families, so this is the format pin's noise).  Iris Xe (SEQ=768): q8 270.9168
 -> **273.1459 (+0.82%)**, q4 326.1483 unchanged.  The board's q8 greedy string
 flips back to the retired `我是一个AI助手，没有自我意识` rail class, which is
 the same chaotic tripwire the strip flipped; PPL decided, and neither machine
-lost quality.  The switch stays default-off: the default path and its pins are
-untouched, and the lever is available for the next round.
+lost quality.  At introduction the switch stayed default-off before flipping
+default-on in "The lean body ships too" below.
 
 **The cost trap that made the first engine arm 3.3x slower.**  The ON arm read
 612 ms/token before the fix.  The GPU counters said the rewrite was *cheaper*
@@ -875,9 +871,10 @@ milliseconds.  `kernel_gen.cpp` caches the simulation and its note per
 (cols4, K, iters); the ON arm then reads 174.7-180.6 ms.  A text emitter on this
 board is a hot path, and a per-text check has to be paid once.
 
-Reproduce: the same command with and without `MV_LEAN=1` (strip at its default
-2); `test_kernel_gen` pins the new text per (family, format, K) and holds the
-off path to the 204-program digest table.
+Reproduce: the same command with and without `MV_LEAN=0` (strip at its default
+2); `test_kernel_gen` pins the new text per (family, format, K) and the gate's
+golden digest table (`gate/shader_hashes.txt`, 204 programs at the time, now
+211 / 11325) covers the shipped defaults.
 
 ### ATTN_FUSE is now the shipped block: 8.8 ms for removing a chain link
 
@@ -901,7 +898,7 @@ restores the two-draw block).  Two consequences recorded deliberately:
 
 - the digest table was **re-baselined** on the six `att_qrot` entries, which
   grow 5923 to 6026 bytes because the fused body carries the scale; 204
-  programs, and the unfused `att_qrot` is no longer in the table -- it is
+  programs at that commit (now 211 / 11325), and the unfused `att_qrot` is no longer in the table -- it is
   reachable only with `ATTN_FUSE=0` and is covered by the PPL pin instead;
 - the pins in AGENTS.local.md moved to 270.2206 / 326.2876 (2026-12-02).
 
@@ -1161,16 +1158,11 @@ FFN frag-exec goes +8.6% because both FFN draws are `x_q8_pair_swiglu` chunks,
 and its pair body is single-threaded.  The default-2 decision is therefore about
 the matvec/logits/token total, not the FFN stall.
 
-**Gate blind spot recorded here.**  `gate/shader_hashes.sh` runs
-`--dump-shaders`, which calls the shipped builders; it never calls `mv_gen`,
-so the K=2 generated text is invisible to the 204-program digest table.  The
-gate therefore stays at 204 programs / 10877 bytes both before and after the
-default changes -- a green shader gate does not cover the generator's output.
-Minimal fixes, not implemented here:
-1. add a K=2/K=4 sha256 assertion in `test_kernel_gen` for each strip family
-   (the generator's text is testable without a GL context), or
-2. make `--dump-shaders` run the same `x_*`/`mv_gen` path for the strip
-   variants and store those digests in a second golden table.
+**Gate blind spot (since closed).**  At the time of this 2026-12-01 change,
+`gate/shader_hashes.sh` called the shipped builders rather than `mv_gen`, so the
+K=2 text stayed invisible to the then-204-program / 10877-byte digest table.
+`test_kernel_gen` now pins the K=2/K=4 and lean `kernel_gen` outputs directly,
+and the shipped `gate/shader_hashes.txt` covers 211 programs / 11325 bytes.
 
 ### The weight stream
 
@@ -1269,8 +1261,8 @@ regression baseline.  Each points at the document that owns the explanation.
 
 | model | must be set / known | PPL | read |
 |---|---|---|---|
-| MiniMind3 q8 | — | **270.3170** (SEQ=768) | `AGENTS.md` |
-| MiniMind3 q4 | — | **326.1483** (SEQ=768; a *format* pin, expect ~1% drift when the q4 path is rearranged) | `AGENTS.md` |
+| MiniMind3 q8 | — | **272.5036** Xe (`SEQ=768`, 2026-12-02 `ATTN_FUSE` + `MV_LEAN`) / **276.1908** Pi (`SEQ=256`, 2026-12-02) | `AGENTS.md` |
+| MiniMind3 q4 | — | **326.2876** Xe (`SEQ=768`, 2026-12-02; a *format* pin, expect ~1% drift when the q4 path is rearranged) / **326.7886** Pi (`SEQ=512`, 2026-12-02) | `AGENTS.md` |
 | MiniMind2 i16 | — | 280.2156 | `docs/quantization.md` |
 | SmolLM2-135M | `RMS_STORE=f32`; `--res q24` at pack time | **7.7157** Xe / **14.2941** Pi (SEQ=512) | `docs/smollm2-135m.md` |
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |

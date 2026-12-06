@@ -363,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
 
-        # --- deterministic tool routing (docs/future-optimization.md, P0-2) ---
+        # --- deterministic tool routing (docs/deterministic-tools.md) ---
         # A named tool that exists locally runs without the model: no prefill, no
         # KV cache, no chance of the 64M model inventing tool names or arguments.
         # `tool_choice: "required"` with exactly one local tool in the list is the

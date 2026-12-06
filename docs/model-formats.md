@@ -311,9 +311,9 @@ docs/benchmarks.md, "q8 precision is not why TinyBrainBot degrades".  Use
 It also needs the CPU layer: its `GPU_LAYER=1` path is not correct on VC4
 (docs/benchmarks.md, item 12), so `--no-gpu-layer` is the deployable setting.
 
-### With its real template (2026-11-07)
+### With its real template
 
-The hand-written renderer above was an approximation: `<|user|> {q}<|assistant|> `
+Tested on 2026-11-07: the hand-written renderer above was an approximation: `<|user|> {q}<|assistant|> `
 with no `<|end|>` after the user turn.  With the model's own template
 (`templates/tinybrainbot.jinja`: a leading space, `<|user|>\n{q}\n<|end|>\n`,
 then `<|assistant|>\n`) and the container's stop id, the output changes

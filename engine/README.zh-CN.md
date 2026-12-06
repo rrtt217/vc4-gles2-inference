@@ -1,6 +1,6 @@
 # GLES2 推理引擎
 
-面向 llama2.c 系列、Llama 结构和 Qwen3 风格 checkpoint 的小型 GLES2/EGL 推理
+面向 llama2.c 系列、Llama 结构、Qwen3 风格、BiCrossGate（key 23）、RWKV-7（v4 容器家族）以及 Marian encoder-decoder（v5，如 OPUS-MT）的小型 GLES2/EGL 推理
 引擎。可以在树莓派 Zero（VC4 V3D 2.1）上无头运行，也能在桌面 GLES2 驱动上
 运行；它只读一种文件格式：自描述的
 [MMCF 容器](../docs/checkpoint-container.md)。
@@ -27,7 +27,7 @@
 | `gate/` | 无需 GPU 的判定检查：文档、开关注册表、着色器摘要、q16 负轨、draw cap、target 台账、容器布局 |
 | `scripts/` | 需要 GPU 和/或模型的 oracle、测量与验收：`regression.sh`、基准脚本、`swap_matrix.py`、`check_att.py` |
 | `eval/` | 模型质量：`bench_mc.py`、`eval_ifeval.py`、`eval_translate.py` 及其 `data/` |
-| `tests/` | 编译型测试（`test_lineedit`、`test_tokenizer`、`test_xformat`，由 Makefile 构建） |
+| `tests/` | 11 个编译型测试（`test_lineedit`、`test_tokenizer`、`test_xformat`、`test_grammar`、`test_schema`、`test_gbnf_full`、`test_constraint`、`test_weight_format`、`test_kernel_gen`、`test_exec_plan`、`test_timing`，由 `make test` 构建） |
 | `probes/` | 独立 VC4 探针，不链接进引擎 |
 | `Makefile` | 本地、Pi 和探针构建参数 |
 
@@ -73,7 +73,7 @@ make -B pi CROSS_SYSROOT=$HOME/pi-rootfs
 最小例子：
 
 ```bash
-MODEL=$PWD/../models/llama2c/stories15M.i16.mmcf \
+MODEL=$PWD/../models/llama2c/stories15M.q8.mmcf \
 ./engine_mm3 --prompt "One day, Lily" --gen 8
 ```
 
@@ -273,19 +273,19 @@ head_dim 96、vocab 6400、RoPE theta 1e6、tied embedding、per-head Q/K RMSNor
 短英文默认系统提示（`You are a helpful assistant.`）。需要时用 `--system` 覆盖。
 加 `TIMING=1` 打印 prefill/decode 时间。
 
-Pi Zero，16 token 生成（2026-11-13 在 HEAD `71cb1e0` 上的 campaign：先丢弃一次预热，
-再 3 次计时取中位数；协议与未重测的行见 `docs/benchmarks.md`）：
+Pi Zero，MiniMind3 最新实测与 2026-11-13 在 HEAD `71cb1e0` 上的 campaign（16 token 生成：
+先丢弃一次预热，再 3 次计时取中位数；协议与全部行见 `docs/benchmarks.md`）：
 
 | 模型 | prefill | decode |
 |---|---:|---:|
-| MiniMind3 q4 | 16.0–35.9 s | **185.7 ms/token**（2026-11-16，扁平 q4 gate） |
+| MiniMind3 q4 | — | **164.7 ms/token**（2026-12-03，`Q4_LEAN` 默认开启；2026-11-16 为 185.7） |
+| MiniMind3 q8 | — | **167.9 ms/token**（2026-12-02，`ATTN_FUSE` + `MV_LEAN` 默认开启；2026-11-16 为 ~190） |
 | MiniMind2 i16 | 11.8–19.9 s | 216.0 ms/token |
 | MiniMind2 q8 | 7.3–7.9 s | 123.5 ms/token |
 | MiniMind2 q4 | 8.9 s | 153.7 ms/token |
 | TinyChat15M q8 | 3.6–4.5 s | 115.4 ms/token |
 
-MiniMind3 q8 约 190 ms/token（188.6 是 2026-11-07 与 q4 行同一次会话里的对比）。旧的
-520.9 ms/token、42.7 s prefill 是 q16 attention 和 q4 paired residual 之前的数字；同样
+旧的 520.9 ms/token、42.7 s prefill 是 q16 attention 和 q4 paired residual 之前的数字；同样
 两个 MiniMind3 容器的 32 token 短 prompt 测量是 195.5 / 291.7 ms/token（2026-11-05），
 协议不同。
 

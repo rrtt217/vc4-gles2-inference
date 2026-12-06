@@ -116,9 +116,9 @@ therefore safe: the KV chain only advances on real generations.
 - The model path is unchanged when the client does not name a tool, so existing
   behaviour and the `tool_calls` contract are preserved.
 
-## A second tool-call dialect: LFM2.5 (2026-11-11)
+## A second tool-call dialect: LFM2.5
 
-LFM2.5 emits `<|tool_call_start|>[name(arg="value"), …]<|tool_call_end|>` (a
+Added 2026-11-11: LFM2.5 emits `<|tool_call_start|>[name(arg="value"), …]<|tool_call_end|>` (a
 Pythonic call list) instead of the `<tool_call>{json}</tool_call>` block above.
 `parse_tool_calls()` reads both: the LFM form is converted argument by argument
 (`name=value` → JSON, quoted strings, numbers, bools/None, one level of

@@ -55,6 +55,14 @@ owns the fact, and never re-baseline a pin without a reason.
   Page: [docs/bitcpm.md](docs/bitcpm.md).
 - **SmolLM2-135M** — Llama-shaped, and the model that needs `RMS_STORE=f32`
   (see the caveats below).  Page: [docs/smollm2-135m.md](docs/smollm2-135m.md).
+- **MiniYuanYuan** — BiCrossGate FFN (metadata key 23, tensor kinds
+  `0x3D`/`0x3E`), flat longest-match tokenizer (`--tok-greedy`); Pi q8
+  ~252 ms/token (`QKV_PAIR=0` required on VC4).
+  Page: [docs/miniyuanyuan.md](docs/miniyuanyuan.md).
+- **Encoder-decoder (MMCF v5)** — Marian checkpoints (`OPUS-MT` en-zh 77M,
+  `minecraft-en-zh`), bidirectional encoder + cross-attention + LayerNorm/bias +
+  SentencePiece unigram; OPUS-MT q8 ~375 ms/token decode on Pi Zero.
+  Page: [docs/checkpoint-container.md](docs/checkpoint-container.md#v5-encoder-decoder-version-5).
 - **One file format** — the self-describing **MMCF** container.  Weights carry
   their tokenizer, chat template, rope configuration and capability flags, so
   one `MODEL=` path is the whole configuration.  The legacy layouts
@@ -145,14 +153,15 @@ details.
 
 ## Model sizes and speed
 
-Every row is an `.mmcf` container; the legacy file it was packed from stays
-next to it in `models/` as a re-pack source.
+Every row is an `.mmcf` container; containers are self-contained, and only
+selected re-pack sources remain in `models/` (e.g. `minimind3/model.safetensors`,
+`llama2c/minimind2-small.i16`).
 
 | Model | Size | Pi decode (latest per model) | Notes |
 |---|---:|---:|---|
 | LFM2.5-230M q4 (QAD) | 169 MB | ~566 ms/token | hybrid conv+attention, `SEQ=256`; the board's tightest fit |
-| MiniMind3 q8 | 66 MB | ~190 ms/token | default Chinese chat |
-| MiniMind3 q4 | 45 MB | ~186 ms/token | memory mode; lower quality, and the faster path since the flat q4 gate |
+| MiniMind3 q8 | 66 MB | ~168 ms/token | default Chinese chat (`167.9 ms/token` on 2026-12-02 with `ATTN_FUSE` + `MV_LEAN`) |
+| MiniMind3 q4 | 45 MB | ~165 ms/token | memory mode; lower quality (`164.7 ms/token` on 2026-12-03 with `Q4_LEAN`) |
 | MiniMind2 i16 | 58 MB | ~216 ms/token | reference; the default q16 decode (`Q16_DECODE=exact` gives ~327) |
 | MiniMind2 q8 | 29 MB | ~124 ms/token | rope comes from the container |
 | MiniMind2 q4 | 21 MB | ~154 ms/token | memory mode; identity answers unreliable |
@@ -163,11 +172,12 @@ next to it in `models/` as a re-pack source.
 
 The Pi column is the latest measured row per model: the 2026-11-13 campaign on
 HEAD `71cb1e0` (`GPU_LAYER=1 KV=q16`, greedy, `--gen 16`, a discarded warm-up
-plus three timed runs, median), plus the rows re-measured since (MiniMind3
-q4/q8 and LFM2.5 on 2026-11-16).  Decode only.  Rows marked "not on the board"
-keep their last number in [benchmarks.md](docs/benchmarks.md), which owns the
-matrix — it also carries the containers this table does not list (MoE, RWKV-7,
-BitCPM, SmolLM2), the protocol, the prefill ranges and the q16-decode switch.
+plus three timed runs, median), plus the rows re-measured since (LFM2.5 on
+2026-11-16, MiniMind3 q8 on 2026-12-02, MiniMind3 q4 on 2026-12-03).  Decode
+only.  Rows marked "not on the board" keep their last number in
+[benchmarks.md](docs/benchmarks.md), which owns the matrix — it also carries the
+containers this table does not list (MoE, RWKV-7, BitCPM, SmolLM2, MiniYuanYuan,
+OPUS-MT), the protocol, the prefill ranges and the q16-decode switch.
 Prefill moves with the board's SD card and background load; do not quote it as a
 constant.
 
@@ -183,7 +193,6 @@ constant.
 - [Test hooks](docs/test-hooks.md)
 - [Evaluation: model quality](docs/evaluation.md) — the multiple-choice, instruction-following and translation batteries
 - [Source layout / split decision](docs/engine-layout.md)
-- [Future optimization directions](docs/future-optimization.md)
 - [Agent notes](AGENTS.md)
 
 ## Models and credits
