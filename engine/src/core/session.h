@@ -157,6 +157,9 @@ private:
     vector<float> rwkv_head_input(const vector<float>& x);
     vector<float> step_rwkv(int token, bool want_logits);
     GLuint step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final);
+    // The MoE FFN of one 2D batch: route, bucket the batch by expert, run each
+    // expert's FFN on its own rows, permute the residual back (PREFILL_2D).
+    void ffn_moe_2d(int l, GLuint xbf, Target* cur, int H, int n);
     // A matvec through the GPU, with the input normalised by a power of two so
     // it cannot cross the q16 rail (the token-shift lerps reach 225).  The
     // compensating factor goes into the matrix's read-back scale, *not* into

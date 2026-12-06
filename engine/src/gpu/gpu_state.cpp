@@ -449,6 +449,10 @@ void GPU::reset_targets(){
         p2d_att_out_ = Target();
         p2d_ffn_a_ = Target();
         p2d_ffn_b_ = Target();
+        p2d_hc_a_ = Target();
+        p2d_hc_b_ = Target();
+        p2d_bf_c_ = Target();
+        p2d_router_ = Target();
         p2d_conv_b_ = Target();
         p2d_conv_c_ = Target();
         p2d_conv_x_ = Target();

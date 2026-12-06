@@ -10,6 +10,7 @@
 #include "gpu_internal.h"
 #include "core/switches.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -389,6 +390,38 @@ GLuint GPU::act_sqrelu(GLuint x, Target& out){
         bind_tex(0, x); set_sampler(p, "X", 0);
         draw_row(p, out.w);
         return out.tex;
+}
+
+// A batch-row permutation over a W x H target (PREFILL_2D on a MoE model).
+// Nothing is decoded: the shader copies the texels of row `map[y]` into row y,
+// so a residual that lives in a packed or bit-cast format is reordered, not
+// requantised.  Rows past `n` are left alone -- a batch's tail is shorter than
+// the 2D height and no reader touches those rows.
+void GPU::permute_rows_2d(GLuint src, Target& dst, int tw, int H, int n, const int* map){
+        CpuScope cs(this, CPU_MATVEC);
+        if (tw <= 0 || H < 2 || n < 1 || n > H) {
+                fprintf(stderr, "permute_rows_2d: %d texels, H=%d, n=%d\n", tw, H, n);
+                exit(1);
+        }
+        if (dst.tex == 0 || dst.w != tw || dst.h != H) dst = make_target(tw, H);
+        GLuint p = x_perm_row_2d(tw, H);
+        bind_fbo(dst.fbo);
+        use_program(p);
+        bind_tex(0, src);
+        set_sampler(p, "A", 0);
+        uniform1f(uloc(p, "xh"), (float)H);
+        for (int y = 0; y < H; ++y) {
+                const int r = (y < n) ? map[y] : y;
+                uniform1f(uloc(p, ("u_p" + to_string(y)).c_str()), (float)r);
+        }
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, tw);
+        for (int x0 = 0; x0 < tw; x0 += strip) {
+                const int w = std::min(strip, tw - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
 }
 
 GLuint GPU::rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row){

@@ -190,7 +190,11 @@ public:
     // the SwiGLU output is written *2^-hs and w2's scale was already folded by
     // 2^hs in Model::apply_hidden_scale().  hs = 0 is the historical path.
     GLuint ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
-    GLuint ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n, int hs = 0);
+    // `row0` is the batch row the draw starts at: a MoE layer runs one expert's
+    // FFN on the rows its bucket owns, which are contiguous after the router's
+    // permutation (PREFILL_2D).
+    GLuint ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n,
+                        int hs = 0, int row0 = 0);
     GLuint ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
@@ -212,7 +216,8 @@ public:
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
     void ffn_split_chunked_2d(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
-                              GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb, int hs = 0);
+                              GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb,
+                              int hs = 0, int row0 = 0);
     void ffn_chunked_t3(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                         GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
     void ffn_chunked_fused_i8(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
@@ -359,15 +364,29 @@ public:
     Target& grp_w2a();
     Target& p2d_h_a() { return p2d_h_a_; }
     Target& p2d_h_b() { return p2d_h_b_; }
+    Target& p2d_hc_a() { return p2d_hc_a_; }
+    Target& p2d_hc_b() { return p2d_hc_b_; }
+    Target& p2d_bf_c() { return p2d_bf_c_; }
+    Target& p2d_router() { return p2d_router_; }
 
     GLuint upload_hidden_2d(const vector<vector<float>>& xs, int H);
     GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
     GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
-    void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, int H, int n);
+    void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
+                       int H, int n, int row0 = 0);
     // The projection-only draw of the 2D matvec family (no residual add): the
     // three LFM2 in_proj slices of a conv layer, which the serial path draws
     // through matvec_to/`draw`.  One value a texel in PROJ, like `draw`.
     void matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out);
+    // The projection's read-back form over a W x H batch: the router of a MoE
+    // layer, one row an expert, H rows the batch.  Same store and same decode as
+    // matvec_from(), so the host sees the routing decision the serial path sees.
+    vector<float> matvec_from_2d(const Mat& m, GLuint x, int H, int n, Target& out);
+    // Copy row `map[y]` of `src` into row y of `dst` (`y < n`).  A raw texel
+    // copy: the residual stream's and the FFN input's formats are reordered
+    // without being decoded (PREFILL_2D's MoE expert bucketing).  `tw` is the
+    // texel width of both targets.
+    void permute_rows_2d(GLuint src, Target& dst, int tw, int H, int n, const int* map);
     // The conv block of a hybrid model over a W x B batch (PREFILL_2D): the
     // gates and the convolution shift along the batch axis, the state keeps the
     // batch's last two positions.
@@ -572,11 +591,13 @@ private:
     GLuint x_q8_batch(int rows, int cols, bool wrow);
     GLuint x_q8_2d(int rows, int cols, bool wrow = false);
     GLuint x_i4_2d(int rows, int cols, bool fmt4 = false);
+    GLuint x_i16_2d(int rows, int cols, XFormat proj);
     GLuint x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow);
     GLuint x_q8_pair_swiglu_2d(int rows, int cols, bool wrow = false, int hs = 0);
     GLuint x_i4_pair_swiglu_2d(int rows, int cols, int hs = 0, bool fmt4 = false);
     GLuint x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool bias = false);
     GLuint x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_perm_row_2d(int tw, int H);
     GLuint x_rms_split_2d();
     GLuint x_rms_reduce_2d();
     GLuint x_rms_norm_2d(bool use_eps_uniform);
@@ -886,6 +907,12 @@ private:
     Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
     Target p2d_qkv_, p2d_qscale_, p2d_qrot_, p2d_scores_, p2d_stats_, p2d_att_out_;
     Target p2d_ffn_a_, p2d_ffn_b_;
+    // The MoE 2D prefill's reordered scratch (PREFILL_2D on a routed model):
+    // `hc_a`/`hc_b` hold the residual stream with the batch's rows grouped by
+    // expert (and ping-pong through the two FFN chunks' adds), `bf_c` the FFN
+    // input in the same order, and `router` the batch's router logits (one row
+    // an expert, read back to route on the host).
+    Target p2d_hc_a_, p2d_hc_b_, p2d_bf_c_, p2d_router_;
     // The hybrid (LFM2) conv block in 2D (PREFILL_2D): the three in_proj row
     // slices (B, C, x), the gate B*x whose rows are the layer's x[pos0..], the
     // convolution's result, and the second gate C*cv.
@@ -1204,7 +1231,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     void att_stats_2d(int pos0, int n, int H);
     void att_v_2d(int layer, int pos0, int n, int H);
     GLuint ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
-                                    int H, int n, Target& out, int hs);
+                                    int H, int n, Target& out, int hs, int row0 = 0);
 
     // Parallel sum of squares: the serial version is one fragment looping DIM
     // times, so every iteration pays full texture latency (~3.5 ms per call).

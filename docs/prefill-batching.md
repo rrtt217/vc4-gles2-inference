@@ -121,13 +121,51 @@ slot).  `mul_act_2d` and `conv3_act_2d` are the shader builders; the block needs
 weights, and an even `out_proj` row count for the paired residual add.
 `Session::prefill_2d_ok()` is the one place that decides.
 
+### The MoE FFN (MiniMind3-MoE)
+
+A routed layer picks one expert *per position*, so no single draw can cover the
+batch's FFN.  The 2D form routes the batch inside the layer instead
+(`Session::ffn_moe_2d`):
+
+1. The router is one `W x H` projection (`x_i16_2d`, or the q8/q4 form for a
+   container that quantises it), read back to the host -- one row an expert at
+   one row of the batch -- and argmaxed per row by the same `pick_expert` the
+   serial loop uses.  That is one sync a layer a *group* instead of one a layer
+   a position.
+2. The batch's rows are permuted so that one expert's rows are contiguous
+   (`perm_row_2d`: a raw texel copy, so the residual is reordered without being
+   decoded), giving each expert a row range of its own.
+3. Each expert's FFN draws only its own rows -- the 2D drivers take a `row0`, so
+   the viewport carries the bucket's offset -- and its two w2 chunk adds
+   ping-pong between the compacted residual targets.  The buckets are disjoint,
+   so no row mask is needed and no expert computes another expert's rows.
+4. The residual is permuted back into the layer's target.
+
+The rows are reordered, never recomputed: an expert reads the same q16
+activation, the same weights, and accumulates in the same order the serial
+routed step would.  A batch therefore costs at most `experts` FFN passes
+(`draws` per layer: 3 rmsnorm + 1 router + 2 permutes + 4 a distinct expert)
+against `H` serial ones, and the numbers are the serial path's.
+
+The one shape it refuses is a routing scheme the serial path does not have --
+`top_k > 1`, an unnormalised gate, or `MOE_FIXED` -- and a router in a format
+without a height-batched projection.
+
 ### What it refuses
 
-RWKV, MoE (routing is per position), the encoder-decoder and BiCrossGate blocks,
-a segmented KV cache (`att_nseg_ > 1`), a container with a bias row, an FFN path
-with no 2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), and a weight format
-outside int8 / RGBA4 int4.  `PREFILL_BATCH` is unchanged and still refuses a
+RWKV, the encoder-decoder and BiCrossGate blocks, a segmented KV cache
+(`att_nseg_ > 1`), a container with a bias row, an FFN path with no 2D kernel
+(`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format outside int8 /
+int4, and -- on a routed model -- `top_k > 1`, `MOE_FIXED`, and an activation
+stream that is not `ACT=i16`.  `PREFILL_BATCH` is unchanged and still refuses a
 hybrid: it batches only the attention internals.
+
+The q4 views follow the container, not the switch: a MoE q4 container keeps
+`qkv`/`wo`/`w2` in the packed nibble stream and marks only the expert gate/up
+planes RGBA4, so the 2D path draws the packed row (`Q4Row`) and the packed
+paired residual add (`Q4AddPair`) where a dense q4 model uses the 4x4 forms.
+Both read the residual at the batch row; the packed add's residual fetch was the
+one place the 4x4 pair already did that and the nibble pair did not.
 
 ### Acceptance
 

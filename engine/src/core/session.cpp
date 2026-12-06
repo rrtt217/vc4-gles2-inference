@@ -2009,6 +2009,13 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
 // (gpu_conv.cpp) in which the batch's height axis is the convolution's time
 // axis, and the two rows the block needs from before the batch come from the
 // rotating state slots the serial path already keeps.
+//
+// A MoE model is routed *inside* the batch (ffn_moe_2d): the router runs as one
+// 2D projection and is read back, the batch's rows are permuted so that one
+// expert's rows are contiguous, each expert's FFN draws only its own rows, and
+// the residual is permuted back.  The tokens' numbers are untouched by that --
+// the row order is the only thing that moves -- so the logits stay
+// byte-identical to routing each position on its own.
 
 int Session::prefill_2d_size() const {
         const int n = env_int("PREFILL_2D", 0);
@@ -2019,8 +2026,21 @@ int Session::prefill_2d_size() const {
 bool Session::prefill_2d_ok() const {
         if (!gpu_layer_ || !gpu_attn_) return false;
         if (prefill_2d_size() < 2) return false;
-        if (m_.is_rwkv() || m_.is_moe() || m_.is_encdec() || m_.is_bicross())
+        if (m_.is_rwkv() || m_.is_encdec() || m_.is_bicross())
                 return false;
+        // MoE: the serial layer loop routes with one top-1 argmax over a
+        // normalized gate, and MOE_FIXED is a debug override of that decision.
+        // The 2D path reproduces the routed form only -- it buckets the batch by
+        // the argmax -- so both of the serial path's other shapes fall back.
+        if (m_.is_moe()) {
+                if (m_.top_k != 1 || !m_.moe_norm_topk || m_.experts <= 0) return false;
+                if (m_.moe_hidden <= 0) return false;
+                if (env_int("MOE_FIXED", -1) >= 0) return false;
+                // The router's 2D kernel is the q16 activation stream's (its
+                // row-addressed fetch is xformat's I16_2 decode), which the
+                // layer's own 2D path needs anyway on a routed model.
+                if (gpu_.act_fmt_ != XFormat::I16_2) return false;
+        }
         // The 2D conv kernel is the serial one's three-tap form (a fragment
         // covers channel pair 2q at one position), so a container with any other
         // kernel width has no 2D path -- and no serial GPU conv either.
@@ -2030,41 +2050,155 @@ bool Session::prefill_2d_ok() const {
                 return false;
         if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
                 return false;
+        // A 2D projection or residual add (qkv, wo, the conv block's four
+        // slices): int8, or q4 in either view -- the packed nibble stream and the
+        // RGBA4 one both have height-batched kernels.  A *MoE* q4 container is
+        // packed for qkv/wo and RGBA4 for the expert gates (the packer marks only
+        // those), so a gate that required one view would refuse the board's
+        // container.
+        auto ok_proj = [](const Mat& mat) {
+                return mat.type == WeightType::INT8 || mat.type == WeightType::INT4;
+        };
+        // The FFN gate/up pair is the one pass whose 2D kernel only carries the
+        // RGBA4 view (`Q4PairSwiglu4`): the packed gate has no height-batched
+        // form, and the pair store is a different text.
         auto ok_w = [](const Mat& mat) {
                 return mat.type == WeightType::INT8 ||
                        (mat.type == WeightType::INT4 && mat.fmt4);
         };
+        // The FFN's down projection is a residual *add*, and the add's 2D kernel
+        // carries both q4 views: a MoE container's w2 chunks stay packed nibbles
+        // (only w1/w3 are marked RGBA4), so the format gate follows the serial
+        // add's own choice rather than the projection's.
+        auto ok_add = [](const Mat& mat) {
+                return mat.type == WeightType::INT8 || mat.type == WeightType::INT4;
+        };
+        // The FFN shapes one layer's 2D path draws: a dense layer's, or -- on a
+        // MoE container -- one expert's (the dense fields are empty there, and
+        // every expert of every layer has to fit).
+        auto ok_ffn = [&](const FfnMats& f) {
+                if (f.w13 != nullptr) return false;
+                if (m_.ffn_chunked) {
+                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b || !f.w2a || !f.w2b)
+                                return false;
+                        if (!ok_w(*f.w1a) || !ok_w(*f.w3a) || !ok_w(*f.w1b) ||
+                            !ok_w(*f.w3b) || !ok_add(*f.w2a) || !ok_add(*f.w2b))
+                                return false;
+                        if ((m_.ffn_chunk & 1) != 0 || ((f.width - m_.ffn_chunk) & 1) != 0)
+                                return false;
+                } else {
+                        if (!f.w1 || !f.w3 || !f.w2) return false;
+                        if (!ok_w(*f.w1) || !ok_w(*f.w3) || !ok_add(*f.w2)) return false;
+                        if ((f.width & 1) != 0) return false;
+                }
+                return true;
+        };
+        // A router is a projection like the others but not quantised the same
+        // way: the packer keeps it at i16 (MiniMind3-MoE does), so its 2D form
+        // is the i16 projection family and q8/q4 are the other two.
+        auto ok_router = [&](const Mat& mat) {
+                return mat.type == WeightType::INT16 || ok_proj(mat);
+        };
+        if (m_.is_moe()) {
+                for (int l = 0; l < m_.layers; ++l) {
+                        if ((size_t)l >= m_.router.size()) return false;
+                        if (!ok_router(m_.router[l])) return false;
+                        for (int e = 0; e < m_.experts; ++e)
+                                if (!ok_ffn(ffn_mats(m_, l, e))) return false;
+                }
+        }
         for (int l = 0; l < m_.layers; ++l) {
                 if (m_.is_conv(l)) {
                         // The conv block draws three PROJ stores and one paired
                         // residual add over the batch; all four matrices are
                         // through the 2D matvec family, and out_proj's row count
                         // must pair (its add writes two rows a texel).
-                        if (!ok_w(m_.conv_in_b[l]) || !ok_w(m_.conv_in_c[l]) ||
-                            !ok_w(m_.conv_in_x[l]) || !ok_w(m_.conv_out[l]))
+                        if (!ok_proj(m_.conv_in_b[l]) || !ok_proj(m_.conv_in_c[l]) ||
+                            !ok_proj(m_.conv_in_x[l]) || !ok_proj(m_.conv_out[l]))
                                 return false;
                         if ((m_.conv_out[l].rows & 1) != 0) return false;
                 } else {
-                        if (!ok_w(m_.qkv[l]) || !ok_w(m_.wo[l])) return false;
+                        if (!ok_proj(m_.qkv[l]) || !ok_proj(m_.wo[l])) return false;
                         if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
                 }
-                const FfnMats f = ffn_mats(m_, l, -1);
-                if (f.w13 != nullptr) return false;
-                if (m_.ffn_chunked) {
-                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b || !f.w2a || !f.w2b)
-                                return false;
-                        if (!ok_w(*f.w1a) || !ok_w(*f.w3a) || !ok_w(*f.w1b) ||
-                            !ok_w(*f.w3b) || !ok_w(*f.w2a) || !ok_w(*f.w2b))
-                                return false;
-                        if ((m_.ffn_chunk & 1) != 0 || ((f.width - m_.ffn_chunk) & 1) != 0)
-                                return false;
-                } else {
-                        if (!f.w1 || !f.w3 || !f.w2) return false;
-                        if (!ok_w(*f.w1) || !ok_w(*f.w3) || !ok_w(*f.w2)) return false;
-                        if ((f.width & 1) != 0) return false;
-                }
+                if (!m_.is_moe() && !ok_ffn(ffn_mats(m_, l, -1))) return false;
         }
         return true;
+}
+
+// One layer's MoE FFN over a W x H batch.
+//
+// The router is one 2D projection, read back to the host (one row an expert at
+// one row of the batch).  The batch is then split by its argmax into per-expert
+// buckets, and because a 2D draw always covers a whole rectangle, the residual
+// stream and the FFN input are permuted so that a bucket is a contiguous row
+// range: the buckets' row ranges are disjoint, so every expert's FFN -- and its
+// two residual adds, chunk by chunk -- draws only over its own rows and no
+// mask is needed.  The result is permuted back into the layer's residual.
+//
+// The rows are *reordered*, never recomputed: an expert reads the same q16
+// activation, the same weights and accumulates in the same order the serial
+// loop would, so the logits are the serial routed path's bytes (perm_row_2d is
+// a raw texel copy, which is what keeps that true for a packed residual too).
+void Session::ffn_moe_2d(int l, GLuint xbf, Target* cur, int H, int n){
+        const int E = m_.experts;
+        const vector<float> gate = gpu_.matvec_from_2d(m_.router[l], xbf, H, n,
+                                                       gpu_.p2d_router());
+        vector<int> route((size_t)n, 0), order, off((size_t)E, 0), cnt((size_t)E, 0);
+        order.reserve((size_t)n);
+        for (int b = 0; b < n; ++b) {
+                const vector<float> g(gate.begin() + (size_t)b * E,
+                                      gate.begin() + (size_t)(b + 1) * E);
+                route[(size_t)b] = pick_expert(g);
+        }
+        // Bucket in the batch's own order inside a bucket, so the permutation is
+        // a function of the routes alone (a stable order keeps a replay of the
+        // same batch byte-identical, which the gates rely on).
+        for (int e = 0; e < E; ++e) {
+                off[(size_t)e] = (int)order.size();
+                for (int b = 0; b < n; ++b)
+                        if (route[(size_t)b] == e) order.push_back(b);
+                cnt[(size_t)e] = (int)order.size() - off[(size_t)e];
+        }
+        static const bool moe_dump = getenv("MOE_DUMP") != nullptr;
+        if (moe_dump) {
+                cerr << "MOE2D l=" << l << " H=" << H << " n=" << n;
+                for (int b = 0; b < n; ++b) cerr << " r" << b << "=" << route[(size_t)b];
+                cerr << "\n";
+        }
+        vector<int> back((size_t)n);
+        for (int j = 0; j < n; ++j) back[(size_t)order[(size_t)j]] = j;
+        const int tw_res = cur->w;
+        const int tw_act = x_texels(m_.dim, gpu_.act_fmt_);
+        Target& res0 = gpu_.p2d_hc_a();
+        Target& res1 = gpu_.p2d_hc_b();
+        gpu_.permute_rows_2d(cur->tex, res0, tw_res, H, n, order.data());
+        gpu_.permute_rows_2d(xbf, gpu_.p2d_bf_c(), tw_act, H, n, order.data());
+        const int hs = m_.hid_shift(l);
+        for (int e = 0; e < E; ++e) {
+                if (cnt[(size_t)e] <= 0) continue;
+                if (g_stop) return;
+                const FfnMats f = ffn_mats(m_, l, e);
+                GLuint ha = 0, hb = 0;
+                if (m_.ffn_chunked) {
+                        gpu_.ffn_split_chunked_2d(*f.w1a, *f.w3a, *f.w1b, *f.w3b,
+                                                  gpu_.p2d_bf_c().tex, m_.ffn_chunk,
+                                                  f.width - m_.ffn_chunk, H,
+                                                  cnt[(size_t)e], ha, hb, hs, off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2a, ha, res0.tex, res1, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2b, hb, res1.tex, res0, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                } else {
+                        ha = gpu_.ffn_split_2d(*f.w1, *f.w3, gpu_.p2d_bf_c().tex, f.width,
+                                               H, cnt[(size_t)e], hs, off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2, ha, res0.tex, res1, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                }
+        }
+        if (g_stop) return;
+        gpu_.permute_rows_2d((m_.ffn_chunked ? res0 : res1).tex, *cur, tw_res, H, n,
+                             back.data());
 }
 
 GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final) {
@@ -2091,6 +2225,13 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                 }
                 std::swap(cur, nxt);
                 GLuint xbf = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_ffn_tex_[l], H, n, gpu_.p2d_xb_);
+                if (m_.is_moe()) {
+                        // Routed per position, so the batch is bucketed by
+                        // expert instead of one draw covering all rows; the
+                        // residual it leaves behind is cur's own, so no swap.
+                        ffn_moe_2d(l, xbf, cur, H, n);
+                        continue;
+                }
                 const FfnMats f = ffn_mats(m_, l, -1);
                 const int hs = m_.hid_shift(l);
                 if (m_.ffn_chunked) {

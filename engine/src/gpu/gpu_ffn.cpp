@@ -579,7 +579,7 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
 }
 
 GLuint GPU::ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
-                                     int H, int n, Target& out, int hs){
+                                     int H, int n, Target& out, int hs, int row0){
         if (ffn_fmt_ != XFormat::I16_2 || w1.type != w3.type ||
             (w1.type != WeightType::INT8 && !(w1.type == WeightType::INT4 && w1.fmt4 && w3.fmt4))) {
                 fprintf(stderr, "ffn_pair_swiglu_chunk_2d: unsupported config\n");
@@ -611,10 +611,15 @@ GLuint GPU::ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int
         }
         uniform1f(uloc(p, "xh"), (float)H);
         setup_attrib(p);
+        // `row0`: the draw starts at the batch rows the caller owns.  A MoE
+        // expert's FFN runs on the rows its bucket holds (contiguous after the
+        // router's permutation), so the viewport carries the offset and the
+        // shader's own row coordinate -- gl_FragCoord.y, normalized by `xh` --
+        // addresses the same row of the reordered input.
         const int strip = std::min(kDrawCap, aw);
         for (int x0 = 0; x0 < aw; x0 += strip) {
                 const int w = std::min(strip, aw - x0);
-                viewport(x0, 0, w, n);
+                viewport(x0, row0, w, n);
                 draw_tri();
         }
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
@@ -624,13 +629,15 @@ GLuint GPU::ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int
 }
 
 void GPU::ffn_split_chunked_2d(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
-                               GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb, int hs){
+                               GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb,
+                               int hs, int row0){
         CpuScope cs(this, CPU_FFN);
-        ha = ffn_pair_swiglu_chunk_2d(w1a, w3a, x, n1, H, n, p2d_ffn_a_, hs);
-        hb = ffn_pair_swiglu_chunk_2d(w1b, w3b, x, n2, H, n, p2d_ffn_b_, hs);
+        ha = ffn_pair_swiglu_chunk_2d(w1a, w3a, x, n1, H, n, p2d_ffn_a_, hs, row0);
+        hb = ffn_pair_swiglu_chunk_2d(w1b, w3b, x, n2, H, n, p2d_ffn_b_, hs, row0);
 }
 
-GLuint GPU::ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n, int hs){
+GLuint GPU::ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n,
+                         int hs, int row0){
         CpuScope cs(this, CPU_FFN);
-        return ffn_pair_swiglu_chunk_2d(w1, w3, x, hidden, H, n, p2d_ffn_a_, hs);
+        return ffn_pair_swiglu_chunk_2d(w1, w3, x, hidden, H, n, p2d_ffn_a_, hs, row0);
 }

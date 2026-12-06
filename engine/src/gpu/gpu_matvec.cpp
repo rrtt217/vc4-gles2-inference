@@ -295,10 +295,11 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
         }
     }
 
-void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, int H, int n){
+void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
+                        int H, int n, int row0){
         CpuScope cs(this, CPU_MATVEC);
         if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add_2d", m.type, xf);
-        if (!res_pack_ || (m.type != WeightType::INT8 && !(m.type == WeightType::INT4 && m.fmt4)))
+        if (!res_pack_ || (m.type != WeightType::INT8 && m.type != WeightType::INT4))
                 wf_no_kernel("matvec_add_2d", m.type);
         const int ow = (m.rows + 1) / 2;
         if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
@@ -332,7 +333,7 @@ void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XF
         const int strip = min(cap, ow);
         for (int x0 = 0; x0 < ow; x0 += strip) {
                 const int w = min(strip, ow - x0);
-                viewport(x0, 0, w, n);
+                viewport(x0, row0, w, n);
                 draw_tri();
         }
         layer_finish("NF_MAT");
@@ -343,16 +344,15 @@ void GPU::matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out){
         if (!wf_accepts(m.type, act_fmt_)) wf_no_activation("matvec_to_2d", m.type, act_fmt_);
         const bool wr = wf(m.type).wrow && m.has_row_scale();
         // Exhaustive over the families that have a height-batched kernel: the
-        // int8 single-row one and the int4 row-4 one (which needs the RGBA4
-        // view; the packed nibble view has no 2D form).  Anything else is
-        // refused by name rather than drawn with a kernel that ignores y.
+        // int8 single-row one, the int4 row (both q4 views since a MoE q4
+        // container keeps qkv/wo packed) and the i16 projection row (a MoE
+        // router).  Anything else is refused by name rather than drawn with a
+        // kernel that ignores y.
         GLuint p = 0;
         switch (m.type) {
             case WeightType::INT8: p = x_q8_2d(m.rows, m.cols, wr); break;
-            case WeightType::INT4:
-                if (m.fmt4) p = x_i4_2d(m.rows, m.cols, m.fmt4);
-                break;
-            case WeightType::INT16:
+            case WeightType::INT4: p = x_i4_2d(m.rows, m.cols, m.fmt4); break;
+            case WeightType::INT16: p = x_i16_2d(m.rows, m.cols, proj_fmt_); break;
             case WeightType::INT6:
             case WeightType::T3:
                 break;
@@ -387,4 +387,16 @@ void GPU::matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out){
                 draw_tri();
         }
         layer_finish("NF_MAT");
+}
+
+// The router of a MoE layer over a W x H batch.  matvec_to_2d picks the serial
+// router's own family with the height axis switched on (a projection store, one
+// value a texel), so the arithmetic and the decode are the serial ones and only
+// the source row moves.  The host therefore routes on the numbers the serial
+// path routes on, which is what keeps a 2D prefill byte-identical rather than
+// merely close.
+vector<float> GPU::matvec_from_2d(const Mat& m, GLuint x, int H, int n, Target& out){
+        CpuScope cs(this, CPU_MATVEC);
+        matvec_to_2d(m, x, H, n, out);
+        return read_proj(out, m.rows, n);
 }

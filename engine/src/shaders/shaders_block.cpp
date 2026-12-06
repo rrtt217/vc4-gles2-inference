@@ -418,6 +418,32 @@ string copy_row_2d(int dim, XFormat xf) {
         "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + to_string(tw) + "),yu));}";
 }
 
+// A row permutation of a height-batched target: destination row `y` takes
+// source row `u_p<y>`.  PREFILL_2D's MoE prefill groups the batch by the
+// router's expert so that one expert's FFN can run on contiguous rows, and both
+// the residual stream and the FFN input have to be reordered for it.  A reorder
+// is not arithmetic: the store is a raw texel copy, like copy_row_2d, so the
+// bytes survive for every residual/activation format (and for a bit-cast f32
+// one, where decoding and re-encoding would not be the identity).
+//
+// Each destination row's source is a uniform rather than a one-row index
+// texture: ESSL 1.00 has no dynamic index into a uniform array, and the batch
+// height is a compile-time constant (PREFILL_2D = 2|4|8), so the chain is
+// emitted for exactly the rows a batch has and costs one compare a row.
+string perm_row_2d(int tw, int H) {
+    if (tw <= 0 || H < 2 || H > 8)
+        { fprintf(stderr, "shader perm_row_2d: %dx%d\n", tw, H); exit(2); }
+    const string TW = to_string(tw);
+    string s = "precision highp float;\nuniform sampler2D A;uniform float xh";
+    for (int i = 0; i < H; ++i) s += ",u_p" + to_string(i);
+    s += ";void main(){int q=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);"
+         "float s=u_p0;";
+    for (int i = 1; i < H; ++i)
+        s += "if(y==" + to_string(i) + ")s=u_p" + to_string(i) + ";";
+    s += "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + TW + "),(s+0.5)/xh));}";
+    return s;
+}
+
 string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
                 bool use_eps_uniform) {
     need_dim("rms_norm", dim);

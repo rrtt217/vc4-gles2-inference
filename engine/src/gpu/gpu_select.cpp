@@ -783,18 +783,40 @@ GLuint GPU::x_q8_2d(int rows, int cols, bool wrow){
         return x_prog(key, mv_gen_hard(s, key));
 }
 
-GLuint GPU::x_i4_2d(int rows, int cols, bool fmt4){
-        if (!fmt4) {
-                fprintf(stderr, "x_i4_2d requires fmt4 (RGBA4)\n");
-                abort();
-        }
-        const bool inl = q4_inline("qkv");
-        KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
+// The projection row family (i16 weights) over a W x H batch: a MoE router.
+// The serial selector is the same spec with the height axis off, so this is a
+// new axis and not a second kernel.
+GLuint GPU::x_i16_2d(int rows, int cols, XFormat proj){
+        KMatvec s = kg_i16_row(rows, cols, act_fmt_, proj);
+        s.strip = mv_strip_k();
         s.batched_y = true;
-        std::string key = "xi44_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
-                          (inl ? "" : "_gen");
-        return x_prog(key, mv_q4_gen(s, key));
+        std::string key = "xi16_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj);
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+// Both q4 views, like the serial selector: the RGBA4 one the dense path's qkv
+// carries and the packed nibble one a MoE container's keeps (the packer marks
+// only the expert gate/up planes RGBA4).
+GLuint GPU::x_i4_2d(int rows, int cols, bool fmt4){
+        const bool inl = q4_inline("qkv");
+        const string key = string(fmt4 ? "xi44_2d_" : "xi4_2d_") + to_string(rows) + "_" +
+                           to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                           x_format_name(proj_fmt_) + (inl ? "" : "_gen");
+        if (fmt4) {
+                KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
+                s.batched_y = true;
+                return x_prog(key, mv_q4_gen(s, key));
+        }
+        // The packed row takes the same emitter path as the serial one: K=2
+        // (mv_strip_k) and no q4_lean, which is the *summation order* the serial
+        // qkv accumulates in.  Matching the header but not the loop grouping
+        // moved the q4 logits.
+        KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, gpu_q4_shift());
+        s.batched_y = true;
+        s.strip = mv_strip_k();
+        std::string k = key;
+        return x_prog(k, mv_gen_hard(s, k));
 }
 
 GLuint GPU::x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow){
@@ -858,17 +880,24 @@ GLuint GPU::x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wr
 }
 
 GLuint GPU::x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
-        if (!fmt4) {
-                fprintf(stderr, "x_i4_add_pair_2d requires fmt4 (RGBA4)\n");
-                abort();
-        }
+        // Both q4 views: the RGBA4 one that the dense FFN's w2 chunks carry, and
+        // the packed nibble one that a MoE container's do (the packer marks only
+        // w1/w3 as RGBA4 there).  The serial add makes the same choice, so a 2D
+        // layer keeps whichever reconstruction its container was packed for.
         const bool inl = q4_inline("w2");
-        const string key = "xi4ap4_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                           x_format_name(res_fmt_) + (inl ? "" : "_gen");
-        KMatvec s = kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl);
+        const string key = string(fmt4 ? "xi4ap4_2d_" : "xi4ap_2d_") + to_string(rows) + "_" +
+                           to_string(cols) + "_" + x_format_name(xf) + "_" +
+                           x_format_name(rf) + "_" + x_format_name(res_fmt_) +
+                           (inl ? "" : "_gen");
+        KMatvec s = fmt4 ? kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl)
+                         : kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, gpu_q4_shift());
         s.batched_y = true;
         return x_prog(key, mv_q4_gen(s, key));
+}
+
+GLuint GPU::x_perm_row_2d(int tw, int H){
+        std::string key = "perm_row_2d_" + to_string(tw) + "_" + to_string(H);
+        return x_prog(key, ::perm_row_2d(tw, H));
 }
 
 GLuint GPU::x_rms_split_2d(){

@@ -326,6 +326,10 @@ vector<Case> cases() {
     add(v, "mul_act_2d_1024_24_16",
         [] { return mul_act_2d(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I16_2); });
     add(v, "copy_row_2d_1024", [] { return copy_row_2d(1024, XFormat::I16_2); });
+    // The MoE batch-row permutation.  It is a raw texel copy, so no format can
+    // drift inside it -- what can drift is the row chain (a destination row
+    // taking the wrong source row reorders the residual), and that is text.
+    add(v, "perm_row_2d_1024_8", [] { return perm_row_2d(1024, 8); });
     // The BiCrossGate FFN (metadata key 23).  Registered because the block's
     // kernels are where a format gets hardcoded by accident: `bicross_act` stored
     // a hand-picked q16 while the axis said bf16, and `mul2` wrote the activation

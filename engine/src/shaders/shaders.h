@@ -254,6 +254,11 @@ std::string copy_act(int dim, XFormat xf);
 std::string mul_act_2d(int dim, XFormat xf, XFormat af, XFormat bf);
 std::string conv3_act_2d(int dim, XFormat xf);
 std::string copy_row_2d(int dim, XFormat xf);
+// The batch-row permutation a MoE 2D prefill needs to group a batch's rows by
+// the router's expert (`u_p<y>` = the source row of destination row y).  Raw
+// texels, so it is format agnostic; `tw` is the target's texel width and `H` the
+// batch height the chain is emitted for.
+std::string perm_row_2d(int tw, int H);
 
 std::string rms_stats_split(int dim, XFormat residual);
 std::string rms_stats_reduce();

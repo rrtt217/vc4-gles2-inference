@@ -718,10 +718,17 @@ struct Emit {
     string body_i16(int k) const {
         const string Q = q(k);
         const string TW = to_string((s.cols + 1) / 2);
+        // `batched_y`: the same fetch as X2Q with the batch row in place of the
+        // single row.  X2Q is a macro with the row baked in (xformat owns the
+        // codec bodies), so the height-batched form names the same decoder and
+        // moves only the coordinate -- which is why a router reads back the
+        // numbers the serial projection produces.
+        const string xf = s.batched_y
+            ? "vec2 x=x_i16pairq(texture2D(X,vec2((float(" + Q + ")+0.5)/float(" + TW + "),ay)))"
+            : "vec2 x=X2Q(X,2*" + Q + "," + AXW + ".0)";
         return "vec4 c=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + TW + "),"
                "(float(r)+0.5)/float(" + ROWS + ")));"
-               "float u0=x_i16raw(c.gr);float u1=x_i16raw(c.ab);"
-               "vec2 x=X2Q(X,2*" + Q + "," + AXW + ".0);" +
+               "float u0=x_i16raw(c.gr);float u1=x_i16raw(c.ab);" + xf + ";" +
                acc("s", k) + "+=u0*x.x;if(2*" + Q + "+1<" + to_string(s.cols) + ")" +
                acc("s", k) + "+=u1*x.y;";
     }
@@ -776,7 +783,7 @@ struct Emit {
                "for(int t=0;t<4;t++){int c=" + Q + "*32+t*8;"
                "vec4 w=texture2D(W,vec2((float(" + Q + "*4+t)+0.5)/float(" + TEXW + "),"
                "(float(r)+0.5)/float(" + ROWS + ")));" +
-               q4_taps() + q4_act("c") +
+               q4_taps() + q4_act("c", act_row()) +
                "float d0=l0*xa.x+h0*xa.y;"
                "float d1=l1*xa.z+h1*xa.w;"
                "float d2=l2*xb.x+h2*xb.y;"
@@ -1379,7 +1386,7 @@ struct Emit {
                        "uniform float xh;uniform float xw;" + WD + kDec16A + kDec16B;
             case KFamily::I16Row:
                 return head(s.act) + x_proj_glsl(s.out) +
-                       "uniform sampler2D W,X;uniform float ws;";
+                       "uniform sampler2D W,X;uniform float ws;" + batched_y_prelude();
             case KFamily::I16Add:
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
@@ -1419,12 +1426,12 @@ struct Emit {
                        qz_sl();
             case KFamily::Q4AddPair:
                 return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
-                       "uniform sampler2D W,P,X,R;uniform float ps;" +
+                       "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude() +
                        "float dot4(vec4 w0,vec4 xa,vec4 xb){" + q4_taps("w0") +
                        "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
             case KFamily::Q4Row:
                 return q4_head() + x_proj_glsl(s.out) +
-                       "uniform sampler2D W,P,X;uniform float ps;";
+                       "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude();
             case KFamily::Q4Add:
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
@@ -1486,18 +1493,21 @@ struct Emit {
             case KFamily::Q8Add:
             case KFamily::Q8AddXRow:
             case KFamily::I16Row:
+                return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::I16Add:
             case KFamily::Q4Pair:
             case KFamily::Q4Add4:
-            case KFamily::Q4Row:
             case KFamily::Q4Add:
                 return "void main(){int r=int(gl_FragCoord.x);";
+            case KFamily::Q4Row:
+                return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::Q4PairSwiglu:
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
                        "float u0=float(r0),u1=float(r1);";
             case KFamily::Q4AddPair:
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
             case KFamily::Q4AddPair4:
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
@@ -1703,6 +1713,12 @@ struct Emit {
             }
             case KFamily::Q4AddPair: {
                 const string TX = to_string(x_texels(s.rows, s.res));
+                // The residual is read per batch row when the height axis is on:
+                // the pair store writes rows 2t/2t+1 of the fragment's own row.
+                if (s.batched_y)
+                    return "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + TX + "),ay));"
+                           "float res0=dA(rc),res1=dB(rc);"
+                           "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
                 return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
                        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
             }
@@ -1873,6 +1889,11 @@ bool kg_supported_impl(const KMatvec& s) {
             case KFamily::Q4Row4:
             case KFamily::Q4PairSwiglu4:
                 break;
+            // The projection store's i16 matrix -- a MoE router, the one
+            // projection a routed model routes on (PREFILL_2D).
+            case KFamily::I16Row:
+                if (s.pack != KOutPack::Proj) return false;
+                break;
             case KFamily::Q8PairSwiglu:
                 if (s.rows_per_frag != 2 || s.lowreg) return false;
                 break;
@@ -1882,6 +1903,16 @@ bool kg_supported_impl(const KMatvec& s) {
                 break;
             case KFamily::Q4AddPair4:
                 if (s.res != XFormat::I16_2) return false;
+                break;
+            // The *packed* q4 residual add: a routed model's w2 chunks are not
+            // RGBA4 (docs/quantization.md), so a MoE 2D prefill has to keep the
+            // nibble view the serial path draws.
+            case KFamily::Q4AddPair:
+                if (s.res != XFormat::I16_2 || s.out != XFormat::I16_2) return false;
+                break;
+            // The packed-nibble projection: a MoE container's qkv/wo keep the
+            // packed view (the packer marks only the expert gates RGBA4).
+            case KFamily::Q4Row:
                 break;
             default:
                 return false;

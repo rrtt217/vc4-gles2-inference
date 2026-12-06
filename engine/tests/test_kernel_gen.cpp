@@ -1276,6 +1276,11 @@ int main() {
             sr.strip = K;
             check_batched("single_row", sr);
 
+            // The i16 projection row (a MoE router) at both strips.
+            KMatvec i16r = kg_i16_row(4, 768, XFormat::I16_2, XFormat::I24_1);
+            i16r.strip = K;
+            check_batched("i16_row/proj", i16r);
+
             for (bool q4l : {false, true}) {
                 KMatvec qr = kg_q4_row4(1536, 768, XFormat::I16_2, XFormat::I24_1, true);
                 qr.strip = K; qr.q4_lean = q4l;
@@ -1290,6 +1295,16 @@ int main() {
                 check_batched(q4l ? "q4_add_pair4/lean" : "q4_add_pair4", qa);
             }
         }
+        // The *packed* q4 row and pair add: a MoE q4 container keeps qkv/wo/w2
+        // in the nibble stream (the packer marks only the expert gates RGBA4), so
+        // these two are the shapes its 2D layer draws.  Both are K=1 families.
+        {
+            KMatvec qrp = kg_q4_row(1536, 768, XFormat::I16_2, XFormat::I24_1, true, false);
+            check_batched("q4_row/packed", qrp);
+            KMatvec qap = kg_q4_add_pair(768, 1216, XFormat::I16_2, XFormat::I16_2,
+                                         XFormat::I16_2, true, false);
+            check_batched("q4_add_pair/packed", qap);
+        }
         // Refused families / formats under batched_y
         {
             KMatvec s = kg_t3_row(768, 768, XFormat::I16_2, XFormat::I24_1, false, 768, 1);
@@ -1297,9 +1312,21 @@ int main() {
             check_unsupported("batched_y/t3_row", s);
         }
         {
+            // The i16 row is supported *as a projection*: the batch row cannot
+            // be dropped from a residual add that has no 2D form, so the pack
+            // has to agree.
             KMatvec s = kg_i16_row(768, 768, XFormat::I16_2, XFormat::I24_1);
+            s.pack = KOutPack::AddRes;
             s.batched_y = true;
-            check_unsupported("batched_y/i16_row", s);
+            check_unsupported("batched_y/i16_row addres", s);
+        }
+        {
+            // A router whose activation is not the q16 pair stream has no
+            // row-addressed decode (X2Q bakes the row into the codec macro).
+            KMatvec s = kg_i16_row(4, 768, XFormat::I16_2, XFormat::I24_1);
+            s.act = XFormat::I8_4;
+            s.batched_y = true;
+            check_unsupported("batched_y/i16_row act=i8", s);
         }
         {
             KMatvec s = kg_q8_pair_swiglu4(1216, 768, 0);
