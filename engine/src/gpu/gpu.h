@@ -364,6 +364,19 @@ public:
     GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
     GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
     void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, int H, int n);
+    // The projection-only draw of the 2D matvec family (no residual add): the
+    // three LFM2 in_proj slices of a conv layer, which the serial path draws
+    // through matvec_to/`draw`.  One value a texel in PROJ, like `draw`.
+    void matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out);
+    // The conv block of a hybrid model over a W x B batch (PREFILL_2D): the
+    // gates and the convolution shift along the batch axis, the state keeps the
+    // batch's last two positions.
+    GLuint conv_mul_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int H, int n, Target& out);
+    GLuint conv3_2d(GLuint s0, GLuint s1, GLuint g, GLuint ktex, int H, int n, Target& out);
+    void conv_col_2d(GLuint src, int H, int row, Target& out);
+    GLuint conv_block_2d(const Mat& in_b, const Mat& in_c, const Mat& in_x,
+                         const Mat& out_proj, GLuint xb, GLuint residual,
+                         int layer, int H, int n, Target& out);
 
     void init_persistent(int dim, int layers, const vector<float>& rms_att,
                         const vector<float>& rms_ffn, const vector<float>& rms_final);
@@ -873,6 +886,10 @@ private:
     Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
     Target p2d_qkv_, p2d_qscale_, p2d_qrot_, p2d_scores_, p2d_stats_, p2d_att_out_;
     Target p2d_ffn_a_, p2d_ffn_b_;
+    // The hybrid (LFM2) conv block in 2D (PREFILL_2D): the three in_proj row
+    // slices (B, C, x), the gate B*x whose rows are the layer's x[pos0..], the
+    // convolution's result, and the second gate C*cv.
+    Target p2d_conv_b_, p2d_conv_c_, p2d_conv_x_, p2d_conv_g_, p2d_conv_cv_, p2d_conv_y_;
     vector<GLuint> grp_in_;
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;

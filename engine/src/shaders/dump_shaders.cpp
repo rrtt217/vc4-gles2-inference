@@ -315,6 +315,17 @@ vector<Case> cases() {
     add(v, "mul_act_1024_24_16",
         [] { return mul_act(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I16_2); });
     add(v, "conv_copy_1024", [] { return copy_act(1024, XFormat::I16_2); });
+    // The height-batched (PREFILL_2D) forms of the same three passes.  These are
+    // not runtime-keyed variants of the serial text -- the batch axis is a new
+    // coordinate in each of them, and conv3_act_2d's boundary fallback is the
+    // whole "the batch sees the same history as one token at a time" claim -- so
+    // they are digested here rather than left to a readback test.
+    add(v, "conv3_2d_1024", [] { return conv3_act_2d(1024, XFormat::I16_2); });
+    add(v, "mul_act_2d_1024_24_24",
+        [] { return mul_act_2d(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I24_1); });
+    add(v, "mul_act_2d_1024_24_16",
+        [] { return mul_act_2d(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I16_2); });
+    add(v, "copy_row_2d_1024", [] { return copy_row_2d(1024, XFormat::I16_2); });
     // The BiCrossGate FFN (metadata key 23).  Registered because the block's
     // kernels are where a format gets hardcoded by accident: `bicross_act` stored
     // a hand-picked q16 while the axis said bf16, and `mul2` wrote the activation

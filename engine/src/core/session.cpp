@@ -2000,7 +2000,15 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
 // residual chain stays serial.  Unlike the pair path this changes no weight
 // kernel, so it is format agnostic: t3, q8, q4, fused-W13, every KV axis and
 // the hid_shift FFN scale all take it.  What it refuses is what has no dense
-// attention block to fuse (RWKV, hybrid conv) or routes per position (MoE).
+// attention block to fuse (RWKV) or routes per position (MoE).
+//
+// PREFILL_2D is the Tier 2 form of the same batching: every pass of the layer
+// -- norm, qkv, attention, wo, FFN -- reads a W x H target whose height is the
+// batch, so the whole prefill is one draw per pass instead of one per position.
+// A hybrid model (LFM2.5) takes it too: the conv block has a 2D form of its own
+// (gpu_conv.cpp) in which the batch's height axis is the convolution's time
+// axis, and the two rows the block needs from before the batch come from the
+// rotating state slots the serial path already keeps.
 
 int Session::prefill_2d_size() const {
         const int n = env_int("PREFILL_2D", 0);
@@ -2011,8 +2019,12 @@ int Session::prefill_2d_size() const {
 bool Session::prefill_2d_ok() const {
         if (!gpu_layer_ || !gpu_attn_) return false;
         if (prefill_2d_size() < 2) return false;
-        if (m_.is_rwkv() || m_.hybrid || m_.is_moe() || m_.is_encdec() || m_.is_bicross())
+        if (m_.is_rwkv() || m_.is_moe() || m_.is_encdec() || m_.is_bicross())
                 return false;
+        // The 2D conv kernel is the serial one's three-tap form (a fragment
+        // covers channel pair 2q at one position), so a container with any other
+        // kernel width has no 2D path -- and no serial GPU conv either.
+        if (m_.hybrid && m_.conv_k != 3) return false;
         if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
         if (gpu_.att_nseg_ > 1 || !gpu_.res_pack_ || gpu_.ffn_fmt_ != XFormat::I16_2)
                 return false;
@@ -2023,8 +2035,19 @@ bool Session::prefill_2d_ok() const {
                        (mat.type == WeightType::INT4 && mat.fmt4);
         };
         for (int l = 0; l < m_.layers; ++l) {
-                if (!ok_w(m_.qkv[l]) || !ok_w(m_.wo[l])) return false;
-                if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
+                if (m_.is_conv(l)) {
+                        // The conv block draws three PROJ stores and one paired
+                        // residual add over the batch; all four matrices are
+                        // through the 2D matvec family, and out_proj's row count
+                        // must pair (its add writes two rows a texel).
+                        if (!ok_w(m_.conv_in_b[l]) || !ok_w(m_.conv_in_c[l]) ||
+                            !ok_w(m_.conv_in_x[l]) || !ok_w(m_.conv_out[l]))
+                                return false;
+                        if ((m_.conv_out[l].rows & 1) != 0) return false;
+                } else {
+                        if (!ok_w(m_.qkv[l]) || !ok_w(m_.wo[l])) return false;
+                        if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
+                }
                 const FfnMats f = ffn_mats(m_, l, -1);
                 if (f.w13 != nullptr) return false;
                 if (m_.ffn_chunked) {
@@ -2055,8 +2078,17 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
         for (int l = 0; l < m_.layers; ++l) {
                 if (g_stop) return 0;
                 GLuint xb = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_att_tex_[l], H, n, gpu_.p2d_xb_);
-                GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
-                gpu_.matvec_add_2d(m_.wo[l], attn, cur->tex, *nxt, gpu_.act_fmt_, H, n);
+                if (m_.is_conv(l)) {
+                        // The hybrid's conv block replaces attention: in_proj,
+                        // the gate, the causal convolution over the batch axis
+                        // and out_proj, with the state rotated by the batch.
+                        gpu_.conv_block_2d(m_.conv_in_b[l], m_.conv_in_c[l],
+                                           m_.conv_in_x[l], m_.conv_out[l],
+                                           xb, cur->tex, l, H, n, *nxt);
+                } else {
+                        GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
+                        gpu_.matvec_add_2d(m_.wo[l], attn, cur->tex, *nxt, gpu_.act_fmt_, H, n);
+                }
                 std::swap(cur, nxt);
                 GLuint xbf = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_ffn_tex_[l], H, n, gpu_.p2d_xb_);
                 const FfnMats f = ffn_mats(m_, l, -1);

@@ -246,6 +246,14 @@ std::string swiglu(int hidden, bool fused, XFormat out, int hs = 0);
 std::string mul_act(int dim, XFormat xf, XFormat af, XFormat bf);
 std::string conv3_act(int dim, XFormat xf);
 std::string copy_act(int dim, XFormat xf);
+// The same three passes over a `W x B` height-batched target (PREFILL_2D): the
+// fragment's row is one position of the batch, so the gate and the second gate
+// read row `ay` of both operands, the convolution shifts along the batch axis
+// (rows b-1/b-2, falling back to the two state rows at the bottom), and the
+// state copy extracts one row of the batch into a one-row state slot.
+std::string mul_act_2d(int dim, XFormat xf, XFormat af, XFormat bf);
+std::string conv3_act_2d(int dim, XFormat xf);
+std::string copy_row_2d(int dim, XFormat xf);
 
 std::string rms_stats_split(int dim, XFormat residual);
 std::string rms_stats_reduce();

@@ -227,3 +227,97 @@ GLuint GPU::conv_block(const Mat& in_b, const Mat& in_c, const Mat& in_x,
         return out.tex;
 }
 
+
+// ---- the same block over a W x B batch (PREFILL_2D) -------------------------
+// The batch's height axis is the time axis: one draw's viewport covers `n`
+// positions.  Only the 3-tap convolution looks along the axis (the gates are
+// elementwise, so a row of the batch is just another row of the same texture),
+// and each draw addresses its row through gl_FragCoord.y with `xh` -- the batch
+// height -- as the uniform, exactly as the 2D matvec family does.
+
+GLuint GPU::conv_mul_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int H, int n, Target& out){
+        const int tw = x_texels(att_dim_, act_fmt_);
+        if (out.tex == 0 || out.w != tw || out.h != H) out = make_target(tw, H);
+        GLuint p = x_prog(string("conv_mul_2d_") + x_format_name(af) + "_" + x_format_name(bf),
+                          mul_act_2d(att_dim_, act_fmt_, af, bf));
+        bind_fbo(out.fbo);
+        viewport(0, 0, tw, n);
+        use_program(p);
+        bind_tex(0, a);
+        set_sampler(p, "A", 0);
+        bind_tex(1, b);
+        set_sampler(p, "B", 1);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++draws_;
+        return out.tex;
+}
+
+GLuint GPU::conv3_2d(GLuint s0, GLuint s1, GLuint g, GLuint ktex, int H, int n, Target& out){
+        const int tw = x_texels(att_dim_, act_fmt_);
+        if (out.tex == 0 || out.w != tw || out.h != H) out = make_target(tw, H);
+        GLuint p = x_prog("conv3_2d", conv3_act_2d(att_dim_, act_fmt_));
+        bind_fbo(out.fbo);
+        viewport(0, 0, tw, n);
+        use_program(p);
+        bind_tex(0, s0);
+        set_sampler(p, "S0", 0);
+        bind_tex(1, s1);
+        set_sampler(p, "S1", 1);
+        bind_tex(2, g);
+        set_sampler(p, "G", 2);
+        bind_tex(3, ktex);
+        set_sampler(p, "K", 3);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++draws_;
+        return out.tex;
+}
+
+void GPU::conv_col_2d(GLuint src, int H, int row, Target& out){
+        const int tw = x_texels(att_dim_, act_fmt_);
+        if (out.tex == 0 || out.w != tw || out.h != 1) out = make_target(tw, 1);
+        GLuint p = x_prog("conv_row_2d", copy_row_2d(att_dim_, act_fmt_));
+        bind_fbo(out.fbo);
+        viewport(0, 0, tw, 1);
+        use_program(p);
+        bind_tex(0, src);
+        set_sampler(p, "A", 0);
+        // The source row as the sampler's own coordinate: (row+0.5)/H, the
+        // centre of row `row`, which the shader uses verbatim.
+        uniform1f(uloc(p, "yu"), (row + 0.5f) / (float)H);
+        setup_attrib(p);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        ++draws_;
+}
+
+GLuint GPU::conv_block_2d(const Mat& in_b, const Mat& in_c, const Mat& in_x,
+                          const Mat& out_proj, GLuint xb, GLuint residual,
+                          int layer, int H, int n, Target& out){
+        matvec_to_2d(in_b, xb, H, n, p2d_conv_b_);
+        matvec_to_2d(in_c, xb, H, n, p2d_conv_c_);
+        matvec_to_2d(in_x, xb, H, n, p2d_conv_x_);
+        // Same three rotating slots as the serial block, and the same rule: the
+        // convolution reads x[pos0-2] and x[pos0-1] from the two state rows and
+        // everything younger from the batch itself.
+        const int cur = conv_cur_[layer];
+        const int prev = (cur + 2) % 3;
+        const int nxt = (cur + 1) % 3;
+        const GLuint gated = conv_mul_2d(p2d_conv_b_.tex, proj_fmt_, p2d_conv_x_.tex,
+                                         proj_fmt_, H, n, p2d_conv_g_);
+        const GLuint cv = conv3_2d(conv_slot(layer, prev).tex, conv_slot(layer, cur).tex,
+                                   gated, conv_k_tex_[layer], H, n, p2d_conv_cv_);
+        // The batch's last two rows are the next batch's history: newest into the
+        // slot the serial block would have written the gate into (the dead one),
+        // older into the slot that held x[pos0-1].  Raw row copies, two draws a
+        // conv layer a batch -- the serial block pays none because a token's gate
+        // target *is* the state slot.
+        conv_col_2d(gated, H, n - 1, conv_slot(layer, nxt));
+        if (n >= 2) conv_col_2d(gated, H, n - 2, conv_slot(layer, cur));
+        conv_cur_[layer] = (uint8_t)nxt;
+        const GLuint y = conv_mul_2d(p2d_conv_c_.tex, proj_fmt_, cv, act_fmt_, H, n, p2d_conv_y_);
+        matvec_add_2d(out_proj, y, residual, out, act_fmt_, H, n);
+        return out.tex;
+}

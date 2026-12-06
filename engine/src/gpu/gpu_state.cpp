@@ -449,6 +449,12 @@ void GPU::reset_targets(){
         p2d_att_out_ = Target();
         p2d_ffn_a_ = Target();
         p2d_ffn_b_ = Target();
+        p2d_conv_b_ = Target();
+        p2d_conv_c_ = Target();
+        p2d_conv_x_ = Target();
+        p2d_conv_g_ = Target();
+        p2d_conv_cv_ = Target();
+        p2d_conv_y_ = Target();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model
         // will bind: `init_persistent()` is skipped for a v5 container (it has no

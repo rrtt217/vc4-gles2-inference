@@ -289,20 +289,23 @@ string rms_stats_reduce_2d() {
 // matvec output and the convolution's result (q16, two values per texel).  The
 // decoder is chosen per operand, so an I16_2 side costs one fetch where a
 // 24-bit side costs two.
-static string mul_act_read(const char* tex, const char* var, XFormat f, int dim, int tw) {
+static string mul_act_read(const char* tex, const char* var, XFormat f, int dim, int tw,
+                           const string& row) {
     // GLSL for `vec2 var` = the two values at output texel q, in activation
     // units: an I16_2 texel already holds the pair, a one-value-per-texel store
-    // (the projection's i24 or f32) takes two fetches and no /256.
+    // (the projection's i24 or f32) takes two fetches and no /256.  `row` is
+    // the source's texture row -- "0.5" for the one-row serial operands, "ay"
+    // for a height-batched (PREFILL_2D) one, where each batch row is a position.
     const string TW = to_string(tw), AW = to_string(dim);
     if (f == XFormat::I16_2)
         return string("vec2 ") + var + "=x_i16pairq(texture2D(" + tex +
-               ",vec2((float(q)+0.5)/" + TW + ".0,0.5)))/256.0;";
+               ",vec2((float(q)+0.5)/" + TW + ".0," + row + ")))/256.0;";
     // Both operands can be the projection's, so the coordinate gets a
     // per-operand name.  x_projdec is that store's reader (i24 at 1/256, or the
     // f32 bit-cast under PROJ=f32) -- reading an f32 texel as i24 is noise.
     return string("vec2 ") + var + "=vec2(0.0);{float t=(float(2*q)+0.5)/" + AW + ".0;"
-                  + var + "=vec2(x_projdec(texture2D(" + tex + ",vec2(t,0.5))),"
-               "x_projdec(texture2D(" + tex + ",vec2(t+1.0/" + AW + ".0,0.5))));}";
+                  + var + "=vec2(x_projdec(texture2D(" + tex + ",vec2(t," + row + "))),"
+               "x_projdec(texture2D(" + tex + ",vec2(t+1.0/" + AW + ".0," + row + "))));}";
 }
 
 string mul_act(int dim, XFormat xf, XFormat af, XFormat bf) {
@@ -311,11 +314,26 @@ string mul_act(int dim, XFormat xf, XFormat af, XFormat bf) {
     // Output is the q16 pair the next matvec_add reads.  A 24-bit operand is
     // real-valued (x_i24q), so the product is real and x_st2 is the right store
     // for both mixes; an I16_2 operand is raw q16, hence the /256.
-    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af));
-    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf));
+    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af), "0.5");
+    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf), "0.5");
     return head(xf) + x_proj_glsl(af) + x_proj_glsl(bf) +
         "uniform sampler2D A,B;"
         "void main(){int q=int(gl_FragCoord.x);" + ra + rb +
+        "gl_FragColor=x_st2(av.x*bv.x,av.y*bv.y);}";
+}
+
+// The height-batched form of the same gate: one fragment a texel of one row of
+// the batch, both operands read at that row.  `xh` is the batch target's height
+// (the H of PREFILL_2D), the same uniform the 2D matvec family carries.
+string mul_act_2d(int dim, XFormat xf, XFormat af, XFormat bf) {
+    if (xf != XFormat::I16_2)
+        { fprintf(stderr, "shader mul_act_2d: the conv block is q16 only\n"); exit(2); }
+    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af), "ay");
+    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf), "ay");
+    return head(xf) + x_proj_glsl(af) + x_proj_glsl(bf) +
+        "uniform sampler2D A,B;uniform float xh;"
+        "void main(){float ay=(float(int(gl_FragCoord.y))+0.5)/xh;"
+        "int q=int(gl_FragCoord.x);" + ra + rb +
         "gl_FragColor=x_st2(av.x*bv.x,av.y*bv.y);}";
 }
 
@@ -354,6 +372,50 @@ string copy_act(int dim, XFormat xf) {
         "uniform sampler2D A;"
         "void main(){int q=int(gl_FragCoord.x);"
         "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + to_string(tw) + "),0.5));}";
+}
+
+// The 2D form: the batch's height axis *is* the time axis, so fragment (q, b)
+// convolves channel pair 2q at position pos0+b.  Taps 1 and 2 read the batch's
+// own rows b-1 and b-2; at the bottom of the batch they read the two state
+// rows instead -- S1 holds x[pos0-1] and S0 x[pos0-2], exactly the values the
+// serial kernel's three-draw rotation leaves there -- so a batch of any height
+// sees the same history a token-at-a-time run would.  The rows above b are read
+// unconditionally and overwritten in those two cases: a fetch of a row outside
+// the batch is a clamp, and its value is discarded.
+string conv3_act_2d(int dim, XFormat xf) {
+    if (xf != XFormat::I16_2)
+        { fprintf(stderr, "shader conv3_act_2d: the conv block is q16 only\n"); exit(2); }
+    const int tw = x_texels(dim, xf);
+    const string TW = to_string(tw);
+    const string u = "vec2((float(q)+0.5)/float(" + TW + "),";
+    return head(xf) +
+        "uniform sampler2D S0,S1,G,K;uniform float xh;"
+        "void main(){int q=int(gl_FragCoord.x);int b=int(gl_FragCoord.y);"
+        "vec2 c=x_i16pairq(texture2D(G," + u + "(float(b)+0.5)/xh)));"
+        "vec2 bv=x_i16pairq(texture2D(G," + u + "(float(b)-0.5)/xh)));"
+        "vec2 av=x_i16pairq(texture2D(G," + u + "(float(b)-1.5)/xh)));"
+        "if(b==0){bv=x_i16pairq(texture2D(S1," + u + "0.5)));"
+        "av=x_i16pairq(texture2D(S0," + u + "0.5)));}"
+        "else if(b==1){av=x_i16pairq(texture2D(S1," + u + "0.5)));}"
+        // Row t of K holds tap t for channels 2q and 2q+1, the serial kernel's
+        // own layout; tap 0 is the oldest input (x[pos-2]).
+        "vec2 k0=x_i16pairq(texture2D(K," + u + "0.5/3.0)));"
+        "vec2 k1=x_i16pairq(texture2D(K," + u + "1.5/3.0)));"
+        "vec2 k2=x_i16pairq(texture2D(K," + u + "2.5/3.0)));"
+        "vec2 cv=(k0*av+k1*bv+k2*c)*0.00390625;"
+        "gl_FragColor=x_st2q(cv.x,cv.y);}";
+}
+
+// One row of a height-batched target into a one-row target: the state update
+// after a 2D conv batch (the batch's last two rows become the next batch's
+// history).  Raw bytes, like copy_act -- the state holds the gate's own q16
+// encoding, which is what the convolution reads back.
+string copy_row_2d(int dim, XFormat xf) {
+    const int tw = x_texels(dim, xf);
+    return head(xf) +
+        "uniform sampler2D A;uniform float yu;"
+        "void main(){int q=int(gl_FragCoord.x);"
+        "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + to_string(tw) + "),yu));}";
 }
 
 string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,

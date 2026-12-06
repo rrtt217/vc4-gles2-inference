@@ -1210,6 +1210,11 @@ cout << "prefill " << prefill << " s\n";
 if (getenv("PREFILL_REPEAT")) {
     int n = max(1, atoi(getenv("PREFILL_REPEAT")));
     for (int r = 1; r < n; ++r) {
+        // A repeat is a re-run from token 0, so a hybrid model's conv history
+        // has to start where it did the first time: the state belongs to one
+        // token stream, and leaving the first run's behind makes the second one
+        // a different computation (same draws, different numbers).
+        session.zero_conv_state();
         auto t = Clock::now();
         logits = prefill_once();
         double w = chrono::duration<double>(Clock::now() - t).count();

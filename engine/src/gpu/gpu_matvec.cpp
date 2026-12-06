@@ -337,3 +337,54 @@ void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XF
         }
         layer_finish("NF_MAT");
 }
+
+void GPU::matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out){
+        CpuScope cs(this, CPU_MATVEC);
+        if (!wf_accepts(m.type, act_fmt_)) wf_no_activation("matvec_to_2d", m.type, act_fmt_);
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        // Exhaustive over the families that have a height-batched kernel: the
+        // int8 single-row one and the int4 row-4 one (which needs the RGBA4
+        // view; the packed nibble view has no 2D form).  Anything else is
+        // refused by name rather than drawn with a kernel that ignores y.
+        GLuint p = 0;
+        switch (m.type) {
+            case WeightType::INT8: p = x_q8_2d(m.rows, m.cols, wr); break;
+            case WeightType::INT4:
+                if (m.fmt4) p = x_i4_2d(m.rows, m.cols, m.fmt4);
+                break;
+            case WeightType::INT16:
+            case WeightType::INT6:
+            case WeightType::T3:
+                break;
+        }
+        if (!p) wf_no_kernel("matvec_to_2d", m.type);
+        // The store is PROJ, one value a texel: the layout `draw()` writes and
+        // the one the gates' x_projdec reads.
+        const int ow = m.rows;
+        if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex);
+        set_sampler(p, "W", 0);
+        bind_tex(1, x);
+        set_sampler(p, "X", 1);
+        if (m.type == WeightType::INT4) {
+                bind_tex(2, m.q4_param_tex);
+                set_sampler(p, "P", 2);
+                uniform1f(uloc(p, "ps"), m.q4_param_scale);
+        } else {
+                uniform1f(uloc(p, "ws"), m.scale);
+                if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
+        }
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const char* msv = getenv("MATVEC_STRIP");
+        const int cap = (msv && atoi(msv) > 0) ? atoi(msv) : kDrawCap;
+        const int strip = min(cap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = min(strip, ow - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+}
