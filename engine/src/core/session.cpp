@@ -2028,6 +2028,10 @@ bool Session::prefill_2d_ok() const {
         if (prefill_2d_size() < 2) return false;
         if (m_.is_rwkv() || m_.is_encdec() || m_.is_bicross())
                 return false;
+        // All 2D matvec/norm/attention kernels require the q16 pair activation
+        // and residual layouts (`batched_y` only emits ACT=i16 and RES=i16).
+        if (gpu_.act_fmt_ != XFormat::I16_2 || gpu_.res_fmt_ != XFormat::I16_2)
+                return false;
         // MoE: the serial layer loop routes with one top-1 argmax over a
         // normalized gate, and MOE_FIXED is a debug override of that decision.
         // The 2D path reproduces the routed form only -- it buckets the batch by
@@ -2036,42 +2040,42 @@ bool Session::prefill_2d_ok() const {
                 if (m_.top_k != 1 || !m_.moe_norm_topk || m_.experts <= 0) return false;
                 if (m_.moe_hidden <= 0) return false;
                 if (env_int("MOE_FIXED", -1) >= 0) return false;
-                // The router's 2D kernel is the q16 activation stream's (its
-                // row-addressed fetch is xformat's I16_2 decode), which the
-                // layer's own 2D path needs anyway on a routed model.
-                if (gpu_.act_fmt_ != XFormat::I16_2) return false;
         }
         // The 2D conv kernel is the serial one's three-tap form (a fragment
         // covers channel pair 2q at one position), so a container with any other
         // kernel width has no 2D path -- and no serial GPU conv either.
         if (m_.hybrid && m_.conv_k != 3) return false;
         if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
-        if (gpu_.att_nseg_ > 1 || !gpu_.res_pack_ || gpu_.ffn_fmt_ != XFormat::I16_2)
+        if (gpu_.att_nseg_ > 1 || gpu_.ffn_fmt_ != XFormat::I16_2)
                 return false;
         if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
                 return false;
-        // A 2D projection or residual add (qkv, wo, the conv block's four
-        // slices): int8, or q4 in either view -- the packed nibble stream and the
-        // RGBA4 one both have height-batched kernels.  A *MoE* q4 container is
-        // packed for qkv/wo and RGBA4 for the expert gates (the packer marks only
-        // those), so a gate that required one view would refuse the board's
-        // container.
-        auto ok_proj = [](const Mat& mat) {
-                return mat.type == WeightType::INT8 || mat.type == WeightType::INT4;
+        const bool q4_inl_qkv = GPU::q4_inline_stage("qkv");
+        const bool q4_inl_gate = GPU::q4_inline_stage("gate");
+        const bool q4_inl_w2 = GPU::q4_inline_stage("w2");
+        const bool q8_inl_sw = !env_zero("FFN_SW_INLINE");
+        const bool q8_inl_ap = !env_zero("Q8AP_INLINE");
+        // A 2D projection (qkv, router, conv in_proj): int8, or q4 in either
+        // view -- the packed nibble stream and the RGBA4 one both have
+        // height-batched kernels.  A *MoE* q4 container is packed for qkv/wo
+        // and RGBA4 for the expert gates (the packer marks only those), so a
+        // gate that required one view would refuse the board's container.
+        auto ok_proj = [&](const Mat& mat) {
+                return mat.type == WeightType::INT8 ||
+                       (mat.type == WeightType::INT4 && q4_inl_qkv);
         };
         // The FFN gate/up pair is the one pass whose 2D kernel only carries the
         // RGBA4 view (`Q4PairSwiglu4`): the packed gate has no height-batched
         // form, and the pair store is a different text.
-        auto ok_w = [](const Mat& mat) {
-                return mat.type == WeightType::INT8 ||
-                       (mat.type == WeightType::INT4 && mat.fmt4);
+        auto ok_w = [&](const Mat& mat) {
+                return (mat.type == WeightType::INT8 && q8_inl_sw) ||
+                       (mat.type == WeightType::INT4 && mat.fmt4 && q4_inl_gate);
         };
-        // The FFN's down projection is a residual *add*, and the add's 2D kernel
-        // carries both q4 views: a MoE container's w2 chunks stay packed nibbles
-        // (only w1/w3 are marked RGBA4), so the format gate follows the serial
-        // add's own choice rather than the projection's.
-        auto ok_add = [](const Mat& mat) {
-                return mat.type == WeightType::INT8 || mat.type == WeightType::INT4;
+        // A 2D residual add (wo, conv out_proj, FFN w2 chunks): carries both
+        // q4 views and requires inline activation decode.
+        auto ok_add = [&](const Mat& mat) {
+                return (mat.type == WeightType::INT8 && q8_inl_ap) ||
+                       (mat.type == WeightType::INT4 && q4_inl_w2);
         };
         // The FFN shapes one layer's 2D path draws: a dense layer's, or -- on a
         // MoE container -- one expert's (the dense fields are empty there, and
@@ -2114,11 +2118,11 @@ bool Session::prefill_2d_ok() const {
                         // through the 2D matvec family, and out_proj's row count
                         // must pair (its add writes two rows a texel).
                         if (!ok_proj(m_.conv_in_b[l]) || !ok_proj(m_.conv_in_c[l]) ||
-                            !ok_proj(m_.conv_in_x[l]) || !ok_proj(m_.conv_out[l]))
+                            !ok_proj(m_.conv_in_x[l]) || !ok_add(m_.conv_out[l]))
                                 return false;
                         if ((m_.conv_out[l].rows & 1) != 0) return false;
                 } else {
-                        if (!ok_proj(m_.qkv[l]) || !ok_proj(m_.wo[l])) return false;
+                        if (!ok_proj(m_.qkv[l]) || !ok_add(m_.wo[l])) return false;
                         if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
                 }
                 if (!m_.is_moe() && !ok_ffn(ffn_mats(m_, l, -1))) return false;

@@ -14,6 +14,7 @@
 #include "shaders/shaders.h"
 #include "core/xformat.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -241,7 +242,6 @@ GLuint GPU::conv_mul_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int H, int n
         GLuint p = x_prog(string("conv_mul_2d_") + x_format_name(af) + "_" + x_format_name(bf),
                           mul_act_2d(att_dim_, act_fmt_, af, bf));
         bind_fbo(out.fbo);
-        viewport(0, 0, tw, n);
         use_program(p);
         bind_tex(0, a);
         set_sampler(p, "A", 0);
@@ -249,8 +249,12 @@ GLuint GPU::conv_mul_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int H, int n
         set_sampler(p, "B", 1);
         uniform1f(uloc(p, "xh"), (float)H);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        const int strip = std::min(kDrawCap, tw);
+        for (int x0 = 0; x0 < tw; x0 += strip) {
+                const int w = std::min(strip, tw - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
         return out.tex;
 }
 
@@ -259,7 +263,6 @@ GLuint GPU::conv3_2d(GLuint s0, GLuint s1, GLuint g, GLuint ktex, int H, int n, 
         if (out.tex == 0 || out.w != tw || out.h != H) out = make_target(tw, H);
         GLuint p = x_prog("conv3_2d", conv3_act_2d(att_dim_, act_fmt_));
         bind_fbo(out.fbo);
-        viewport(0, 0, tw, n);
         use_program(p);
         bind_tex(0, s0);
         set_sampler(p, "S0", 0);
@@ -271,8 +274,12 @@ GLuint GPU::conv3_2d(GLuint s0, GLuint s1, GLuint g, GLuint ktex, int H, int n, 
         set_sampler(p, "K", 3);
         uniform1f(uloc(p, "xh"), (float)H);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        const int strip = std::min(kDrawCap, tw);
+        for (int x0 = 0; x0 < tw; x0 += strip) {
+                const int w = std::min(strip, tw - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
         return out.tex;
 }
 
@@ -281,7 +288,6 @@ void GPU::conv_col_2d(GLuint src, int H, int row, Target& out){
         if (out.tex == 0 || out.w != tw || out.h != 1) out = make_target(tw, 1);
         GLuint p = x_prog("conv_row_2d", copy_row_2d(att_dim_, act_fmt_));
         bind_fbo(out.fbo);
-        viewport(0, 0, tw, 1);
         use_program(p);
         bind_tex(0, src);
         set_sampler(p, "A", 0);
@@ -289,13 +295,18 @@ void GPU::conv_col_2d(GLuint src, int H, int row, Target& out){
         // centre of row `row`, which the shader uses verbatim.
         uniform1f(uloc(p, "yu"), (row + 0.5f) / (float)H);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        const int strip = std::min(kDrawCap, tw);
+        for (int x0 = 0; x0 < tw; x0 += strip) {
+                const int w = std::min(strip, tw - x0);
+                viewport(x0, 0, w, 1);
+                draw_tri();
+        }
 }
 
 GLuint GPU::conv_block_2d(const Mat& in_b, const Mat& in_c, const Mat& in_x,
                           const Mat& out_proj, GLuint xb, GLuint residual,
                           int layer, int H, int n, Target& out){
+        CpuScope cs(this, CPU_ATTN);
         matvec_to_2d(in_b, xb, H, n, p2d_conv_b_);
         matvec_to_2d(in_c, xb, H, n, p2d_conv_c_);
         matvec_to_2d(in_x, xb, H, n, p2d_conv_x_);

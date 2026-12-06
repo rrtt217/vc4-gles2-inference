@@ -1902,7 +1902,7 @@ bool kg_supported_impl(const KMatvec& s) {
                     return false;
                 break;
             case KFamily::Q4AddPair4:
-                if (s.res != XFormat::I16_2) return false;
+                if (s.res != XFormat::I16_2 || s.out != XFormat::I16_2) return false;
                 break;
             // The *packed* q4 residual add: a routed model's w2 chunks are not
             // RGBA4 (docs/quantization.md), so a MoE 2D prefill has to keep the

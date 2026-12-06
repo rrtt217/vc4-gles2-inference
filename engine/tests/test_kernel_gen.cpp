@@ -1297,10 +1297,14 @@ int main() {
         }
         // The *packed* q4 row and pair add: a MoE q4 container keeps qkv/wo/w2
         // in the nibble stream (the packer marks only the expert gates RGBA4), so
-        // these two are the shapes its 2D layer draws.  Both are K=1 families.
-        {
+        // these two are the shapes its 2D layer draws (`Q4Row` at K=1/2,
+        // `Q4AddPair` at K=1).
+        for (int K : {1, 2}) {
             KMatvec qrp = kg_q4_row(1536, 768, XFormat::I16_2, XFormat::I24_1, true, false);
+            qrp.strip = K;
             check_batched("q4_row/packed", qrp);
+        }
+        {
             KMatvec qap = kg_q4_add_pair(768, 1216, XFormat::I16_2, XFormat::I16_2,
                                          XFormat::I16_2, true, false);
             check_batched("q4_add_pair/packed", qap);

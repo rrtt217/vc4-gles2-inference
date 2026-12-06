@@ -355,22 +355,9 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
                            to_string(cols) + "_" + x_format_name(xf) + "_" +
                            x_format_name(rf) + "_" + x_format_name(res_fmt_) +
                            (inl ? "" : "_gen");
-        auto it = programs_.find(key);
-        if (it != programs_.end()) return it->second;
-        g_prog_key = key;
-        string src;
-        if (!fmt4) {
-                KMatvec s = kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, gpu_q4_shift());
-                src = mv_q4_gen(s, key);
-        }
-        else {
-                KMatvec s = kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl);
-                src = mv_q4_gen(s, key);
-        }
-        const string text = glsl_text(key, src);
-        GLuint p = link_program(text);
-        programs_[key] = p;
-        return p;
+        KMatvec s = fmt4 ? kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl)
+                         : kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, gpu_q4_shift());
+        return x_prog(key, mv_q4_gen(s, key));
     }
 
 GLuint GPU::x_i16(int rows, int cols){

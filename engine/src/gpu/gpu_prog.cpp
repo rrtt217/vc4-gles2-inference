@@ -37,6 +37,8 @@ bool q4_inline(const char* name){
     return false;
 }
 
+bool GPU::q4_inline_stage(const char* name){ return q4_inline(name); }
+
 bool GPU::shader_time_on(){
         static const bool on = env_set("SHADER_TIME");
         return on;
