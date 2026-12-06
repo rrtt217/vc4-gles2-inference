@@ -90,6 +90,64 @@ refuses what has no dense attention block to fuse (RWKV, hybrid conv) or
 routes per position (MoE).  `--ppl` groups each window's warm-up run, so the
 perplexity gate exercises the path.
 
+## PREFILL_2D: a layer in one draw (`W x H`)
+
+`PREFILL_2D=2|4|8` (0 = off, the default) evaluates a group of H positions as
+one height-batched target: every pass of a layer -- rmsnorm, qkv, the KV write,
+the rotated q, score, stats, v, wo, the FFN and the hybrid's conv block --
+reads a `W x H` texture whose **height is the batch**, so a layer costs one draw
+a pass instead of one a position.  The programs are the `*_2d` selectors in
+`engine/src/gpu/gpu_select.cpp`; each takes its batch row from `gl_FragCoord.y`
+with H as a uniform, and the serial text is emitted verbatim when the 2D flag is
+off, which is why the dense path moved no digest.
+
+VC4's `kDrawCap = 1024` is a **width-only** limit on a `W x H` target
+(`probes/prefill2d_probe`, 2026-12-06): `608x8` and `1024x8` are single draws,
+`1536x4`/`1536x8` strip by width, so the 2D strips use the same cap as the
+serial ones.
+
+### The hybrid (LFM2.5) conv block
+
+A conv layer replaces attention with a depthwise causal convolution along the
+*time* axis, so its 2D form is where the batch's height becomes time: fragment
+`(q, b)` convolves channel pair `2q` at `pos0+b`, taps 1 and 2 read the batch's
+own rows `b-1`/`b-2`, and at the bottom of the batch they read the two state
+rows (`S1 = x[pos0-1]`, `S0 = x[pos0-2]`) -- exactly what the serial three-slot
+rotation leaves there, so any batch height sees the history a token-at-a-time
+run would.  After the convolution two row copies move the batch's last two rows
+into those slots (the serial block pays none: its gate target *is* a state
+slot).  `mul_act_2d` and `conv3_act_2d` are the shader builders; the block needs
+`conv_k == 3` (the serial GPU convolution is three-tap too), int8 or RGBA4 int4
+weights, and an even `out_proj` row count for the paired residual add.
+`Session::prefill_2d_ok()` is the one place that decides.
+
+### What it refuses
+
+RWKV, MoE (routing is per position), the encoder-decoder and BiCrossGate blocks,
+a segmented KV cache (`att_nseg_ > 1`), a container with a bias row, an FFN path
+with no 2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), and a weight format
+outside int8 / RGBA4 int4.  `PREFILL_BATCH` is unchanged and still refuses a
+hybrid: it batches only the attention internals.
+
+### Acceptance
+
+The group path's bar, plus the prefix cache as a second copy of the same claim:
+`LOGITS_OUT` byte-identical (`cmp -s`) between every arm, `--ppl` identical, the
+golden string identical, and `--build-prefix-cache` writing a byte-identical
+`.kv` (KV rows *and* conv-state rows) from the serial and the 2D arm.
+
+Evidence, 2026-12-06 (`1ea6623`, 61-token English prompt; Xe `SEQ=512`, board
+`SEQ=256 KV=q16`):
+- Xe, LFM2.5 QAD q4: prefill 1.171 s -> 0.256 s (19.2 -> 4.2 ms/token), ttft
+  1459 -> 527 ms, draws 14541 -> 2898, PPL 19.4016 on every arm.
+- Pi Zero (ARMv6/VFPv2, load ~3, five warm samples an arm): warm prefill median
+  22.44 s -> 9.43 s (0.368 -> 0.155 s/token, 2.4x); H=4 is 11.4-13.0 s; a single
+  cold prefill 28.15 -> 17.16 s; draws 12243 -> 2083; logits identical; no new
+  V3D/DRM/CMA error in `dmesg`.
+- The 2D prefill runs none of the serial kernels, so the first decode token after
+  it links them (+280 ms on Xe; the board's ttft above already contains that
+  link).  Promoting the switch to default-on has to answer that first.
+
 ## Retired two-position pair (`PREFILL_PAIR`, removed 2026-12-06)
 
 The earlier two-position FFN pair path (`step_pair()` / P2 layout: one texel
