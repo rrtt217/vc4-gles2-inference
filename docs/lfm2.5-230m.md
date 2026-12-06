@@ -126,9 +126,11 @@ GPU_LAYER=1 ./bin/engine_mm3_pi --chat \
   the convolution's time axis ([`prefill-batching.md`](prefill-batching.md)).
   Measured 2026-12-06 (`1ea6623`, `SEQ=256 KV=q16`, 61-token prompt): warm
   prefill 22.44 s -> 9.43 s (0.368 -> 0.155 s/token), a single cold prefill
-  28.15 -> 17.16 s, and the board's logits byte-identical to the serial arm
-  (the prefix cache's byte-identity is an Xe measurement).  Off by default: the
-  first decode token after a 2D prefill links the serial kernels it never ran.
+  28.15 -> 17.16 s, and the board's logits byte-identical to the serial arm.
+  With `PRECOMPILE=1` precompiling shaders at startup (`cd0c9bb`) and board
+  `PREFIX_CACHE` `.kv` + continuation byte-identity verified (`52c529a`,
+  `SEQ=256 KV=q16`, `18` cached tokens + `31` suffix tokens, `shader=0.0ms`),
+  `PREFILL_2D=8` is now default-on (`PREFILL_2D=0` restores serial).
 * **`SEQ=256` is what makes it fit the board**, and it is the only reason the
   command above says 256: the board's usable CMA was measured at about 170 MB
   under good conditions (2026-11-11) and the deduped q4 container is already

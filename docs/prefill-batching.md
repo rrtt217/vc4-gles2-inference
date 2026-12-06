@@ -92,7 +92,8 @@ perplexity gate exercises the path.
 
 ## PREFILL_2D: a layer in one draw (`W x H`)
 
-`PREFILL_2D=2|4|8` (0 = off, the default) evaluates a group of H positions as
+`PREFILL_2D=0|2|4|8` (**8 by default**; `0` restores serial, and unset `PREFILL_2D`
+yields to an explicit `PREFILL_BATCH >= 2`) evaluates a group of H positions as
 one height-batched target: every pass of a layer -- rmsnorm, qkv, the KV write,
 the rotated q, score, stats, v, wo, the FFN and the hybrid's conv block --
 reads a `W x H` texture whose **height is the batch**, so a layer costs one draw
@@ -188,12 +189,16 @@ Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
 
 ### What it refuses
 
-RWKV, the encoder-decoder and BiCrossGate blocks, a segmented KV cache
-(`att_nseg_ > 1`), a container with a bias row, an FFN path with no 2D kernel
-(`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format outside int8 /
-int4, and -- on a routed model -- `top_k > 1`, `MOE_FIXED`, and an activation
-stream that is not `ACT=i16`.  `PREFILL_BATCH` is unchanged and still refuses a
-hybrid: it batches only the attention internals.
+RWKV, the encoder-decoder and BiCrossGate blocks, an unchunked FFN (`!ffn_chunked`,
+where serial `SplitPair` quantizes `w1`/`w3` through `q24` between passes), a
+segmented KV cache (`att_nseg_ > 1`), a container with a bias row, an FFN path
+with no 2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format
+outside int8 / int4, non-`i16` activation/residual/FFN streams, serial-only
+diagnostic probes and overrides (`CPU_FFN`, `STAGE_DUMP`, `HIDDEN_DUMP`,
+`QKV_DUMP`, `ATT_DUMP`, `FFN_DUMP`, `PASS_DUP`, `MATVEC_DUP`, `ATTN_DUP`,
+`DUP_PROFILE=1`), and -- on a routed model -- `top_k > 1` or `MOE_FIXED`.
+`PREFILL_BATCH` is unchanged and still refuses a hybrid: it batches only the
+attention internals.
 
 The q4 views follow the container, not the switch: a MoE q4 container keeps
 `qkv`/`wo`/`w2` in the packed nibble stream and marks only the expert gate/up
@@ -261,6 +266,25 @@ Evidence, 2026-12-06 (`cd0c9bb`, `GPU_LAYER=1 KV=q16 PREFILL_2D=8 --gen 8|16 --g
   `decode_avg=831.69 -> 257.43ms/token`, `startup=25692.8ms -> 34935.0ms`.
   LFM2.5 QAD q4 (`SEQ=256`, 13-token prompt, `gen=1`): `33` programs in `27050.0 ms`,
   `shader=6988.0ms -> 0.0ms`, `decode_avg=8682.88 -> 1810.11ms/token`.
+
+### Default-on promotion (2026-12-06, `52c529a`)
+
+With `PRECOMPILE=1` resolving cold shader link stalls, `PREFILL_2D=8` is default-on:
+- Xe (`PREFILL_2D` unset): all `21/21` non-RWKV/non-encdec containers under `models/`
+  match `PREFILL_2D=0` `LOGITS_OUT cmp -s` (`EXACT`, with unchunked FFN models
+  such as `minimind2-small.q8` and `stories42M.q8` falling back cleanly to serial);
+  explicit `PREFILL_BATCH=8`, `ATT_DUMP=4`, and `STAGE_DUMP=1` fall back automatically;
+  `swap_matrix.py --gen 8` reports `RESULT: PASS`; `regression.sh` (`ALLOW_UNPINNED=1 RWKV=''`,
+  dense + `MiniMind3-MoE q8`) reports `ACCEPT` (`272.5036` / `326.2876`).
+- Pi Zero (`PREFILL_2D` unset, `--chat`): `--build-prefix-cache` saves a byte-identical
+  `.kv` against `PREFILL_2D=0` (`cmp -s`), skipping serial decode precompile, and warm
+  continuations loading the serial-built `.kv` match `PREFILL_2D=0` `LOGITS_OUT cmp -s`
+  on both MiniMind3 q8 (`SEQ=768 KV=q16`, `12` cached tokens + `54` suffix tokens,
+  `13`/`24` programs precompiled, `shader=0.0ms`, `prefill=3.604s`, `decode_avg=171.44ms/token`)
+  and LFM2.5 QAD q4 (`SEQ=256 KV=q16`, `18` cached tokens including conv state + `31`
+  suffix tokens, `18`/`33` programs precompiled, `shader=0.0ms`).  MiniMind3-MoE q4
+  default-on smoke matches `PREFILL_2D=0` (`27` programs precompiled, `shader=0.0ms`,
+  `prefill=4.827s`, `decode_avg=290.90ms/token`) with 0 new V3D/DRM/CMA lines in `dmesg`.
 
 ## Retired two-position pair (`PREFILL_PAIR`, removed 2026-12-06)
 
