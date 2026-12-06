@@ -37,10 +37,19 @@ vector<uint8_t> GPU::read_bytes(Target& t, int w, int h){
 void GPU::check_program_runs(GLuint p, const string& key){
         if (getenv("NO_SHADER_SELFTEST")) return;
         if (probe_.tex == 0) probe_ = make_target(1, 1);
+        if (probe_zero_tex_ == 0) {
+                const uint8_t z[4] = {0, 0, 0, 0};
+                probe_zero_tex_ = make_texture(1, 1, z);
+        }
         bind_fbo(probe_.fbo);
         viewport(0, 0, 1, 1);
         glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        // Newly linked programs default all samplers to unit 0; ensure unit 0
+        // holds a zeroed 1x1 texture rather than probe_.tex (which make_target
+        // left bound), so residual-add / copy shaders cannot read and echo the
+        // sentinel clear back.
+        bind_tex(0, probe_zero_tex_);
         use_program(p);
         setup_attrib(p);
         draw_tri();

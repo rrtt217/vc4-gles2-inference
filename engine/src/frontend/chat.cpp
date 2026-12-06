@@ -993,6 +993,7 @@ bool Chat::cmd_model(const std::string& path) {
     if (!app.setup_from_model()) { quit_after_line = true; return true; }
     app.upload_weights();
     session.reset();
+    session.precompile_programs(true);
     // The token table and the grammar's token boundaries belong to the old
     // vocabulary, so a swap rebuilds the constraint from its spec.  A build
     // failure drops it rather than keeping a table that indexes the wrong ids.

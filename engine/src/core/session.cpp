@@ -2270,6 +2270,188 @@ vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logi
         return gpu_.logits_from(m_.logits_tiles, xf);
 }
 
+bool Session::precompile_wanted() const {
+        const char* v = getenv("PRECOMPILE");
+        if (v && *v) return strcmp(v, "0") != 0;
+        return prefill_2d_ok();
+}
+
+void Session::precompile_programs(bool need_decode) {
+        if (!gpu_layer_ || m_.is_rwkv() || m_.is_encdec() || !precompile_wanted()) return;
+        const auto t0 = Clock::now();
+        const size_t n0 = gpu_.program_count();
+
+        if (prefill_2d_ok()) {
+                const int H = prefill_2d_size();
+                gpu_.precompile_rmsnorm(true);
+                bool did_attn = false, did_conv = false;
+                for (int l = 0; l < m_.layers; ++l) {
+                        if (m_.is_conv(l)) {
+                                gpu_.precompile_matvec_to(m_.conv_in_b[l], true);
+                                gpu_.precompile_matvec_to(m_.conv_in_c[l], true);
+                                gpu_.precompile_matvec_to(m_.conv_in_x[l], true);
+                                if (!did_conv) { gpu_.precompile_conv(true); did_conv = true; }
+                                gpu_.precompile_matvec_add(m_.conv_out[l], gpu_.act_fmt_, true);
+                        } else {
+                                gpu_.precompile_qkv(m_.qkv[l], true);
+                                if (!did_attn) { gpu_.precompile_attention(H); did_attn = true; }
+                                gpu_.precompile_matvec_add(m_.wo[l], gpu_.act_fmt_, true);
+                        }
+                        if (m_.is_moe()) {
+                                gpu_.precompile_matvec_to(m_.router[l], true);
+                                gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.res_fmt_), H);
+                                gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.act_fmt_), H);
+                                const int hs = m_.hid_shift(l);
+                                for (int e = 0; e < m_.experts; ++e) {
+                                        const FfnMats f = ffn_mats(m_, l, e);
+                                        if (m_.ffn_chunked) {
+                                                gpu_.precompile_ffn_2d(*f.w1a, *f.w3a, m_.ffn_chunk, hs);
+                                                gpu_.precompile_ffn_2d(*f.w1b, *f.w3b, f.width - m_.ffn_chunk, hs);
+                                                gpu_.precompile_matvec_add(*f.w2a, gpu_.ffn_fmt_, true);
+                                                gpu_.precompile_matvec_add(*f.w2b, gpu_.ffn_fmt_, true);
+                                        } else {
+                                                gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                                gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
+                                        }
+                                }
+                        } else {
+                                const FfnMats f = ffn_mats(m_, l, -1);
+                                const int hs = m_.hid_shift(l);
+                                if (m_.ffn_chunked) {
+                                        gpu_.precompile_ffn_2d(*f.w1a, *f.w3a, m_.ffn_chunk, hs);
+                                        gpu_.precompile_ffn_2d(*f.w1b, *f.w3b, f.width - m_.ffn_chunk, hs);
+                                        gpu_.precompile_matvec_add(*f.w2a, gpu_.ffn_fmt_, true);
+                                        gpu_.precompile_matvec_add(*f.w2b, gpu_.ffn_fmt_, true);
+                                } else {
+                                        gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                        gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
+                                }
+                        }
+                }
+        }
+
+        if (need_decode && exec_plan_.valid) {
+                bool did_rms = false, did_attn = false, did_conv = false, did_skip = false;
+                int cur_layer = -1;
+                int fixed_e = -1;
+                for (const ExecOp& op : exec_plan_.ops) {
+                        if (op.layer != cur_layer) {
+                                cur_layer = op.layer;
+                                fixed_e = -1;
+                        }
+                        auto for_expert_or_dense = [&](auto&& fn) {
+                                if (!op.uses_expert) { fn(-1); return; }
+                                if (fixed_e >= 0) { fn(fixed_e); return; }
+                                for (int e = 0; e < m_.experts; ++e) fn(e);
+                        };
+                        switch (op.kind) {
+                            case ExecOpKind::RmsNorm:
+                                if (!did_rms) { gpu_.precompile_rmsnorm(false); did_rms = true; }
+                                break;
+                            case ExecOpKind::ConvSkipCopy:
+                                if (!did_skip) { gpu_.precompile_conv_skip(); did_skip = true; }
+                                break;
+                            case ExecOpKind::ConvBlock:
+                                gpu_.precompile_matvec_to(m_.conv_in_b[op.layer], false);
+                                gpu_.precompile_matvec_to(m_.conv_in_c[op.layer], false);
+                                gpu_.precompile_matvec_to(m_.conv_in_x[op.layer], false);
+                                if (!did_conv) { gpu_.precompile_conv(false); did_conv = true; }
+                                gpu_.precompile_matvec_add(m_.conv_out[op.layer], gpu_.act_fmt_, false);
+                                break;
+                            case ExecOpKind::Attention:
+                                gpu_.precompile_qkv(m_.qkv[op.layer], false);
+                                if (!did_attn) { gpu_.precompile_attention(0); did_attn = true; }
+                                break;
+                            case ExecOpKind::MatvecAdd:
+                                if (op.mat_role == MatRole::Wo) {
+                                        gpu_.precompile_matvec_add(m_.wo[op.layer], op.in_fmt, false);
+                                } else {
+                                        for_expert_or_dense([&](int e) {
+                                                const FfnMats f = ffn_mats(m_, op.layer, e);
+                                                const Mat* mat = (op.mat_role == MatRole::W2a) ? f.w2a
+                                                               : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
+                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false);
+                                        });
+                                }
+                                break;
+                            case ExecOpKind::PickExpert:
+                                if (op.fixed_expert >= 0) fixed_e = op.fixed_expert;
+                                else gpu_.precompile_matvec_to(m_.router[op.layer], false);
+                                break;
+                            case ExecOpKind::FfnMergedSwiglu:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        if (f.w1a && f.w2a)
+                                                gpu_.precompile_ffn_merged(*f.w1a, *f.w2a, op.n1, op.n2,
+                                                                           op.hs, gpu_.ffn_fmt_);
+                                });
+                                break;
+                            case ExecOpKind::MatvecAddMerged:
+                                break;  // precompiled with FfnMergedSwiglu
+                            case ExecOpKind::FfnSplitChunked:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        auto one = [&](const Mat* w1, const Mat* w3, int n) {
+                                                if (!w1 || !w3) return;
+                                                switch (op.ffn_path) {
+                                                    case FfnPath::ChunkedT3Pair:
+                                                        gpu_.precompile_ffn_t3_pair(*w1, n, op.hs);
+                                                        break;
+                                                    case FfnPath::ChunkedFusedGateInt8:
+                                                    case FfnPath::ChunkedFusedGateInt4:
+                                                        gpu_.precompile_ffn_fused_gate(*w1, *w3, n, op.hs);
+                                                        break;
+                                                    case FfnPath::ChunkedPair:
+                                                        gpu_.precompile_ffn_pair(*w1, *w3, n, op.hs);
+                                                        break;
+                                                    default:
+                                                        gpu_.precompile_ffn_serial(*w1, *w3, n, op.hs);
+                                                        break;
+                                                }
+                                        };
+                                        one(f.w1a, f.w3a, op.n1);
+                                        one(f.w1b, f.w3b, op.n2);
+                                });
+                                break;
+                            case ExecOpKind::FfnDense:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        switch (op.ffn_path) {
+                                            case FfnPath::SplitPair:
+                                                if (f.w1 && f.w3)
+                                                        gpu_.precompile_ffn_pair(*f.w1, *f.w3, op.width, op.hs);
+                                                break;
+                                            case FfnPath::SplitSerial:
+                                                if (f.w1 && f.w3)
+                                                        gpu_.precompile_ffn_serial(*f.w1, *f.w3, op.width, op.hs);
+                                                break;
+                                            case FfnPath::FusedW13Pair:
+                                                if (f.w13)
+                                                        gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, true);
+                                                break;
+                                            default:
+                                                if (f.w13)
+                                                        gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, false);
+                                                break;
+                                        }
+                                });
+                                break;
+                            case ExecOpKind::BicrossCpuOracle:
+                            case ExecOpKind::BicrossFfn:
+                                break;
+                        }
+                }
+        }
+
+        if (!m_.logits_tiles.empty()) gpu_.precompile_logits(m_.logits_tiles);
+
+        if (getenv("SHADER_TIME")) {
+                const size_t n1 = gpu_.program_count();
+                fprintf(stderr, "STARTUP %7.1f ms  precompiled %zu programs (+%zu in %.1f ms)\n",
+                        run_time_ms(), n1, n1 - n0, elapsed_ms(t0, Clock::now()));
+        }
+}
+
 int Session::group_size() const {
         if (prefill_2d_ok()) return prefill_2d_size();
         int n = env_int("PREFILL_BATCH", 0);

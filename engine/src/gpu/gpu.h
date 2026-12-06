@@ -560,6 +560,24 @@ public:
     // this is the quantity that makes the second start cheaper than the first.
     size_t program_count() const { return programs_.size(); }
     static bool q4_inline_stage(const char* name);
+    // Startup precompilation (M3c): compile every shader program the current
+    // configuration will touch so the first decode/prefill token pays 0 links.
+    void precompile_rmsnorm(bool p2d);
+    void precompile_qkv(const Mat& qkv, bool p2d);
+    void precompile_attention(int p2d_H);
+    void precompile_conv(bool p2d);
+    void precompile_conv_skip();
+    void precompile_matvec_to(const Mat& m, bool p2d);
+    void precompile_matvec_add(const Mat& m, XFormat xf, bool p2d);
+    void precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs);
+    void precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs);
+    void precompile_ffn_fused_gate(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_pair(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_serial(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_fused_w13(const Mat& w13, int hidden, int hs, bool pair);
+    void precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs, XFormat in_fmt);
+    void precompile_perm_row_2d(int tw, int H);
+    void precompile_logits(const vector<Mat>& tiles);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
     void set_rms_eps(float e, bool stated) { rms_eps_ = e > 0.0f ? e : 1e-5f; rms_eps_stated_ = stated; }
@@ -1010,6 +1028,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     vector<GLuint> q_norm_tex_, k_norm_tex_;
     GLuint vbo_ = 0;
     Target probe_;
+    GLuint probe_zero_tex_ = 0;
     string renderer_;
 
     // ---- RWKV-7 GPU scene (P6) -------------------------------------------

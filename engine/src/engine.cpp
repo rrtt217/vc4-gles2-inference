@@ -284,6 +284,10 @@ int main(int argc, char** argv) {
     // several models: after a model swap the cache that belongs to the new
     // container is loaded and the others are ignored.  The header is the
     // authority; the file name is not.
+    const bool need_decode = opt.worker || !opt.ppl_path.empty() ||
+                             (opt.chat && opt.prompt.empty()) ||
+                             (opt.build_cache_prompt.empty() && (!opt.gen_set || opt.gen > 0));
+    session.precompile_programs(need_decode);
     if (getenv("SHADER_TIME")) fprintf(stderr, "STARTUP %7.1f ms  session ready\n", run_time_ms());
 
     if (!opt.ppl_path.empty()) return run_ppl(opt.ppl_path, app.model, app.gpu, app.tokenizer);

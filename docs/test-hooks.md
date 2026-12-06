@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-188 switches: 32 permanent, 129 probe, 27 retired; 16 legacy spellings are translated.
+189 switches: 32 permanent, 130 probe, 27 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -239,6 +239,7 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
+| `PRECOMPILE` | `0\|1` | precompile GPU shader programs at startup (default on when PREFILL_2D is active; 0 disables, 1 forces on) |
 | `PREFILL_2D` | `0\|2\|4\|8` | full-layer 2D height-batched prefill for N positions (0 = off; 2, 4, or 8) |
 | `PREFILL_BATCH` | `0..16` | fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial |
 | `PREFILL_REPEAT` | value | replay the prefill n times, for timing |

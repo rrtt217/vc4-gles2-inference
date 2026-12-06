@@ -1001,3 +1001,243 @@ GLuint GPU::x_v_2d(int qb){
                         (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : ""); },
             [&]{ return ::att_v(c, act_fmt_); });
 }
+
+void GPU::precompile_rmsnorm(bool p2d){
+        const bool fused_reduce = rms_fused() && act_fmt_ != XFormat::I8_4;
+        if (p2d) {
+                x_rms_split_2d();
+                if (!fused_reduce) x_rms_reduce_2d();
+                x_rms_norm_2d(rms_eps_stated_);
+        } else {
+                x_rms_split();
+                if (!fused_reduce) x_rms_reduce();
+                x_rms_norm(rms_eps_stated_);
+        }
+}
+
+void GPU::precompile_matvec_to(const Mat& m, bool p2d){
+        if (!wf_accepts(m.type, act_fmt_)) return;
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        if (p2d) {
+                switch (m.type) {
+                    case WeightType::INT8: x_q8_2d(m.rows, m.cols, wr); break;
+                    case WeightType::INT4: x_i4_2d(m.rows, m.cols, m.fmt4); break;
+                    case WeightType::INT16: x_i16_2d(m.rows, m.cols, proj_fmt_); break;
+                    case WeightType::INT6:
+                    case WeightType::T3:
+                        break;
+                }
+                return;
+        }
+        switch (m.type) {
+            case WeightType::INT8:  x_q8(m.rows, m.cols, wr); break;
+            case WeightType::INT16: x_i16(m.rows, m.cols); break;
+            case WeightType::INT4:  x_i4(m.rows, m.cols, m.fmt4); break;
+            case WeightType::INT6:  x_q6(m.rows, m.cols, wr); break;
+            case WeightType::T3:    x_t3(m, wr); break;
+        }
+}
+
+void GPU::precompile_matvec_add(const Mat& m, XFormat xf, bool p2d){
+        if (!wf_accepts(m.type, xf)) return;
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        if (p2d) {
+                if (!res_pack_) return;
+                if (m.type == WeightType::INT4)
+                        x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                else if (m.type == WeightType::INT8)
+                        x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false);
+                return;
+        }
+        switch (m.type) {
+            case WeightType::INT8:
+                if (res_pack_) x_q8_add_pair(m.rows, m.cols, xf, res_fmt_, wr, false);
+                else x_q8_add(m.rows, m.cols, xf, res_fmt_, wr);
+                break;
+            case WeightType::INT16:
+                x_i16_add(m.rows, m.cols, xf, res_fmt_);
+                break;
+            case WeightType::INT4:
+                if (res_pack_) x_i4_add_pair(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                else x_i4_add(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                break;
+            case WeightType::INT6:
+                break;
+            case WeightType::T3:
+                if (res_pack_) x_t3_add_pair(m, xf, res_fmt_, wr);
+                else x_t3_add(m, xf, res_fmt_, wr);
+                break;
+        }
+}
+
+void GPU::precompile_qkv(const Mat& qkv, bool p2d){
+        if (p2d) {
+                if (!wf_accepts(qkv.type, act_fmt_)) return;
+                const bool pair = att_qkv_pair_ && qkv.type == WeightType::INT8;
+                if (pair) {
+                        x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, qkv.has_row_scale());
+                } else if (qkv.type == WeightType::INT4) {
+                        x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4);
+                } else if (qkv.type == WeightType::INT8) {
+                        const bool wr = wf(qkv.type).wrow && qkv.has_row_scale();
+                        x_q8_2d(qkv.rows, qkv.cols, wr);
+                }
+                return;
+        }
+        if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
+                const bool wr = qkv.has_row_scale();
+                const bool triple_ok = !wr && qkv.rows % 3 == 0 &&
+                                       (qkv.rows + 2) / 3 == qkv_target_.w;
+                const bool triple = att_qkv_triple_ && triple_ok;
+                if (qkv.type == WeightType::T3) x_t3_pair(qkv, wr);
+                else if (triple) x_q8_triple_logits_k1(qkv.rows, qkv.cols);
+                else x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
+        } else {
+                precompile_matvec_to(qkv, false);
+        }
+}
+
+void GPU::precompile_attention(int p2d_H){
+        static const bool qn_inline_env = !env_zero("ATTN_FUSE");
+        const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qn_inline_env;
+        if (p2d_H >= 2) {
+                if (kv_.vstep) x_vscale_2d();
+                x_kv_rope_2d();
+                if (att_qk_norm_ && !qn_inline) x_qnorm_2d();
+                x_qrot_2d();
+                x_score_2d(p2d_H);
+                x_stats_2d(p2d_H);
+                x_v_2d(p2d_H);
+                return;
+        }
+        if (kv_.vstep) x_vscale();
+        for (int sg = 0; sg < att_nseg_; ++sg) x_kv_rope(sg);
+        if (att_qk_norm_ && !qn_inline) x_qnorm();
+        const bool q_direct = att_rope_none_ && !att_qk_norm_ && !env_flag("QROT_COPY");
+        if (!q_direct) {
+                for (int sg = 0; sg < att_nseg_; ++sg) x_qrot(sg);
+        }
+        const bool q_plane = q_direct && (qkv_target_.w != att_dim_ / 2);
+        for (int sg = 0; sg < att_nseg_; ++sg) {
+                x_score(sg, q_plane);
+                x_stats(sg);
+                x_v(sg, false);
+        }
+        if (att_nseg_ > 1) {
+                const int units = std::min(8, max_texture_units());
+                const int per_round = std::max(1, units - 1);
+                int round = 0;
+                for (int base = 0; base < att_nseg_; base += per_round, ++round) {
+                        const int n = std::min(per_round, att_nseg_ - base);
+                        x_v_fold(n, round > 0);
+                }
+        }
+}
+
+void GPU::precompile_conv(bool p2d){
+        if (p2d) {
+                x_prog(string("conv_mul_2d_") + x_format_name(proj_fmt_) + "_" +
+                           x_format_name(proj_fmt_),
+                       mul_act_2d(att_dim_, act_fmt_, proj_fmt_, proj_fmt_));
+                x_prog("conv3_2d", conv3_act_2d(att_dim_, act_fmt_));
+                x_prog("conv_row_2d", copy_row_2d(att_dim_, act_fmt_));
+                x_prog(string("conv_mul_2d_") + x_format_name(proj_fmt_) + "_" +
+                           x_format_name(act_fmt_),
+                       mul_act_2d(att_dim_, act_fmt_, proj_fmt_, act_fmt_));
+                return;
+        }
+        x_prog(string("conv_mul_") + x_format_name(proj_fmt_) + "_" +
+                   x_format_name(proj_fmt_),
+               mul_act(att_dim_, act_fmt_, proj_fmt_, proj_fmt_));
+        x_prog("conv3", conv3_act(att_dim_, act_fmt_));
+        x_prog(string("conv_mul_") + x_format_name(proj_fmt_) + "_" +
+                   x_format_name(act_fmt_),
+               mul_act(att_dim_, act_fmt_, proj_fmt_, act_fmt_));
+}
+
+void GPU::precompile_conv_skip(){
+        x_prog("conv_copy", copy_act(att_dim_, act_fmt_));
+}
+
+void GPU::precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs){
+        if (ffn_fmt_ != XFormat::I16_2 || w1.type != w3.type) return;
+        if (w1.type == WeightType::INT4) {
+                if (w1.fmt4 && w3.fmt4) x_i4_pair_swiglu_2d(rows, w1.cols, hs, w1.fmt4);
+        } else if (w1.type == WeightType::INT8) {
+                const bool wr = w1.has_row_scale() && w3.has_row_scale();
+                x_q8_pair_swiglu_2d(rows, w1.cols, wr, hs);
+        }
+}
+
+void GPU::precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs){
+        x_t3_pair(w1, w1.has_row_scale());
+        x_prog("xswp2_" + to_string(hidden) + "_" + x_format_name(ffn_fmt_) +
+                   (hs ? "_h" + to_string(hs) : ""),
+               ::swiglu_pair2row(hidden, ffn_fmt_, hs));
+}
+
+void GPU::precompile_ffn_fused_gate(const Mat& w1, const Mat& w3, int hidden, int hs){
+        if (w1.type == WeightType::INT8) {
+                x_q8_pair_swiglu(hidden, w1.cols, w1.has_row_scale() && w3.has_row_scale(), hs);
+        } else if (w1.type == WeightType::INT4) {
+                x_i4_pair_swiglu(hidden, w1.cols, hs, w1.fmt4);
+        }
+}
+
+void GPU::precompile_ffn_pair(const Mat& w1, const Mat& w3, int hidden, int hs){
+        const bool i4 = (w1.type == WeightType::INT4);
+        if (i4 && w1.fmt4) return;
+        if (i4) x_i4_pair(hidden, w1.cols);
+        else x_q8_pair(hidden, w1.cols, w1.has_row_scale() && w3.has_row_scale());
+        x_swiglu_pair(hidden, hs);
+}
+
+void GPU::precompile_ffn_serial(const Mat& w1, const Mat& w3, int hidden, int hs){
+        precompile_matvec_to(w1, false);
+        precompile_matvec_to(w3, false);
+        x_swiglu_2row(hidden, hs);
+}
+
+void GPU::precompile_ffn_fused_w13(const Mat& w13, int hidden, int hs, bool pair){
+        if (pair) {
+                x_q8_pair_fused(hidden, w13.cols, w13.has_row_scale());
+                x_swiglu_pair(hidden, hs);
+        } else {
+                precompile_matvec_to(w13, false);
+                x_swiglu(hidden, true, hs);
+        }
+}
+
+void GPU::precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs,
+                                XFormat in_fmt){
+        x_ffn_merged_swiglu(n1, n2, w1a.cols, hs);
+        x_matvec_add_merged(w2a.rows, w2a.cols, in_fmt);
+}
+
+void GPU::precompile_perm_row_2d(int tw, int H){
+        x_perm_row_2d(tw, H);
+}
+
+void GPU::precompile_logits(const vector<Mat>& tiles){
+        if (tiles.empty()) return;
+        if (logits_pair_ok(tiles)) {
+                for (const Mat& m : tiles) {
+                        const bool wr = m.has_row_scale();
+                        if (logits_r3_tile(m)) x_q8_triple_logits(m.rows, m.cols, wr);
+                        else x_q8_pair_logits(m.rows, m.cols, wr);
+                }
+        } else {
+                for (const Mat& m : tiles) precompile_matvec_to(m, false);
+        }
+        if (logits_argmax_ok(tiles)) {
+                const int chunk = 16;
+                int max_chunks = 0;
+                for (const auto& t : tiles) {
+                        x_top2_fast_packed(t.rows, chunk);
+                        max_chunks = std::max(max_chunks, (t.rows + chunk - 1) / chunk);
+                }
+                const int groups = (max_chunks + 15) / 16;
+                x_top1_group(max_chunks);
+                x_top1_final(groups);
+        }
+}

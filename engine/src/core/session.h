@@ -104,6 +104,8 @@ public:
     // Tier 2 full-layer 2D height-batched prefill (PREFILL_2D=2|4|8).
     int prefill_2d_size() const;
     bool prefill_2d_ok() const;
+    bool precompile_wanted() const;
+    void precompile_programs(bool need_decode);
     vector<float> step_2d(const vector<int>& toks, int pos0, bool want_logits);
     int step_group_greedy(const vector<int>& toks, int pos0);
 

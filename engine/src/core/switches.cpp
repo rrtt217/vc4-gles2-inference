@@ -293,6 +293,8 @@ static const SwitchDef kSwitches[] = {
      "fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial"},
     {"PREFILL_2D", "", SwKind::Int, "0|2|4|8", SwStatus::Probe, SwAxis::Prefill,
      "full-layer 2D height-batched prefill for N positions (0 = off; 2, 4, or 8)"},
+    {"PRECOMPILE", "", SwKind::Str, "0|1", SwStatus::Probe, SwAxis::Prefill,
+     "precompile GPU shader programs at startup (default on when PREFILL_2D is active; 0 disables, 1 forces on)"},
 
     // ---- Encoder-decoder (MMCF v5) ----------------------------------------
     {"ENCDEC_DUMP", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Encdec,

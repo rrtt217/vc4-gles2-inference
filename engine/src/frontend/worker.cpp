@@ -184,6 +184,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             if (!app.setup_from_model()) return 2;
             app.upload_weights();
             session.reset();
+            session.precompile_programs(true);
             // The rolling prefix cache belongs to the model that produced
             // it: keeping it made the next request skip prefill against a
             // prefix the new model never saw, which answered with repeated
