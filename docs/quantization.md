@@ -60,11 +60,8 @@ data once the matrix is tall (88 of 896 rows wrong on the qkv shape, 40 of 259
 on the logits tile), and a 1-texel-wide texture is a shape that board had never
 been asked for.  The probe drives the engine's own `matvec_q8_add`,
 `matvec_q8_pair` and `matvec_q8_pair_logits` against a CPU reference, so it is
-the check to run before adding any sampler to a shader.  16 bits also keep the
-decoded value under 2^16, so the decode stays exact even if a backend demotes
-the fragment stage to mediump.  The two-position
-prefill kernels have no row-scale variant, so such a model prefills on the
-single-position path (`Session::pair_ok()` returns false).
+the check to run before adding any sampler to a shader.  16 bits also keep the decoded value under 2^16, so the decode stays exact even
+if a backend demotes the fragment stage to mediump.
 
 The rule is about **tall** textures, not about samplers: `probes/conv_probe`
 (A1-A7) asks one sampler for 1, 2, 3 and 5 texels per fragment at 512x3 and
@@ -97,7 +94,8 @@ Local results (spring / self-introduction, natural EOS):
 The asymmetric q4 block-32 result is the first q4 variant that stays usable on
 all four test prompts (spring, self-intro, ML explanation, 1+1).  It is not
 bit-exact to q8; it is a plausible Q4_K-style scalar block quant, not IQ vector
-quantization.  The engine keeps embeddings and logits q8.
+quantization.  Default q4 containers keep embeddings and logits q8; `--head-q6`, `i16`, and
+`--head-dedup` tied embeddings are also supported.
 
 CPU weight copies are freed after texture upload by default; q8 MiniMind3 RSS
 drops from ~119 MB to ~56 MB.  This is system RAM, not CMA.
@@ -113,8 +111,9 @@ python3 engine/tools/mmcf_pack.py --in models/minimind3 --quant q4 --seq 512 \
   --chat-template minimind3/chat_template.jinja --verify
 ```
 
-Embeddings and logits stay **q8** in a q4 container, which is why a q4 file is
-not simply "everything at 4 bits".
+Default offline q4 packs keep embeddings and logits **q8** (unless `--head-q6`
+or `--head-dedup` is passed), which is why a q4 file is not simply "everything
+at 4 bits".
 
 The Q4M1 file stores q4 block32 asymmetric linear weights (qkv/wo/W1/W3/W2),
 q8 embeddings and q8 logits tiles.  It is a *packer input*, so wrap it in a
@@ -156,9 +155,9 @@ After the 8-nibble shader unroll, q4 matvec is close to q8 on the local Xe
 memory, not raw speed. The Pi numbers below were measured before that shader
 optimization.
 
-### Pi Zero validation (2026-10-31)
+### Pi Zero validation
 
-The Pi was tested with the q4-capable engine and `minimind3.q4`:
+Measured on 2026-10-31 with the q4-capable engine and `minimind3.q4`:
 
 - packed q16/q8 token sequences are **exact** to their 24-bit
   fixed-point references on the Pi;

@@ -16,7 +16,7 @@ namespace {
 constexpr WStage kStages[] = {
     WStage::Serial, WStage::Add, WStage::QkvPair, WStage::LogitsPair,
     WStage::FfnPair, WStage::FfnFusedGate, WStage::FfnFusedW13,
-    WStage::P2, WStage::P2Add, WStage::Batch,
+    WStage::Batch,
 };
 
 bool has(WeightType t, WStage s) { return wf_can(t, s); }
@@ -59,21 +59,15 @@ void test_caps() {
     CHECK(!has(WeightType::INT16, WStage::FfnPair));
     CHECK(!has(WeightType::INT6, WStage::Add));
     CHECK(!has(WeightType::INT6, WStage::Batch));
-    // q4: FFN pair/fused and the two-position family in the 4-bit view;
-    // no qkv/logits pair kernels (they run serial).
+    // q4: FFN pair/fused; no qkv/logits pair kernels (they run serial).
     CHECK(has(WeightType::INT4, WStage::FfnPair));
     CHECK(has(WeightType::INT4, WStage::FfnFusedGate));
     CHECK(!has(WeightType::INT4, WStage::QkvPair));
     CHECK(!has(WeightType::INT4, WStage::LogitsPair));
-    CHECK(has(WeightType::INT4, WStage::P2));
-    CHECK(has(WeightType::INT4, WStage::P2Add));
-    // t3: qkv pair, its bespoke FFN pair and the two-position family; no
-    // logits pair.
+    // t3: qkv pair and its bespoke FFN pair; no logits pair.
     CHECK(has(WeightType::T3, WStage::QkvPair));
     CHECK(has(WeightType::T3, WStage::FfnPair));
     CHECK(!has(WeightType::T3, WStage::LogitsPair));
-    CHECK(has(WeightType::T3, WStage::P2));
-    CHECK(has(WeightType::T3, WStage::P2Add));
 }
 
 void test_scale_and_activations() {

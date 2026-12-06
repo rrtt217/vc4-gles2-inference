@@ -383,51 +383,6 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){
         return out.tex;
     }
 
-GLuint GPU::rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out){
-        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
-        const int aw = att_dim_;   // P2: one texel per value per position
-        if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
-        if (rms_partial2_.tex == 0 || rms_partial2_.w != 64) rms_partial2_ = make_target(64, 1);
-        GLuint ps = x_rms_stats2();
-        bind_fbo(rms_partial2_.fbo);
-        viewport(0, 0, 64, 1);
-        use_program(ps);
-        bind_tex(0, xa); set_sampler(ps, "XA", 0);
-        bind_tex(1, xb); set_sampler(ps, "XB", 1);
-        setup_attrib(ps);
-        draw_tri();
-        layer_finish("NF_RMS");
-        // The split-reduce backend takes its total through rms_stats_reduce;
-        // run the same 32-add loop for each position here, so the pair norm's
-        // divisor is the serial norm's to the bit.  (In-shader summing is a
-        // different loop shape and landed 2 of 768 values one LSB apart.)
-        const bool fused = rms_fused();
-        if (!fused) {
-                if (rms_stats2_.tex == 0 || rms_stats2_.w != 2) rms_stats2_ = make_target(2, 1);
-                GLuint pr = x_rms_reduce2();
-                bind_fbo(rms_stats2_.fbo);
-                viewport(0, 0, 2, 1);
-                use_program(pr);
-                bind_tex(0, rms_partial2_.tex); set_sampler(pr, "S", 0);
-                setup_attrib(pr);
-                draw_tri();
-                layer_finish("NF_RMS");
-        }
-        GLuint pn = x_rms_norm_pair2(rms_eps_stated_, fused);
-        bind_fbo(out.fbo);
-        viewport(0, 0, aw, 1);
-        use_program(pn);
-        if (rms_eps_stated_) uniform1f(uloc(pn, "eps"), rms_eps_);
-        bind_tex(0, xa); set_sampler(pn, "XA", 0);
-        bind_tex(1, xb); set_sampler(pn, "XB", 1);
-        bind_tex(2, w); set_sampler(pn, "W", 2);
-        bind_tex(3, fused ? rms_partial2_.tex : rms_stats2_.tex); set_sampler(pn, "S", 3);
-        setup_attrib(pn);
-        draw_tri();
-        layer_finish("NF_RMS");
-        return out.tex;
-    }
-
 GLuint GPU::act_sqrelu(GLuint x, Target& out){
         GLuint p = x_prog("act_sqrelu_" + to_string(out.w), ::act_sqrelu(out.w));
         bind_fbo(out.fbo); use_program(p);

@@ -94,9 +94,9 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   1/256 integer state costs **+0.1543 nats/token** (NLL +65%) on this model.
 * `SEQ` is not clamped for this architecture and there is no KV texture to clamp
   to: `SEQ=32768` runs, bounded only by memory.
-* `pair_ok()` refuses an RWKV model, so a prompt always prefills through the
-  serial loop; the batched prefill (default off) applies the matvecs to a block
-  and keeps only the recurrence per position.
+* A prompt always prefills through the serial loop (or `RWKV_PREFILL=1`);
+  batched prefill applies the matvecs to a block and keeps the recurrence per
+  position.
 
 ### The 0.4B has three tiers, and they are not interchangeable
 
@@ -167,7 +167,7 @@ of texture, so it is Iris Xe only.
 | 2 | **prefill is the wall, not decode**: 512 tokens cost 36.0 s on the board (93.6 s without the batched prefill) and 6.8 s on Xe (62.3 s) — the recurrence is per position, so the batching only covers the matvecs.  The board's logits are not bit-identical under it (max\|d\| 0.367, top-1 unchanged) | batched prefill is default-off |
 | 3 | **the chat markers are a weak point of the checkpoint**: the 0.4B invents `<translation_output>`, `<answer>` wrappers and, worst, echoes the user turn as `<user>…</user>`; the 0.1B q8 body answers `\n<user_input>\n…`.  Rendering and token ids were checked and are identical to the oracle, so this is the model, not the template | documented, not fixable here |
 | 4 | **`--thinking` is not a switch this family honours the way the dense models do**: the 0.1B g1d was trained to open `<think>` itself, so the no-think template does not suppress it, and two translation prompts spent all 80 tokens inside the block | use `--thinking` deliberately and give it budget |
-| 5 | **pair prefill is refused** (`pair_ok()`), so a hybrid-like shortcut is not available here | by design |
+| 5 | **two-position dense prefill is not applicable**, because the WKV recurrence is per position; use `RWKV_PREFILL=1` instead | by design |
 | 6 | **the prefix cache refuses an RWKV model** — it would need a state snapshot (version 5), not a KV copy | not implemented |
 | 7 | **0.4B is desktop-only**: 453 MB of texture against a ~170 MB board budget | by size |
 

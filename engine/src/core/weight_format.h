@@ -30,9 +30,9 @@
 //
 // `wrow`, `fmt4` and the t3 tile geometry are per-matrix state and stay in Mat;
 // only facts that are true of the format itself live here.  The stream axes
-// (ACT/RES/FFN) are XFormat's business: a caller that needs "P2 kernels and a
-// q16 pair residual" asks wf_can() for the weight half and checks the stream
-// half itself.
+// (ACT/RES/FFN) are XFormat's business: a caller that needs a specific weight
+// stage and activation layout asks wf_can() for the weight half and checks the
+// stream half itself.
 #include "core/common.h"
 #include "core/xformat.h"
 
@@ -48,8 +48,6 @@ enum class WStage : uint8_t {
     FfnPair,        // w1/w3 as two matrices (before swiglu)
     FfnFusedGate,   // w1/w3 with swiglu in the kernel
     FfnFusedW13,    // one W13 matrix, rows r and r+rows in one fragment
-    P2,             // two-position prefill: gate and w2
-    P2Add,          // two-position prefill: the w2 residual add
     Batch,          // one draw for a batch of inputs (RWKV chunked prefill)
 };
 
@@ -100,22 +98,16 @@ constexpr WeightFormat kWeightFormats[] = {
      wstage_bit(WStage::Serial) | wstage_bit(WStage::Add) |
          wstage_bit(WStage::QkvPair) | wstage_bit(WStage::LogitsPair) |
          wstage_bit(WStage::FfnPair) | wstage_bit(WStage::FfnFusedGate) |
-         wstage_bit(WStage::FfnFusedW13) | wstage_bit(WStage::P2) |
-         wstage_bit(WStage::P2Add) | wstage_bit(WStage::Batch)},
+         wstage_bit(WStage::FfnFusedW13) | wstage_bit(WStage::Batch)},
     // i16: two weights a texel, one scale.  Serial and add only; the paired
     // paths fall back to the serial kernel rather than pretending.
     {WeightType::INT16, "i16", kWScaleUniform, 1, 1, false, kActAll8,
      wstage_bit(WStage::Serial) | wstage_bit(WStage::Add)},
     // q4: eight packed nibbles a texel plus the group scale/min plane.  A
     // column slice must stay on a group boundary; rows are independent.
-    // P2/P2Add are the 4-bit view's (Q4_FMT=rgba4, the chunked FFN's default):
-    // the packed nibble view has no two-position kernel, and a
-    // finish-per-draw backend keeps the serial loop (the pair is slower
-    // there), so pair_ok() asks for both rather than pretending.
     {WeightType::INT4, "q4", kWScaleGroupMinMax, 1, 32, false, kActAll8,
      wstage_bit(WStage::Serial) | wstage_bit(WStage::Add) |
-         wstage_bit(WStage::FfnPair) | wstage_bit(WStage::FfnFusedGate) |
-         wstage_bit(WStage::P2) | wstage_bit(WStage::P2Add)},
+         wstage_bit(WStage::FfnPair) | wstage_bit(WStage::FfnFusedGate)},
     // q6: two planes (4-bit low, 2-bit high), tied head only.  It is the one
     // format that refuses the 8-bit activation formats.
     {WeightType::INT6, "q6", kWScaleUniform | kWScalePerRow, 1, 8, true, kActQ6,
@@ -123,14 +115,10 @@ constexpr WeightFormat kWeightFormats[] = {
     // t3: 16 ternary weights a texel, two bit each, plus a part-3 row plane.
     // One texel carries a row pair, so a row slice is two rows; a column group
     // is eight columns.  The FFN pair path is bespoke (matvec_pair_to_row +
-    // swiglu_pair2row), which is why the capability is still FfnPair; the
-    // two-position family reads only the half of the texel its row owns and
-    // fuses the gate, one row for both positions.  pair_ok() refuses it on a
-    // finish-per-draw backend, where it is slower and (t3 only) not exact.
+    // swiglu_pair2row), which is why the capability is still FfnPair.
     {WeightType::T3, "t3", kWScaleUniform | kWScalePerRow, 2, 8, true, kActAll,
      wstage_bit(WStage::Serial) | wstage_bit(WStage::Add) |
-         wstage_bit(WStage::QkvPair) | wstage_bit(WStage::FfnPair) |
-         wstage_bit(WStage::P2) | wstage_bit(WStage::P2Add)},
+         wstage_bit(WStage::QkvPair) | wstage_bit(WStage::FfnPair)},
 };
 
 constexpr size_t kWeightFormatCount = sizeof(kWeightFormats) / sizeof(kWeightFormats[0]);

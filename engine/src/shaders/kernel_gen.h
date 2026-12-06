@@ -78,14 +78,6 @@ enum class KFamily : uint8_t {
     Q4AddPair4,  // two output rows a fragment, residual add, 4x4 view
     Q4PairSwiglu4,  // two rows, gate(W1)/up(W2) folded + swiglu, 4x4 view
     Q4Row4,      // one row, projection store, 4x4 view
-    // The q4 two-position (P2) families: one output row a fragment for BOTH
-    // prefill positions, the weight texels fetched once and decoded against
-    // each position's activation.  The input is the P2 layout (one value a
-    // texel per position), so every fetch is decoded twice.  Xe prefill only:
-    // pair_ok() refuses INT4 on a finish-per-draw backend.
-    Q4P2Gate,    // gate + up for both positions, the swiglu store
-    Q4P2Add,     // one row, two per-position residuals, the pair add
-    Q4P2AddP2,   // the second chunk: its base is the first chunk's P2 output
 };
 
 // What the fragment writes.  It is an axis because families can share a row
@@ -199,9 +191,6 @@ KMatvec kg_q4_pair(int rows, int cols, XFormat act, bool q4_shift);
 KMatvec kg_q4_pair_swiglu(int rows, int cols, XFormat act, bool inl, int hs, bool q4_shift);
 KMatvec kg_q4_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl,
                        bool q4_shift);
-KMatvec kg_q4_p2_gate(int rows, int cols);
-KMatvec kg_q4_p2_add(int rows, int cols, XFormat rf);
-KMatvec kg_q4_p2_add_p2(int rows, int cols);
 
 // The emitted body.  An unsupported shape, codec, row expression or packing
 // returns an empty string -- the caller refuses that spec and keeps the
@@ -210,8 +199,8 @@ KMatvec kg_q4_p2_add_p2(int rows, int cols);
 // Registered fallbacks (each pinned to empty by test_kernel_gen): the q8
 // PairSwiglu/Add/AddPair non-inline forms (inline_decode = false), q8
 // non-I16_2 X4Q forms (PairLogits, SingleRow), q8 Add/AddPair formats outside
-// their inline pair/store set, q4 pair/gate/swiglu/P2 and the 4x4 view, t3
-// pair/gate/P2, and i16 adds with a non-residual store.  They are fallbacks,
+// their inline pair/store set, q4 pair/gate/swiglu and the 4x4 view, t3
+// pair, and i16 adds with a non-residual store.  They are fallbacks,
 // not emitted families.
 std::string kg_matvec(const KMatvec& s);
 

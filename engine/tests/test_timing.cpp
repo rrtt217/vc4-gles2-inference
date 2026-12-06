@@ -86,5 +86,23 @@ int main() {
     CHECK(r4.prefill_s == 0.0);
     CHECK(r4.prefill_ms_per_token == 0.0);
 
+    // 5. Explicit end_prefill() excludes PREFILL_REPEAT replays between first
+    //    prefill and begin_decode().
+    TurnReport r5;
+    {
+        TurnTiming tt;
+        tt.out = &r5;
+        tt.begin_prefill(4);
+        sleep_ms(10);
+        tt.end_prefill();
+        sleep_ms(40);              // simulated PREFILL_REPEAT replays
+        tt.begin_decode();
+        tt.mark_first_token();
+        tt.generated = 2;
+        sleep_ms(10);
+    }
+    CHECK(r5.prefill_s >= 0.008 && r5.prefill_s < 0.030);
+    CHECK(r5.decode_ms_per_token >= 4.0 && r5.decode_ms_per_token < 20.0);
+
     return checks::g_fail ? 1 : 0;
 }

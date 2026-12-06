@@ -140,14 +140,6 @@ vector<Case> cases() {
         KMatvec s = kg_q8_pair_swiglu(2432, 768, false, 0); s.inline_decode = false; s.strip = 1;
         return kg_matvec(s);
     });
-    add(v, "matvec_q8_gate2_2432x768", [] { return matvec_q8_gate2(2432, 768); });
-    add(v, "matvec_q8_p2_768x768", [] { return matvec_q8_p2(768, 768); });
-    add(v, "matvec_q8_gate2_p2_2432x768", [] { return matvec_q8_gate2_p2(2432, 768); });
-    add(v, "matvec_q8_p2_add_p2_768x768", [] { return matvec_q8_p2_add_p2(768, 768); });
-    add(v, "matvec_q8_p2_add_768x768_i16_1",
-        [] { return matvec_q8_p2_add(768, 768, I16_1); });
-    add(v, "p2_split_768_i16_1", [] { return p2_split(768, I16_1); });
-    add(v, "p2_split_768_i16_2", [] { return p2_split(768, I16_2); });
     add(v, "matvec_q8_pair_fused_2432x768_i16_2", [] {
         KMatvec s = kg_q8_pair_fused(2432, 768, false); s.strip = 1; s.lean = true; return kg_matvec(s);
     });
@@ -217,12 +209,6 @@ vector<Case> cases() {
     add(v, "matvec_t3_add_pair_1024x1024_i16_2_i16_2",
         [] { KMatvec s = kg_t3_add_pair(1024, 1024, I16_2, I16_2, I16_2, true, 512, 1);
              s.strip = 1; return kg_matvec(s); });
-    add(v, "matvec_t3_gate2_p2_1280x1024_t640x1",
-        [] { return matvec_t3_gate2_p2(1280, 1024, true, 640, 1); });
-    add(v, "matvec_t3_p2_add_1024x1024_i16_2_t512x1",
-        [] { return matvec_t3_p2_add(1024, 1024, I16_2, true, 512, 1); });
-    add(v, "matvec_t3_p2_add_p2_1024x1024_t512x1",
-        [] { return matvec_t3_p2_add_p2(1024, 1024, true, 512, 1); });
 
     // --- i16 weights (legacy precision, still loadable)
     add(v, "matvec_i16_6400x768_i16_2", [] { KMatvec s = kg_i16_row(6400, 768, I16_2, I24_1); s.strip=1; return kg_matvec(s); });
@@ -254,13 +240,6 @@ vector<Case> cases() {
     add(v, "matvec_i4_add_pair_768x768_i16_2_gen", [] {
         KMatvec s = kg_q4_add_pair(768, 768, I16_2, I16_2, I16_2, false, gpu_q4_shift()); s.strip = 1;
         return kg_matvec(s); });
-    // The q4 two-position family (4-bit view only), the same shapes as q8's.
-    add(v, "matvec_i4_gate2_p2_2432x768",
-        [] { KMatvec s = kg_q4_p2_gate(2432, 768); s.strip = 1; return kg_matvec(s); });
-    add(v, "matvec_i4_p2_add_768x768_i16_1",
-        [] { KMatvec s = kg_q4_p2_add(768, 768, I16_1); s.strip = 1; return kg_matvec(s); });
-    add(v, "matvec_i4_p2_add_p2_768x768",
-        [] { KMatvec s = kg_q4_p2_add_p2(768, 768); s.strip = 1; return kg_matvec(s); });
     // The 4-bit (Q4_FMT=rgba4) kernels, the default q4 path, from the
     // generator at K=1: the text is the shipped builders' byte for byte (the
     // matrix in test_kernel_gen), and the strip axis is the emitter's.
@@ -317,18 +296,6 @@ vector<Case> cases() {
         [] { return rms_norm(768, I16_1, I8_4, false, false); });
     add(v, "rms_norm_768_i16_2_i16_2_fused_eps",
         [] { return rms_norm(768, I16_2, I16_2, true, true); });
-    add(v, "rms_stats2_768_i16_1", [] { return rms_stats2(768, I16_1); });
-    add(v, "rms_stats_reduce2_32", [] { return rms_stats_reduce2(32); });
-    add(v, "rms_norm_pair2_768_i16_1_lit",
-        [] { return rms_norm_pair2(768, I16_1, false, true); });
-    add(v, "rms_norm_pair2_768_i16_1_eps",
-        [] { return rms_norm_pair2(768, I16_1, true, true); });
-    // The split-reduce backends quantise the total through S24_1 before the
-    // normalise (rms_stats_reduce's round trip); these two are that text.
-    add(v, "rms_norm_pair2_768_i16_1_lit_q",
-        [] { return rms_norm_pair2(768, I16_1, false, false); });
-    add(v, "rms_norm_pair2_768_i16_1_eps_q",
-        [] { return rms_norm_pair2(768, I16_1, true, false); });
     add(v, "top2_fast_6400_256", [] { return top2_fast(6400, 256, I24_1); });
     add(v, "top2_fast_6400_256_projf32", [] { return top2_fast(6400, 256, XFormat::F32); });
     add(v, "top2_6400_256", [] { return top2(6400, 256, I24_1); });

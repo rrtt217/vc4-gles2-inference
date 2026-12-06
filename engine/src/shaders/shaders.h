@@ -208,23 +208,8 @@ std::string att_helpers(const AttnConfig& c);
 std::string matvec_t3(int rows, int cols, XFormat xf, XFormat of, bool wrow, int t3_th, int t3_tiles);
 std::string matvec_t3_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of,
                           bool wrow, int t3_th, int t3_tiles);
-// The t3 two-position family (WStage::P2/P2Add): one row for both positions,
-// using the half of the body texel that row owns.  The gate fuses w1/w3 and
-// the SwiGLU, which the serial t3 gate does in three draws.
-std::string matvec_t3_gate2_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
-std::string matvec_t3_p2_add(int rows, int cols, XFormat rf, bool wrow, int t3_th, int t3_tiles);
-std::string matvec_t3_p2_add_p2(int rows, int cols, bool wrow, int t3_th, int t3_tiles);
-// q8 FFN gate+up pair and the two-position prefill builders.
+// q8 FFN gate+up pair.
 std::string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow = false);
-std::string matvec_q8_gate2(int rows, int cols);
-std::string matvec_q8_p2(int rows, int cols, bool wrow = false);
-std::string rms_stats2(int dim, XFormat rf);
-std::string rms_stats_reduce2(int partials);
-std::string rms_norm_pair2(int dim, XFormat rf, bool use_eps_uniform, bool fused_reduce);
-std::string matvec_q8_gate2_p2(int rows, int cols, bool wrow = false);
-std::string matvec_q8_p2_add_p2(int rows, int cols, bool wrow = false);
-std::string matvec_q8_p2_add(int rows, int cols, XFormat rf, bool wrow = false);
-std::string p2_split(int rows, XFormat rf);
 // Signed 6-bit head: a 4-bit low plane and a 2-bit high plane in two textures
 // (one sampler cannot be fetched twice in a fragment on VC4), one 24-bit value
 // per fragment, per-row scale plane when `wrow`.

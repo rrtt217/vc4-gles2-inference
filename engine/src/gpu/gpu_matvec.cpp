@@ -3,8 +3,8 @@
 // matvec_to/add/bias draw one projection, draw() picks the weight kernel for a
 // matrix, and matvec/matvec_s are the read-back form the host-side paths use.
 // The x_* selectors live in gpu_select.cpp (the key policy in one place);
-// logits/top-k in gpu_logits.cpp, the two-position family in gpu_p2.cpp and
-// attention in gpu_attn.cpp.  The GLSL is in the shader TUs.
+// logits/top-k in gpu_logits.cpp and attention in gpu_attn.cpp.  The GLSL is in
+// the shader TUs.
 #include "gpu/gpu.h"
 #include "gpu_internal.h"
 #include "shaders/shaders.h"

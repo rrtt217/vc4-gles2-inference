@@ -114,8 +114,6 @@ static const SwitchDef kSwitches[] = {
      "with PERFCNT, the logits pass's own counters (its wall time cannot separate work from waiting)"},
     {"DUP_PROFILE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Probe,
      "with a *_DUP replay, price the replay itself: wall against gpu cycles"},
-    {"PAIR_PROFILE", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
-     "the same for the two-position prefill pair"},
     {"ATTN_DUP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
      "replay one attention pass; the end-to-end delta is its marginal cost"},
     {"READBACK_TIME", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Probe,
@@ -288,11 +286,7 @@ static const SwitchDef kSwitches[] = {
     {"RWKV_PREFILL_CHECK", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "compare every batched matvec row against the serial kernel, in the run"},
 
-    // ---- Prefill: the two-position pair -----------------------------------
-    {"PREFILL_PAIR", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Prefill,
-     "the two-position prefill pair (on by default); PREFILL_PAIR=0 disables it"},
-    {"PAIR_WROW", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,
-     "keep the single-position prefill for a model with per-row scale planes"},
+    // ---- Prefill ----------------------------------------------------------
     {"PREFILL_REPEAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,
      "replay the prefill n times, for timing"},
     {"PREFILL_BATCH", "", SwKind::Int, "0..16", SwStatus::Probe, SwAxis::Prefill,
@@ -453,6 +447,12 @@ static const SwitchDef kSwitches[] = {
      "2026-12-03 retired with the packed-nibble q4 builders: it priced the four byte floors, which the generator now owns"},
     {"Q4_HFAST", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
      "2026-12-03 retired with the packed-nibble q4 builders: it built the high nibble from the texel, and the generator spells only the shipped byte decode"},
+    {"PREFILL_PAIR", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-06 retired: slower on Pi Zero VC4 (-5% to -17% on q8 after MV_LOOP_STRIP=2 and MV_LEAN=1), adds ~970 ms shader compile, non-exact on q8 after serial strip/lean; P2 path removed"},
+    {"PAIR_WROW", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-06 retired with PREFILL_PAIR"},
+    {"PAIR_PROFILE", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-06 retired with PREFILL_PAIR"},
 };
 
 // The legacy spellings, and what they mean now.  Two kinds live here:

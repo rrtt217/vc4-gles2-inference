@@ -199,16 +199,6 @@ public:
     // Paired gate matvec + swiglu for one FFN chunk.
     GLuint ffn_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden, Target& pair_buf, Target& out, int hs = 0);
     GLuint ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs = 0);
-    // Two-position variants: one weight fetch feeds two positions (item 7b).
-    GLuint ffn_pair_swiglu_chunk2(const Mat& w1, const Mat& w3, GLuint x2, int rows, Target& out);
-    void matvec_p2(const Mat& m, GLuint xp2, Target& out);
-    // Prefill pair (WORKLOG 7c): pack two positions activations into P2, run
-    // w2 for both with the residual add, and split the result back out.
-    GLuint rmsnorm_pair2(GLuint xa, GLuint xb, GLuint w, Target& out);
-    GLuint ffn_pair_swiglu_chunk2_p2(const Mat& w1, const Mat& w3, GLuint xp2, int rows, Target& out);
-    void matvec_p2_add_p2(const Mat& m, GLuint xp2, GLuint rp2, Target& out);
-    void matvec_p2_add(const Mat& m, GLuint xp2, GLuint ra, GLuint rb, Target& out);
-    void p2_split(GLuint xp2, Target& out, int which);
     GLuint ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs = 0);
 
     // FFN_MERGE (J4/J5): the whole 2-chunk FFN as two draws -- one gate/up
@@ -372,8 +362,6 @@ public:
     // A v5 block reads its input as an activation (the first attention and
     // the first add both take it), so that upload names its format.
     GLuint upload_hidden_fmt(const vector<float>& x, XFormat f);
-    // Second hidden upload slot, so two positions can be in flight at once.
-    GLuint upload_hidden_b(const vector<float>& x);
 
     GLuint rmsnorm(GLuint x, GLuint w, Target& out);
 
@@ -563,18 +551,6 @@ private:
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
     GLuint x_q8_ffn_mulgate(int rows, int cols, bool wrow = false);
-    GLuint x_q8_gate2(int rows, int cols);
-    GLuint x_q8_p2(int rows, int cols, bool wrow = false);
-    GLuint x_rms_stats2();
-    GLuint x_rms_reduce2();
-    GLuint x_rms_norm_pair2(bool use_eps_uniform, bool fused_reduce);
-    GLuint x_q8_gate2_p2(int rows, int cols, bool wrow = false);
-    GLuint x_q8_p2_add_p2(int rows, int cols, bool wrow = false);
-    GLuint x_q8_p2_add(int rows, int cols, bool wrow = false);
-    GLuint x_i4_gate2_p2(int rows, int cols);
-    GLuint x_i4_p2_add_p2(int rows, int cols);
-    GLuint x_i4_p2_add(int rows, int cols);
-    GLuint x_p2_split(int rows);
     GLuint x_q8_pair_fused(int rows, int cols, bool wrow = false);
     GLuint x_i4_pair(int rows, int cols);
     GLuint x_i4_pair_swiglu(int rows, int cols, int hs = 0, bool fmt4 = false);
@@ -585,9 +561,6 @@ private:
     GLuint x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
     GLuint x_t3_pair(const Mat& m, bool wrow = false);
     GLuint x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
-    GLuint x_t3_gate2_p2(const Mat& m, bool wrow = false);
-    GLuint x_t3_p2_add(const Mat& m, bool wrow = false);
-    GLuint x_t3_p2_add_p2(const Mat& m, bool wrow = false);
     GLuint x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias);
     GLuint x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
     GLuint x_i16(int rows, int cols);
@@ -900,13 +873,7 @@ private:
     // One helper because four shaders read the plane and each of them must
     // bind the same two textures, on the units its own program declares.
     void bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit);
-    Target hidden_a_, hidden_b_, xb_, xbf_, xf_, rms_stats_, rms_stats2_, rms_partial_, rms_partial2_, ffn_pair_a_, ffn_pair_b_;
-    // Prefill pair (7c): two hidden streams, their post-attention scratch and
-    // the FFN chunk-0 intermediate.  pp_a_ is also the layer output slot, so
-    // the three roles rotate inside one layer and never feedback.  pp_a3_/pp_b3_
-    // have been unused since 7d, where the chunk-1 residual stays in P2.
-    Target pp_a_, pp_a2_, pp_a3_, pp_b_, pp_b2_, pp_b3_;
-    Target pp_in2_, pp_g_, pp_w2_, pp_w2b_, xb2_, xbf2_;
+    Target hidden_a_, hidden_b_, xb_, xbf_, xf_, rms_stats_, rms_partial_, ffn_pair_a_, ffn_pair_b_;
     bool layer_fast_finish_ = false;
     bool res_pack_ = false;   // residual stream holds two int16 per texel
     XFormat act_fmt_ = XFormat::I16_2;
@@ -924,7 +891,6 @@ private:  // matvec input (qkv/wo/gate/logits)
     XFormat res_fmt_ = XFormat::I16_1;  // residual stream layout
     GLuint hidden_in_ = 0;
     int hidden_in_w_ = 0;
-    GLuint hidden_in_b_ = 0;
     vector<GLuint> rms_att_tex_, rms_ffn_tex_;
     GLuint rms_final_tex_ = 0;
     GLuint rope_tex_ = 0;
@@ -936,6 +902,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     bool att_rope_half_ = false;
     bool att_qk_norm_ = false;
     bool att_qkv_pair_ = false;  // qkv target holds two q16 per texel
+    bool att_qkv_unpaired_ = false;  // true if qkv used unpaired stripped matvec
     // QKV_R3: the qkv target holds three q16 rows a texel's fragment -- .rg,
     // .ba and the depth store -- so its width is (rows + 2)/3 and every reader
     // that samples it goes through qkv_read's triple form.  Decided once, in
@@ -1087,9 +1054,6 @@ private:  // matvec input (qkv/wo/gate/logits)
 
     static GLuint make_q16_texture(const vector<float>& x);
     static GLuint make_q16_pair_texture(const vector<float>& x);
-    // The same packing two rows tall (w at y=0, b at y=1), which is what a
-    // LayerNorm's affine needs.
-    static GLuint make_q16_pair2_texture(const vector<float>& x);
 
     // depth = true also attaches a DEPTH_COMPONENT24 texture of the same size
     // (the third lane of the logits plane).  The depth attachment is free; what

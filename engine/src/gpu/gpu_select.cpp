@@ -227,74 +227,6 @@ GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
                                                        wrow), key));
     }
 
-GLuint GPU::x_q8_gate2(int rows, int cols){
-        return x_prog("xq8g2_" + to_string(rows) + "_" + to_string(cols),
-                      matvec_q8_gate2(rows, cols));
-    }
-
-GLuint GPU::x_q8_p2(int rows, int cols, bool wrow){
-        return x_prog("xq8p2_" + to_string(rows) + "_" + to_string(cols) + (wrow ? "_wr" : ""),
-                      matvec_q8_p2(rows, cols, wrow));
-    }
-
-GLuint GPU::x_rms_stats2(){
-        return x_prog("xrms2s_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_),
-                      ::rms_stats2(att_dim_, res_fmt_));
-    }
-
-GLuint GPU::x_rms_reduce2(){
-        return x_prog("xrms2r_" + to_string(RMS_PARTIALS),
-                      ::rms_stats_reduce2(RMS_PARTIALS));
-    }
-
-GLuint GPU::x_rms_norm_pair2(bool use_eps_uniform, bool fused_reduce){
-        return x_prog("xrms2n_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
-                          (use_eps_uniform ? "_e" : "") + (fused_reduce ? "" : "_q"),
-                      ::rms_norm_pair2(att_dim_, res_fmt_, use_eps_uniform, fused_reduce));
-    }
-
-GLuint GPU::x_q8_gate2_p2(int rows, int cols, bool wrow){
-        return x_prog("xq8g2p2_" + to_string(rows) + "_" + to_string(cols) + (wrow ? "_wr" : ""),
-                      ::matvec_q8_gate2_p2(rows, cols, wrow));
-    }
-
-GLuint GPU::x_q8_p2_add_p2(int rows, int cols, bool wrow){
-        return x_prog("xq8p2a2_" + to_string(rows) + "_" + to_string(cols) + (wrow ? "_wr" : ""),
-                      ::matvec_q8_p2_add_p2(rows, cols, wrow));
-    }
-
-GLuint GPU::x_q8_p2_add(int rows, int cols, bool wrow){
-        return x_prog("xq8p2a_" + to_string(rows) + "_" + to_string(cols) + "_" + x_format_name(res_fmt_) + (wrow ? "_wr" : ""),
-                      ::matvec_q8_p2_add(rows, cols, res_fmt_, wrow));
-    }
-
-// The q4 half of the two-position family, 4-bit view only (the view pair_ok()
-// asks for).  Keyed like the q8 selectors: the shape, and the residual format
-// for the kernel that reads it.  The generator's since 2026-12-03: mv_q4_gen
-// emits the same text at K=1 (the q4 path stays at K=1, docs/engine-internals.md)
-// and aborts on a spec it cannot spell.  pair_ok() gates the whole P2 scheme, so
-// these are Xe prefill only.
-GLuint GPU::x_i4_gate2_p2(int rows, int cols){
-        std::string key = "xi4g2p2_" + to_string(rows) + "_" + to_string(cols);
-        return x_prog(key, mv_q4_gen(kg_q4_p2_gate(rows, cols), key));
-    }
-
-GLuint GPU::x_i4_p2_add_p2(int rows, int cols){
-        std::string key = "xi4p2a2_" + to_string(rows) + "_" + to_string(cols);
-        return x_prog(key, mv_q4_gen(kg_q4_p2_add_p2(rows, cols), key));
-    }
-
-GLuint GPU::x_i4_p2_add(int rows, int cols){
-        std::string key = "xi4p2a_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(res_fmt_);
-        return x_prog(key, mv_q4_gen(kg_q4_p2_add(rows, cols, res_fmt_), key));
-    }
-
-GLuint GPU::x_p2_split(int rows){
-        return x_prog("xp2sp_" + to_string(rows) + "_" + x_format_name(res_fmt_),
-                      ::p2_split(rows, res_fmt_));
-    }
-
 GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
         KMatvec s = kg_q8_pair_fused(rows, cols, wrow);
         s.act = act_fmt_;
@@ -346,32 +278,6 @@ GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow){
                           x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
         return x_prog(key, mv_gen_k1(kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow,
                                                     th, tiles), key));
-    }
-
-// The t3 two-position family, keyed by the body's tile geometry the way the
-// row-pair selectors are.
-GLuint GPU::x_t3_gate2_p2(const Mat& m, bool wrow){
-        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
-        const int tiles = m.t3_tiles();
-        return x_prog("xt3g2p2_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_gate2_p2(m.rows, m.cols, wrow, th, tiles));
-    }
-
-GLuint GPU::x_t3_p2_add(const Mat& m, bool wrow){
-        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
-        const int tiles = m.t3_tiles();
-        return x_prog("xt3p2a_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_p2_add(m.rows, m.cols, res_fmt_, wrow, th, tiles));
-    }
-
-GLuint GPU::x_t3_p2_add_p2(const Mat& m, bool wrow){
-        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
-        const int tiles = m.t3_tiles();
-        return x_prog("xt3p2a2_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                      to_string(th) + (wrow ? "_wr" : ""),
-                      matvec_t3_p2_add_p2(m.rows, m.cols, wrow, th, tiles));
     }
 
 GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){

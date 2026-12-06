@@ -6,7 +6,7 @@ responsibility, not by line count:
 | File | Responsibility |
 |---|---|
 | `src/core/common.h/.cpp` | shared types (`Mat`, `Target`), q16 helpers, signals, file helpers |
-| `src/core/xformat.h/.cpp` | **the only activation-layout definition** (I16_1, I16_2, I8_4, and the P2 pair-of-positions target) and its GLSL macros |
+| `src/core/xformat.h/.cpp` | **the only activation-layout definition** (`I16_1`, `I16_2`, `I8_4`, `I24_1`, `S24_1`, `BF16`, `F32`, and the P2 pair-of-positions target) and its GLSL macros |
 | `src/core/weight_format.h` | **the only weight-format definition**: one row per `WeightType` with its scale modes, slice alignment, accepted activation formats and the pipeline stages (`WStage`) it has a kernel for, plus the container dtype mapping |
 | `src/core/logits_grid.h` | **the only vocabulary-grid definition**: tile rows, the packed half-width, the matvec strip threshold |
 | `src/core/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
@@ -29,7 +29,6 @@ responsibility, not by line count:
 | `src/gpu/gpu_select.cpp` | **the `x_*` selectors**: builder text to a cached program, and the key policy (causal, rope_none, qbatch, the formats and the row-scale flag all change the text) |
 | `src/gpu/gpu_matvec.cpp` | the projection drivers: `matvec_to`/`from`/`add`/`bias`, the read-back `matvec`/`matvec_s`, and `draw` |
 | `src/gpu/gpu_logits.cpp` | the vocabulary projection: tiles to logits, candidates, the greedy argmax and their read-back |
-| `src/gpu/gpu_p2.cpp` | the two-position prefill (P2): the gate/w2 matvecs and the pair split |
 | `src/gpu/gpu_attn.cpp` | the attention block: qkv draws, RoPE, scores, softmax, KV writes and their probes |
 | `src/gpu/gpu_ffn.cpp` | FFN: split/fused SwiGLU, the 2-row packing, the pair variants |
 | `src/gpu/gpu_row.cpp` | the row-pass drivers: LayerNorm, bias add, swish and RMSNorm (one fullscreen draw a row) |
@@ -84,13 +83,17 @@ quantization scale:
 
 | X format | values / texel | storage |
 |---|---:|---|
-| `I16_1` | 1 | q16 in `.rg` |
-| `I16_2` | 2 | q16 pair: `.rg`, `.ba` |
-| `I8_4` | 4 | signed int8 in RGBA, 1/16 scale |
+| `I16_1` | 1 | q16 in `.rg` (1/256 step, ±128 rail) |
+| `I16_2` | 2 | q16 pair: `.rg`, `.ba` (1/256 step, ±128 rail; default activation/FFN) |
+| `I8_4` | 4 | signed int8 in `.rgba`, 1/16 scale (activation/FFN only; not residual-capable) |
+| `I24_1` | 1 | offset-binary 24-bit in `.gba` (1/256 step, ±32768 rail; wide residual / default projection) |
+| `S24_1` | 1 | 24-bit RMSNorm partial sum in `.rgba` (1/4096 step, pins at lane sum 2048) |
+| `BF16` | 2 | bfloat16 pair in `.rg`, `.ba` (f32 exponent, 8-bit mantissa; ESSL 3.00 bit-cast) |
+| `F32` | 1 | IEEE-754 float32 in `.rgba` (no fixed-point rail; ESSL 3.00 bit-cast) |
 
 Producers call `XST1/XST2/XST4`; consumers call `X1/X2/X4`. Hot matvec kernels
-use the q16-domain variants `X1Q/X2Q/X4Q` and `R1Q` so the inner loop does not
-pay a divide per activation. The residual stream has its own `R1/R2/R1Q`
+use the q16-domain variants `X1Q/X2Q/X4Q` and `Y1Q` so the inner loop does not
+pay a divide per activation. The residual stream has its own `Y1/Y2/Y1Q`
 macros and is never assumed to have the activation layout.
 
 This is the fix for the previous 8-bit-activation failures: adding a format
@@ -102,27 +105,12 @@ renders the template and hands back `PromptPart`s that carry an `is_input`
 flag, and `Tokenizer::encode_parts` matches special tokens only outside those
 parts.  Template text may produce `<|im_end|>`; a user message may not.
 
-The **P2** layout is a target layout, not an `XFormat`: in the two-position
-prefill pair, one texel holds value *k* of position A in `.rg` and value *k* of
-position B in `.ba`, so `x_per_texel()` does not apply and the width is
-`x_pair2_texels(n) == n`.
-
-The scheme around that layout is format-neutral except for the weight half:
-`rms_stats2`/`rms_norm_pair2` build the FFN input and `p2_split` hands the layer
-residual back, so only the gate and w2 kernels belong to a weight format
-(`WStage::P2`/`P2Add`, in `shaders_q8.cpp`, `shaders_q4.cpp` and
-`shaders_t3.cpp`).  The pair
-normaliser's divisor must be the serial normaliser's: on a fused-reduce backend
-(VC4) it sums the 32 partials in the normalising fragment, on a split-reduce one
-it reads the two totals `rms_stats_reduce2` wrote, because the serial path
-quantises the total through `rms_stats_reduce`.
-
 ## Shader text
 
 The builders are pure functions — `(rows, cols, XFormat) -> std::string` — and
 the text they emit *is* the numerics. Wrapping a decode in a GLSL helper cost
 VC4 177 against 283 MMAC/s and moved PPL with the same arithmetic
-(`docs/benchmarks.md`, "The refactor's 12% regression"), so the emitted bytes
+([vc4-glsl-costs.md](vc4-glsl-costs.md)), so the emitted bytes
 are the contract, not the builder's source. Two tools read them:
 
 | Question | Tool |
@@ -132,7 +120,8 @@ are the contract, not the builder's source. Two tools read them:
 | did a refactor move any of it? | `gate/shader_hashes.sh` |
 
 `--dump-shaders` needs no model and no GL context: it calls every builder over a
-fixed matrix (q8/q4/i16 shapes, all four X formats, the attention layouts) and
+fixed matrix (q8/q4/i16 shapes, the activation/residual X formats `I16_1`,
+`I16_2`, `I8_4`, `I24_1`, `BF16`, `F32`, and the attention layouts) and
 prints one digest per program; `=raw` prints the GLSL. The one driver-dependent
 choice in the builders, the q4 shift/and decode, is forced both ways, so
 `q4shift0/…` and `q4shift1/…` appear only where the two texts differ and the

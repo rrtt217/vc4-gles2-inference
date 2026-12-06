@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-187 switches: 33 permanent, 130 probe, 24 retired; 16 legacy spellings are translated.
+187 switches: 32 permanent, 128 probe, 27 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -148,7 +148,6 @@ same table with what *this* environment resolved to).
 | `GL_AUDIT_INJECT` | `=1` | with GL_AUDIT, leave the target's colour attachment on a unit the program samples once: the audit's own control, so a clean audit is shown able to fail (the injected draw renders garbage) |
 | `LAYER_PROFILE` | `=1` | per-pass marks inside a layer |
 | `LOGITS_PERFCNT` | `=1` | with PERFCNT, the logits pass's own counters (its wall time cannot separate work from waiting) |
-| `PAIR_PROFILE` | value | the same for the two-position prefill pair |
 | `PC_TMU` | `=1` | adds waiting-TMU as a fifth hardware counter to the per-stage set; off is the four-counter set the campaign's numbers were taken with, because changing the group's membership moves the totals |
 | `PERFCNT` | `=1` | with LAYER_PROFILE or DUP_PROFILE, add the V3D hardware counters to each mark (gpu/exec/idle/quads) |
 | `PROFILE_CPU` | `=1` | per-step CPU split: time inside glDrawArrays vs inside the family scopes (matvec/attn/ffn/rms/logits), plus a per-family table at the end; off issues exactly the same GL calls |
@@ -240,8 +239,6 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `PREFILL_PAIR` | value | the two-position prefill pair (on by default); PREFILL_PAIR=0 disables it |
-| `PAIR_WROW` | value | keep the single-position prefill for a model with per-row scale planes |
 | `PREFILL_BATCH` | `0..16` | fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial |
 | `PREFILL_REPEAT` | value | replay the prefill n times, for timing |
 
@@ -316,6 +313,9 @@ same table with what *this* environment resolved to).
 | `ATTN_FUSE_PROB` | value | dead: there is no probability texture to read, att_v fuses the decode |
 | `ATTN_HOIST` | value | dead: the hoisted attention path is mandatory, there is no other score kernel |
 | `LEGACY_Q8` | value | dead: gone with the legacy q8 reader (the container states its precision) |
+| `PAIR_PROFILE` | value | 2026-12-06 retired with PREFILL_PAIR |
+| `PAIR_WROW` | value | 2026-12-06 retired with PREFILL_PAIR |
+| `PREFILL_PAIR` | value | 2026-12-06 retired: slower on Pi Zero VC4 (-5% to -17% on q8 after MV_LOOP_STRIP=2 and MV_LEAN=1), adds ~970 ms shader compile, non-exact on q8 after serial strip/lean; P2 path removed |
 | `Q4_4X4_FLAT` | value | dead: the 4-wide flat gate arm; the flat 8-wide body is the default |
 | `Q4_4X4_FLAT8` | value | dead: the flat 8-wide arm; it became the default and the arm was removed |
 | `Q4_4X4_FLAT8B` | value | dead: the byte-identical candidate; it is the shipped gate now |
@@ -422,8 +422,6 @@ conclusion from its output.
   `exec=9.93` (86%), `quads=4,915,200` for 6400x768 — **2.36 ns/MAC**, which
   is inside the layer passes' 1.82-2.51 range.  The logits pass is not slow;
   it only looked slow while it was being charged for the pipeline drain.
-
-- `PAIR_PROFILE=1` — the same for the two-position prefill pair.
 
 - `TIMING=1` — prefill and decode to stderr:
   `TIMING prefill=<s>s decode_avg=<ms>ms/token gen=<n> prefill_tok=<m> prefill_avg=<ms>ms/token shader=<ms>ms [ttft=<ms>ms] [startup=<ms>ms] [cut=prefill|decode|context]`.
@@ -585,24 +583,13 @@ conclusion from its output.
   `RES` overrides a container's own q24 declaration (which is what
   `RES_FMT=i24_1` used to do, in the other direction).
 
-- `PREFILL_PAIR=0` — disable the two-position prefill pair (the default since
-  step 5 of the prefill-batching work).  `diff_paths.sh` sets it so both paths
-  step every position through the same code.
-
 - `PREFILL_BATCH=n` — prefill query batching: n positions' attention score
   passes share one draw (grid `seq/2 x heads*n`), while stats/v read the
   batched score rows and the residual chain (wo, FFN) stays serial per
   position.  Format agnostic — no weight kernel changes — and byte-identical
   to the serial loop (every kernel is the serial text with the row
-  substituted).  `PREFILL_BATCH=0` (the default) keeps the serial/pair loop;
+  substituted).  `PREFILL_BATCH=0` (the default) keeps the serial loop;
   the A/B runs inside one binary.  See [`prefill-batching.md`](prefill-batching.md).
-
-- `PAIR_WROW=0` — keep the single-position prefill path for a model with
-  per-row q8 scale planes.  The pair kernels have wrow variants and are on by
-  default: byte-identical tokens, and warm prefill 7.0-7.2 s against 8.2-8.4 s
-  on a Pi Zero with void.1 q8r.  The paired path compiles the P2 program set,
-  so its *first* prefill is dearer (15.9 against 14.1 s); that is startup.  The
-  switch exists so the A/B can run inside one binary, with `PREFILL_REPEAT`.
 
 - `FFN_FLUSH=0`, `FFN_SYNC=1`, `LAYER_SAFE_FINISH=1`, `FORCE_GLFINISH=1` —
   finish/flush policy.  `LAYER_SAFE_FINISH=1` restores the fully-finished

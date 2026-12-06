@@ -1,11 +1,12 @@
-# Checkpoint container v2 (MMCF)
+# Checkpoint container (MMCF)
 
 Status: **implemented, and it is the only format**.  `engine/tools/mmcf_pack.py`
-converts q8, q4 and i16 checkpoints, `Model::load_mmcf()` loads them, and since
-`fcc4095` the engine has no other reader — `Model::load()` refuses anything that
-is not `"MMCF"` and names the packer in the message.  All three precisions print
-the same greedy text and the same PPL as their legacy source (measured
-2026-11-14 on Xe, `docs/benchmarks.md`):
+converts i16, q8, q4, q6 (tied head), and t3 (ternary) weights across versions
+v2 (dense), v3 (MoE), v4 (RWKV-7), and v5 (encoder-decoder).
+`Model::load_mmcf()` loads them, and since `fcc4095` the engine has no other
+reader — `Model::load()` refuses anything that is not `"MMCF"` and names the
+packer in the message.  All three base precisions print the same greedy text and
+the same PPL as their legacy source (measured 2026-11-14 on Xe, `docs/benchmarks.md`):
 
 | model | legacy | `.mmcf` |
 |---|---:|---:|
@@ -40,8 +41,10 @@ That is why a checkpoint could be loaded with the wrong tokenizer, why
 
 ## Goals
 
-1. **One container for every precision.**  i16, q8 and q4 differ by a dtype
-   enum and a group size, not by a magic.
+1. **One container for every precision and block.**  `i16`, `q8`, `q4`, `q6`
+   (head), and `t3` (ternary) differ by a dtype enum and a group size, not by a
+   magic; dense (v2), MoE (v3), RWKV-7 (v4), and encoder-decoder (v5) share the
+   same framing.
 2. **Self-describing.**  Tokenizer, chat template, inference parameters and
    capability flags travel with the weights.
 3. **mmap-friendly.**  Every tensor has an explicit offset and is 16-byte
@@ -82,7 +85,7 @@ per-tensor `scale`.  See "Tensor record" below.)
 | offset | size | field | notes |
 |---:|---:|---|---|
 | 0 | 4 | `magic` | `"MMCF"` |
-| 4 | 2 | `version` | 2 (dense), 3 (mixture of experts, "MoE" below) or 4 (RWKV-7, see "v4" at the end).  The reader refuses anything else |
+| 4 | 2 | `version` | `2` (dense), `3` (mixture of experts, "MoE" below), `4` (RWKV-7, "v4" below), or `5` (encoder-decoder, "v5" below).  The reader refuses anything else |
 | 6 | 2 | `header_size` | 64, so a future header can grow |
 | 8 | 4 | `n_tensors` | |
 | 12 | 4 | `capability flags` | bit 0 chat, bit 1 tools, bit 2 vision, bit 3 reserved |
@@ -115,13 +118,18 @@ Each record is `<HHI>` (key, type, length) followed by the payload; `type` is 1
 | 8 | `<6i` bos, eos, stop, pad, unk, im_start (all `-1` = absent) |
 | 9 | `u8 n`, then n × (`name\0`, `u32 len`, **Jinja template text**).  The default variant is stored with an empty name and read as `default` |
 | 10 | `<BB`, then optionally `sp_prefix` (1 = the tokenizer prefixes every text run with its space marker), `tok_kind` (0 = BPE merge, 1 = SentencePiece unigram) and `greedy` (1 = longest match over a flat vocabulary).  See below |
+| 11 | `<f` `rms_norm_eps`.  Absent = the engine's historical 1e-5, compiled as a literal.  A file that states one switches the norm shader to a uniform, which is **not** numerically neutral on this driver (MiniMind3 PPL 270.3170 -> 269.9303 with the same value; measured 2026-11-14), so the default path stays literal |
 | 12 | `<B` residual width: absent or 0 = q16 (the historical grid), 1 = q24 |
-| 11 | `<f` `rms_norm_eps`.  Absent = the engine's historical 1e-5, compiled as a literal.  A file that states one switches the norm shader to a uniform, which is **not** numerically neutral on this driver (MiniMind3 PPL 270.3170 -> 269.9303 with the same value), so the default path stays literal |
-| 14 | one byte per layer: `0` attention, `1` the LFM2 conv block.  Absent = every layer is attention.  A file with conv tensors and no key 14 is refused, not guessed |
 | 13 | `<4i` mixture of experts: `n_experts`, `top_k`, `expert_hidden`, flags.  Absent = dense.  Flags bit 0 = `norm_topk_prob`.  Present means the container is version 3 and every layer is sparse (see "MoE") |
+| 14 | one byte per layer: `0` attention, `1` the LFM2 conv block.  Absent = every layer is attention.  A file with conv tensors and no key 14 is refused, not guessed |
+| 15 | one byte per layer: the FFN hidden store scale exponent `k`.  Layer `k` means the SwiGLU hidden is written `*2^-k` (the activation rail becomes `127.996 * 2^k`) and w2's read-back multiplies by `2^k` (folded into its scale after load).  Absent = every layer 0, which is every container packed before 2026-11-12.  The loader refuses a length that is not `layers` or a value over 5 |
+| 16 | `<BBBBfHHHH` RWKV-7 architecture metadata: `arch`, `head_size`, `flags`, `pad`, `norm_eps`, `r_w`, `r_a`, `r_v`, `r_g` (v4 only; see "v4" below) |
+| 17 | `<B` head input store scale exponent `k` (`0..5`; logits tiles pre-multiplied by `2^k`; see "v4" below) |
 | 18 | one f32 per rope pair (`head_dim/2` of them), a `longrope` model's static per-dimension frequency table: `freq_i = theta^(-2i/head_dim) / factor_i`.  Absent = every factor is 1, which is every container packed before 2026-11-18 |
 | 19 | `<B` the rms partial sums' store: absent or 0 = 24-bit fixed point (1/4096 step, pins at a lane sum of 2048), 1 = bit-cast f32.  Written by `mmcf_pack.py --rms-store auto` (the default) when the residual calibration says a lane sum can pass the rail, because the failure is silent: `inv_rms` is then wrong for every layer after the peak and the model answers from a wrong normalisation.  MiniMind3's own residual of 46 puts its bound at 5.1e4, 20x over.  `RMS_STORE=f32`/`i24` still overrides at run time.  f32 needs ESSL 3.00 for the bit-cast, like every other f32 store |
-| 15 | one byte per layer: the FFN hidden store scale exponent `k`.  Layer `k` means the SwiGLU hidden is written `*2^-k` (the activation rail becomes `127.996 * 2^k`) and w2's read-back multiplies by `2^k` (folded into its scale after load).  Absent = every layer 0, which is every container packed before 2026-11-12.  The loader refuses a length that is not `layers` or a value over 5 |
+| 20 | `<BBHH` v5 encoder-decoder geometry: `enc_layers`, `flags` (bit 0 `post_norm`, bit 1 `scale_embed`, bit 2 `nogate`, bit 3 `no_rope`), `enc_seq`, `enc_ffn` (see "v5" below) |
+| 21 | `<HH` v5 bias tensor row counts: `bias_dim_rows`, `bias_ffn_rows` (see "v5" below) |
+| 23 | `<BB` BiCrossGate FFN activations (`act1`, `act2`: `1` = silu, `2` = gelu); uses tensor kinds `0x3D`/`0x3E` and reuses `w1`/`w2` (see `docs/miniyuanyuan.md`; key 22 is unused) |
 
 ### Metadata keys 10 (third byte) and 18: the tokenizer's marker, the rope table
 
@@ -209,7 +217,7 @@ The original proposal used one JSON document here.  The TLV block replaced it:
 same "absent is expressible" property, no parser, and 154 bytes for MiniMind3.
 The full block is printed by `engine/tools/mmcf_dump.py` from the file alone.
 
-### Tensor record (48 B in v2, 64 B in v3)
+### Tensor record (48 B in v2 and v5, 64 B in v3 and v4)
 
 Built by explicit concatenation, not a struct format — an earlier
 `"<HBBBBIIQQIIf"` layout is **42 bytes**, not 40 or 48, and shifted every later
@@ -235,7 +243,7 @@ its offset and a v2 file still parses with `aux = 0`:
 
 The record size is not a header field: the table starts at the first 16-byte
 boundary after the metadata, so `rec_size = (data_offset - table_start) /
-n_tensors` is 48 or 64 and a reader that knows the version can validate it.
+n_tensors` is 48 (v2/v5) or 64 (v3/v4) and a reader that knows the version can validate it.
 64 is a multiple of 16, so appending 16 bytes per record keeps `data_offset`
 16-aligned without a second pad.
 
@@ -301,7 +309,9 @@ Tensor ids: `1` embedding, `2` embedding scale, `3` rms_att, `4` rms_ffn,
 wo, `0x12` w1, `0x13` w3, `0x14` w13, `0x15` w2, `0x16` router (MoE),
 `0x17` conv in_proj, `0x18` conv depthwise kernel (f32, dim x k), `0x19` conv
 out_proj (the LFM2 hybrid block; see "Hybrid layers"), `0x20`
-logits tile, `0x30` tokenizer blob.  Per-layer tensors carry the layer in the
+`logits_tile` (`0x20`), `tokenizer_blob` (`0x30`), the v5 encoder-decoder kinds
+(`0x31`–`0x3C`, see "v5"), and BiCrossGate (`0x3D` `bicross_q`, `0x3E`
+`bicross_gate`).  Per-layer tensors carry the layer in the
 high byte (`id | layer << 8`).  q4 needs three tensors per matrix (nibbles,
 group scale, group min) sharing one id.
 
@@ -420,14 +430,9 @@ the selected expert's w1/w3/w2 go through the same `ffn_split` /
 (`expert_hidden > 2048` splits it in two), so a 2432-wide expert costs the same
 per token as a 2432-wide dense FFN: only one expert's weights are read.
 
-The exception is prefill: the two-position pair path runs one FFN for two
-positions, and the two positions route independently (to different experts in
-general).  `pair_ok()` therefore refuses MoE, and prefill falls back to the
-serial loop — the difference measured in `session.cpp` (7.0-7.2 s paired
-against 8.2-8.4 s serial on a 17-byte prompt), not a factor of two.  It refuses
-a **hybrid** model for the same structural reason: the pair loop implements a
-dense transformer block and calls `attention_block()` for every layer, while a
-conv layer carries no qkv (the LFM2-350M q8 pack aborted there, 2026-11-12).
+Prefill also falls back to the serial per-position loop on MoE (each position
+routes independently to different experts) and on hybrid conv layers (conv
+layers carry no qkv).
 
 ### The activation rail
 
@@ -451,9 +456,8 @@ every w2 (and its chunks) after `split_ffn()` — free on the read side, because
 `ws`/`ps` already carry a per-matrix scale.  This is the same device
 `GPU::matvec_s` uses for a matvec input far from the grid.
 
-The two-position prefill kernels have no hidden scale, so `pair_ok()` refuses a
-scaled container's prefill pair (the MoE block already refused it).  The cost is
-one bit of hidden resolution on the scaled layers: measured on MiniMind3-MoE,
+The cost is one bit of hidden resolution on the scaled layers: measured on
+MiniMind3-MoE,
 the clip is gone (`hidA` at layer 7 position 0: 7.59 -> 0.22 against float32)
 while PPL moves +0.5% on i16/q8 (0.005 nats/token, inside the per-token
 scatter) and -2.5% on q4.  A container packed with `--no-rail-check` gets no
@@ -733,9 +737,9 @@ matrices of an RWKV model get q8, q4 and `--q8-row-scale` without a second
 code path.  `Model` puts them in `qkv`, `wo`, `w1` and `w2` for the same
 reason (`engine/src/core/model.h`).
 
-### Metadata key 17: the head input's scale (added 2026-11-16, P0b)
+### Metadata key 17: the head input's scale
 
-One byte, `k`.  The vector that feeds the logits matvec is the final
+One byte, `k` (added 2026-11-16, P0b).  The vector that feeds the logits matvec is the final
 LayerNorm's output, and the engine writes it through the q16 activation format
 like any other vector: grid 1/256, rail **+-127.996** (`ACT_SCALE = 256` on an
 int16).  RWKV-7 0.1B peaks at **315.6** there, 2.5x the rail, so a container
@@ -780,13 +784,10 @@ prompt would have to go before the store clips.
   key 16 carries the LayerNorm epsilon, and key 11 keeps its own meaning
   (the RMSNorm shader's uniform, which is not numerically neutral).
 - The tokenizer blob (`0x30`) and the chat template (key 9) are ordinary
-  keys/tensors; a v4 file may have neither (the RWKV tokenizer and template
-  are P3 of the plan) and the engine then falls back as it always did.
-- **P1 boundary**: this build reads a v4 container and refuses to run it
-  (`mmcf: ... no layer loop for the block yet`).  The block's layer loop, the
-  WKV state and the two guards (`pair_ok()`, the prefix cache) are P2;
-  deleting that one refusal is part of adding them, and the `Model` fields the
-  reader fills (`rwkv`, `rwkv_*`) are what the loop consumes.
+  keys/tensors; a v4 file may carry embedded SentencePiece/RWKV vocabulary and
+  template metadata, and otherwise falls back as usual.
+- Both the host-state CPU loop and the `RWKV_GPU=1` bit-cast GPU loop run v4
+  containers; the prefix cache refuses v4 (`docs/rwkv7.md`).
 
 ### How the mapping was verified
 
@@ -821,3 +822,37 @@ find 58 instead of 91 there, because the peaks live on real text.  These are
 pack-time facts P2 starts from, not a model-quality claim: the recurrence is
 never renormalised, so its magnitude is what decides whether the Pi can hold
 the state in fixed point at all.
+
+## v5: encoder-decoder (version 5)
+
+A version-5 container holds a Marian-style encoder-decoder checkpoint (such as
+`OPUS-MT` en-zh or `minecraft-en-zh`).  It reuses v2's 48-byte tensor record
+(`rec_size(5) == 48`), adding metadata keys 20 and 21 and tensor kinds
+`0x31`–`0x3C`, and dispatches on `version == 5` so a v2 reader refuses it at
+the header instead of half-loading it.
+
+### Metadata keys 20 and 21
+
+- **Key 20 (`<BBHH`, 6 B)**: `enc_layers`, `flags`, `enc_seq`, `enc_ffn`.
+  `flags` bits: bit 0 = `post_norm` (Marian post-LN), bit 1 = `scale_embed`
+  (`sqrt(dim)` embedding scaling), bit 2 = `nogate` (non-gated Swish FFN),
+  bit 3 = `no_rope` (learned/sinusoidal `pos_table` instead of RoPE).
+- **Key 21 (`<HH`, 4 B)**: `bias_dim_rows`, `bias_ffn_rows`, giving the expected
+  row counts in `bias_dim` (`0x39`) and `bias_ffn` (`0x3A`).
+
+### Tensor kinds and bias row order
+
+| id | name | rows x cols | notes |
+|---|---|---|---|
+| `0x31`–`0x34` | `enc_qkv`, `enc_wo`, `enc_w1`, `enc_w2` | per encoder layer | `enc_qkv` is `3*dim x dim`; `enc_w1`/`enc_w2` are `enc_ffn x dim` / `dim x enc_ffn` |
+| `0x35`–`0x38` | `cross_q`, `cross_k`, `cross_v`, `cross_o` | `dim x dim` | decoder cross-attention projections |
+| `0x39` | `bias_dim` | `bias_dim_rows x dim` | f32; `15` rows per decoder layer (`q, k, v, o, cq, ck, cv, co, ln1_w, ln1_b, ln2_w, ln2_b, ln3_w, ln3_b, fc2_b`), then `9` rows per encoder layer (`q, k, v, o, ln1_w, ln1_b, ln2_w, ln2_b, fc2_b`) |
+| `0x3A` | `bias_ffn` | `bias_ffn_rows x enc_ffn` | f32; `layers` decoder `fc1_b` rows followed by `enc_layers` encoder `fc1_b` rows |
+| `0x3B` | `logits_bias` | `1 x vocab` | f32 output logits bias |
+| `0x3C` | `pos_table` | `enc_seq x dim` | f32 sinusoidal/learned position embeddings |
+
+SentencePiece unigram tokenization is declared via key 10 byte 3 = `1`, and
+tied embeddings reuse `--head-dedup` (`0x20` absent, logits read from the
+embedding).  The reader refuses v5 containers missing key 20, with
+`enc_layers`/`enc_seq`/`enc_ffn < 1`, or where `bias_dim_rows`/`bias_ffn_rows`
+do not match the layer geometry.

@@ -84,17 +84,22 @@ unsigned long long GPU::cpu_ns_now() {
 
 GPU::CpuScope::CpuScope(GPU* g_, int c_)
     : g(g_), c(c_), prev(g_->cpu_cat_), t0(cpu_ns_now()) {
-        g->cpu_cat_ = c;
-        ++g->cpu_cat_calls_[c];
+        if (g->cpu_scope_depth_ == 0) {
+                g->cpu_cat_ = c;
+                ++g->cpu_cat_calls_[c];
+        }
         ++g->cpu_scope_depth_;
 }
 
 GPU::CpuScope::~CpuScope() {
-        // Only the outermost scope books time: a family that calls another
-        // scope (attention_block -> att_qkv_draw_to) would otherwise be counted
-        // twice and the table's total could exceed the wall clock.
-        if (--g->cpu_scope_depth_ == 0) g->cpu_cat_scope_ns_[c] += cpu_ns_now() - t0;
-        g->cpu_cat_ = prev;
+        // Only the outermost scope books time and owns cpu_cat_: a nested
+        // scope (attention_block -> att_qkv_draw_to) would otherwise attribute
+        // its draws, GL calls and finishes to the inner category while scope
+        // stays on the outer one, making the inner family's setup negative.
+        if (--g->cpu_scope_depth_ == 0) {
+                g->cpu_cat_scope_ns_[c] += cpu_ns_now() - t0;
+                g->cpu_cat_ = prev;
+        }
 }
 
 // GL_AUDIT=1: the self-sampling audit.  A draw that samples a texture which is
@@ -254,15 +259,22 @@ void GPU::cpu_prof_report() const {
              << "ms\n";
         {
                 // MiniMind3 dense decode, draws a token on VC4 and on Xe.  The
-                // numbers are machine facts, but they are also *shipped-path*
-                // facts: the strip (K=2), the lean body and the fused qk-norm
-                // each removed draws, and this constant was left at the 2026-11
-                // value.  A mismatch means the boundary moved -- compare it
-                // against the stage account's count, not against this comment.
-                const int expect = renderer_.find("VC4") != string::npos ? 127 : 144;
-                const double dps = draws_ps;
-                cerr << "DRAWS_CHECK draws/step=" << dps << " expect=" << expect << " "
-                     << (dps > expect - 1.0 && dps < expect + 1.0 ? "ok" : "MISMATCH") << "\n";
+                // base assumes paired QKV (`QKV_PAIR=1` on q8); formats without
+                // QkvPair (q4) split 1536-row QKV across kDrawCap (+8 draws over
+                // 8 layers).  Non-MiniMind3 models print expect=n/a instead of a
+                // spurious MISMATCH.
+                const bool mm3 = (att_dim_ == 768 && att_kv_dim_ == 384 &&
+                                  att_heads_ == 8 && att_kv_heads_ == 4 &&
+                                  att_qk_norm_ && rms_att_tex_.size() == 8);
+                if (mm3) {
+                        const int base = renderer_.find("VC4") != string::npos ? 127 : 144;
+                        const int expect = base + (att_qkv_unpaired_ ? (int)rms_att_tex_.size() : 0);
+                        const double dps = draws_ps;
+                        cerr << "DRAWS_CHECK draws/step=" << dps << " expect=" << expect << " "
+                             << (dps > expect - 1.0 && dps < expect + 1.0 ? "ok" : "MISMATCH") << "\n";
+                } else {
+                        cerr << "DRAWS_CHECK draws/step=" << draws_ps << " expect=n/a\n";
+                }
         }
         cerr << "PROFILE_CPU steps=" << cpu_prof_steps_
              << " wall=" << wall_ms << "ms/step"
@@ -397,7 +409,6 @@ void GPU::reset_targets(){
         xbf_ = Target();
         xf_ = Target();
         rms_stats_ = Target();
-        rms_stats2_ = Target();
         // v5: the cross-attention planes, one per decoder layer (a Target
         // container, so this is the list the gate checks it against).
         cross_kv_.clear();
@@ -422,21 +433,8 @@ void GPU::reset_targets(){
         cd_c_ = Target();
         cd_d_ = Target();
         rms_partial_ = Target();
-        rms_partial2_ = Target();
         ffn_pair_a_ = Target();
         ffn_pair_b_ = Target();
-        pp_a_ = Target();
-        pp_a2_ = Target();
-        pp_a3_ = Target();
-        pp_b_ = Target();
-        pp_b2_ = Target();
-        pp_b3_ = Target();
-        pp_in2_ = Target();
-        pp_g_ = Target();
-        pp_w2_ = Target();
-        pp_w2b_ = Target();
-        xb2_ = Target();
-        xbf2_ = Target();
         probe_ = Target();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model
@@ -446,7 +444,7 @@ void GPU::reset_targets(){
         // (`hidden_in_ == 0`) was false -- it bound the corpse.  Same for
         // `rms_final_tex_`, and `rope_tex_` is `rope_parts_[0]`, which this list
         // clears underneath it.
-        hidden_in_ = hidden_in_b_ = hidden_in_w_ = 0;
+        hidden_in_ = hidden_in_w_ = 0;
         rms_final_tex_ = 0;
         rope_tex_ = 0;
         conv_state_.clear();
@@ -737,16 +735,6 @@ GLuint GPU::make_q24_texture(const vector<float>& x, float scale){
 GLuint GPU::make_q16_pair_texture(const vector<float>& x){
         vector<uint8_t> data = x_pack(x, XFormat::I16_2);
         return make_texture(x_texels((int)x.size(), XFormat::I16_2), 1, data.data());
-    }
-
-// Two rows in one texture: `make_q16_pair_texture` is the one-row form the
-// rmsnorm weights use, and a LayerNorm weight plus its bias is that shape one
-// row taller.  The row pitch is the same texel count, so a caller's x and y
-// coordinates are independent and the shaders index y = 0.25 / 0.75.
-GLuint GPU::make_q16_pair2_texture(const vector<float>& x){
-        const int tw = x_texels((int)x.size() / 2, XFormat::I16_2);
-        vector<uint8_t> data = x_pack(x, XFormat::I16_2);
-        return make_texture(tw, 2, data.data());
     }
 
 GLuint GPU::make_q16_texture(const vector<float>& x){

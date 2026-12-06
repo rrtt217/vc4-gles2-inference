@@ -754,12 +754,6 @@ int main() {
     k_plane_size(4, 16, "A10 plane 4x16");
     k_plane_size(64, 32, "A11 plane 64x32");
     k_plane_size(4, 8, "A12 plane 4x8");
-    compile_only("p2 64x64 wrow",      matvec_q8_p2(64, 64, true));
-    compile_only("p2_add 64x64 wrow",  matvec_q8_p2_add(64, 64, XFormat::I16_2, true));
-    compile_only("p2_add_p2 64x64 wrow", matvec_q8_p2_add_p2(64, 64, true));
-    compile_only("gate2_p2 64x64 wrow", matvec_q8_gate2_p2(64, 64, true));
-    compile_only("p2 1440x640 wrow",   matvec_q8_p2(1440, 640, true));
-    compile_only("gate2_p2 1440x640 wrow", matvec_q8_gate2_p2(1440, 640, true));
 
     printf("\n%s (%d failing)\n", failures ? "FAIL" : "ALL PASS", failures);
     return failures ? 1 : 0;

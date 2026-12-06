@@ -216,6 +216,30 @@ before the KV cache and attention targets are allocated.  On VC4 that limit is
 clamps, instead of dying later with `FBO incomplete`.  A context longer than
 the limit would need a tiled KV cache, which is not implemented.
 
+### 5b. Stock Mesa 26.2.2 compiler and job constraints
+
+Read from Mesa 26.2.2 (`src/gallium/drivers/vc4`) and the Broadcom *VideoCore IV
+3D Architecture Reference Guide*:
+
+- **16-lane QPU & unpacks**: 12 QPUs give ~0.9 G instructions/s (add + mul slot).
+  One instruction carries at most one unpack (`u8` -> `n/255` or integer) and
+  one saturating pack (`float` -> `u8`); `floor`, `fract`, `sign`, `roundEven`,
+  and ternary bit decode cost 5+ instructions and stay out of hot loops.
+- **Store ceiling**: a fragment writes one 32-bit colour (`RGBA8888` / `RGB565`)
+  per draw (`GL_MAX_DRAW_BUFFERS == 1`); `gl_FragDepthEXT` adds a 24-bit depth
+  channel (`LOGITS_R3=1`).  `fp16`, 8-bit vector ops, MRT, and VPM/V3DLib are
+  unreachable or uncompetitive on the stock driver.
+- **Unrolling & samplers**: NIR unrolls inner loops only up to literal bound 32;
+  longer column loops are strip-mined (`MV_LOOP_STRIP`) or tiled.  Samplers use
+  `REPEAT` + `NEAREST` with `texture2D()` (avoiding `CLAMP` saturate and
+  explicit-LOD overhead).
+- **Jobs & register allocation**: draws sharing an FBO share a job; a texture
+  dependency forces submission (`vc4_flush_jobs_writing_resource()`).  A job
+  referencing >128 MB of buffers flushes; >5 jobs in flight throttles the CPU.
+  32+32 vector registers halve to 16+16 for two-thread shaders with no spilling,
+  and a failed variant drops the draw silently (`VC4_DEBUG=qpu`/`qir`/`shaderdb`
+  is stock).
+
 ## The q16 decode rule
 
 A q16 value is two bytes (`hi`, `lo`); the decode is
@@ -239,17 +263,21 @@ decode that drops its fold or uses the old threshold, and
 
 ## FFN policy
 
-- VC4, split W1/W3 models: **GPU FFN** (W1/W3 -> SwiGLU -> W2, only W2 read back).
-- VC4, fused W13 models (15M): **CPU FFN** (the 1536-row W13 matvec is split
-  into strips by `draw()`).
-- Iris: GPU FFN for split models; fused 15M stays CPU.
-- `CPU_FFN=1` forces the CPU FFN path.
-- `GPU_FFN=1` forces the GPU FFN path.
-
-Fused W13 GPU SwiGLU was measured on Pi 15M q8: ~139.4 ms/token vs ~138.3
-ms/token for CPU FFN, with GPU prefill slightly slower.  It removes the W13
-readback but the extra GPU pass/finish cancels the gain, so fused 15M stays CPU
-by default.  `GPU_FFN=1` still forces it for experiments.
+- **Default `GPU_LAYER=1` path (`ExecPlan`, `src/core/exec_plan.cpp`)**: compiled
+  once per session in `build_exec_plan()`, selecting Tier 2 fast paths via
+  `wf_can()` and format constraints and falling back to Tier 1 general
+  primitives + `MatvecAdd` when shapes, formats, or switches disallow Tier 2:
+  - **Tier 2** (fused / paired): `merged` (`FFN_MERGE=1`, q8 non-row-scale
+    `I16_2` even chunks), `chunked_t3`, `chunked_fused_i8` / `chunked_fused_i4`
+    (`FFN_FUSE=1` + `FFN_PAIR=1`, even chunks), `chunked_pair`,
+    `bicross_fused` (`BICROSS_FUSE=1`, q8), `split_pair`, `fused_w13_pair`.
+  - **Tier 1** (serial + residual add): `chunked_serial`, `bicross_split`,
+    `bicross_cpu`, `split_serial`, `fused_w13_serial`.
+- **Serial `GPU_LAYER=0` fallback (`Session::forward`)**: GPU FFN is the
+  default for split W1/W3 and MoE models; fused W13 (15M) defaults to CPU FFN
+  (on Pi 15M q8, fused W13 GPU SwiGLU measured ~139.4 vs ~138.3 ms/token for CPU
+  FFN because the extra pass/finish cancels the removed W13 readback).
+  `CPU_FFN=1` forces CPU FFN; `GPU_FFN=1` forces GPU FFN.
 
 ## GPU attention / KV cache
 
@@ -277,7 +305,8 @@ Layout:
 The CPU KV cache is not allocated when `GPU_ATTN=1`, so for 42M the 33 MB CPU
 cache is replaced by a 33 MB GPU cache instead of adding both.
 
-Correctness on Iris Xe (I16/q8, `--temp 0.001`):
+Initial 15M/42M bring-up correctness on Iris Xe (I16/q8, `--temp 0.001`;
+current MiniMind3/model numbers live in [benchmarks.md](benchmarks.md)):
 
 | model | top-1 | logits cosine | MAE |
 |---|---|---:|---:|
@@ -288,35 +317,21 @@ Correctness on Iris Xe (I16/q8, `--temp 0.001`):
 15M/42M match CPU attention for 32-token greedy generations; MiniMind can
 diverge after ~20 tokens at `temp=0.001` because of q16/24-bit rounding.
 
-Performance is mixed on Iris Xe:
+Initial 15M/42M bring-up performance on Iris Xe and Pi Zero (q8):
 
-| case | CPU attention | `GPU_ATTN=1` |
-|---|---:|---:|
-| 15M, 32 tokens | ~11.8 ms/token | ~15.1 ms/token |
-| 42M, 32 tokens | ~22.1 ms/token | ~22.5 ms/token |
-| 42M, 141-token prefill | 4.01 s | **3.60 s** |
-| 42M, decode after long prefill | 22.5 ms/token | **19.7 ms/token** |
+| machine | case | CPU attention | `GPU_ATTN=1` |
+|---|---|---:|---:|
+| Iris Xe | 15M, 32 tokens | ~11.8 ms/token | ~15.1 ms/token |
+| Iris Xe | 42M, 141-token prefill / decode | 4.01 s / 22.5 ms | **3.60 s / 19.7 ms** |
+| Pi Zero | 15M, short prompt / 71-tok prefill | 140.8 ms / 9.08 s | 166.7 ms / 11.75 s |
+| Pi Zero | 42M, 71-token prefill | 32.14 s | **29.63 s** |
+| Pi Zero | 42M, decode after 71-tok prefill | 414–484 ms/token | **383–421 ms/token** |
 
-So it only starts to win when the sequence is long enough to amortize the
-extra passes; at short sequences the CPU path is still better.
-
-Pi Zero, q8, same comparison:
-
-| case | CPU attention | `GPU_ATTN=1` |
-|---|---:|---:|
-| 15M, short prompt | 140.8 ms/token | 166.7 ms/token |
-| 15M, 71-token prefill | 9.08 s | 11.75 s |
-| 42M, short prompt | 350.6 ms/token | 382.3 ms/token |
-| 42M, 71-token prefill | 32.14 s | **29.63 s** |
-| 42M, decode after 71-token prefill | 414–484 ms/token | **383–421 ms/token** |
-
-The 42M long-context result is the useful one: GPU attention is ~8% faster in
-prefill and roughly 10–20% faster in decode in the best runs; the decode number
-is noisy.  At short context it is still slower.  The Pi ran the full
-GPU-attention path without VC4 errors; CMA free was ~100 MB afterward.
-
-MiniMind q8 with `GPU_ATTN=1` is coherent but can diverge from CPU attention
-after roughly 10 tokens at `temp=0.001` because of q16/24-bit rounding.
+GPU attention starts to win when the sequence is long enough to amortize the
+extra passes (~8% prefill and ~10–20% decode on 42M Pi Zero, ~100 MB `CmaFree`);
+at short sequences CPU attention was faster when `GPU_LAYER=0`.  MiniMind q8
+with `GPU_ATTN=1` is coherent but can diverge from CPU attention after ~10
+tokens at `temp=0.001` due to q16/24-bit rounding.
 
 ## Persistent GPU layer
 
@@ -333,63 +348,23 @@ This removes all per-layer readbacks: 15M/42M go from ~25 readbacks/token to
 one final logits readback.  The two residual fusions remove two more passes per
 layer.  RMSNorm sum-of-squares uses a 24-bit fixed-point value at scale 4096.
 
-Iris Xe results:
+Initial 15M/42M bring-up speedups (current MiniMind3/model numbers are in
+[benchmarks.md](benchmarks.md)):
 
-| case | CPU layer | `GPU_LAYER=1` |
-|---|---:|---:|
-| 15M, 32 tokens | ~17.9 ms/token | **~7.4 ms/token** |
-| 42M, 32 tokens | ~24.9 ms/token | **~17.6 ms/token** |
-| 42M, 141-token prefill | 3.80 s | **3.26 s** |
-| 42M, decode after long prefill | 31.4 ms/token | **21.2 ms/token** |
+| machine | case | CPU layer | `GPU_LAYER=1` |
+|---|---|---:|---:|
+| Iris Xe | 15M / 42M, 32 tokens | ~17.9 / ~24.9 ms | **~7.4 / ~17.6 ms** |
+| Iris Xe | 42M, 141-tok prefill / decode | 3.80 s / 31.4 ms | **3.26 s / 21.2 ms** |
+| Pi Zero | 15M / 42M, short prompt | 142–143 / ~332–350 ms | **~135–138 / ~306–330 ms** |
+| Pi Zero | MiniMind q8, 12 tokens | 15.7 s wall | **12.1 s wall** |
 
-Pi Zero results:
-
-| case | CPU layer | `GPU_LAYER=1` |
-|---|---:|---:|
-| 15M, short prompt | 142–143 ms/token | **~135–138 ms/token** |
-| 42M, short prompt | ~332–350 ms/token | **~306–330 ms/token** |
-| MiniMind q8, 12 tokens | 15.7 s wall | **12.1 s wall** |
-
-On VC4 the per-pass FBO finishes were the dominant cost.  `GPU_LAYER` now skips
-the finish after RMS/MAT/ATT passes and uses `glFlush` after SwiGLU; this keeps
-the same output as the fully-finished path on 15M/42M long runs (128/64 tokens),
-while cutting decode from ~191/435 ms to ~135/306 ms.  `LAYER_SAFE_FINISH=1`
-restores the fully-finished path for debugging.  Fusing the two residual adds
-helped Iris but not VC4 on its own.  On Iris `GPU_LAYER` is a significant win.
-Iris I16 15M/42M greedy outputs match CPU for 32 tokens.  On Pi, 15M I16 matches
-CPU through 64 tokens; 15M at 128 tokens and 42M q8 at 32 tokens can diverge
-because of q16/24-bit rounding.  MiniMind2 q8 is coherent but can diverge after
-roughly 10 tokens.  MiniMind3 q8 is exact to the float32 reference for 64
-tokens on the spring prompt; the self-introduction prompt diverges at token 41
-on VC4, while the CPU-attention path stays exact.
-
-Profile (`LAYER_PROFILE=1`, with a `glFinish` at stage boundaries; absolute
-values are inflated, use the shares):
-
-| stage | 15M share | 42M share |
-|---|---:|---:|
-| attention (5 passes) | ~35% | ~18% |
-| final logits readback | ~14% | ~8% |
-| RMSNorm (2 passes/layer) | ~20% | ~45% |
-| FFN | ~14% | ~11% |
-| wo / W2 matvec | ~17% | ~12% |
-
-The two remaining bottlenecks are the 5-pass attention chain and the single
-128 KiB logits readback.  On 42M, the two RMSNorm passes become the largest
-serialized stage.  `--top-k 64 --top-k-candidates` does not win on 15M
-because the top-2 pass costs more than the logits readback it removes.
-
-Rejected experiments:
-
-- MRT fused RoPE + KV write (`GL_EXT_draw_buffers`): compiled, but long output
-  diverged (MAE ~0.38); reverted.
-- Removing all finishes: 15M 146 ms, 42M 306 ms, but stale FBO made long output
-  wrong; only the selective RMS/MAT/ATT shortcut is kept.
-- CPU final RMSNorm, skipping hidden-upload finish: no measurable gain.
-- `NF_FFN` (skip SwiGLU finish): slower on VC4.
-
-`GPU_LAYER=1` implies GPU attention and GPU FFN, and
-`--top-k 64 --top-k-candidates` still works on top of it.
+On VC4, `GPU_LAYER=1` skips `glFinish()` after RMS/MAT/ATT passes and keeps
+`glFlush()` after SwiGLU (cutting 15M/42M decode from ~191/435 ms to
+~135/306 ms); `LAYER_SAFE_FINISH=1` restores full finishes for debugging.
+15M/42M greedy strings match CPU on Xe (32 tokens) and Pi (64 tokens for 15M
+I16), while longer runs can diverge on q16/24-bit rounding.  `GPU_LAYER=1`
+implies GPU attention and GPU FFN, and `--top-k 64 --top-k-candidates` remains
+composable on top.
 
 ### 4d-known. A prompt longer than `SEQ` corrupts the heap
 
@@ -546,10 +521,9 @@ The final LayerNorm peaks at **315.6** on 0.1B (2.5x the q16 rail), so the head'
 input is written `x * 2^-k` and every logits tile's scale carries `2^k`
 (metadata key 17, the same trick as key 15's `2^-k` hidden store).
 
-`pair_ok()` refuses this architecture (the recurrence is per position, so a
-two-position prefill would have to run the WKV state twice and the token shift
-once), and the prefix cache refuses it too: v4 wants a *state* snapshot, not a KV
-copy.
+This architecture does not use two-position pairing (the WKV recurrence is
+strictly sequential per position), and the prefix cache refuses it too: v4 wants
+a *state* snapshot, not a KV copy.
 
 `probes/rwkv_probe[_pi]` (sections A-J) is what isolated the VC4 failures above:
 each operator is driven against a CPU reference, and section F answers what
@@ -616,10 +590,10 @@ Key generator and format invariants:
 
 ### Remaining hand-written matvec builders
 
-Thirteen live `matvec_*` builders remain outside `kernel_gen`:
+Five live `matvec_*` builders remain outside `kernel_gen`:
 
-- **`shaders_q8.cpp` (6)**: `matvec_q8_pair`, `matvec_q8_gate2`, `matvec_q8_p2`, `matvec_q8_gate2_p2`, `matvec_q8_p2_add_p2`, `matvec_q8_p2_add` (`FFN_MERGE`, `PREFILL_PAIR`, `PREFILL_BATCH`, `RES=i16_1`).
-- **`shaders_t3.cpp` (5)**: `matvec_t3`, `matvec_t3_add`, `matvec_t3_gate2_p2`, `matvec_t3_p2_add`, `matvec_t3_p2_add_p2`.
+- **`shaders_q8.cpp` (1)**: `matvec_q8_pair` (`FFN_MERGE` fallback).
+- **`shaders_t3.cpp` (2)**: `matvec_t3`, `matvec_t3_add`.
 - **`shaders_q6.cpp` (1)**: `matvec_q6`.
 - **`shaders_q4.cpp` (1)**: `matvec_i4_add_4x4` (`kg_q4_add4` already exists in `kernel_gen`; `gpu_select.cpp` still selects the hand-written builder).
 
@@ -638,3 +612,26 @@ Two measured idle excesses have no named mechanism yet; neither blocks any shipp
 
 1. **`qkv` third-lane idle excess**: `+0.93` ms/layer inside the `qkv` region (`BLOCK_PROFILE=1`) with no neighbour to blame (`QKV_R3` stays off).
 2. **Prefill idle excess**: `8.2` vs `4.19` ms/position (`2x` the `24` us + `2` us/tile QPU idle floor, `2.4%` of prefill wall).
+
+## Measured dead ends and scope boundaries
+
+Rejected optimizations measured on Pi Zero (VC4 V3D 2.1); do not reopen
+without contradicting counter evidence:
+
+| Rejected idea | Measured outcome |
+|---|---|
+| `FFN_NOFLUSH=1` (2026-11-03) | **Slower**: 253–266 vs 234–239 ms/token; `glFlush` lets GPU start while CPU builds next draw |
+| Unroll qk-norm 96-fetch scans (2026-11-03) | Noise (fetch-count bound: 230.0 -> 230.7 ms median); reverted |
+| Hoist k-norm scalar out of `att_kv_rope` (2026-11-03) | Cannot stay bit-exact: 24-bit store perturbs K by ~1e-5 |
+| Fold `qrot` into `qkv` matvec (2026-11-03) | Blocked on qk-norm checkpoints (needs raw q rows, single RGBA8 output) |
+| Shrink score viewport to `(pos+2)/2` (2026-11-03) | **+4%** on scores lap despite bit-exactness |
+| Removing all FBO finishes / `NF_FFN` / MRT RoPE+KV | Stale FBOs (output wrong), slower on VC4, or long output diverged (`MAE ~0.38`) |
+| Pair q4 qkv rows (2026-11-04 .. 06) | Neither bit-exact nor faster |
+| Batch prefill at `B=4` (2026-11-05) | Extra passes outweigh shared fetch; 2-position P2 is the ceiling (`docs/prefill-batching.md`) |
+| `GPU_ARGMAX=1` by default (2026-11-15) | +2 ms/token dense, +8 ms/token hybrid (readback is ~6 ms vs ~14 ms GPU reduce); kept opt-in |
+| 4-row matvec widening / MRT / fp16 / V3DLib | Blocked on stock driver or TMU-stall slower (see [benchmarks.md](benchmarks.md) & [vc4-glsl-costs.md](vc4-glsl-costs.md)) |
+
+Non-goals and evaluated scope boundaries on Pi Zero:
+
+- **Context/precision limits**: q8 at `SEQ=2048` on Pi Zero, `i16` as a production Pi path, `q4` as a reliable tool-calling model, and porting Mamba (RWKV-7 covers recurrent models: [`rwkv7.md`](rwkv7.md)).
+- **Translation & classification model fit (evaluated 2026-11-02)**: 250k-vocab multilingual NMT/encoders (`mT5`, `NLLB`, `XLM-R`, `mDeBERTa`), 100M+ online encoders (`ModernBERT-base`, `Prompt Guard 2` at 278M actual parameters), and 150 ms real-time 255-option dynamic classification are out of reach on Pi Zero. English-Chinese translation shipped via **OPUS-MT 77M** (MMCF v5); if fixed-label classification is ever added, 3–25M encoders (`UER L2/L4`, `MiniLM-L6`, `bge-small-zh`) or a 4–8M decoder-only `<cls>` head is the feasible envelope.

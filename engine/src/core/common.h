@@ -190,11 +190,13 @@ struct TurnReport {
 struct TurnTiming {
         Clock::time_point start = Clock::now();
         Clock::time_point prefill_start {};
+        Clock::time_point prefill_end {};
         Clock::time_point decode_start {};
         Clock::time_point first_tok_time {};
         int prefill_tokens = 0;
         int generated = 0;
         bool prefilling = false;
+        bool prefill_ended = false;
         bool decoding = false;
         bool has_first_token = false;
         double shader_start_ms = 0.0;
@@ -211,10 +213,21 @@ struct TurnTiming {
                 if (timing_claim_first_prefill())
                         startup_ms = timing_proc_ms();
         }
+        void end_prefill() {
+                if (!prefill_ended) {
+                        prefill_end = Clock::now();
+                        shader_end_ms = timing_shader_ms();
+                        prefill_ended = true;
+                }
+        }
         void begin_decode() {
                 decode_start = Clock::now();
                 decoding = true;
-                shader_end_ms = timing_shader_ms();
+                if (!prefill_ended) {
+                        prefill_end = decode_start;
+                        shader_end_ms = timing_shader_ms();
+                        prefill_ended = true;
+                }
         }
         void mark_first_token() {
                 if (!has_first_token) {
@@ -225,10 +238,10 @@ struct TurnTiming {
         ~TurnTiming() {
                 const auto now = Clock::now();
                 const double sh_ms = prefilling
-                                         ? ((decoding ? shader_end_ms : timing_shader_ms()) - shader_start_ms)
+                                         ? ((prefill_ended ? shader_end_ms : timing_shader_ms()) - shader_start_ms)
                                          : 0.0;
                 const double prefill_wall_ms = prefilling
-                                                   ? elapsed_ms(prefill_start, decoding ? decode_start : now)
+                                                   ? elapsed_ms(prefill_start, prefill_ended ? prefill_end : now)
                                                    : 0.0;
                 const double pure_prefill_ms = std::max(0.0, prefill_wall_ms - sh_ms);
                 const double prefill = pure_prefill_ms / 1000.0;

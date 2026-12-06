@@ -137,6 +137,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         att_kv_heads_ = kv_heads; att_head_dim_ = head_dim; att_seq_ = seq;
         att_rope_half_ = rope_half; att_qk_norm_ = qk_norm;
         att_qkv_pair_ = qkv_pair && ((dim + 2 * kv_dim) % 2 == 0);
+        att_qkv_unpaired_ = false;
         // The KV axis, one value: i24 | q8 | q16 | bf16 | f32.  It replaces
         // KV_PACK (the width) and KV_FMT (the codec), whose interaction was
         // undefined.  The layout built here is the one place the codec, the
@@ -376,6 +377,7 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
             // would make the driver store a depth plane nothing writes.
             if (triple) glDisable(GL_DEPTH_TEST);
         } else {
+            att_qkv_unpaired_ = true;
             matvec_to_row(qkv, x, dst, row);
         }
 }
@@ -473,9 +475,12 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // and the lane arms lives in exactly that gap.
         static const bool blk = env_set("BLOCK_PROFILE");
         const bool blk_c = blk && pc_available();
-        if (blk_c) pc_stage_begin();
+        if (blk_c) {
+            glFinish();
+            pc_stage_begin();
+        }
         auto tp = Clock::now();
-        auto lap = [&](const char* name) {
+        auto lap = [&](const char* name, bool rearm = true) {
             if (blk_c) {
                 glFinish();
                 unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
@@ -490,7 +495,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                          << " quads=" << quads << "\n";
                     tp = now;
                 }
-                pc_stage_begin();
+                if (rearm) pc_stage_begin();
                 if (!prof) return;
             }
             if (!prof) return;
@@ -575,7 +580,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         if (attn_dup("v")) dup_price("v", [&]{ att_v(layer, pos, kv); });
         static const char* att_dump = getenv("ATT_DUMP");
         if (att_dump && pos == atoi(att_dump)) dump_attention(layer, pos, kv);
-        lap("v");
+        lap("v", false);
         return att_out_.tex;
     }
 

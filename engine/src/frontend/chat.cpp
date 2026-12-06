@@ -311,12 +311,6 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
             if (ends && !lg2.empty()) logits = std::move(lg2);
             pos += (int)n;
             i += n - 1;
-        } else if (!last && i + 2 < tokens.size() && pos + 1 < app.model.seq && session.pair_ok()) {
-            // Two prompt tokens per layer pass; the last token stays on the
-            // single-position path because its logits are the ones we need.
-            session.step_pair(tokens[i], pos, tokens[i + 1], pos + 1, false);
-            pos += 2;
-            ++i;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
             // RWKV-7 chunked prefill (P1, task-13): one layer pass per layer for
             // a whole batch of prompt tokens, with every projection drawn once
@@ -553,9 +547,6 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                 vector<float> lg2 = session.step_group(span, (int)i, ends);
                 if (ends && !lg2.empty()) logits = std::move(lg2);
                 i += n - 1;
-            } else if (!last && i + 2 < tokens.size() && (int)i + 1 < app.model.seq && session.pair_ok()) {
-                session.step_pair(tokens[i], (int)i, tokens[i + 1], (int)i + 1, false);
-                ++i;
             } else {
                 logits = session.step(tokens[i], (int)i, last);
             }
@@ -1174,9 +1165,6 @@ auto prefill_once = [&]() {
             vector<float> lg2 = session.step_group(span, (int)i, ends);
             if (ends && !lg2.empty()) lg = std::move(lg2);
             i += n - 1;
-        } else if (!last && i + 2 < tokens.size() && (int)i + 1 < app.model.seq && session.pair_ok()) {
-            session.step_pair(tokens[i], (int)i, tokens[i + 1], (int)i + 1, false);
-            ++i;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
             // RWKV-7 chunked prefill; same rule as the chat loop above.
             size_t n = (size_t)session.prefill_batch_size();
@@ -1202,6 +1190,7 @@ if (getenv("SHADER_TIME")) fprintf(stderr, "STARTUP %7.1f ms  first step\n", run
 tt.begin_prefill((int)tokens.size());
 logits = prefill_once();
 if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); cout << "\n[interrupted]\n"; return 0; }
+tt.end_prefill();
 double prefill = chrono::duration<double>(Clock::now() - start).count();
 cout << "prefill " << prefill << " s\n";
 if (getenv("PREFILL_REPEAT")) {

@@ -89,13 +89,6 @@ public:
     // "default off" is not a guard for someone who turns it on.
     int rwkv_batch_state_ = 0;
 
-    // Prefill batching (WORKLOG 7c): run one layer pass for two consecutive
-    // positions.  Returns B logits when want_logits; a pair never contains the
-    // last prompt token, whose logits are the only ones the caller needs.
-    vector<float> step_pair(int tok_a, int pos_a, int tok_b, int pos_b, bool want_logits);
-
-    bool pair_ok() const;
-
     // Prefill query batching (PREFILL_BATCH, docs/prefill-batching.md): N
     // positions' attention-internal passes share one score draw -- the grid is
     // seq/2 x heads*N and adjacent rows of a head coalesce their KV fetches --
