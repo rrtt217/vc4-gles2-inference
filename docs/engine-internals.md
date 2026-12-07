@@ -578,7 +578,7 @@ Iris Xe, 15M I16: Top-K can be faster than full logits; measure on the target.
 Two mechanical gates guard every builder change:
 
 - **`test_kernel_gen`**: compares generator output byte-for-byte against pinned reference matrices and SHA-256 digests (`make -C engine test`).
-- **`gate/shader_hashes.sh`**: hashes the 211-program dump across shipped axes (`gate/shader_hashes.txt`).
+- **`gate/shader_hashes.sh`**: hashes the 219-program dump across shipped axes (`gate/shader_hashes.txt`).
 
 Key generator and format invariants:
 

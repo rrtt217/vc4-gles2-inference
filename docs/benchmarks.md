@@ -698,7 +698,7 @@ design ("qkv is q4, which cannot read x8_4").
 with `no function with name 'x_f32enc'`, because `rms_norm` emitted
 `x_codec_glsl(BF16)` unconditionally and never the F32 encoder its own f32 body
 calls.  One line in `shaders_block.cpp` now emits it when `out == F32`; the
-digest table did not move (204 programs / 10 877 bytes at the time; current gate table is 211 / 11325), because no dumped entry
+digest table did not move (204 programs / 10 877 bytes at the time; current gate table is 219 / 11840), because no dumped entry
 uses that store format, and `ACT=f32` runs on both machines for the first time.
 
 ### Four weight rows a fragment: the decode amortises, the wall time does not
@@ -874,7 +874,7 @@ board is a hot path, and a per-text check has to be paid once.
 Reproduce: the same command with and without `MV_LEAN=0` (strip at its default
 2); `test_kernel_gen` pins the new text per (family, format, K) and the gate's
 golden digest table (`gate/shader_hashes.txt`, 204 programs at the time, now
-211 / 11325) covers the shipped defaults.
+219 / 11840) covers the shipped defaults.
 
 ### ATTN_FUSE is now the shipped block: 8.8 ms for removing a chain link
 
@@ -898,7 +898,7 @@ restores the two-draw block).  Two consequences recorded deliberately:
 
 - the digest table was **re-baselined** on the six `att_qrot` entries, which
   grow 5923 to 6026 bytes because the fused body carries the scale; 204
-  programs at that commit (now 211 / 11325), and the unfused `att_qrot` is no longer in the table -- it is
+  programs at that commit (now 219 / 11840), and the unfused `att_qrot` is no longer in the table -- it is
   reachable only with `ATTN_FUSE=0` and is covered by the PPL pin instead;
 - the pins in AGENTS.local.md moved to 270.2206 / 326.2876 (2026-12-02).
 
@@ -1162,7 +1162,7 @@ the matvec/logits/token total, not the FFN stall.
 `gate/shader_hashes.sh` called the shipped builders rather than `mv_gen`, so the
 K=2 text stayed invisible to the then-204-program / 10877-byte digest table.
 `test_kernel_gen` now pins the K=2/K=4 and lean `kernel_gen` outputs directly,
-and the shipped `gate/shader_hashes.txt` covers 211 programs / 11325 bytes.
+and the shipped `gate/shader_hashes.txt` covers 219 programs / 11840 bytes.
 
 ### The weight stream
 
