@@ -1,12 +1,17 @@
 # Long context on the Pi Zero: where 2048 comes from and what it costs to pass it
 
-The limit is the **height of the KV-cache texture**, not the model, and the
-engine says so and clamps:
+The limit is the **height of the KV-cache texture**, not the model.  The engine
+cuts the sequence into as many of those textures as it needs, up to `MAX_SEG`
+(default 16), and clamps past that:
 
 ```
-$ SEQ=4096 ./engine_mm3_pi ...
-SEQ 4096 exceeds GL target limit 2048; clamping to 2048
+$ SEQ=300000 ./engine_mm3 ...
+SEQ 300000 exceeds 16 segments of 16384 (262144); clamping to 262144
 ```
+
+On the board the target limit is 2048, so the default ceiling is
+16 x 2048 = **32768** positions.  `MAX_SEG=1` restores the single-texture
+behaviour this page was written around and `MAX_SEG=2` its two-slice one.
 
 ## 1. Which texture runs out
 
@@ -16,22 +21,30 @@ SEQ 4096 exceeds GL target limit 2048; clamping to 2048
 `TEX_LIMIT=N` lowers it and never raises it, so a machine with a larger limit
 runs the board's geometry and the difference between the two runs is the layout.
 
-Per session (`GPU::init_attention`):
+Per session (`GPU::init_attention`).  `seg` is the positions one texture holds —
+`min(seq, min(SEG_CAP, lim))`, rounded down to even, at least 2 — and `nseg` is
+`ceil(seq / seg)`.  `SEG_DUMP=1` prints both:
 
-| target | shape | limit it imposes |
+```
+SEGGEO seq=4096 lim=16384 cap=512 seg=512 nseg=8 score_w=256
+```
+
+| target | shape, per slice | limit it imposes |
 |---|---|---|
-| `kv_cache_[layer]` | `(att_kv_width, seq)` | **`seq <= 2048`** — the binding one |
-| `att_scores_` | `(seq/2, heads)` | `seq <= 4096` |
-| `rope_tex_` | `(2*half, seq)` | `seq <= 2048` — a plain texture, no FBO, same limit |
-| `vs_targets_[layer]` | `(att_kv_heads, seq)` | `seq <= 2048` — `KV=q8` with `KV_VSTEP` only |
-| `att_out` | `(heads, head_dim)` | none |
+| `kv_parts_` | `(kv_.texels, seg)`, `nseg` a layer | `seg <= lim` — the binding one |
+| `rope_parts_` | `(2*half, rows)`, `nseg` | `rows <= lim` — a plain texture, no FBO, same limit |
+| `vs_parts_` | `(att_kv_heads_, seg)`, `nseg` a layer | `seg <= lim` — `KV=q8` with `KV_VSTEP` only |
+| `score_parts_` | `((seg+1)/2, heads)`, `nseg` | a guard, not a limit: `seg <= lim` already keeps `score_w` under it |
+| `att_stats_`, `att_probs_` | `(heads, 1)` | none |
+| `att_out_` | `(x_texels(dim, act_fmt_), 1)` | none |
 
-So the score buffer already allows 4096; the KV cache is what stops us at 2048,
-and it stops us by its *height*, because the sequence is laid out along rows and
-the KV vector along columns.  Two more targets share that height and have to
-move with it, not after it: the rope table (read by every one of the five
-attention passes at `y = pos`) and, on the 8-bit path, the per-head V step
-plane.
+No target is `seq` tall any more.  The sequence is laid out along rows *inside a
+slice* and the KV vector along columns, and what the driver's height limit bounds
+is the slice.  Three targets share that height and have to move with it, not
+after it: the rope table (read by every one of the five attention passes at
+`y = pos` inside its slice), the score grid, and, on the 8-bit path, the
+per-head V step plane.  `kv_cache_[l]`, `vs_targets_[l]`, `att_scores_` and
+`rope_tex_` remain as the slice-0 aliases of the `*_parts_` vectors.
 
 **The limit is the hardware's, not the driver's.**  The VC4 texture
 configuration field is 11 bits (`HEIGHT` bits 30:20, `WIDTH` bits 18:8 in
@@ -195,9 +208,10 @@ weights beside it, not the one that decides whether the texture can exist.
 
 ## 6. What is implemented
 
-**Two slices.**  `SEQ` may be up to twice the GL target limit: the sequence is
-cut into two textures of at most `lim` positions each, and the context is then
-bounded by memory rather than by 2048.  The layout is one texture a slice for
+**Up to `MAX_SEG` slices.**  `SEQ` may be up to `MAX_SEG` (default 16) times the
+GL target limit: the sequence is cut into that many textures of at most `lim`
+positions each, and the context is then bounded by memory rather than by 2048.
+The layout is one texture a slice for
 the KV cache, the rope table, the 8-bit V step plane and the score grid; each
 slice gets its own program (`SEGK` is a compile-time constant), because ESSL
 1.00 cannot index a sampler and VC4 has eight texture units.
@@ -215,13 +229,13 @@ Two folds are needed because neither quantity is additive as stored: the
 stats sums were exponentiated against different maxima, and the value row is a
 packed fixed-point layout that the blender cannot add channel by channel.
 
-**Any number of slices works.**  The value fold is the only pass whose cost
-depends on the count: its program carries one sampler a slice, so when there are
-more slices than texture units it runs in rounds, ping-ponging the running sum
-through two scratch targets (a round cannot sample the texture it renders into).
-An adding round needs a unit for that sum, so it folds one fewer slice than a
-reading round -- binding the sum to unit `n` with `n == units` is off the end and
-the driver reads unit 0, which counts the first slice twice.
+**Any slice count up to `MAX_SEG` works.**  The value fold is the only pass whose
+cost depends on the count: its program carries one sampler a slice, so when there
+are more slices than texture units it runs in rounds, ping-ponging the running
+sum through two scratch targets (a round cannot sample the texture it renders
+into).  An adding round needs a unit for that sum, so it folds one fewer slice
+than a reading round -- binding the sum to unit `n` with `n == units` is off the
+end and the driver reads unit 0, which counts the first slice twice.
 
 Two rules the sweep below found, both of which silently produce a plausible
 number when broken:
@@ -241,6 +255,13 @@ q8, `GPU_LAYER=1 KV=q16`, `data/ppl_test.txt`:
 | SEQ 4096, `SEG_CAP=2048` | 2 | **270.3170** |
 | SEQ 1024, `SEG_CAP=512` | 2 | **270.3170** |
 | SEQ 512, `SEG_CAP=256` | 2 | 270.4452 |
+
+Those absolute values are the 2026-11-22 baseline.  The unsplit Xe pin has since
+moved twice (`ATTN_FUSE` + `MV_LEAN`, 2026-12-02) and is **272.5036** at
+`SEQ=768`; what this table establishes is that a split window reproduces the
+unsplit one *at the same baseline*, not that 270.3170 is today's number.  The
+current pins are in [`benchmarks.md`](benchmarks.md), "Per-model numbers that
+are state".
 
 Measured 2026-11-22 as well, the same window at every slice count from one to
 sixteen (`SEG_CAP` 2048 down to 128, MiniMind3 q8, same corpus).  Slices that
