@@ -457,8 +457,6 @@ conclusion from its output.
 
 - `RWKV_GPU=1`：启用 RWKV-7 GPU 融合层循环（P6，默认 CPU 串行）。
 
-- `RWKV_GPU_DBG=1`：RWKV GPU 路径逐层诊断打印（P6）。
-
 ### The decode path's A/B switches
 
 - `QKV_PAIR=0` — single-row qkv matvec; the paired rows are the default

@@ -492,12 +492,18 @@ geometry.
 
 ### The conv block, kernel by kernel
 
-Per layer on the board (2026-12-02, `CONV_PROF=1 LAYER_PROFILE=1 PERFCNT=1`, ms): in_proj
+Per layer on the board (2026-12-02, ms): in_proj
 is three 1280-row draws at **3.55 / 3.94 / 3.94** (frag 2.26 each), out_proj
 **4.76** (frag 3.03), and the three elementwise passes -- the `B*x` gate
 multiply, the 3-tap convolution and the `C*conv` multiply -- are **1.59 / 1.48 /
 1.54 with a fragment time of 0.06 each**.  Eight layers: wall 166.4, frag 80.0,
 exec 60.6, idle 9.3, stall 10.0.
+
+**That per-draw split has no reproduction command in the tree.**  It was taken
+with a `CONV_PROF=1` that `ffb4a84` named in the document and never
+implemented; `LAYER_PROFILE=1 PERFCNT=1` marks the conv block as one stage
+(`mark("conv", layer)` in `session.cpp`) and cannot separate its six draws.
+The stage totals are reproducible, the split is not.
 
 That 0.06 ms of work against 1.5 ms of wall is the whole story of the block:
 the three elementwise passes are **pure latency**, not arithmetic, which is why
