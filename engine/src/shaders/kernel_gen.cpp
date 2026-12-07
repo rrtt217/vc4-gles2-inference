@@ -2084,15 +2084,21 @@ bool kg_supported_impl(const KMatvec& s) {
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8TripleLogits:
             // Three rows a fragment, the pair store unchanged and the third row
-            // in the depth buffer.  A tile must divide by 3: the reader maps row
-            // 3t and 3t+1 to the colour texel and 3t+2 to the depth texel, so a
-            // phantom row at the end would be a real row read from the wrong
-            // plane.  The row-scale plane is refused because the pair's two
-            // wsr() fetches carry two scales and a third row would need one the
-            // fragment does not fetch; both shapes keep the two-row family.
+            // in the depth buffer.  A row count that does not divide by 3 is
+            // emittable since 2026-12-07: the pass draws ceil(rows/3) fragments
+            // and the reader stops at `rows`, so the last fragment's phantom
+            // rows fetch the last weight texel (CLAMP_TO_EDGE) and are never
+            // read -- the same trick the pair family has always used for an odd
+            // tile.  The row-scale plane is still refused: a fragment covers
+            // rows 3t, 3t+1, 3t+2, which straddle two texels of a plane that
+            // packs rows (2t, 2t+1), so it would need two fetches from one
+            // sampler -- the shape probes/wrow_probe measured as undefined on
+            // VC4 (88 of 896 rows, 40 of 259).  That is a hardware limit, not a
+            // design choice, and it is what keeps both large-vocabulary heads
+            // (LFM2.5, BitCPM) on the two-row family.
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.inline_decode && s.cols % 4 == 0 && s.rows >= 3 &&
-                   s.rows % 3 == 0 && s.rows_per_frag == 3 &&
+                   s.rows_per_frag == 3 &&
                    s.pack == KOutPack::Q16PairDepth && !s.wrow && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8PairSwiglu:

@@ -366,6 +366,12 @@ void GPU::reset_targets(){
         conv_cv_ = Target();
         conv_y_ = Target();
         logits_target_ = Target();
+        // Not a Target, so the gate does not ask for it here, but a stale width
+        // would read the depth plane at a size the next model's pass never drew.
+        // logits_pass() re-derives it every pass; this is the belt to that
+        // braces, and logits_r3_ has always needed the same.
+        logits_r3_ = false;
+        logits_r3_w_ = 0;
         candidate_target_ = Target();
         argmax_chunk_ = Target();
         argmax_group_ = Target();

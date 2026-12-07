@@ -57,14 +57,24 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
     }
 
 // Three rows a fragment, or the shipped two: the one rule, evaluated by the
-// draw and by the read-back so they cannot disagree.  A tile whose row count
-// does not divide by 3 (void1 259, opus/minecraft 489, MiniMind3's short last
-// tile at 256), a tile with a per-row scale plane and any activation that is
-// not I16_2 keep the pair family -- the third lane's reader assumes the triple
-// layout and only those shapes have it.
+// draw and by the read-back so they cannot disagree.  A tile with a per-row
+// scale plane and any activation that is not I16_2 keep the pair family -- the
+// third lane's reader assumes the triple layout and only those shapes have it.
+//
+// A row count that does not divide by 3 is *not* a reason to fall back any
+// more.  The pass draws ceil(rows/3) fragments, so the last one covers up to
+// two rows past the end; those phantom rows fetch the last texel of the weight
+// plane (GL_CLAMP_TO_EDGE, GL_NEAREST -- gpu_state.cpp's make_texture) and
+// write a finite value nobody reads, which is exactly how the pair family has
+// always handled an odd tile.  The reader stops at `rows`, and the last real
+// row maps to a column the draw wrote: n-1 = 3t+k with t <= ceil(n/3)-1, and
+// k is 0 or 1 (colour) whenever the tile has a phantom row, so no real row
+// depends on a phantom depth lane.  Padding the last tile is what lets the
+// plane be 512 wide instead of the pair fallback's wider half (LFM2.5's
+// 1426-row last tile: 476 fragments against the pair's 713).
 bool GPU::logits_r3_tile(const Mat& m) const{
         return logits_r3_on() && act_fmt_ == XFormat::I16_2 && m.cols % 4 == 0 &&
-               m.rows >= 3 && m.rows % 3 == 0 && !m.has_row_scale();
+               m.rows >= 3 && !m.has_row_scale();
 }
 
 bool GPU::logits_r3_any(const vector<Mat>& tiles) const{
@@ -79,17 +89,31 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
         if (logits_pair_ok(tiles)) {
             // The plane's shape in fragments.  A pair tile is (rows+1)/2 wide
             // and a triple tile (rows+2)/3, and they share one target (and so
-            // one depth attachment).  With the third lane off the width is
-            // kLogitsGridPacked exactly as before -- the Top-K kernels divide
-            // the vocabulary index by that stride, so it may not shrink.
+            // one depth attachment).
+            //
+            // With the third lane off the width is kLogitsGridPacked exactly as
+            // before: the Top-K kernels divide the vocabulary index by that
+            // stride, so it may not shrink.  With it on, that constraint is
+            // gone -- r3 already routes both GPU reductions to the full
+            // read-back (logits_candidates_from returns early, logits_argmax_ok
+            // refuses), so nothing samples the colour plane at the pair stride
+            // -- and the width is the widest tile actually drawn.  Every tile
+            // triple means 512 columns instead of 768, and both read-backs are
+            // a third narrower: read_depth is 2.2x colour per byte on VC4, so
+            // that third is the whole read-back penalty (2026-12-07).
             bool r3 = false;
-            int tw = kLogitsGridPacked;
+            int tw = 0;
             for (int i = 0; i < rows; ++i) {
                 const int n = tiles[i].rows;
                 const bool t3 = logits_r3_tile(tiles[i]);
                 r3 = r3 || t3;
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
+            if (!r3) tw = kLogitsGridPacked;
+            // The read-back reads the depth plane only over the triple columns
+            // (read_logits_full), which is this target's width when every tile
+            // is triple and the pair fallback's half-width otherwise.
+            logits_r3_w_ = r3 ? tw : 0;
             logits_r3_ = r3;
             if (logits_target_.tex == 0 || logits_target_.h != rows || logits_target_.w != tw ||
                 (r3 && logits_target_.depth == 0))
@@ -513,23 +537,38 @@ vector<float> GPU::read_logits_full(const vector<Mat>& tiles){
             note_sync();
             glReadPixels(0, 0, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
             // The third lane's rows leave through the depth attachment, one
-            // depth read for the whole plane (the probe priced it at ~0.13 ms a
-            // token).  A tile that the pass drew as a pair is read from colour
-            // exactly as before, which is what keeps an odd vocabulary working.
+            // depth read for the whole plane.  A tile that the pass drew as a
+            // pair is read from colour exactly as before, which is what keeps
+            // an odd vocabulary working.
+            //
+            // The depth read is narrower than the colour read: the lane only
+            // lives in the triple columns, so a plane whose pair tile is the
+            // widest one still only has (rows+2)/3 depth columns worth reading
+            // -- and depth is 2.2x colour per byte on VC4 (three_lane_probe
+            // readback: 0.1212 ms against 0.0994 ms for 512 px), so the
+            // columns a mixed plane does not use are the expensive ones to
+            // skip.  The rows are contiguous, so a single narrower read covers
+            // every tile's triple prefix.
             vector<uint32_t> d;
-            if (logits_r3_ && logits_target_.depth)
-                d = read_depth(logits_target_, w, rows);
+            int dw = 0;
+            if (logits_r3_ && logits_target_.depth) {
+                for (int i = 0; i < rows; ++i)
+                    if (logits_r3_tile(tiles[i]))
+                        dw = std::max(dw, (tiles[i].rows + 2) / 3);
+                if (dw > 0) d = read_depth(logits_target_, dw, rows);
+            }
             for (int i = 0; i < rows; ++i) {
                 const int n = tiles[i].rows;
-                const bool r3 = logits_r3_ && !d.empty() && logits_r3_tile(tiles[i]);
+                const bool r3 = !d.empty() && logits_r3_tile(tiles[i]);
                 for (int j = 0; j < n; ++j) {
                     int v;
                     if (r3) {
                         // Rows 3t, 3t+1 in the colour texel, 3t+2 in the depth
-                        // texel of the same fragment.
+                        // texel of the same fragment.  The depth plane was read
+                        // dw wide, so its stride is dw and not the target's.
                         const int t = j / 3, k = j - 3 * t;
                         if (k == 2) {
-                            v = depth_code(d[(size_t)i * w + t]);
+                            v = depth_code(d[(size_t)i * dw + t]);
                         } else {
                             const size_t o = ((size_t)i * w + t) * 4 + k * 2;
                             v = (int)b[o] * 256 + b[o + 1];

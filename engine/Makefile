@@ -249,6 +249,18 @@ probes/texsize_probe: probes/texsize_probe.cpp $(SRC)/core/common.cpp $(SRC)/cor
 probes/wrow_probe: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
+# Can a three-row logits fragment carry a row-scale plane?  A triple fragment
+# covers rows 3t, 3t+1, 3t+2 and the plane packs rows (2t, 2t+1), so it has to
+# ask one sampler for two texels -- the shape wrow_probe measured as undefined
+# on VC4.  This drives the head's own geometry (1536 rows, 4x768 plane) and
+# separates the repeated sampler from the fetch count with a two-sampler
+# control.  Links the engine's shader library for wrow_scale() itself.
+probes/triple_wrow_probe: probes/triple_wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/triple_wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+
+probes/triple_wrow_probe_pi: probes/triple_wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/triple_wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
+
 # Do the conv block's fetches work on this driver?  Links the engine's own
 # shader builders, so sections B and C run the shipped text.
 probes/conv_probe: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)

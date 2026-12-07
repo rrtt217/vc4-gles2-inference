@@ -961,24 +961,40 @@ void triple_logits() {
         CHECK_LL(count_sub(t, "texture2D(W,"), 3);
     }
     {
-        // The shape rule: only a tile that divides by 3, with the inline I16_2
-        // decode and no row-scale plane, has the family.  Everything else keeps
-        // the two-row kernel, and an empty text is how the caller finds out.
+        // The shape rule: the inline I16_2 decode and no row-scale plane have
+        // the family; everything else keeps the two-row kernel, and an empty
+        // text is how the caller finds out.  A row count that does not divide
+        // by 3 is emittable (2026-12-07): the pass draws ceil(rows/3) fragments
+        // and the reader stops at `rows`, so the last fragment's phantom rows
+        // read the last weight texel and are never used -- the pair family's
+        // own trick for an odd tile.
         KMatvec ok = kg_q8_triple_logits(1536, 768, false);
         CHECK(!kg_matvec(ok).empty());
         CHECK(kg_supported(ok));
         KMatvec s;
         s = kg_q8_triple_logits(259, 640, false);       // void1's vocabulary
-        CHECK(kg_matvec(s).empty());
-        // 65001 = 42 x 1536 + 489 and 489 is 3 x 163, so opus/minecraft's short
-        // last tile *does* take the third lane; the odd vocabulary is void1's.
+        CHECK(!kg_matvec(s).empty());
+        // 65001 = 42 x 1536 + 489, and 489 is 3 x 163: opus/minecraft's short
+        // last tile takes the third lane with no phantom row at all.
         s = kg_q8_triple_logits(489, 768, false);
         CHECK(!kg_matvec(s).empty());
         s = kg_q8_triple_logits(490, 768, false);
-        CHECK(kg_matvec(s).empty());
+        CHECK(!kg_matvec(s).empty());
         s = kg_q8_triple_logits(256, 768, false);       // MiniMind3's short tile
+        CHECK(!kg_matvec(s).empty());
+        // The two rows below the floor keep the pair family: a one- or two-row
+        // tile would draw a fragment whose every row is phantom.
+        s = kg_q8_triple_logits(2, 768, false);
         CHECK(kg_matvec(s).empty());
-        s = kg_q8_triple_logits(1536, 768, true);       // the row-scale plane
+        s = kg_q8_triple_logits(1, 768, false);
+        CHECK(kg_matvec(s).empty());
+        // The row-scale plane is refused, and this is a hardware limit rather
+        // than a design choice: rows 3t, 3t+1, 3t+2 straddle two texels of a
+        // plane that packs rows (2t, 2t+1), so the fragment would need two
+        // fetches from one sampler -- the shape probes/wrow_probe measured as
+        // undefined on VC4.  Both large-vocabulary heads (LFM2.5, BitCPM) carry
+        // one, which is why they cannot take the third lane at all.
+        s = kg_q8_triple_logits(1536, 768, true);
         CHECK(kg_matvec(s).empty());
         s = kg_q8_triple_logits(1536, 768, false);
         s.act = XFormat::I8_4;

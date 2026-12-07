@@ -726,6 +726,11 @@ private:
     // switch, and what makes the top-k and argmax paths fall back to the full
     // read-back: they sample the colour plane as a two-rows-a-texel texture).
     bool logits_r3_ = false;
+    // The width the read-back reads the depth plane over: the target's own
+    // width when every tile is triple, the pair fallback's half-width when one
+    // is not, and 0 with the lane off.  A width, not a Target, so
+    // reset_targets() does not own it -- it is re-derived on every pass.
+    int logits_r3_w_ = 0;
 
     // Counter state.  Function pointers resolved through eglGetProcAddress:
     // GL_AMD_performance_monitor exports none through libGLESv2.
