@@ -7,8 +7,9 @@ cross-built for the board.
 
 **Read this table before writing a new one.**  AGENTS.md records how a long
 investigation once hand-rolled a probe that `engine/scripts/` already contained;
-the same failure is easy to repeat here, because eight of these files carry their
-own copy of the surfaceless-EGL setup.
+the same failure is easy to repeat here, because thirteen of these files still
+carry their own copy of the surfaceless-EGL setup instead of including
+`egl_surfaceless.h` (34 do include it).
 
 **A per-draw time is two numbers.**  The board exposes no timer query --
 `eglinfo -s` lists `GL_AMD_performance_monitor` and nothing with "timer" or
@@ -61,6 +62,7 @@ probe's output unchanged.  `draw_probe`, `matvec_probe`, `t3mv_probe` and
 | `rows4_probe` | does four output rows a fragment pay, now that the output can be u8 (one texel holds four rows)?  R2 (two rows, q16 out, the shipped shape) vs R4 (four rows, u8 out) vs R4B (four rows, the -128 bias folded out of the loop), priced per output row | `rows4_probe`, `rows4_probe_pi` |
 | `lanefill_probe` | does a one-row-tall target half-fill the QPU?  The same q8 matvec body, the same fragment count, only the row placement changes (rows x 1, rows/2 x 2, rows/4 x 4); the three targets must be byte-identical, so a difference is the lane fill and not the arithmetic.  **Answered on VC4 (2026-11-30)**: see `docs/benchmarks.md`, "The fragment's lanes" | `lanefill_probe`, `lanefill_probe_pi` |
 | `enc16_probe` | does the q16 **encoder** want to stay in the integer domain?  `floor` is five instructions on this ISA (`vc4_program.c` `ntq_ffloor`: FTOI + ITOF + FSUB + predicated FSUB + MOV, because FTOI truncates toward zero), and the shipped encoder spends about twenty a value on two of them, two divides by 255 and the `q/256` split.  `prove` runs all 65536 codes through the shipped encoder, the naive `int(v*s+0.5)` form and a floor + integer-tail form at two scales and three rounding-boundary offsets, comparing the *bytes* the store would hold (the naive form breaks all 32768 negative codes by one in the low byte; the floor + shift/mask form is byte-identical on every code); `time` prices the three in the four bodies the encoder lives in -- rms_norm's lane scan, the swiglu, the rope writer, the residual add -- at 64 rows so the fragment work is what is measured.  **Answered on Xe: no win** (0.97-1.06x); the VC4 numbers are in `docs/benchmarks.md` | `enc16_probe`, `enc16_probe_pi` |
+| `store_ceiling_probe` | can one fragment produce more than four bytes of output on VC4, and if not, which hardware fact and which driver line enforce it?  Every optimisation this project closed (four rows a fragment, four weight lanes on qkv, `P>2` in a prefill fragment, the u8 swiglu store) died on "one fragment writes one RGBA8 texel", so this probe exhausts the routes that could contradict that: `limits` (every `GL_MAX_*` plus the extension list), `mrt` (two colour attachments through ESSL 3.00 `layout(location=)` and ESSL 1.00 `gl_FragData[1]`, with and without `GL_EXT_draw_buffers`), `formats` (13 render targets as texture and as renderbuffer, with the bytes that land), `msaa` (4x RGBA8: per-sample storage, and what a resolve gives back), `viewport` (`glViewportIndexedf`, two regions in two draws and in one), `mask` (`glColorMask` RG then BA, and what `vc4_nir_lower_blend.c` lowers it to), `fetch` (`GL_EXT_shader_framebuffer_fetch`, read-modify-write of the fragment's own texel) and `depth` (`gl_FragDepth` as a second 24-bit channel).  `--ctx es2|es3` picks the context; ES3 is the one `gpu_gl.cpp` asks for and not what vc4 advertises.  **The ceiling is 4 bytes of colour plus 3 of depth**, which is what `three_lane_probe` spends | `store_ceiling_probe`, `store_ceiling_probe_pi` |
 | `three_lane_probe` | does a **third output lane pay when it travels in the depth buffer**?  The store ceiling is 4 bytes of colour plus 3 of depth (`store_ceiling_probe`), so a fragment can carry three q16 rows: the shipped pair-logits loop with a third accumulator, `x_p2_stq(s0,s1)` unchanged and `gl_FragDepth = (v + 32768) / 65535`.  `prove` renders into RGBA8 + DEPTH_COMPONENT24, reads the depth back with `glReadPixels(GL_DEPTH_COMPONENT)` and compares all three rows with the two-row kernel and a CPU dot (12/12 exact, including the -32768 code); `time` prices 2 rows against 3 in both activation streams plus the depth attachment's own cost (attached with the writes off, with the test on, and with a clear before each draw); `dump` writes instr_audit_probe's KERNEL markers so the QPU listing gives instructions a weight and the epilogue's `ftoi tlb_z`.  **Answered on VC4 (2026-12-03): the lane pays** — 2.32 -> 1.91 ns a weight, 1.20x, where four rows was a 1.94x loss | `three_lane_probe`, `three_lane_probe_pi` |
 | `wband_probe` | what rate can a matvec stream weight bytes at, with the decode and the arithmetic removed?  Fetch-only, footprint far past the caches, T textures a draw (4-32 MB) plus a two-fetches-an-iteration arm for the requests-in-flight case.  **Answered on VC4 (2026-11-30)**: see `docs/benchmarks.md`, "The weight stream" | `wband_probe`, `wband_probe_pi` |
 | `i8fmt_probe` | is the `I8_4` byte↔float round trip the same on VC4 as on Xe?  Tests write (`b/255` into RGBA8) and read (`c*255` from uploaded ramp) byte by byte | `i8fmt_probe`, `i8fmt_probe_pi` |
@@ -73,13 +75,18 @@ probe's output unchanged.  `draw_probe`, `matvec_probe`, `t3mv_probe` and
 | `vc4_ffn_probe` | minimal split-FFN / Top-2 / q16 smoke test | `vc4_ffn_probe` |
 | `vc4_topk_probe` | isolate Top-2: static texture against FBO-rendered texture, exact engine packing | `vc4_topk_probe` |
 
-## The counter wrapper
+## The shared headers
 
-`perfcnt.h` is a header, like `egl_surfaceless.h`, and for the same reason: a
-probe is one translation unit and two of them link nothing but EGL and GLESv2.
-It is not a probe and has no row above -- `check_scripts.py` maps four
-directories and `probes/` is not one of them, so this table is the map by
-convention, not by gate.
+`perfcnt.h`, `egl_surfaceless.h` and `matvec_bench.h` are headers, not probes, and
+none of them has a row above -- `check_scripts.py` maps four directories and
+`probes/` is not one of them, so this table is the map by convention, not by gate.
+
+`matvec_bench.h` is the harness the matvec-body probes share: context, program,
+target, upload, a timed loop and a readback.  It decides nothing -- each probe
+owns its arms.  Thirteen probes include it (`attpass`, `enc16`, `instr_audit`,
+`jobcost`, `pairswiglu4`, `prefill2d`, `row2_real`, `rows4`, `strip`,
+`thread_ab`, `three_lane`, `u8act`, `uniform_indirect`), so a change to it moves
+all of them at once.
 
 Three things about the counters are load-bearing, all of them measured on the
 board (2026-11-21):
