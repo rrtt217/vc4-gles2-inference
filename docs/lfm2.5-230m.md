@@ -432,50 +432,150 @@ that dump.
 
 ## Where a token goes on the board
 
-Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512` (2026-12-02), PPL **19.9663** (nll 2.9940, 334 tokens),
-greedy `The capital of France is Paris.`, and `--gen 32` five times:
-551.54 / 545.79 / 561.61 / 559.40 / 594.17 ms a token, median **559.40**, min
-545.79.  The laptop at the same SEQ reads 19.4016, so the machine costs 2.9%.
+Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512`, the QAD q4 container, greedy `--gen 16`
+with `IGNORE_EOS=1` (2026-12-07).  Five timed runs read 536.44 / 550.98 /
+560.79 / **831.05** / 546.96 ms a token, median **550.98**, min 536.44; the
+831 is a board outlier, not a bimodal engine.  Every number below is that
+median token, from three runs that must not be compared with each other's wall:
+`TIMING=1` for the wall, `PROFILE_CPU=1` for the CPU side, and
+`LAYER_PROFILE=1 PERFCNT=1 LOGITS_PERFCNT=1` for the counters -- a counter run
+adds a `glFinish` a mark, so its wall (890 ms a token here) is only good for the
+`gpu`/ms ratio ([`benchmarks.md`](benchmarks.md), "Finding a stage worth
+optimising").
 
-**536 ms of that is the step; the rest is turn overhead.**  `TIMING` measures
-559 because it includes ~4.3 ms of sampler, tokenizer and text after `step()`.
+### The four buckets
 
-    wall 536.2 = frag 466.4 (87.0%) + CPU/round trip 69.8 (13.0%)
-    frag       = exec 326.1 (60.8%) + idle 35.7 (6.7%) + stall 104.6 (19.5%)
+    wall 551.0 = exec 302.9 (55.0%) + stall 114.5 (20.8%) + idle 31.5 (5.7%) + other 102.1 (18.5%)
 
-MiniMind3 is 74.3% frag and 25.7% CPU, so **this model is GPU-bound** and the
-draw-cutting levers that paid there are worth less here.  What scales with the
-model: weight bytes 2.0x, draws 1.93x (260 against 135), exec 3.27x, fragment
-time 3.41x, stall 4.49x, CPU round trip 1.47x.
+`exec` is the QPU issuing valid instructions, `stall` is `frag - exec` (shading
+without issuing: fetch and delay slots), `idle` is the QPU with nothing to do
+*inside a job*, and `other` is the rest of the step wall -- the counters cannot
+see a gap between two jobs, so every submit, upload and read-back lands there.
+The first three come from the counter run (448.9 ms of QPU time, 81.5% of the
+step) and `other` is the residual against the median wall.
 
-| stage | frag | exec | class |
-|---|---:|---:|---|
-| head (42 tiles) | 119.1 | 94.3 | **fetch-bound** |
-| ffn gate | 107.8 | 79.6 | TMU-latency (20% stall) |
-| w2 | 101.0 | 51.9 | TMU-latency (37% stall) |
-| conv (8 layers) | 80.0 | 60.6 | issue-bound |
-| attention (6 layers) | 34.3 | 28.1 | issue-bound |
+**The QPU is busy 81.5% of a token, and that is the model's shape**: MiniMind3
+q8 on the same board is 74.3% frag, so the draw-cutting levers that paid there
+are worth less here.
+
+### The stages
+
+One row per stage, all of them inside a counter region, so the columns close:
+218 draws of the 260 a token (`DRAWS_CHECK`) plus the head's 42 tiles.
+
+| stage | draws | frag | exec | idle | stall |
+|---|---:|---:|---:|---:|---:|
+| head (logits, 42 tiles) | 42 | 126.58 | 100.24 | 0.30 | 26.34 |
+| ffn gate | 28 | 106.53 | 75.70 | 6.26 | 30.83 |
+| w2 | 28 | 66.91 | 42.88 | 7.99 | 24.03 |
+| attention (6 layers) | 42 | 34.68 | 25.68 | 3.63 | 9.00 |
+| conv in_proj (3 slices) | 24 | 48.02 | 38.28 | 4.71 | 9.74 |
+| conv out_proj | 8 | 15.61 | 9.84 | 1.98 | 5.78 |
+| conv elementwise (3 passes) | 24 | 1.40 | 0.21 | 1.31 | 1.17 |
+| wo | 6 | 11.72 | 7.38 | 1.50 | 4.34 |
+| rmsnorm (att + ffn) | 56 | 5.78 | 2.56 | 3.67 | 3.22 |
+| rms_final | 2 | 0.21 | 0.09 | 0.13 | 0.11 |
+| embed | 0 | 0.00 | 0.00 | 0.00 | 0.00 |
+| **total** | **260** | **417.42** | **302.86** | **31.47** | **114.55** |
+
+The head is 30% of the fragment time and the two FFN matvecs 41%; the conv
+block's four projections are 15% and its three elementwise passes **0.3%**.
 
 ### The head is bandwidth, and it is the floor
 
 64402 rows tiled 42 times, **65.9 MB of weights a token at 553 MB/s = ~120 ms**
-(the board's measured fetch ceiling is 0.8-1.0 GB/s).  QPU idle inside those
-draws is 0.25 ms of 119, and each tile samples a *different* weight texture, so
-neither a viewport merge nor a bigger-tile repack can pay: 2048-row tiles would
-give 32 jobs, ~7 ms of CPU and 0 ms of GPU.  qkv never pairs on this model --
-`QKV_PAIR=1` leaves the formats line at `qkv_pair 0` and the draw count at 260,
-because the pair kernel is INT8/T3 only -- so the q4 qkv is unpaired at every
-geometry.
+against the 126.58 ms measured (the board's measured fetch ceiling is
+0.8-1.0 GB/s).  QPU idle inside those draws is 0.30 ms of 126.58, and each tile
+samples a *different* weight texture, so neither a viewport merge nor a
+bigger-tile repack can pay: 2048-row tiles would give 32 jobs, ~7 ms of CPU and
+0 ms of GPU.  qkv never pairs on this model -- `QKV_PAIR=1` leaves the formats
+line at `qkv_pair 0` and the draw count at 260, because the pair kernel is
+INT8/T3 only -- so the q4 qkv is unpaired at every geometry.
+
+### The conv block, draw by draw
+
+`LAYER_PROFILE=1` now marks each of the block's seven draws (`conv.in_b`,
+`conv.in_c`, `conv.in_x`, `conv.gate`, `conv.tap3`, `conv.cmul`, `conv.out`),
+so the split this page used to carry without a reproduction command is
+reproducible.  Per layer, 8 layers, one draw each (ms):
+
+| draw | frag | exec | idle |
+|---|---:|---:|---:|
+| in_proj B | 2.00 | 1.59 | 0.20 |
+| in_proj C | 2.00 | 1.59 | 0.20 |
+| in_proj X | 2.00 | 1.59 | 0.20 |
+| `B*x` gate | 0.06 | 0.01 | 0.05 |
+| 3-tap convolution | 0.06 | 0.01 | 0.06 |
+| `C*conv` | 0.06 | 0.01 | 0.06 |
+| out_proj | 1.95 | 1.23 | 0.25 |
+| **block** | **8.13** | **6.04** | **1.00** |
+
+Two things the old split got wrong.  The in_proj slices are **1024 rows, not
+1280** -- one draw each, under `kDrawCap`, which is why the block is 7 draws and
+not 9 -- and the elementwise passes are 0.06 ms of fragment time against ~2 ms
+of wall: **pure latency, not arithmetic**, which is why `CONV_SKIP` removed
+79.4 ms of wall by removing 80 ms of fragment time.
+
+**Folding one of them was tried and is not a win (2026-12-02).**  `CONV_FOLD` moved the
+`C*conv` multiply into the convolution's own draw (a fifth sampler, so the
+separate draw disappears): draws 260 -> 252, the conv stage 7 -> 6 draws, frag
+10.0 unchanged, exec 7.57 unchanged, and the wall A/B read 537.5 / 539.8 / 564.7
+against 535.1 / 541.0 / 635.4 -- no resolvable change.  The board PPL moved
+19.9663 -> 19.4311 while the laptop stayed at 19.4016 exactly, so the fold is
+bit-identical on the Intel path and a rail change on VC4.  A numerics change
+with no time against it is not worth a switch, so the code was reverted and only
+this measurement is kept.
+
+### The attention block, pass by pass
+
+`BLOCK_PROFILE=1 PERFCNT=1 PC_TMU=1`, 6 layers, per token (ms).  The six passes
+sum to the `attention` row above (34.63 against 34.68 frag), which is the check
+that the two instruments agree.
+
+| pass | frag | exec | idle | waiting-TMU |
+|---|---:|---:|---:|---:|
+| qkv | 23.91 | 19.14 | 1.49 | 2.63 |
+| scores | 7.26 | 3.95 | 0.56 | 1.58 |
+| v | 1.89 | 1.63 | 0.45 | 0.13 |
+| rope | 1.49 | 0.91 | 0.39 | 0.24 |
+| stats | 0.07 | 0.06 | 0.69 | 0.01 |
+| probs | 0.00 | 0.00 | 0.00 | 0.00 |
+| **block** | **34.63** | **25.69** | **3.58** | **4.59** |
+
+The unpaired q4 qkv is 69% of the block's fragment time and `scores` 21%; the
+four passes that only move data (`rope`, `stats`, `probs`) are 4.5% of it
+between them.
+
+### The CPU side, and what the counters cannot see
+
+`PROFILE_CPU=1` alone, steady decode, ms a step.  The families now cover all
+260 draws -- the conv block's three elementwise passes used to issue a raw
+`glDrawArrays` and were in no scope at all.
+
+| family | draws | scope | in `glDrawArrays` | setup | `glFinish` | GL calls | the rest |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| matvec | 66 | 139.48 | 74.76 | 64.72 | 1.76 | 6.06 | 58.66 |
+| attention | 66 | 102.70 | 77.81 | 24.89 | 0.51 | 4.35 | 20.54 |
+| rmsnorm | 58 | 82.67 | 46.82 | 35.84 | 1.08 | 3.78 | 32.06 |
+| ffn | 28 | 63.03 | 25.22 | 37.81 | 8.65 | 3.15 | 34.66 |
+| logits | 42 | 31.67 | 5.76 | 25.91 | 0.00 | 2.48 | 23.43 |
+| **step** | **260** | **419.55** | **230.37** | **189.18** | **12.04** | **19.82** | **169.36** |
+
+`wall 550.5 = 230.4 inside glDrawArrays + 12.0 in glFinish + 308.1 other`, and
+the 131.0 ms outside every family scope is the embedding lookup and upload, the
+logits read-back (`READBACK_TIME=1`: **6.8-7.4 ms** for 64402 floats) and the
+step's own bookkeeping.  `TIMING` adds the sampler, tokenizer and text on top;
+against the same binary's 534.8 ms/token that is inside the run-to-run spread.
+
+**Read the two views as overlapping, not additive.**  The QPU counters say the
+GPU is busy 448.9 ms of the 550.5 ms step; the CPU profile says the host spends
+230.4 ms inside `glDrawArrays` and 308.1 ms outside it.  A draw submits and
+returns while the QPU is still shading, so the same milliseconds appear in both
+columns; what the counters cannot see is the gap between two jobs, and that gap
+is the `other` bucket of the four-bucket line.
 
 ### Three things measured and closed
 
-- **The 210 ms "outside" is 57% the head's `glFinish`** (119.8 ms waiting on
-  42 tiles that are still shading), plus **71.5 ms from the conv block's three
-  elementwise draws** (issued with raw `glDrawArrays`, so they are in no scope
-  and their exposure is the *dependency*, not the accounting), 6.9 ms of logits
-  read-back and 11.9 ms of embedding/bind.  Routing the conv draws through
-  `draw_tri` moves the `draw` column and **not the wall** -- do not "fix" it
-  for speed.
 - **`PROG_CACHE`** (off by default): the logits selector regenerates the whole
   GLSL and hashes it on every one of the 42 tiles, 0.5-0.7 ms a tile,
   **27.4 -> 2.9 ms of CPU a token**, bit-exact, 5 of 5 arms.  The wall does not
@@ -488,39 +588,36 @@ geometry.
   prefetching the next group's P pair loses 2%; hoisting the loop-invariant
   uniforms shortens the text by 0.4% and moves neither exec nor stall.  Cutting
   it needs **fewer fetches per MAC**, which is the structural change the missing
-  MRT refuses (see the four-row result in benchmarks.md).
+  MRT refuses (see the four-row result in benchmarks.md).  The current numbers
+  are 36% stall on w2 and 37% on wo.
+- **The embedding copy is what put the board into swap.**  Until `07f2ca9` the
+  q8 embedding was `memcpy`'d out of the container mapping into a 66 MB
+  anonymous vector, for the one row a token `embedding()` reads; the board has
+  ~147 MB of normal RAM (`CmaTotal` is 327 of 474 MB), so an LFM2.5 run swapped
+  81-109 MB and decode read 626-1490 ms/token -- the 2026-11-28 binary included,
+  so it was never a regression in `main`.  Borrowing it like every other tensor
+  takes the process to ~34 MB of swap and the same runs back to 536-561.
 
-### The conv block, kernel by kernel
+### Reproducing it
 
-Per layer on the board (2026-12-02, ms): in_proj
-is three 1280-row draws at **3.55 / 3.94 / 3.94** (frag 2.26 each), out_proj
-**4.76** (frag 3.03), and the three elementwise passes -- the `B*x` gate
-multiply, the 3-tap convolution and the `C*conv` multiply -- are **1.59 / 1.48 /
-1.54 with a fragment time of 0.06 each**.  Eight layers: wall 166.4, frag 80.0,
-exec 60.6, idle 9.3, stall 10.0.
+```bash
+cd /home/david/vc4-llm-runtime
+M=models/lfm2.5-230m/lfm2.5.qad.q4.mmcf
+A=(--chat --system "You are a helpful assistant trained by Liquid AI."
+   --prompt "The capital of France is" --gen 16 --greedy)
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+  TIMING=1 ./bin/engine_mm3_pi "${A[@]}"                      # the wall
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+  PROFILE_CPU=1 ./bin/engine_mm3_pi "${A[@]}"                 # the CPU table
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+  LAYER_PROFILE=1 PERFCNT=1 LOGITS_PERFCNT=1 ./bin/engine_mm3_pi "${A[@]}"   # the stages
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+  BLOCK_PROFILE=1 PERFCNT=1 PC_TMU=1 ./bin/engine_mm3_pi "${A[@]}"           # the attention passes
+```
 
-**That per-draw split has no reproduction command in the tree.**  It was taken
-with a `CONV_PROF=1` that `ffb4a84` named in the document and never
-implemented; `LAYER_PROFILE=1 PERFCNT=1` marks the conv block as one stage
-(`mark("conv", layer)` in `session.cpp`) and cannot separate its six draws.
-The stage totals are reproducible, the split is not.
+The stage run prints `PROF l=<layer> <stage> <ms> draws=N gpu= exec= idle= quads=`
+per mark; fold it per token by dividing by the number of `rms_final` marks, and
+do not anchor the match -- the generated text is written without a newline and
+lands on the same line as the next mark.  `cpu_cat_draws_` and the family table
+sum to `DRAWS_CHECK`, which is the check that no draw escaped the accounting.
 
-That 0.06 ms of work against 1.5 ms of wall is the whole story of the block:
-the three elementwise passes are **pure latency**, not arithmetic, which is why
-`CONV_SKIP` removed 79.4 ms of wall by removing 80 ms of fragment time -- they
-are almost entirely exposed.
-
-**Folding one of them was tried and is not a win (2026-12-02).**  `CONV_FOLD` moved the
-`C*conv` multiply into the convolution's own draw (a fifth sampler, so the
-separate draw disappears): draws 260 -> 252, the conv stage 7 -> 6 draws, frag
-10.0 unchanged, exec 7.57 unchanged, and the wall A/B read 537.5 / 539.8 / 564.7
-against 535.1 / 541.0 / 635.4 -- no resolvable change.  The board PPL moved
-19.9663 -> 19.4311 while the laptop stayed at 19.4016 exactly, so the fold is
-bit-identical on the Intel path and a rail change on VC4.  A numerics change
-with no time against it is not worth a switch, so the code was reverted and only
-this measurement is kept.
-
-At 0.06 ms of fragment time a pass, the conv block's elementwise work is below
-anything this project can measure end to end; what costs is the **in_proj and
-out_proj matvecs** (7.49 and 4.76 ms a layer), and they are the same
-fetch-latency-bound shape as qkv.
