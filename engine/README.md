@@ -214,8 +214,8 @@ so it would need one plus a call into `kCmd`.
 `/model PATH` loads another container without rebuilding the GL context, which
 is the expensive part: on the Pi Zero the context costs 4.23 s and the 13
 program links 1.89 s per process, against 6.12 s to read a container and 2.99 s
-to upload it (`../AGENTS.md`, "Switching models without restarting the
-engine").  A path that is unreadable, not a container, or not a chat model is
+to upload it ([`src/gpu/AGENTS.md`](src/gpu/AGENTS.md), "Switching models without
+restarting").  A path that is unreadable, not a container, or not a chat model is
 refused **before** the
 current model is released -- the header and the metadata are enough to decide that
 -- so a typo costs nothing.  There is no capacity pre-check: the kernel's free-CMA

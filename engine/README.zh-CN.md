@@ -124,6 +124,8 @@ GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
 
 q4 是内存模式，身份类回答明显更弱。
 
+### TinyChat15M
+
 TinyChat15M 是 llama-2 chat 格式的 15M 模型，不是补全模型：容器自带
 `templates/llama2_chat.jinja`，`--chat` 会渲染 `[INST] ... [/INST]`，回复是对话形式。
 2026-11-02 那条"tokenizer/prompt 配对"说明，实际是缺模板 + 用了普通补全提示词；
@@ -140,7 +142,8 @@ TinyChat15M 是 llama-2 chat 格式的 15M 模型，不是补全模型：容器�
 
 `/model PATH`：后者在
 不重建 GL 上下文的前提下换一个容器（板上上下文 4.23 s + 13 个程序链接 1.89 s 是省下来的
-那部分，见 `docs/benchmarks.md`）。权重、分词器、聊天模板和 session 的 target 会被替换，
+那部分，对照读一次容器 6.12 s、上传 2.99 s，见
+[`src/gpu/AGENTS.md`](src/gpu/AGENTS.md) "Switching models without restarting"）。权重、分词器、聊天模板和 session 的 target 会被替换，
 已编译程序保留，对话历史清空。路径不可读、不是容器、或不是 chat 模型的情况在**释放当前模型之前**
 就被拒绝（只读头部和元数据就够了），所以打错路径不用付代价。这里没有容量预检：内核报的 free CMA
 并不是新场景真正能拿到的量，桌面内核又没有 CMA，装不下的容器由上传阶段发现，而不是靠猜。精度与模板类型都可以换（q8 <-> q4 <-> i16、dense <-> hybrid），
@@ -447,6 +450,5 @@ python3 server/server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.k
 
 `SIGINT`/`SIGTERM` 只设置标志，不在信号处理里销毁 EGL。
 当前 GPU 调用/层/token 完成后，再 `glFinish()` 并正常销毁 EGL。
-chat 模式下一次 Ctrl-C 放弃当前行、保留会话；连续第二次才退出（`Ctrl-D` 或
-`/exit` 立即退出）。
-chat 模式下 Ctrl+C 停止当前轮并回到提示符；在提示符处 Ctrl+C 退出。
+chat 模式下 Ctrl+C 停止当前轮并回到提示符；在提示符处，一次 Ctrl-C 放弃当前行、
+保留会话，连续第二次才退出（`Ctrl-D` 或 `/exit` 立即退出）。
