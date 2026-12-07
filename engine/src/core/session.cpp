@@ -506,13 +506,14 @@ vector<float> Session::embedding(int token, bool exact_f32){
         auto q = [&](float v) { return f32 ? v : quantize_act_f(v); };
         if (m_.has_i16_emb) {
             float s = m_.emb_scale[token];
+            const int16_t* e = m_.emb_i16_ptr();
             for (int i = 0; i < m_.dim; ++i)
-                x[i] = q((float)m_.emb_i16[(size_t)token * m_.dim + i] * s);
+                x[i] = q((float)e[(size_t)token * m_.dim + i] * s);
         } else if (m_.has_q6_emb) {
             // q6 row: 4-bit low plane, 2-bit high plane, both row-major.
             const float s = m_.emb_scale[token];
-            const uint8_t* lo = m_.emb_q6_lo.data() + (size_t)token * (m_.dim / 2);
-            const uint8_t* hi = m_.emb_q6_hi.data() + (size_t)token * (m_.dim / 4);
+            const uint8_t* lo = m_.emb_q6_lo_ptr() + (size_t)token * (m_.dim / 2);
+            const uint8_t* hi = m_.emb_q6_hi_ptr() + (size_t)token * (m_.dim / 4);
             for (int i = 0; i < m_.dim; ++i) {
                 const int lb = (i & 1) ? (lo[i / 2] >> 4) : (lo[i / 2] & 15);
                 const int hb = (hi[i / 4] >> (2 * (i & 3))) & 3;
@@ -522,8 +523,9 @@ vector<float> Session::embedding(int token, bool exact_f32){
             }
         } else if (m_.has_q8_emb) {
             float s = m_.emb_scale[token];
+            const int8_t* e = m_.emb_q8_ptr();
             for (int i = 0; i < m_.dim; ++i)
-                x[i] = q((float)m_.emb_q8[(size_t)token * m_.dim + i] * s);
+                x[i] = q((float)e[(size_t)token * m_.dim + i] * s);
         } else {
             for (int i = 0; i < m_.dim; ++i)
                 x[i] = q(m_.emb_f32[(size_t)token * m_.dim + i]);

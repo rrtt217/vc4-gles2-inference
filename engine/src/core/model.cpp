@@ -91,7 +91,7 @@ bool Model::load(const string& path){
             };
             head("qkv0", qkv.empty() ? Mat() : qkv[0]);
             head("w2_0", w2.empty() ? Mat() : w2[0]);
-            if (has_q8_emb) cerr << "DUMP emb0 [" << (int)emb_q8[0] << " " << (int)emb_q8[1] << "] es0=" << emb_scale[0] << "\n";
+            if (has_q8_emb) cerr << "DUMP emb0 [" << (int)emb_q8_ptr()[0] << " " << (int)emb_q8_ptr()[1] << "] es0=" << emb_scale[0] << "\n";
             cerr << "DUMP rms_att0=" << (rms_att.empty() ? 0.0f : rms_att[0]) << " theta=" << rope_theta << " half=" << rope_half << " qk=" << qk_norm << "\n";
     }
     if (borrow_ && ok) {
@@ -167,6 +167,16 @@ void Model::drop_pages(const void* p, size_t bytes){
         const char* base = (const char*)map_;
         const char* q = (const char*)p;
         if (q < base || q >= base + map_size_) return;
+        // The borrowed embedding is the one range the host still reads after
+        // the upload -- one row a token -- and the logits tiles are views into
+        // it, so their drop would take it with them.  Leave it to the kernel:
+        // page cache it reclaims under pressure is the whole point of borrowing
+        // it, and forcing it out here would put an SD read in every token.
+        if (emb_ext) {
+                const char* e0 = (const char*)emb_ext;
+                const char* e1 = e0 + emb_ext_bytes;
+                if (q < e1 && q + bytes > e0) return;
+        }
         const uint64_t page = 4096;
         uint64_t off = (uint64_t)(q - base) & ~(page - 1);
         uint64_t end = ((uint64_t)(q - base) + (uint64_t)bytes + page - 1) & ~(page - 1);
@@ -215,8 +225,27 @@ void Model::prefetch(const Mat& m){
 }
 
 void Model::release_map(){
-    if (map_) munmap(map_, map_size_);
-    map_ = nullptr; map_size_ = 0;
+    if (map_) {
+        if (emb_ext && emb_ext_bytes) {
+            // Keep exactly the borrowed embedding mapped: every other tensor is
+            // in a texture by now, but the host reads one row of the embedding
+            // per token for the rest of the run.  Unmapping the two sides
+            // leaves a range the destructor still owns.
+            const uint64_t page = 4096;
+            const char* base = (const char*)map_;
+            const uint64_t rel = (uint64_t)((const char*)emb_ext - base);
+            const uint64_t off = rel & ~(page - 1);
+            uint64_t end = (rel + emb_ext_bytes + page - 1) & ~(page - 1);
+            if (end > (uint64_t)map_size_) end = (uint64_t)map_size_;
+            if (off > 0) munmap(map_, (size_t)off);
+            if (end < (uint64_t)map_size_) munmap((void*)(base + end), (size_t)(map_size_ - end));
+            map_ = (void*)(base + off);
+            map_size_ = (size_t)(end - off);
+        } else {
+            munmap(map_, map_size_);
+            map_ = nullptr; map_size_ = 0;
+        }
+    }
     if (fd_ >= 0) { close(fd_); fd_ = -1; }
     auto clear = [](vector<Mat>& v){
         for (auto& m : v) {
@@ -599,19 +628,24 @@ void Model::apply_precision(const string& layers_spec, const string& parts_spec)
             return false;
         };
         if (has_part("emb") && has_i16_emb) {
-            emb_q8.resize(emb_i16.size());
+            const int16_t* src = emb_i16_ptr();
+            emb_q8.resize((size_t)vocab * dim);
             for (int row = 0; row < vocab; ++row) {
                 float mx = 0;
-                for (int i = 0; i < dim; ++i) mx = max(mx, fabsf((float)emb_i16[(size_t)row * dim + i] * emb_scale[row]));
+                for (int i = 0; i < dim; ++i) mx = max(mx, fabsf((float)src[(size_t)row * dim + i] * emb_scale[row]));
                 if (mx == 0) mx = 1;
                 float s = mx / 127.0f;
                 for (int i = 0; i < dim; ++i) {
-                    long q = lrintf(((float)emb_i16[(size_t)row * dim + i] * emb_scale[row]) / s);
+                    long q = lrintf(((float)src[(size_t)row * dim + i] * emb_scale[row]) / s);
                     emb_q8[(size_t)row * dim + i] = (int8_t)max(-127L, min(127L, q));
                 }
                 emb_scale[row] = s;
             }
-            emb_i16.clear(); has_i16_emb = false; has_q8_emb = true;
+            // The rewritten plane owns its bytes; the borrowed i16 range is
+            // dead, so release_map() may unmap the whole container again.
+            emb_i16.clear(); emb_i16_ext = nullptr;
+            emb_ext = nullptr; emb_ext_bytes = 0;
+            has_i16_emb = false; has_q8_emb = true;
         }
         auto convert = [&](Mat& m) {
             if (m.type == WeightType::INT8) return;
@@ -1248,10 +1282,17 @@ bool Model::read_tables() {
                                 if (getenv("MMCF_DEBUG"))
                                         cerr << "MMCF q6 emb rows " << r.rows << " cols " << r.cols
                                              << " bytes " << r.bytes << " nlo " << nlo << "\n";
-                                emb_q6_lo.resize(nlo);
-                                emb_q6_hi.resize(nhi);
-                                memcpy(emb_q6_lo.data(), fbase_ + data_off_ + r.off, nlo);
-                                memcpy(emb_q6_hi.data(), fbase_ + data_off_ + r.off + nlo, nhi);
+                                const uint8_t* src = fbase_ + data_off_ + r.off;
+                                if (borrow_) {
+                                        emb_q6_lo_ext = src;
+                                        emb_q6_hi_ext = src + nlo;
+                                        emb_ext = src; emb_ext_bytes = nlo + nhi;
+                                } else {
+                                        emb_q6_lo.resize(nlo);
+                                        emb_q6_hi.resize(nhi);
+                                        memcpy(emb_q6_lo.data(), src, nlo);
+                                        memcpy(emb_q6_hi.data(), src + nlo, nhi);
+                                }
                                 has_q6_emb = true;
                                 break;
                         }
@@ -1259,8 +1300,17 @@ bool Model::read_tables() {
                                 cerr << "mmcf: embedding dtype " << (int)r.dtype << "\n";
                                 return false;
                         }
-                        emb_q8.resize((size_t)r.rows * r.cols);
-                        memcpy(emb_q8.data(), fbase_ + data_off_ + r.off, emb_q8.size());
+                        {
+                                const size_t n = (size_t)r.rows * r.cols;
+                                const uint8_t* src = fbase_ + data_off_ + r.off;
+                                if (borrow_) {
+                                        emb_q8_ext = (const int8_t*)src;
+                                        emb_ext = src; emb_ext_bytes = n;
+                                } else {
+                                        emb_q8.resize(n);
+                                        memcpy(emb_q8.data(), src, n);
+                                }
+                        }
                         has_q8_emb = true;
                         break;
                 }
@@ -1271,8 +1321,17 @@ bool Model::read_tables() {
                 case 6: as_f32(r, q_norm); break;
                 case 7: as_f32(r, k_norm); break;
                 case 8:    // int16 embedding (the i16 containers)
-                        emb_i16.resize((size_t)r.rows * r.cols);
-                        memcpy(emb_i16.data(), fbase_ + data_off_ + r.off, emb_i16.size() * 2);
+                        {
+                                const size_t n = (size_t)r.rows * r.cols;
+                                const uint8_t* src = fbase_ + data_off_ + r.off;
+                                if (borrow_) {
+                                        emb_i16_ext = (const int16_t*)src;
+                                        emb_ext = src; emb_ext_bytes = n * 2;
+                                } else {
+                                        emb_i16.resize(n);
+                                        memcpy(emb_i16.data(), src, n * 2);
+                                }
+                        }
                         has_i16_emb = true;
                         break;
                 case 0x10: if (layer < layers) as_mat(r, layers_qkv[layer]); break;
@@ -1851,7 +1910,8 @@ bool Model::read_tables() {
                 cerr << "MMCF qkv[0]=" << qkv[0].rows << "x" << qkv[0].cols << " scale=" << qkv[0].scale
                      << " prebiased=" << qkv[0].prebiased << " w2[0]=" << w2[0].rows << "x" << w2[0].cols
                      << " logits=" << logits_tiles.size() << " " << logits_tiles[0].rows << "x" << logits_tiles[0].cols
-                     << " emb=" << emb_q8.size() << " embs=" << emb_scale.size() << "\n";
+                     << " emb=" << (emb_q8_ext ? emb_ext_bytes : emb_q8.size())
+                     << " embs=" << emb_scale.size() << "\n";
                 if (is_rwkv())
                         cerr << "MMCF rwkv arch=" << rwkv.arch << " head=" << rwkv.head_size
                              << " r_w/a/v/g=" << rwkv.r_w << "/" << rwkv.r_a << "/"
@@ -1879,15 +1939,17 @@ bool Model::read_tables() {
                         m.rows = rows; m.cols = dim;
                         m.type = WeightType::INT6;
                         m.scale = unit;
-                        m.ext6_lo = emb_q6_lo.data() + (size_t)st * (dim / 2);
-                        m.ext6_hi = emb_q6_hi.data() + (size_t)st * (dim / 4);
+                        m.ext6_lo = emb_q6_lo_ptr() + (size_t)st * (dim / 2);
+                        m.ext6_hi = emb_q6_hi_ptr() + (size_t)st * (dim / 4);
                         m.row_scale.assign(emb_scale.begin() + st, emb_scale.begin() + st + rows);
                         for (float& f : m.row_scale) f /= unit;
                         logits_tiles.push_back(std::move(m));
                 }
                 if (getenv("MMCF_DEBUG"))
                         cerr << "MMCF q6 tiles " << logits_tiles.size() << " unit " << unit
-                             << " lo " << emb_q6_lo.size() << " hi " << emb_q6_hi.size() << "\n";
+                             << " emb " << (emb_q6_lo_ext ? emb_ext_bytes
+                                                          : emb_q6_lo.size() + emb_q6_hi.size())
+                             << (emb_q6_lo_ext ? " B borrowed" : " B owned") << "\n";
         }
         if (logits_tiles.empty() && has_q8_emb && !emb_scale.empty()) {
                 float unit = 0.0f;
@@ -1904,7 +1966,7 @@ bool Model::read_tables() {
                         m.type = WeightType::INT8;
                         m.scale = unit;
                         m.prebiased = false;   // the embedding body stays signed
-                        m.ext8 = emb_q8.data() + (size_t)st * dim;
+                        m.ext8 = emb_q8_ptr() + (size_t)st * dim;
                         m.row_scale.assign(emb_scale.begin() + st,
                                            emb_scale.begin() + st + rows);
                         for (float& f : m.row_scale) f /= unit;
