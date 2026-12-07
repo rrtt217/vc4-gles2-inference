@@ -126,8 +126,17 @@ def check_index():
     return bad
 
 
-# A row whose first cell is `NAME=...`: that is how test-hooks.md lists a switch.
-TEST_HOOK = re.compile(r"^\|\s*`([A-Z][A-Z0-9_]{2,})=", re.M)
+# A switch name in a table row's first cell (`| `NAME`` or `| `NAME=1``) or in
+# a prose bullet (``- `NAME=1` ``).  The generated inventory puts the value in
+# the *second* cell (`| `KV_VSTEP` | `=1` | ...`), so a pattern that requires `=`
+# in the first cell matches only the legacy-rename table -- three names, all of
+# them unconditionally in the reader set -- and can never fail.  That is how
+# `RWKV_GPU_DBG`, `FFN_NOFLUSH` and `CONV_PROF` survived in documents.
+TEST_HOOK = re.compile(
+    r"^\|\s*`([A-Z][A-Z0-9_]{2,})(?:=[^`]*)?`"      # a table row's first cell
+    r"|^[-*]\s+`([A-Z][A-Z0-9_]{2,})=([^`]*)`",    # a prose bullet
+    re.M,
+)
 
 # Environment variables read by something that is not this engine (the driver, the
 # linker, Mesa).  They are legitimately documented here.
@@ -138,24 +147,30 @@ def check_doc_to_source():
     hooks = ROOT / "docs/test-hooks.md"
     if not hooks.exists():
         return 0
-    src = " ".join(p.read_text(encoding="utf-8", errors="replace")
-                   for p in (ROOT / "engine/src").rglob("*.cpp"))
     # A switch is read through `getenv("X")`, through one of the common.h
     # helpers, or through the switch registry's own accessors (sw_enum("ACT")).
     # The registry's reader set is the same definition, so use it instead of a
-    # second regex: this direction exists to catch a *stale* name, and a name
-    # the registry knows as a legacy spelling (ACT8, KV_PACK, RES_PACK) is not
-    # stale -- it is documented on purpose, next to the axis that replaced it.
+    # second regex over engine/src.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import switch_registry as reg
-    read = set(reg.reads()) | {l for l, _, _, _ in reg.load()[1]}
+    # A documented name is fine if the registry knows it, at any status: a
+    # Retired row is documented on purpose, and `check_switches.py` is what
+    # refuses a retired name being *read* again.  What this direction exists to
+    # catch is a name in no registry row and read by no source -- which is what
+    # `RWKV_GPU_DBG`, `FFN_NOFLUSH` and `CONV_PROF` were.
+    known = set(reg.reads()) | {l for l, _, _, _ in reg.load()[1]}
     for r in reg.load()[0]:
-        read |= set(r.aliases)
+        known.add(r.name)
+        known |= set(r.aliases)
     bad = 0
-    for name in sorted(set(TEST_HOOK.findall(hooks.read_text(encoding="utf-8")))):
-        if name in NOT_ENGINE_SWITCHES or name in read or EXTERNAL_SWITCH.match(name):
+    # findall returns a 3-tuple per match; group 3 is the bullet's *value*
+    # (`- `RES=i16|i24`` -> `i16|i24`), so take the name from group 1 or 2 only.
+    names = {m[0] or m[1] for m in TEST_HOOK.findall(hooks.read_text(encoding="utf-8"))}
+    for name in sorted(names):
+        if name in NOT_ENGINE_SWITCHES or name in known or EXTERNAL_SWITCH.match(name):
             continue
-        bad += fail("docs/test-hooks.md documents %s, but no engine/src file reads it" % name)
+        bad += fail("docs/test-hooks.md documents %s, but it is in no switch-registry "
+                    "row and no engine/src file reads it" % name)
     return bad
 
 
