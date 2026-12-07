@@ -300,13 +300,14 @@ std::string dump_escape(const std::string& t);
 long long proc_meminfo_kb(const char* key);
 
 // A one-line progress bar on stderr for the waits a start or a turn spends time
-// in: uploading the weights, prefilling a prompt, a --ppl run's windows.  Off
-// unless stderr is a terminal, so a pipe, the worker protocol and the regression
-// scripts never see a '\r' or half a line -- and off when SHADER_TIME is set,
-// whose STARTUP lines are grep targets.  The engine owns exactly one (g_progress):
-// the shader links run *inside* a prefill, from gpu_prog.cpp, and count
-// themselves on it as a side figure -- a local instance would draw a bar that
-// never showed them.
+// in: uploading the weights, precompiling shaders, prefilling a prompt, a --ppl
+// run's windows.  Off unless stderr is a terminal, so a pipe, the worker
+// protocol and the regression scripts never see a '\r' or half a line -- and
+// off when SHADER_TIME is set, whose STARTUP lines are grep targets.  The engine
+// owns exactly one (g_progress): startup precompilation drives an open
+// "shaders" phase (`begin_open`), while lazy shader links inside a prefill or
+// --ppl run count themselves on the active phase as a side figure -- a local
+// instance would draw a bar that never showed them.
 //
 // A phase has to last kShowAfterMs before the first line is drawn: a two-token
 // prefill on a desktop is ~30 ms, and a bar that appears and erases for 30 ms is
@@ -355,6 +356,7 @@ class ProgressScope {
 public:
         ProgressScope(const char* what, uint64_t total);                     // bytes, in MB
         ProgressScope(const char* what, uint64_t total, const char* unit);   // whole units
+        ProgressScope(const char* what, const char* unit);                   // open count (no total)
         ~ProgressScope() { g_progress.end(); }
         ProgressScope(const ProgressScope&) = delete;
         ProgressScope& operator=(const ProgressScope&) = delete;

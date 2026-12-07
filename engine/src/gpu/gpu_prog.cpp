@@ -37,6 +37,8 @@ bool q4_inline(const char* name){
     return false;
 }
 
+bool GPU::q4_inline_stage(const char* name){ return q4_inline(name); }
+
 bool GPU::shader_time_on(){
         static const bool on = env_set("SHADER_TIME");
         return on;
@@ -232,11 +234,8 @@ GLuint GPU::link_program(const string& fs_in){
                     count, shader_time_ms(), ms, fs.size(),
                     (size_t)std::hash<string>{}(fs), g_prog_key.c_str(), total);
         }
-        // The progress bar's side count.  Links are lazy: they happen inside the
-        // first forward pass, so the only honest figure is how many have been
-        // made (the set is whatever that pass touches, which no table states).
-        // On the board this is a second and a half of the first token's prefill,
-        // and it was invisible -- the bar sat at 0% while it ran.
+        // Progress bar accounting: drives the open "shaders" phase during
+        // precompilation, or bumps the lazy link side count inside prefill/ppl.
         g_progress.side_bump("shaders");
         return p;
     }

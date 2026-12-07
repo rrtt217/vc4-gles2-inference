@@ -436,6 +436,29 @@ void GPU::reset_targets(){
         ffn_pair_a_ = Target();
         ffn_pair_b_ = Target();
         probe_ = Target();
+        p2d_h_a_ = Target();
+        p2d_h_b_ = Target();
+        p2d_rms_part_ = Target();
+        p2d_rms_stat_ = Target();
+        p2d_xb_ = Target();
+        p2d_qkv_ = Target();
+        p2d_qscale_ = Target();
+        p2d_qrot_ = Target();
+        p2d_scores_ = Target();
+        p2d_stats_ = Target();
+        p2d_att_out_ = Target();
+        p2d_ffn_a_ = Target();
+        p2d_ffn_b_ = Target();
+        p2d_hc_a_ = Target();
+        p2d_hc_b_ = Target();
+        p2d_bf_c_ = Target();
+        p2d_router_ = Target();
+        p2d_conv_b_ = Target();
+        p2d_conv_c_ = Target();
+        p2d_conv_x_ = Target();
+        p2d_conv_g_ = Target();
+        p2d_conv_cv_ = Target();
+        p2d_conv_y_ = Target();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model
         // will bind: `init_persistent()` is skipped for a v5 container (it has no
@@ -445,6 +468,7 @@ void GPU::reset_targets(){
         // `rms_final_tex_`, and `rope_tex_` is `rope_parts_[0]`, which this list
         // clears underneath it.
         hidden_in_ = hidden_in_w_ = 0;
+        probe_zero_tex_ = 0;
         rms_final_tex_ = 0;
         rope_tex_ = 0;
         conv_state_.clear();
@@ -458,6 +482,12 @@ void GPU::reset_targets(){
         v_parts_.clear();
         stats_gmax_ = Target();
         v_fold_tmp_ = Target();
+        p2d_score_parts_.clear();
+        p2d_stats_parts_.clear();
+        p2d_v_parts_.clear();
+        p2d_stats_gmax_ = Target();
+        p2d_v_fold_tmp_ = Target();
+        p2d_v_fold_tmp2_ = Target();
         v_fold_tmp2_ = Target();
         att_nseg_ = 1;
         att_seg_ = 0;

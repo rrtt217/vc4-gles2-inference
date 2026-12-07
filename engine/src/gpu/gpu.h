@@ -190,6 +190,11 @@ public:
     // the SwiGLU output is written *2^-hs and w2's scale was already folded by
     // 2^hs in Model::apply_hidden_scale().  hs = 0 is the historical path.
     GLuint ffn_split(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
+    // `row0` is the batch row the draw starts at: a MoE layer runs one expert's
+    // FFN on the rows its bucket owns, which are contiguous after the router's
+    // permutation (PREFILL_2D).
+    GLuint ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden, int H, int n,
+                        int hs = 0, int row0 = 0);
     GLuint ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
@@ -210,6 +215,9 @@ public:
                            Target& out, XFormat xf);
     void ffn_split_chunked(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                            GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
+    void ffn_split_chunked_2d(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
+                              GLuint x, int n1, int n2, int H, int n, GLuint& ha, GLuint& hb,
+                              int hs = 0, int row0 = 0);
     void ffn_chunked_t3(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                         GLuint x, int n1, int n2, GLuint& ha, GLuint& hb, int hs = 0);
     void ffn_chunked_fused_i8(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
@@ -354,6 +362,48 @@ public:
     Target& v5_h(int b, int n);
     Target& grp_tmp();
     Target& grp_w2a();
+    Target& p2d_h_a() { return p2d_h_a_; }
+    Target& p2d_h_b() { return p2d_h_b_; }
+    Target& p2d_hc_a() { return p2d_hc_a_; }
+    Target& p2d_hc_b() { return p2d_hc_b_; }
+    Target& p2d_bf_c() { return p2d_bf_c_; }
+    Target& p2d_router() { return p2d_router_; }
+
+    // Long context: a 2D prefill batch writes one KV/VS slice, so the session
+    // splits a group at the slice boundary and hands each part a pos0 inside its
+    // slice.
+    int att_seg_len() const { return att_seg_ > 0 ? att_seg_ : (1 << 30); }
+    int att_seg_of(int pos) const { return seg_of(pos); }
+    int att_seg_off(int pos) const { return seg_off(pos); }
+    bool att_seg_split() const { return seg_split(); }
+
+    GLuint upload_hidden_2d(const vector<vector<float>>& xs, int H);
+    GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
+    GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
+    void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
+                       int H, int n, int row0 = 0);
+    // The projection-only draw of the 2D matvec family (no residual add): the
+    // three LFM2 in_proj slices of a conv layer, which the serial path draws
+    // through matvec_to/`draw`.  One value a texel in PROJ, like `draw`.
+    void matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out);
+    // The projection's read-back form over a W x H batch: the router of a MoE
+    // layer, one row an expert, H rows the batch.  Same store and same decode as
+    // matvec_from(), so the host sees the routing decision the serial path sees.
+    vector<float> matvec_from_2d(const Mat& m, GLuint x, int H, int n, Target& out);
+    // Copy row `map[y]` of `src` into row y of `dst` (`y < n`).  A raw texel
+    // copy: the residual stream's and the FFN input's formats are reordered
+    // without being decoded (PREFILL_2D's MoE expert bucketing).  `tw` is the
+    // texel width of both targets.
+    void permute_rows_2d(GLuint src, Target& dst, int tw, int H, int n, const int* map);
+    // The conv block of a hybrid model over a W x B batch (PREFILL_2D): the
+    // gates and the convolution shift along the batch axis, the state keeps the
+    // batch's last two positions.
+    GLuint conv_mul_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int H, int n, Target& out);
+    GLuint conv3_2d(GLuint s0, GLuint s1, GLuint g, GLuint ktex, int H, int n, Target& out);
+    void conv_col_2d(GLuint src, int H, int row, Target& out);
+    GLuint conv_block_2d(const Mat& in_b, const Mat& in_c, const Mat& in_x,
+                         const Mat& out_proj, GLuint xb, GLuint residual,
+                         int layer, int H, int n, Target& out);
 
     void init_persistent(int dim, int layers, const vector<float>& rms_att,
                         const vector<float>& rms_ffn, const vector<float>& rms_final);
@@ -517,6 +567,25 @@ public:
     // How many programs this context has compiled.  A model swap keeps them, so
     // this is the quantity that makes the second start cheaper than the first.
     size_t program_count() const { return programs_.size(); }
+    static bool q4_inline_stage(const char* name);
+    // Startup precompilation (M3c): compile every shader program the current
+    // configuration will touch so the first decode/prefill token pays 0 links.
+    void precompile_rmsnorm(bool p2d);
+    void precompile_qkv(const Mat& qkv, bool p2d);
+    void precompile_attention(int p2d_H);
+    void precompile_conv(bool p2d);
+    void precompile_conv_skip();
+    void precompile_matvec_to(const Mat& m, bool p2d);
+    void precompile_matvec_add(const Mat& m, XFormat xf, bool p2d);
+    void precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs);
+    void precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs);
+    void precompile_ffn_fused_gate(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_pair(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_serial(const Mat& w1, const Mat& w3, int hidden, int hs);
+    void precompile_ffn_fused_w13(const Mat& w13, int hidden, int hs, bool pair);
+    void precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs, XFormat in_fmt);
+    void precompile_perm_row_2d(int tw, int H);
+    void precompile_logits(const vector<Mat>& tiles);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
     void set_rms_eps(float e, bool stated) { rms_eps_ = e > 0.0f ? e : 1e-5f; rms_eps_stated_ = stated; }
@@ -547,6 +616,25 @@ private:
     }
     GLuint x_q8(int rows, int cols, bool wrow = false);
     GLuint x_q8_batch(int rows, int cols, bool wrow);
+    GLuint x_q8_2d(int rows, int cols, bool wrow = false);
+    GLuint x_i4_2d(int rows, int cols, bool fmt4 = false);
+    GLuint x_i16_2d(int rows, int cols, XFormat proj);
+    GLuint x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow);
+    GLuint x_q8_pair_swiglu_2d(int rows, int cols, bool wrow = false, int hs = 0);
+    GLuint x_i4_pair_swiglu_2d(int rows, int cols, int hs = 0, bool fmt4 = false);
+    GLuint x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool bias = false);
+    GLuint x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_perm_row_2d(int tw, int H);
+    GLuint x_rms_split_2d();
+    GLuint x_rms_reduce_2d();
+    GLuint x_rms_norm_2d(bool use_eps_uniform);
+    GLuint x_kv_rope_2d(int segk = 0);
+    GLuint x_vscale_2d();
+    GLuint x_qnorm_2d();
+    GLuint x_qrot_2d(int segk = 0);
+    GLuint x_score_2d(int qb, bool q_from_qkv = false, int segk = 0);
+    GLuint x_stats_2d(int qb, int segk = 0);
+    GLuint x_v_2d(int qb, int segk = 0);
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
@@ -574,7 +662,7 @@ private:
     GLuint x_rms_reduce();
     GLuint x_rms_norm(bool use_eps_uniform);
     GLuint x_v(int segk = 0, bool accumulate = false);
-    GLuint x_v_fold(int n, bool accumulate = false);
+    GLuint x_v_fold(int n, bool accumulate = false, bool p2d = false);
     GLuint x_vscale();
     GLuint x_kv_rope(int segk = 0);
     GLuint x_qnorm();
@@ -841,6 +929,31 @@ private:
     // of a v5 row is the activation stream.
     vector<Target> v5_h_;
     Target grp_tmp_, grp_w2a_;
+    // Tier 2 full-layer 2D height-batched prefill (PREFILL_2D=2|4|8).
+    Target p2d_h_a_, p2d_h_b_;
+    Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
+    Target p2d_qkv_, p2d_qscale_, p2d_qrot_, p2d_scores_, p2d_stats_, p2d_att_out_;
+    // Long context + 2D prefill: a batch lives inside one KV slice, but the
+    // attention it runs scans every slice up to its own, so those passes need a
+    // grid, a (max,sum) pair and a value partial a slice -- one row a query --
+    // and a folded per-row max.  A one-slice session keeps using the three
+    // single targets above.
+    vector<Target> p2d_score_parts_, p2d_stats_parts_, p2d_v_parts_;
+    Target p2d_stats_gmax_;
+    // The 2D value fold's ping-pong pair, used only when there are more slices
+    // than texture units (the one-row fold's rule, one row a query).
+    Target p2d_v_fold_tmp_, p2d_v_fold_tmp2_;
+    Target p2d_ffn_a_, p2d_ffn_b_;
+    // The MoE 2D prefill's reordered scratch (PREFILL_2D on a routed model):
+    // `hc_a`/`hc_b` hold the residual stream with the batch's rows grouped by
+    // expert (and ping-pong through the two FFN chunks' adds), `bf_c` the FFN
+    // input in the same order, and `router` the batch's router logits (one row
+    // an expert, read back to route on the host).
+    Target p2d_hc_a_, p2d_hc_b_, p2d_bf_c_, p2d_router_;
+    // The hybrid (LFM2) conv block in 2D (PREFILL_2D): the three in_proj row
+    // slices (B, C, x), the gate B*x whose rows are the layer's x[pos0..], the
+    // convolution's result, and the second gate C*cv.
+    Target p2d_conv_b_, p2d_conv_c_, p2d_conv_x_, p2d_conv_g_, p2d_conv_cv_, p2d_conv_y_;
     vector<GLuint> grp_in_;
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;
@@ -933,6 +1046,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     vector<GLuint> q_norm_tex_, k_norm_tex_;
     GLuint vbo_ = 0;
     Target probe_;
+    GLuint probe_zero_tex_ = 0;
     string renderer_;
 
     // ---- RWKV-7 GPU scene (P6) -------------------------------------------
@@ -1148,6 +1262,22 @@ private:  // matvec input (qkv/wo/gate/logits)
     void att_probs(int pos);
 
     void att_v(int layer, int pos, GLuint kv = 0);
+    void att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n);
+    void kv_vscale_2d(int layer, int pos0, int n, int H);
+    void kv_rope_write_2d(int layer, int pos0, int n, int H);
+    void att_scores_2d(int layer, int pos0, int n, int H);
+    void att_stats_2d(int pos0, int n, int H);
+    void att_v_2d(int layer, int pos0, int n, int H);
+    // The per-slice 2D planes: the score grid, the (max,sum) pair and the value
+    // partial of slice k, all one row a query (docs/long-context.md §6).
+    Target& p2d_score_part(int k, int H);
+    Target& p2d_stats_part(int k, int H);
+    Target& p2d_v_part(int k, int H);
+    // The H-row forms of the two folds: `used` slices of `rows` queries each.
+    void att_stats_fold_2d(int used, int rows, bool final);
+    void att_v_fold_2d(int used, int rows, int H, int w);
+    GLuint ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
+                                    int H, int n, Target& out, int hs, int row0 = 0);
 
     // Parallel sum of squares: the serial version is one fragment looping DIM
     // times, so every iteration pays full texture latency (~3.5 ms per call).

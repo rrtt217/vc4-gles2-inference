@@ -185,17 +185,20 @@ template, rms eps), the context usage, available memory and the SoC temperature
 when the board has one -- not CmaFree, which is not the budget a GL scene gets.  After each turn a one-line summary goes to stderr at a terminal --
 `[8 tok  108.1 tok/s  0.55 s prefill  ctx 39/256]` -- and the phases that would
 otherwise show nothing on screen draw one bar on that line instead: loading a
-container, a prompt's prefill, `--build-prefix-cache`, and a `--ppl` run.
+container, startup/`/model` shader precompilation, a prompt's prefill,
+`--build-prefix-cache`, and a `--ppl` run.
 
 ```
 [upload  45% ############------------   27.1/  60.9 MB    3.4 s]
+[shaders      24 prg    6.4 s]
 [prefill 63% #######################-   397/   397 tok    5.0 s  shaders 20]
 [ppl           7 win    5.7 s]
 ```
 
-The prefill bar's `shaders` count is how many program links that pass paid for:
-links are lazy, so they land inside the first prefill (1.89 s of it on the board)
-and the bar sat at 0% while they ran.  A phase that is over in under 150 ms never
+Startup/`/model` precompilation (`PRECOMPILE=1`, default on under `PREFILL_2D`)
+draws the open `shaders` line while linking; when links happen lazily during a
+turn (`PRECOMPILE=0` or `PREFILL_2D=0`), they increment the `shaders` side count
+on the `prefill` bar instead.  A phase that is over in under 150 ms never
 draws -- a two-token prefill on a desktop would only blink.  All of it is off
 when stderr is not a terminal, and off under `SHADER_TIME`, whose `STARTUP` lines
 are grep targets.

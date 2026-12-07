@@ -235,26 +235,77 @@ string rms_stats_reduce() {
         "gl_FragColor=S_ST(s);}";
 }
 
+static string rms_y1_row(XFormat rf, const string& rw, const string& row_expr) {
+    switch (rf) {
+        case XFormat::I16_2:
+            return "#define YR1(T,I) ((((I)/2)*2)==(I) ? "
+                   "x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg) : "
+                   "x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).ba))\n";
+        case XFormat::I16_1:
+            return "#define YR1(T,I) x_i16(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg)\n";
+        case XFormat::I24_1:
+            return "#define YR1(T,I) x_q24(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::S24_1:
+            return "#define YR1(T,I) x_s24(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::F32:
+            return "#define YR1(T,I) x_f32(texture2D(T,vec2((float(I)+0.5)/(" + rw + ".0),(" + row_expr + "))))\n";
+        case XFormat::BF16:
+            return "#define YR1(T,I) ((((I)/2)*2)==(I) ? "
+                   "x_bf16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).rg) : "
+                   "x_bf16(texture2D(T,vec2((float((I)/2)+0.5)/(" + rw + ".0),(" + row_expr + "))).ba))\n";
+        case XFormat::I8_4:
+            return {};
+    }
+    return {};
+}
+
+string rms_stats_split_2d(int dim, XFormat residual) {
+    need_dim("rms_stats_split_2d", dim);
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, residual));
+    return head(residual) + x_residual_glsl(residual) +
+        "uniform sampler2D X;uniform float xh,yoff;"
+               + encs_glsl() + rms_y1_row(residual, RW, "ay") +
+        "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+        "int pid=int(gl_FragCoord.x);int per=(" + D + "+31)/32;"
+        "int i0=pid*per;float s=0.0;"
+        "for(int k=0;k<per;k++){int i=i0+k;if(i<" + D + "){"
+        "float v=YR1(X,i);s+=v*v;}}"
+        "gl_FragColor=S_ST(s);}";
+}
+
+string rms_stats_reduce_2d() {
+    return std::string("precision highp float;\n") +
+        "uniform sampler2D S;uniform float xh,yoff;" + encs_glsl() +
+        "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+        "float s=0.0;for(int p=0;p<32;p++){"
+        "s+=S_LD(texture2D(S,vec2((float(p)+0.5)/32.0,ay)));}"
+        "gl_FragColor=S_ST(s);}";
+}
+
 // One elementwise multiply of two conv-block activations, two values per
 // fragment.  A and B are not always the same width: the in_proj gate reads two
 // matvec outputs (24-bit, one value per texel), while the second gate reads a
 // matvec output and the convolution's result (q16, two values per texel).  The
 // decoder is chosen per operand, so an I16_2 side costs one fetch where a
 // 24-bit side costs two.
-static string mul_act_read(const char* tex, const char* var, XFormat f, int dim, int tw) {
+static string mul_act_read(const char* tex, const char* var, XFormat f, int dim, int tw,
+                           const string& row) {
     // GLSL for `vec2 var` = the two values at output texel q, in activation
     // units: an I16_2 texel already holds the pair, a one-value-per-texel store
-    // (the projection's i24 or f32) takes two fetches and no /256.
+    // (the projection's i24 or f32) takes two fetches and no /256.  `row` is
+    // the source's texture row -- "0.5" for the one-row serial operands, "ay"
+    // for a height-batched (PREFILL_2D) one, where each batch row is a position.
     const string TW = to_string(tw), AW = to_string(dim);
     if (f == XFormat::I16_2)
         return string("vec2 ") + var + "=x_i16pairq(texture2D(" + tex +
-               ",vec2((float(q)+0.5)/" + TW + ".0,0.5)))/256.0;";
+               ",vec2((float(q)+0.5)/" + TW + ".0," + row + ")))/256.0;";
     // Both operands can be the projection's, so the coordinate gets a
     // per-operand name.  x_projdec is that store's reader (i24 at 1/256, or the
     // f32 bit-cast under PROJ=f32) -- reading an f32 texel as i24 is noise.
     return string("vec2 ") + var + "=vec2(0.0);{float t=(float(2*q)+0.5)/" + AW + ".0;"
-                  + var + "=vec2(x_projdec(texture2D(" + tex + ",vec2(t,0.5))),"
-               "x_projdec(texture2D(" + tex + ",vec2(t+1.0/" + AW + ".0,0.5))));}";
+                  + var + "=vec2(x_projdec(texture2D(" + tex + ",vec2(t," + row + "))),"
+               "x_projdec(texture2D(" + tex + ",vec2(t+1.0/" + AW + ".0," + row + "))));}";
 }
 
 string mul_act(int dim, XFormat xf, XFormat af, XFormat bf) {
@@ -263,11 +314,26 @@ string mul_act(int dim, XFormat xf, XFormat af, XFormat bf) {
     // Output is the q16 pair the next matvec_add reads.  A 24-bit operand is
     // real-valued (x_i24q), so the product is real and x_st2 is the right store
     // for both mixes; an I16_2 operand is raw q16, hence the /256.
-    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af));
-    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf));
+    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af), "0.5");
+    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf), "0.5");
     return head(xf) + x_proj_glsl(af) + x_proj_glsl(bf) +
         "uniform sampler2D A,B;"
         "void main(){int q=int(gl_FragCoord.x);" + ra + rb +
+        "gl_FragColor=x_st2(av.x*bv.x,av.y*bv.y);}";
+}
+
+// The height-batched form of the same gate: one fragment a texel of one row of
+// the batch, both operands read at that row.  `xh` is the batch target's height
+// (the H of PREFILL_2D), the same uniform the 2D matvec family carries.
+string mul_act_2d(int dim, XFormat xf, XFormat af, XFormat bf) {
+    if (xf != XFormat::I16_2)
+        { fprintf(stderr, "shader mul_act_2d: the conv block is q16 only\n"); exit(2); }
+    const string ra = mul_act_read("A", "av", af, dim, x_texels(dim, af), "ay");
+    const string rb = mul_act_read("B", "bv", bf, dim, x_texels(dim, bf), "ay");
+    return head(xf) + x_proj_glsl(af) + x_proj_glsl(bf) +
+        "uniform sampler2D A,B;uniform float xh;"
+        "void main(){float ay=(float(int(gl_FragCoord.y))+0.5)/xh;"
+        "int q=int(gl_FragCoord.x);" + ra + rb +
         "gl_FragColor=x_st2(av.x*bv.x,av.y*bv.y);}";
 }
 
@@ -306,6 +372,76 @@ string copy_act(int dim, XFormat xf) {
         "uniform sampler2D A;"
         "void main(){int q=int(gl_FragCoord.x);"
         "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + to_string(tw) + "),0.5));}";
+}
+
+// The 2D form: the batch's height axis *is* the time axis, so fragment (q, b)
+// convolves channel pair 2q at position pos0+b.  Taps 1 and 2 read the batch's
+// own rows b-1 and b-2; at the bottom of the batch they read the two state
+// rows instead -- S1 holds x[pos0-1] and S0 x[pos0-2], exactly the values the
+// serial kernel's three-draw rotation leaves there -- so a batch of any height
+// sees the same history a token-at-a-time run would.  The rows above b are read
+// unconditionally and overwritten in those two cases: a fetch of a row outside
+// the batch is a clamp, and its value is discarded.
+string conv3_act_2d(int dim, XFormat xf) {
+    if (xf != XFormat::I16_2)
+        { fprintf(stderr, "shader conv3_act_2d: the conv block is q16 only\n"); exit(2); }
+    const int tw = x_texels(dim, xf);
+    const string TW = to_string(tw);
+    const string u = "vec2((float(q)+0.5)/float(" + TW + "),";
+    return head(xf) +
+        "uniform sampler2D S0,S1,G,K;uniform float xh;"
+        "void main(){int q=int(gl_FragCoord.x);int b=int(gl_FragCoord.y);"
+        "vec2 c=x_i16pairq(texture2D(G," + u + "(float(b)+0.5)/xh)));"
+        "vec2 bv=x_i16pairq(texture2D(G," + u + "(float(b)-0.5)/xh)));"
+        "vec2 av=x_i16pairq(texture2D(G," + u + "(float(b)-1.5)/xh)));"
+        "if(b==0){bv=x_i16pairq(texture2D(S1," + u + "0.5)));"
+        "av=x_i16pairq(texture2D(S0," + u + "0.5)));}"
+        "else if(b==1){av=x_i16pairq(texture2D(S1," + u + "0.5)));}"
+        // Row t of K holds tap t for channels 2q and 2q+1, the serial kernel's
+        // own layout; tap 0 is the oldest input (x[pos-2]).
+        "vec2 k0=x_i16pairq(texture2D(K," + u + "0.5/3.0)));"
+        "vec2 k1=x_i16pairq(texture2D(K," + u + "1.5/3.0)));"
+        "vec2 k2=x_i16pairq(texture2D(K," + u + "2.5/3.0)));"
+        "vec2 cv=(k0*av+k1*bv+k2*c)*0.00390625;"
+        "gl_FragColor=x_st2q(cv.x,cv.y);}";
+}
+
+// One row of a height-batched target into a one-row target: the state update
+// after a 2D conv batch (the batch's last two rows become the next batch's
+// history).  Raw bytes, like copy_act -- the state holds the gate's own q16
+// encoding, which is what the convolution reads back.
+string copy_row_2d(int dim, XFormat xf) {
+    const int tw = x_texels(dim, xf);
+    return head(xf) +
+        "uniform sampler2D A;uniform float yu;"
+        "void main(){int q=int(gl_FragCoord.x);"
+        "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + to_string(tw) + "),yu));}";
+}
+
+// A row permutation of a height-batched target: destination row `y` takes
+// source row `u_p<y>`.  PREFILL_2D's MoE prefill groups the batch by the
+// router's expert so that one expert's FFN can run on contiguous rows, and both
+// the residual stream and the FFN input have to be reordered for it.  A reorder
+// is not arithmetic: the store is a raw texel copy, like copy_row_2d, so the
+// bytes survive for every residual/activation format (and for a bit-cast f32
+// one, where decoding and re-encoding would not be the identity).
+//
+// Each destination row's source is a uniform rather than a one-row index
+// texture: ESSL 1.00 has no dynamic index into a uniform array, and the batch
+// height is a compile-time constant (PREFILL_2D = 2|4|8), so the chain is
+// emitted for exactly the rows a batch has and costs one compare a row.
+string perm_row_2d(int tw, int H) {
+    if (tw <= 0 || H < 2 || H > 8)
+        { fprintf(stderr, "shader perm_row_2d: %dx%d\n", tw, H); exit(2); }
+    const string TW = to_string(tw);
+    string s = "precision highp float;\nuniform sampler2D A;uniform float xh";
+    for (int i = 0; i < H; ++i) s += ",u_p" + to_string(i);
+    s += ";void main(){int q=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);"
+         "float s=u_p0;";
+    for (int i = 1; i < H; ++i)
+        s += "if(y==" + to_string(i) + ")s=u_p" + to_string(i) + ";";
+    s += "gl_FragColor=texture2D(A,vec2((float(q)+0.5)/float(" + TW + "),(s+0.5)/xh));}";
+    return s;
 }
 
 string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
@@ -372,6 +508,75 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
            (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
            (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
         "uniform sampler2D X,W,S;uniform float dummy;" + (use_eps_uniform ? "uniform float eps;" : string()) + body;
+}
+
+string rms_norm_2d(int dim, XFormat residual, XFormat out, bool fused_reduce,
+                   bool use_eps_uniform) {
+    need_dim("rms_norm_2d", dim);
+    const string eps_src = use_eps_uniform ? "eps" : "1e-5";
+    const string ss_read = fused_reduce
+        ? "float ss=0.0;for(int p=0;p<32;p++){"
+          "ss+=S_LD(texture2D(S,vec2((float(p)+0.5)/32.0,ay)));}"
+        : "float ss=S_LD(texture2D(S,vec2(0.5,ay)));";
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, residual));
+    const string DW = to_string(x_texels(dim, XFormat::I16_2));
+    const string wsplit =
+        "vec4 wc=texture2D(W,vec2((float(t)+0.5)/float(" + DW + "),0.5));"
+        "float w0=x_i16(wc.rg);float w1=x_i16(wc.ba);";
+    string body;
+    switch (out) {
+        case XFormat::I8_4:
+            body =
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);int i0=4*t;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "vec4 wa=texture2D(W,vec2((float(2*t)+0.5)/float(" + DW + "),0.5));"
+                "vec4 wb=texture2D(W,vec2((float(2*t+1)+0.5)/float(" + DW + "),0.5));"
+                "float v0=YR1(X,i0)*inv*x_i16(wa.rg);"
+                "float v1=YR1(X,i0+1)*inv*x_i16(wa.ba);"
+                "float v2=YR1(X,i0+2)*inv*x_i16(wb.rg);"
+                "float v3=YR1(X,i0+3)*inv*x_i16(wb.ba);"
+                "gl_FragColor=x_i8enc4(v0,v1,v2,v3);}";
+            break;
+        case XFormat::F32:
+            body =
+                "vec4 rms_f32enc(float v){return x_f32enc(v);}\n"
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "int tw=t/2;int lo2=t-tw*2;"
+                "vec4 wc=texture2D(W,vec2((float(tw)+0.5)/float(" + DW + "),0.5));"
+                "float w=(lo2==0)?x_i16(wc.rg):x_i16(wc.ba);"
+                "gl_FragColor=rms_f32enc(YR1(X,t)*inv*w);}";
+            break;
+        case XFormat::BF16:
+        case XFormat::I16_2:
+            body =
+                "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
+                "int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
+                "float v0=YR1(X,i0)*inv*w0;"
+                "float v1=0.0;if(i1<" + D + ")v1=YR1(X,i1)*inv*w1;" +
+                (out == XFormat::BF16 ? string("gl_FragColor=x_bf16enc2(v0,v1);}")
+                                      : string("gl_FragColor=x_st2(v0,v1);}"));
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "rms_norm_2d: unsupported output format %s\n",
+                    x_format_name(out));
+            abort();
+    }
+    return head(residual) + encs_glsl() + x_residual_glsl(residual) +
+           rms_y1_row(residual, RW, "ay") +
+           (out == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
+           (residual == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
+        "uniform sampler2D X,W,S;uniform float dummy,xh,yoff;" +
+        (use_eps_uniform ? "uniform float eps;" : string()) + body;
 }
 
 // ---- post-norm block row passes --------------------------------------------

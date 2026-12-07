@@ -2000,9 +2000,515 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
 // residual chain stays serial.  Unlike the pair path this changes no weight
 // kernel, so it is format agnostic: t3, q8, q4, fused-W13, every KV axis and
 // the hid_shift FFN scale all take it.  What it refuses is what has no dense
-// attention block to fuse (RWKV, hybrid conv) or routes per position (MoE).
+// attention block to fuse (RWKV) or routes per position (MoE).
+//
+// PREFILL_2D is the Tier 2 form of the same batching: every pass of the layer
+// -- norm, qkv, attention, wo, FFN -- reads a W x H target whose height is the
+// batch, so the whole prefill is one draw per pass instead of one per position.
+// A hybrid model (LFM2.5) takes it too: the conv block has a 2D form of its own
+// (gpu_conv.cpp) in which the batch's height axis is the convolution's time
+// axis, and the two rows the block needs from before the batch come from the
+// rotating state slots the serial path already keeps.
+//
+// A MoE model is routed *inside* the batch (ffn_moe_2d): the router runs as one
+// 2D projection and is read back, the batch's rows are permuted so that one
+// expert's rows are contiguous, each expert's FFN draws only its own rows, and
+// the residual is permuted back.  The tokens' numbers are untouched by that --
+// the row order is the only thing that moves -- so the logits stay
+// byte-identical to routing each position on its own.
+
+int Session::prefill_2d_size() const {
+        const char* v = getenv("PREFILL_2D");
+        if (v && *v) {
+                const int n = atoi(v);
+                return (n == 2 || n == 4 || n == 8) ? n : 0;
+        }
+        if (env_int("PREFILL_BATCH", 0) >= 2) return 0;
+        return 8;
+}
+
+bool Session::prefill_2d_ok() const {
+        if (!gpu_layer_ || !gpu_attn_) return false;
+        if (prefill_2d_size() < 2) return false;
+        if (m_.is_rwkv() || m_.is_encdec() || m_.is_bicross())
+                return false;
+        // Serial only uses fused gate+up+SwiGLU when `ffn_chunked` is true;
+        // unchunked `SplitPair` quantizes w1 and w3 through `q24` between passes.
+        if (!m_.ffn_chunked) return false;
+        // Serial-only diagnostic hooks and overrides: 2D prefill omits these
+        // probes (`MOE_DUMP` is implemented in `ffn_moe_2d`).
+        if (getenv("CPU_FFN") || getenv("STAGE_DUMP") || getenv("HIDDEN_DUMP") ||
+            getenv("QKV_DUMP") || getenv("ATT_DUMP") || getenv("FFN_DUMP") ||
+            getenv("PASS_DUP") || getenv("MATVEC_DUP") || getenv("ATTN_DUP") ||
+            env_flag("DUP_PROFILE"))
+                return false;
+        // All 2D matvec/norm/attention kernels require the q16 pair activation
+        // and residual layouts (`batched_y` only emits ACT=i16 and RES=i16).
+        if (gpu_.act_fmt_ != XFormat::I16_2 || gpu_.res_fmt_ != XFormat::I16_2)
+                return false;
+        // MoE: the serial layer loop routes with one top-1 argmax over a
+        // normalized gate, and MOE_FIXED is a debug override of that decision.
+        // The 2D path reproduces the routed form only -- it buckets the batch by
+        // the argmax -- so both of the serial path's other shapes fall back.
+        if (m_.is_moe()) {
+                if (m_.top_k != 1 || !m_.moe_norm_topk || m_.experts <= 0) return false;
+                if (m_.moe_hidden <= 0) return false;
+                if (env_int("MOE_FIXED", -1) >= 0) return false;
+        }
+        // The 2D conv kernel is the serial one's three-tap form (a fragment
+        // covers channel pair 2q at one position), so a container with any other
+        // kernel width has no 2D path -- and no serial GPU conv either.
+        if (m_.hybrid && m_.conv_k != 3) return false;
+        if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
+        if (gpu_.ffn_fmt_ != XFormat::I16_2)
+                return false;
+        if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
+                return false;
+        const bool q4_inl_qkv = GPU::q4_inline_stage("qkv");
+        const bool q4_inl_gate = GPU::q4_inline_stage("gate");
+        const bool q4_inl_w2 = GPU::q4_inline_stage("w2");
+        const bool q8_inl_sw = !env_zero("FFN_SW_INLINE");
+        const bool q8_inl_ap = !env_zero("Q8AP_INLINE");
+        // A 2D projection (qkv, router, conv in_proj): int8, or q4 in either
+        // view -- the packed nibble stream and the RGBA4 one both have
+        // height-batched kernels.  A *MoE* q4 container is packed for qkv/wo
+        // and RGBA4 for the expert gates (the packer marks only those), so a
+        // gate that required one view would refuse the board's container.
+        auto ok_proj = [&](const Mat& mat) {
+                return mat.type == WeightType::INT8 ||
+                       (mat.type == WeightType::INT4 && q4_inl_qkv);
+        };
+        // The FFN gate/up pair is the one pass whose 2D kernel only carries the
+        // RGBA4 view (`Q4PairSwiglu4`): the packed gate has no height-batched
+        // form, and the pair store is a different text.
+        auto ok_w = [&](const Mat& mat) {
+                return (mat.type == WeightType::INT8 && q8_inl_sw) ||
+                       (mat.type == WeightType::INT4 && mat.fmt4 && q4_inl_gate);
+        };
+        // A 2D residual add (wo, conv out_proj, FFN w2 chunks): carries both
+        // q4 views and requires inline activation decode.
+        auto ok_add = [&](const Mat& mat) {
+                return (mat.type == WeightType::INT8 && q8_inl_ap) ||
+                       (mat.type == WeightType::INT4 && q4_inl_w2);
+        };
+        // The FFN shapes one layer's 2D path draws: a dense layer's, or -- on a
+        // MoE container -- one expert's (the dense fields are empty there, and
+        // every expert of every layer has to fit).
+        auto ok_ffn = [&](const FfnMats& f) {
+                if (f.w13 != nullptr) return false;
+                if (m_.ffn_chunked) {
+                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b || !f.w2a || !f.w2b)
+                                return false;
+                        if (!ok_w(*f.w1a) || !ok_w(*f.w3a) || !ok_w(*f.w1b) ||
+                            !ok_w(*f.w3b) || !ok_add(*f.w2a) || !ok_add(*f.w2b))
+                                return false;
+                        if ((m_.ffn_chunk & 1) != 0 || ((f.width - m_.ffn_chunk) & 1) != 0)
+                                return false;
+                } else {
+                        if (!f.w1 || !f.w3 || !f.w2) return false;
+                        if (!ok_w(*f.w1) || !ok_w(*f.w3) || !ok_add(*f.w2)) return false;
+                        if ((f.width & 1) != 0) return false;
+                }
+                return true;
+        };
+        // A router is a projection like the others but not quantised the same
+        // way: the packer keeps it at i16 (MiniMind3-MoE does), so its 2D form
+        // is the i16 projection family and q8/q4 are the other two.
+        auto ok_router = [&](const Mat& mat) {
+                return mat.type == WeightType::INT16 || ok_proj(mat);
+        };
+        if (m_.is_moe()) {
+                for (int l = 0; l < m_.layers; ++l) {
+                        if ((size_t)l >= m_.router.size()) return false;
+                        if (!ok_router(m_.router[l])) return false;
+                        for (int e = 0; e < m_.experts; ++e)
+                                if (!ok_ffn(ffn_mats(m_, l, e))) return false;
+                }
+        }
+        for (int l = 0; l < m_.layers; ++l) {
+                if (m_.is_conv(l)) {
+                        // The conv block draws three PROJ stores and one paired
+                        // residual add over the batch; all four matrices are
+                        // through the 2D matvec family, and out_proj's row count
+                        // must pair (its add writes two rows a texel).
+                        if (!ok_proj(m_.conv_in_b[l]) || !ok_proj(m_.conv_in_c[l]) ||
+                            !ok_proj(m_.conv_in_x[l]) || !ok_add(m_.conv_out[l]))
+                                return false;
+                        if ((m_.conv_out[l].rows & 1) != 0) return false;
+                } else {
+                        if (!ok_proj(m_.qkv[l]) || !ok_add(m_.wo[l])) return false;
+                        if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
+                }
+                if (!m_.is_moe() && !ok_ffn(ffn_mats(m_, l, -1))) return false;
+        }
+        return true;
+}
+
+// One layer's MoE FFN over a W x H batch.
+//
+// The router is one 2D projection, read back to the host (one row an expert at
+// one row of the batch).  The batch is then split by its argmax into per-expert
+// buckets, and because a 2D draw always covers a whole rectangle, the residual
+// stream and the FFN input are permuted so that a bucket is a contiguous row
+// range: the buckets' row ranges are disjoint, so every expert's FFN -- and its
+// two residual adds, chunk by chunk -- draws only over its own rows and no
+// mask is needed.  The result is permuted back into the layer's residual.
+//
+// The rows are *reordered*, never recomputed: an expert reads the same q16
+// activation, the same weights and accumulates in the same order the serial
+// loop would, so the logits are the serial routed path's bytes (perm_row_2d is
+// a raw texel copy, which is what keeps that true for a packed residual too).
+void Session::ffn_moe_2d(int l, GLuint xbf, Target* cur, int H, int n){
+        const int E = m_.experts;
+        const vector<float> gate = gpu_.matvec_from_2d(m_.router[l], xbf, H, n,
+                                                       gpu_.p2d_router());
+        vector<int> route((size_t)n, 0), order, off((size_t)E, 0), cnt((size_t)E, 0);
+        order.reserve((size_t)n);
+        for (int b = 0; b < n; ++b) {
+                const vector<float> g(gate.begin() + (size_t)b * E,
+                                      gate.begin() + (size_t)(b + 1) * E);
+                route[(size_t)b] = pick_expert(g);
+        }
+        // Bucket in the batch's own order inside a bucket, so the permutation is
+        // a function of the routes alone (a stable order keeps a replay of the
+        // same batch byte-identical, which the gates rely on).
+        for (int e = 0; e < E; ++e) {
+                off[(size_t)e] = (int)order.size();
+                for (int b = 0; b < n; ++b)
+                        if (route[(size_t)b] == e) order.push_back(b);
+                cnt[(size_t)e] = (int)order.size() - off[(size_t)e];
+        }
+        static const bool moe_dump = getenv("MOE_DUMP") != nullptr;
+        if (moe_dump) {
+                cerr << "MOE2D l=" << l << " H=" << H << " n=" << n;
+                for (int b = 0; b < n; ++b) cerr << " r" << b << "=" << route[(size_t)b];
+                cerr << "\n";
+        }
+        vector<int> back((size_t)n);
+        for (int j = 0; j < n; ++j) back[(size_t)order[(size_t)j]] = j;
+        const int tw_res = cur->w;
+        const int tw_act = x_texels(m_.dim, gpu_.act_fmt_);
+        Target& res0 = gpu_.p2d_hc_a();
+        Target& res1 = gpu_.p2d_hc_b();
+        gpu_.permute_rows_2d(cur->tex, res0, tw_res, H, n, order.data());
+        gpu_.permute_rows_2d(xbf, gpu_.p2d_bf_c(), tw_act, H, n, order.data());
+        const int hs = m_.hid_shift(l);
+        for (int e = 0; e < E; ++e) {
+                if (cnt[(size_t)e] <= 0) continue;
+                if (g_stop) return;
+                const FfnMats f = ffn_mats(m_, l, e);
+                GLuint ha = 0, hb = 0;
+                if (m_.ffn_chunked) {
+                        gpu_.ffn_split_chunked_2d(*f.w1a, *f.w3a, *f.w1b, *f.w3b,
+                                                  gpu_.p2d_bf_c().tex, m_.ffn_chunk,
+                                                  f.width - m_.ffn_chunk, H,
+                                                  cnt[(size_t)e], ha, hb, hs, off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2a, ha, res0.tex, res1, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2b, hb, res1.tex, res0, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                } else {
+                        ha = gpu_.ffn_split_2d(*f.w1, *f.w3, gpu_.p2d_bf_c().tex, f.width,
+                                               H, cnt[(size_t)e], hs, off[(size_t)e]);
+                        gpu_.matvec_add_2d(*f.w2, ha, res0.tex, res1, gpu_.ffn_fmt_,
+                                           H, cnt[(size_t)e], off[(size_t)e]);
+                }
+        }
+        if (g_stop) return;
+        gpu_.permute_rows_2d((m_.ffn_chunked ? res0 : res1).tex, *cur, tw_res, H, n,
+                             back.data());
+}
+
+GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final) {
+        const int n = (int)toks.size();
+        const int H = prefill_2d_size();
+        vector<vector<float>> xs(n);
+        for (int b = 0; b < n; ++b) xs[b] = embedding(toks[b]);
+        gpu_.upload_hidden_2d(xs, H);
+        Target* cur = &gpu_.p2d_h_a();
+        Target* nxt = &gpu_.p2d_h_b();
+        for (int l = 0; l < m_.layers; ++l) {
+                if (g_stop) return 0;
+                GLuint xb = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_att_tex_[l], H, n, gpu_.p2d_xb_);
+                if (m_.is_conv(l)) {
+                        // The hybrid's conv block replaces attention: in_proj,
+                        // the gate, the causal convolution over the batch axis
+                        // and out_proj, with the state rotated by the batch.
+                        gpu_.conv_block_2d(m_.conv_in_b[l], m_.conv_in_c[l],
+                                           m_.conv_in_x[l], m_.conv_out[l],
+                                           xb, cur->tex, l, H, n, *nxt);
+                } else {
+                        GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
+                        gpu_.matvec_add_2d(m_.wo[l], attn, cur->tex, *nxt, gpu_.act_fmt_, H, n);
+                }
+                std::swap(cur, nxt);
+                GLuint xbf = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_ffn_tex_[l], H, n, gpu_.p2d_xb_);
+                if (m_.is_moe()) {
+                        // Routed per position, so the batch is bucketed by
+                        // expert instead of one draw covering all rows; the
+                        // residual it leaves behind is cur's own, so no swap.
+                        ffn_moe_2d(l, xbf, cur, H, n);
+                        continue;
+                }
+                const FfnMats f = ffn_mats(m_, l, -1);
+                const int hs = m_.hid_shift(l);
+                if (m_.ffn_chunked) {
+                        GLuint ha, hb;
+                        gpu_.ffn_split_chunked_2d(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
+                                                  m_.ffn_chunk, f.width - m_.ffn_chunk, H, n,
+                                                  ha, hb, hs);
+                        gpu_.matvec_add_2d(*f.w2a, ha, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                        gpu_.matvec_add_2d(*f.w2b, hb, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                } else {
+                        GLuint hffn = gpu_.ffn_split_2d(*f.w1, *f.w3, xbf, f.width, H, n, hs);
+                        gpu_.matvec_add_2d(*f.w2, hffn, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                }
+        }
+        if (g_stop || !want_final) return 0;
+        return gpu_.rmsnorm_2d(cur->tex, gpu_.rms_final_tex_, H, n, gpu_.xf_, n - 1);
+}
+
+// Long context: the sequence is cut into `att_nseg_` KV/VS slices, and a 2D
+// batch writes exactly one of them -- its rows go into one cache texture, at
+// the offset inside that slice, and the attention it runs scans every slice up
+// to that one.  So a group that crosses a boundary is two batches, split where
+// the slice changes.  A single-slice session (the shipped layout) gets one run
+// covering the whole group.
+vector<std::pair<int, int>> Session::p2d_runs(int pos0, int n) const {
+        vector<std::pair<int, int>> out;
+        int done = 0;
+        while (done < n) {
+                const int at = pos0 + done;
+                const int room = gpu_.att_seg_len() - gpu_.att_seg_off(at);
+                out.push_back({done, std::min(n - done, room > 0 ? room : 1)});
+                done += out.back().second;
+        }
+        return out;
+}
+
+vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logits) {
+        const int n = (int)toks.size();
+        if (n < 2 || !prefill_2d_ok()) {
+                vector<float> lg;
+                for (int b = 0; b < n; ++b)
+                        lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
+                return lg;
+        }
+        const vector<std::pair<int, int>> runs = p2d_runs(pos0, n);
+        vector<float> lg;
+        for (size_t i = 0; i < runs.size(); ++i) {
+                const int off = runs[i].first, len = runs[i].second;
+                const bool last = (i + 1 == runs.size());
+                if (len < 2) {
+                        // One position left in the slice: the serial step.  A 2D
+                        // batch is two rows at least, and the split is arithmetic,
+                        // not a policy -- writing that row 2D would mean a batch of
+                        // one, which no 2D kernel was measured as.
+                        for (int b = 0; b < len; ++b)
+                                lg = step(toks[off + b], pos0 + off + b, want_logits && last);
+                        if (g_stop) return {};
+                        continue;
+                }
+                const vector<int> sub(toks.begin() + off, toks.begin() + off + len);
+                GLuint xf = step_2d_final_xf(sub, pos0 + off, want_logits && last);
+                if (g_stop) return {};
+                if (want_logits && last) {
+                        if (!xf) return {};
+                        return gpu_.logits_from(m_.logits_tiles, xf);
+                }
+        }
+        return lg;
+}
+
+bool Session::precompile_wanted() const {
+        const char* v = getenv("PRECOMPILE");
+        if (v && *v) return strcmp(v, "0") != 0;
+        return prefill_2d_ok();
+}
+
+void Session::precompile_programs(bool need_decode) {
+        if (!gpu_layer_ || m_.is_rwkv() || m_.is_encdec() || !precompile_wanted()) return;
+        const auto t0 = Clock::now();
+        const size_t n0 = gpu_.program_count();
+        ProgressScope prog("shaders", "prg");
+
+        if (prefill_2d_ok()) {
+                const int H = prefill_2d_size();
+                gpu_.precompile_rmsnorm(true);
+                bool did_attn = false, did_conv = false;
+                for (int l = 0; l < m_.layers; ++l) {
+                        if (m_.is_conv(l)) {
+                                gpu_.precompile_matvec_to(m_.conv_in_b[l], true);
+                                gpu_.precompile_matvec_to(m_.conv_in_c[l], true);
+                                gpu_.precompile_matvec_to(m_.conv_in_x[l], true);
+                                if (!did_conv) { gpu_.precompile_conv(true); did_conv = true; }
+                                gpu_.precompile_matvec_add(m_.conv_out[l], gpu_.act_fmt_, true);
+                        } else {
+                                gpu_.precompile_qkv(m_.qkv[l], true);
+                                if (!did_attn) { gpu_.precompile_attention(H); did_attn = true; }
+                                gpu_.precompile_matvec_add(m_.wo[l], gpu_.act_fmt_, true);
+                        }
+                        if (m_.is_moe()) {
+                                gpu_.precompile_matvec_to(m_.router[l], true);
+                                gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.res_fmt_), H);
+                                gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.act_fmt_), H);
+                                const int hs = m_.hid_shift(l);
+                                for (int e = 0; e < m_.experts; ++e) {
+                                        const FfnMats f = ffn_mats(m_, l, e);
+                                        if (m_.ffn_chunked) {
+                                                gpu_.precompile_ffn_2d(*f.w1a, *f.w3a, m_.ffn_chunk, hs);
+                                                gpu_.precompile_ffn_2d(*f.w1b, *f.w3b, f.width - m_.ffn_chunk, hs);
+                                                gpu_.precompile_matvec_add(*f.w2a, gpu_.ffn_fmt_, true);
+                                                gpu_.precompile_matvec_add(*f.w2b, gpu_.ffn_fmt_, true);
+                                        } else {
+                                                gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                                gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
+                                        }
+                                }
+                        } else {
+                                const FfnMats f = ffn_mats(m_, l, -1);
+                                const int hs = m_.hid_shift(l);
+                                if (m_.ffn_chunked) {
+                                        gpu_.precompile_ffn_2d(*f.w1a, *f.w3a, m_.ffn_chunk, hs);
+                                        gpu_.precompile_ffn_2d(*f.w1b, *f.w3b, f.width - m_.ffn_chunk, hs);
+                                        gpu_.precompile_matvec_add(*f.w2a, gpu_.ffn_fmt_, true);
+                                        gpu_.precompile_matvec_add(*f.w2b, gpu_.ffn_fmt_, true);
+                                } else {
+                                        gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                        gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
+                                }
+                        }
+                }
+        }
+
+        if (need_decode && exec_plan_.valid) {
+                bool did_rms = false, did_attn = false, did_conv = false, did_skip = false;
+                int cur_layer = -1;
+                int fixed_e = -1;
+                for (const ExecOp& op : exec_plan_.ops) {
+                        if (op.layer != cur_layer) {
+                                cur_layer = op.layer;
+                                fixed_e = -1;
+                        }
+                        auto for_expert_or_dense = [&](auto&& fn) {
+                                if (!op.uses_expert) { fn(-1); return; }
+                                if (fixed_e >= 0) { fn(fixed_e); return; }
+                                for (int e = 0; e < m_.experts; ++e) fn(e);
+                        };
+                        switch (op.kind) {
+                            case ExecOpKind::RmsNorm:
+                                if (!did_rms) { gpu_.precompile_rmsnorm(false); did_rms = true; }
+                                break;
+                            case ExecOpKind::ConvSkipCopy:
+                                if (!did_skip) { gpu_.precompile_conv_skip(); did_skip = true; }
+                                break;
+                            case ExecOpKind::ConvBlock:
+                                gpu_.precompile_matvec_to(m_.conv_in_b[op.layer], false);
+                                gpu_.precompile_matvec_to(m_.conv_in_c[op.layer], false);
+                                gpu_.precompile_matvec_to(m_.conv_in_x[op.layer], false);
+                                if (!did_conv) { gpu_.precompile_conv(false); did_conv = true; }
+                                gpu_.precompile_matvec_add(m_.conv_out[op.layer], gpu_.act_fmt_, false);
+                                break;
+                            case ExecOpKind::Attention:
+                                gpu_.precompile_qkv(m_.qkv[op.layer], false);
+                                if (!did_attn) { gpu_.precompile_attention(0); did_attn = true; }
+                                break;
+                            case ExecOpKind::MatvecAdd:
+                                if (op.mat_role == MatRole::Wo) {
+                                        gpu_.precompile_matvec_add(m_.wo[op.layer], op.in_fmt, false);
+                                } else {
+                                        for_expert_or_dense([&](int e) {
+                                                const FfnMats f = ffn_mats(m_, op.layer, e);
+                                                const Mat* mat = (op.mat_role == MatRole::W2a) ? f.w2a
+                                                               : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
+                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false);
+                                        });
+                                }
+                                break;
+                            case ExecOpKind::PickExpert:
+                                if (op.fixed_expert >= 0) fixed_e = op.fixed_expert;
+                                else gpu_.precompile_matvec_to(m_.router[op.layer], false);
+                                break;
+                            case ExecOpKind::FfnMergedSwiglu:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        if (f.w1a && f.w2a)
+                                                gpu_.precompile_ffn_merged(*f.w1a, *f.w2a, op.n1, op.n2,
+                                                                           op.hs, gpu_.ffn_fmt_);
+                                });
+                                break;
+                            case ExecOpKind::MatvecAddMerged:
+                                break;  // precompiled with FfnMergedSwiglu
+                            case ExecOpKind::FfnSplitChunked:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        auto one = [&](const Mat* w1, const Mat* w3, int n) {
+                                                if (!w1 || !w3) return;
+                                                switch (op.ffn_path) {
+                                                    case FfnPath::ChunkedT3Pair:
+                                                        gpu_.precompile_ffn_t3_pair(*w1, n, op.hs);
+                                                        break;
+                                                    case FfnPath::ChunkedFusedGateInt8:
+                                                    case FfnPath::ChunkedFusedGateInt4:
+                                                        gpu_.precompile_ffn_fused_gate(*w1, *w3, n, op.hs);
+                                                        break;
+                                                    case FfnPath::ChunkedPair:
+                                                        gpu_.precompile_ffn_pair(*w1, *w3, n, op.hs);
+                                                        break;
+                                                    default:
+                                                        gpu_.precompile_ffn_serial(*w1, *w3, n, op.hs);
+                                                        break;
+                                                }
+                                        };
+                                        one(f.w1a, f.w3a, op.n1);
+                                        one(f.w1b, f.w3b, op.n2);
+                                });
+                                break;
+                            case ExecOpKind::FfnDense:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        switch (op.ffn_path) {
+                                            case FfnPath::SplitPair:
+                                                if (f.w1 && f.w3)
+                                                        gpu_.precompile_ffn_pair(*f.w1, *f.w3, op.width, op.hs);
+                                                break;
+                                            case FfnPath::SplitSerial:
+                                                if (f.w1 && f.w3)
+                                                        gpu_.precompile_ffn_serial(*f.w1, *f.w3, op.width, op.hs);
+                                                break;
+                                            case FfnPath::FusedW13Pair:
+                                                if (f.w13)
+                                                        gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, true);
+                                                break;
+                                            default:
+                                                if (f.w13)
+                                                        gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, false);
+                                                break;
+                                        }
+                                });
+                                break;
+                            case ExecOpKind::BicrossCpuOracle:
+                            case ExecOpKind::BicrossFfn:
+                                break;
+                        }
+                }
+        }
+
+        if (!m_.logits_tiles.empty()) gpu_.precompile_logits(m_.logits_tiles);
+        prog.end();
+
+        if (getenv("SHADER_TIME")) {
+                const size_t n1 = gpu_.program_count();
+                fprintf(stderr, "STARTUP %7.1f ms  precompiled %zu programs (+%zu in %.1f ms)\n",
+                        run_time_ms(), n1, n1 - n0, elapsed_ms(t0, Clock::now()));
+        }
+}
 
 int Session::group_size() const {
+        if (prefill_2d_ok()) return prefill_2d_size();
         int n = env_int("PREFILL_BATCH", 0);
         if (n < 2) return 0;
         if (n > 16) n = 16;
@@ -2010,6 +2516,7 @@ int Session::group_size() const {
 }
 
 bool Session::group_ok() const {
+        if (prefill_2d_ok()) return true;
         if (!gpu_layer_) return false;
         if (group_size() < 2) return false;
         if (m_.is_rwkv()) return false;
@@ -2020,6 +2527,8 @@ bool Session::group_ok() const {
 
 vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_logits){
         const int n = (int)toks.size();
+        if (prefill_2d_ok() && n >= 2)
+                return step_2d(toks, pos0, want_logits);
         if (n < 2 || !group_ok()) {
             vector<float> lg;
             for (int b = 0; b < n; ++b)
@@ -2195,6 +2704,37 @@ int Session::step_greedy(int token, int pos){
         if (g_stop || lg.empty()) return -1;
         return argmax_token(lg);
     }
+
+int Session::step_group_greedy(const vector<int>& toks, int pos0) {
+        const int n = (int)toks.size();
+        if (n < 2 || !group_ok()) {
+                for (int b = 0; b + 1 < n; ++b) {
+                        if (g_stop) return -1;
+                        step(toks[b], pos0 + b, false);
+                }
+                return g_stop ? -1 : step_greedy(toks[n - 1], pos0 + n - 1);
+        }
+        if (prefill_2d_ok()) {
+                // A group that crosses a KV/VS slice boundary is split into
+                // runs (p2d_runs), and the GPU-argmax shortcut reads the logits
+                // of one batch's last row; a split group takes the readback path,
+                // which iterates the runs and asks for the final row's logits.
+                if (!greedy_fast_ok() || p2d_runs(pos0, n).size() > 1) {
+                        vector<float> lg = step_2d(toks, pos0, true);
+                        if (g_stop || lg.empty()) return -1;
+                        return argmax_token(lg);
+                }
+                GLuint xf = step_2d_final_xf(toks, pos0, true);
+                if (g_stop || !xf) return -1;
+                int t = gpu_.logits_argmax_from(m_.logits_tiles, xf);
+                if (t >= 0) return t;
+                vector<float> lg = gpu_.read_logits_full(m_.logits_tiles);
+                return argmax_token(lg);
+        }
+        vector<float> lg = step_group(toks, pos0, true);
+        if (g_stop || lg.empty()) return -1;
+        return argmax_token(lg);
+}
 
 CandidateResult Session::step_candidates(int token, int pos, int topk, float temp, float top_p){
         if (m_.is_rwkv()) {

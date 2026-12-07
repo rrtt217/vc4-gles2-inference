@@ -298,17 +298,21 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         } else if (last && cand_mode) {
             cand = session.step_candidates(tokens[i], pos++, app.opt.top_k, app.opt.temp, app.opt.top_p);
             if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
-        } else if (session.group_ok() && i + 1 < tokens.size() && pos + 1 < app.model.seq) {
-            // Prefill query batching (PREFILL_BATCH): N positions share one
-            // attention score draw; the residual chain stays serial.  May
-            // include the last prompt token -- then it also returns the logits.
+        } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                   pos + (cand_mode ? 2 : 1) < app.model.seq) {
+            // Prefill batching (PREFILL_2D / PREFILL_BATCH).  May include the
+            // last prompt token unless top-k candidates are requested on it.
             size_t n = (size_t)session.group_size();
-            n = std::min(n, tokens.size() - i);
-            n = std::min(n, (size_t)(app.model.seq - pos));
+            n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+            n = std::min(n, (size_t)(app.model.seq - pos - (cand_mode ? 1 : 0)));
             const bool ends = (i + n == tokens.size());
             vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-            vector<float> lg2 = session.step_group(span, pos, ends);
-            if (ends && !lg2.empty()) logits = std::move(lg2);
+            if (ends && fast_greedy) {
+                next_fast = session.step_group_greedy(span, pos);
+            } else {
+                vector<float> lg2 = session.step_group(span, pos, ends);
+                if (ends && !lg2.empty()) logits = std::move(lg2);
+            }
             pos += (int)n;
             i += n - 1;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
@@ -529,6 +533,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             fprintf(stderr, "CHAT_CACHE round=%d cached=%d prefill=%zu prompt=%zu\n",
                     round, skip, tokens.size() - (size_t)skip, tokens.size());
         tt.begin_prefill((int)(tokens.size() - (size_t)skip));
+        ProgressScope pref("prefill", tokens.size() - (size_t)skip, "tok");
         for (size_t i = skip; i < tokens.size(); ++i) {
             if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
             bool last = (i + 1 == tokens.size());
@@ -537,20 +542,27 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             } else if (last && cand_mode) {
                 cand = session.step_candidates(tokens[i], (int)i, app.opt.top_k, app.opt.temp, app.opt.top_p);
                 if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
-            } else if (session.group_ok() && i + 1 < tokens.size() && (int)i + 1 < app.model.seq) {
-                // Prefill query batching; same rule as the chat loop above.
+            } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                       (int)i + (cand_mode ? 2 : 1) < app.model.seq) {
+                // Prefill batching; same rule as the chat loop above.
                 size_t n = (size_t)session.group_size();
-                n = std::min(n, tokens.size() - i);
-                n = std::min(n, (size_t)(app.model.seq - (int)i));
+                n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+                n = std::min(n, (size_t)(app.model.seq - (int)i - (cand_mode ? 1 : 0)));
                 const bool ends = (i + n == tokens.size());
                 vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-                vector<float> lg2 = session.step_group(span, (int)i, ends);
-                if (ends && !lg2.empty()) logits = std::move(lg2);
+                if (ends && fast_greedy) {
+                    next_fast = session.step_group_greedy(span, (int)i);
+                } else {
+                    vector<float> lg2 = session.step_group(span, (int)i, ends);
+                    if (ends && !lg2.empty()) logits = std::move(lg2);
+                }
                 i += n - 1;
             } else {
                 logits = session.step(tokens[i], (int)i, last);
             }
+            pref.set(i + 1 - (size_t)skip);
         }
+        pref.end();
         if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
         tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
         cout << "Assistant: "; cout.flush();
@@ -984,6 +996,7 @@ bool Chat::cmd_model(const std::string& path) {
     if (!app.setup_from_model()) { quit_after_line = true; return true; }
     app.upload_weights();
     session.reset();
+    session.precompile_programs(true);
     // The token table and the grammar's token boundaries belong to the old
     // vocabulary, so a swap rebuilds the constraint from its spec.  A build
     // failure drops it rather than keeping a table that indexes the wrong ids.
@@ -1155,15 +1168,20 @@ auto prefill_once = [&]() {
         } else if (last && cand_mode) {
             cand = session.step_candidates(tokens[i], (int)i, app.opt.top_k, app.opt.temp, app.opt.top_p);
             if (!cand.complete) { lg = std::move(cand.full); cand_mode = false; }
-        } else if (session.group_ok() && i + 1 < tokens.size() && (int)i + 1 < app.model.seq) {
-            // Prefill query batching; same rule as the chat loop above.
+        } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
+                   (int)i + (cand_mode ? 2 : 1) < app.model.seq) {
+            // Prefill batching; same rule as the chat loop above.
             size_t n = (size_t)session.group_size();
-            n = std::min(n, tokens.size() - i);
-            n = std::min(n, (size_t)(app.model.seq - (int)i));
+            n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));
+            n = std::min(n, (size_t)(app.model.seq - (int)i - (cand_mode ? 1 : 0)));
             const bool ends = (i + n == tokens.size());
             vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
-            vector<float> lg2 = session.step_group(span, (int)i, ends);
-            if (ends && !lg2.empty()) lg = std::move(lg2);
+            if (ends && fast_greedy) {
+                next_fast = session.step_group_greedy(span, (int)i);
+            } else {
+                vector<float> lg2 = session.step_group(span, (int)i, ends);
+                if (ends && !lg2.empty()) lg = std::move(lg2);
+            }
             i += n - 1;
         } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
             // RWKV-7 chunked prefill; same rule as the chat loop above.
@@ -1196,6 +1214,11 @@ cout << "prefill " << prefill << " s\n";
 if (getenv("PREFILL_REPEAT")) {
     int n = max(1, atoi(getenv("PREFILL_REPEAT")));
     for (int r = 1; r < n; ++r) {
+        // A repeat is a re-run from token 0, so a hybrid model's conv history
+        // has to start where it did the first time: the state belongs to one
+        // token stream, and leaving the first run's behind makes the second one
+        // a different computation (same draws, different numbers).
+        session.zero_conv_state();
         auto t = Clock::now();
         logits = prefill_once();
         double w = chrono::duration<double>(Clock::now() - t).count();

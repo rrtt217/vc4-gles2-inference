@@ -95,7 +95,7 @@ void GPU::dump_cpu_row(const vector<float>& v, XFormat f, const char* name, int 
         dump_row(&b[0], w, name, n);
 }
 
-vector<uint8_t> read_target_all(const Target& t){
+vector<uint8_t> gpu_read_target_all(const Target& t){
         vector<uint8_t> b((size_t)t.w * t.h * 4);
         glFinish();
         glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
@@ -201,14 +201,14 @@ void GPU::dump_attention(int layer, int pos, GLuint kv){
                                 const int k = att_nseg_ > 1 ? t / att_seg_ : 0;
                                 const int lt = att_nseg_ > 1 ? t % att_seg_ : t;
                                 const Target& st = att_nseg_ > 1 ? score_parts_[k] : att_scores_;
-                                const vector<uint8_t> b = read_target_all(st);
+                                const vector<uint8_t> b = gpu_read_target_all(st);
                                 fprintf(stderr, " %d", q16_at(b, h * st.w + lt / 2, lt & 1));
                         }
                         fprintf(stderr, "\n");
                 }
         }
         {
-                const vector<uint8_t> b = read_target_all(att_stats_);
+                const vector<uint8_t> b = gpu_read_target_all(att_stats_);
                 fprintf(stderr, "ATTD statsmax %d %d %d", layer, pos, att_heads_);
                 for (int h = 0; h < att_heads_; ++h) fprintf(stderr, " %d", q16_at(b, h, 0));
                 fprintf(stderr, "\n");

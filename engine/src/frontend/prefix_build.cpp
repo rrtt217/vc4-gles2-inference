@@ -72,8 +72,17 @@ int build_prefix_cache(Model& model, Tokenizer& tokenizer,
     ProgressScope pref("prefill", tokens.size(), "tok");
     for (size_t i = 0; i < tokens.size(); ++i) {
         if (g_stop) return 1;
-        session.step(tokens[i], (int)i, false);
-        pref.set(i + 1);
+        if (session.group_ok() && i + 1 < tokens.size() && (int)i + 1 < model.seq) {
+            size_t n = std::min((size_t)session.group_size(), tokens.size() - i);
+            n = std::min(n, (size_t)(model.seq - (int)i));
+            vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
+            session.step_group(span, (int)i, false);
+            pref.set(i + n);
+            i += n - 1;
+        } else {
+            session.step(tokens[i], (int)i, false);
+            pref.set(i + 1);
+        }
     }
     pref.end();
     if (!session.save_prefix_cache(opt.build_cache_out, tokens, system_fnv, tools_fnv)) {

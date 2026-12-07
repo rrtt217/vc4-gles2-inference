@@ -315,6 +315,21 @@ vector<Case> cases() {
     add(v, "mul_act_1024_24_16",
         [] { return mul_act(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I16_2); });
     add(v, "conv_copy_1024", [] { return copy_act(1024, XFormat::I16_2); });
+    // The height-batched (PREFILL_2D) forms of the same three passes.  These are
+    // not runtime-keyed variants of the serial text -- the batch axis is a new
+    // coordinate in each of them, and conv3_act_2d's boundary fallback is the
+    // whole "the batch sees the same history as one token at a time" claim -- so
+    // they are digested here rather than left to a readback test.
+    add(v, "conv3_2d_1024", [] { return conv3_act_2d(1024, XFormat::I16_2); });
+    add(v, "mul_act_2d_1024_24_24",
+        [] { return mul_act_2d(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I24_1); });
+    add(v, "mul_act_2d_1024_24_16",
+        [] { return mul_act_2d(1024, XFormat::I16_2, XFormat::I24_1, XFormat::I16_2); });
+    add(v, "copy_row_2d_1024", [] { return copy_row_2d(1024, XFormat::I16_2); });
+    // The MoE batch-row permutation.  It is a raw texel copy, so no format can
+    // drift inside it -- what can drift is the row chain (a destination row
+    // taking the wrong source row reorders the residual), and that is text.
+    add(v, "perm_row_2d_1024_8", [] { return perm_row_2d(1024, 8); });
     // The BiCrossGate FFN (metadata key 23).  Registered because the block's
     // kernels are where a format gets hardcoded by accident: `bicross_act` stored
     // a hand-picked q16 while the axis said bf16, and `mul2` wrote the activation
@@ -379,6 +394,32 @@ vector<Case> cases() {
     add(v, "att_v_fold_2", [] { AttnConfig f = attn_base(); return att_v_fold_shader(f, XFormat::I16_2, 2); });
     add(v, "att_v_fold_add2", [] { AttnConfig f = attn_base(); return att_v_fold_shader(f, XFormat::I16_2, 2, true); });
     add(v, "att_v_fold_3", [] { AttnConfig f = attn_base(); return att_v_fold_shader(f, XFormat::I16_2, 3); });
+
+    // 2D height-batched prefill on a *segmented* session (PREFILL_2D when SEQ
+    // exceeds the GL target limit): every pass of the attention is a slice's own
+    // program, the score/sum scans are in the slice's frame, and the value fold
+    // reads a plane of rows.  These are the texts the two-slice layout runs.
+    for (int segk = 0; segk < 2; ++segk) {
+        c = attn_base();
+        c.kv.bits = 16; c.kv.vpt = 2;
+        c.nseg = 2;
+        c.seg = 1024;
+        c.segk = segk;
+        c.p2d = true;
+        c.qbatch = 8;
+        c.stats_batched = true;
+        c.stats_rows = 8;
+        c.v_batch = true;
+        c.q_width = c.dim / 2;
+        c.q_rows = 8;
+        add_attn(v, "attn_q8_kv16_p2d_seg2_s" + std::to_string(segk), c);
+    }
+    add(v, "att_v_fold_2d_2", [] {
+        AttnConfig f = attn_base(); f.p2d = true;
+        return att_v_fold_shader(f, XFormat::I16_2, 2); });
+    add(v, "att_v_fold_2d_3_add", [] {
+        AttnConfig f = attn_base(); f.p2d = true;
+        return att_v_fold_shader(f, XFormat::I16_2, 3, true); });
 
     c = attn_base();
     c.qk_norm = false;

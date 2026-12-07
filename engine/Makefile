@@ -423,6 +423,13 @@ probes/row2_real_probe: probes/row2_real_probe.cpp probes/matvec_bench.h probes/
 probes/row2_real_probe_pi: probes/row2_real_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/row2_real_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
+# M0 probe for Tier 2 2D height-batched prefill (W x B): batch scaling B=1..8
+# and VC4 kDrawCap/strip_w behaviour on 2D targets.
+probes/prefill2d_probe: probes/prefill2d_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/gpu/gpu_dmabuf.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/prefill2d_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/gpu/gpu_dmabuf.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/prefill2d_probe_pi: probes/prefill2d_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h probes/perfcnt.h $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/gpu/gpu_dmabuf.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS) $(PROBE_HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/prefill2d_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/gpu/gpu_dmabuf.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
+
 # The activation codec inside the real q8 matvec: q16 pair vs I8_4 vs a
 # u8 stream whose scale is folded into the weights (zero decode).
 probes/u8act_probe: probes/u8act_probe.cpp probes/matvec_bench.h probes/egl_surfaceless.h $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS) $(PROBE_HEADERS)

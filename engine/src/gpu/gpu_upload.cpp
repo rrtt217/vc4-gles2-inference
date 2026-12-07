@@ -486,3 +486,20 @@ GLuint GPU::upload_bias(const vector<float>& b, XFormat f){
         vector<uint8_t> data = x_pack(b, f);
         return make_texture(x_texels((int)b.size(), f), 1, data.data());
 }
+
+GLuint GPU::upload_hidden_2d(const vector<vector<float>>& xs, int H){
+        if (xs.empty()) return 0;
+        const int n = (int)xs.size();
+        const int tw = x_texels((int)xs[0].size(), res_fmt_);
+        if (p2d_h_a_.tex == 0 || p2d_h_a_.w != tw || p2d_h_a_.h != H)
+                p2d_h_a_ = make_target(tw, H);
+        vector<uint8_t> data((size_t)tw * n * 4);
+        for (int b = 0; b < n; ++b) {
+                vector<uint8_t> row = x_pack(xs[b], res_fmt_);
+                memcpy(data.data() + (size_t)b * tw * 4, row.data(), (size_t)tw * 4);
+        }
+        bind_upload_tex(p2d_h_a_.tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, n, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+        layer_finish("NF_UPLOAD");
+        return p2d_h_a_.tex;
+}

@@ -170,6 +170,10 @@ struct AttnConfig {
     // The value kernel adds into its destination instead of overwriting it (a
     // segmented session accumulates one slice at a time).
     bool accumulate = false;
+    // Tier 2 2D height-batched prefill (`PREFILL_2D`): multiple query positions
+    // (0..n-1) run in parallel across gl_FragCoord.y with causal offset pos + y.
+    // False leaves every existing shader text byte-identical.
+    bool p2d = false;
 };
 
 // The GLSL that turns `t` (a sequence position, or a pair index for the score
@@ -242,11 +246,28 @@ std::string swiglu(int hidden, bool fused, XFormat out, int hs = 0);
 std::string mul_act(int dim, XFormat xf, XFormat af, XFormat bf);
 std::string conv3_act(int dim, XFormat xf);
 std::string copy_act(int dim, XFormat xf);
+// The same three passes over a `W x B` height-batched target (PREFILL_2D): the
+// fragment's row is one position of the batch, so the gate and the second gate
+// read row `ay` of both operands, the convolution shifts along the batch axis
+// (rows b-1/b-2, falling back to the two state rows at the bottom), and the
+// state copy extracts one row of the batch into a one-row state slot.
+std::string mul_act_2d(int dim, XFormat xf, XFormat af, XFormat bf);
+std::string conv3_act_2d(int dim, XFormat xf);
+std::string copy_row_2d(int dim, XFormat xf);
+// The batch-row permutation a MoE 2D prefill needs to group a batch's rows by
+// the router's expert (`u_p<y>` = the source row of destination row y).  Raw
+// texels, so it is format agnostic; `tw` is the target's texel width and `H` the
+// batch height the chain is emitted for.
+std::string perm_row_2d(int tw, int H);
 
 std::string rms_stats_split(int dim, XFormat residual);
 std::string rms_stats_reduce();
 std::string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
                      bool use_eps_uniform);
+std::string rms_stats_split_2d(int dim, XFormat residual);
+std::string rms_stats_reduce_2d();
+std::string rms_norm_2d(int dim, XFormat residual, XFormat out, bool fused_reduce,
+                        bool use_eps_uniform);
 
 std::string att_kv_rope(const AttnConfig& c);
 std::string att_vscale(const AttnConfig& c);

@@ -149,6 +149,10 @@ struct KMatvec {
     // q4 nibble decode: the ES3 bitwise split.  This is driver state, passed by
     // the caller; the emitter never asks the GPU.
     bool q4_shift = false;
+    // Tier 2 2D height-batched prefill: read activation (and residual, where
+    // applicable) at row ay = (float(int(gl_FragCoord.y)) + 0.5) / xh instead
+    // of 0.5.  False keeps the serial text byte-identical.
+    bool batched_y = false;
 };
 
 // The shipped axes, one factory a family.  A caller that leaves the spec

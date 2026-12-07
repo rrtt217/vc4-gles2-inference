@@ -482,9 +482,16 @@ struct Emit {
                ")+0.5)/float(" + ROWS + "))";
     }
 
+    const char* act_row() const { return s.batched_y ? "ay" : "0.5"; }
+    const char* add_pair_xrow() const { return s.batched_y ? "ay" : s.xrow.c_str(); }
+    string batched_y_prelude() const { return s.batched_y ? "uniform float xh;" : string(); }
+    string batched_y_prologue() const {
+        return s.batched_y ? "float ay=(float(int(gl_FragCoord.y))+0.5)/xh;" : string();
+    }
+
     string body_pair_logits(int k) const {
         if (lean_body()) {
-            return act_named_lean(k, "0.5") + "xsum+=a0+a1+a2+a3;"
+            return act_named_lean(k, act_row()) + "xsum+=a0+a1+a2+a3;"
                    "vec4 c=texture2D(W," + lean_coord(k, "wt0") + ");vec4 w=c*255.0;" +
                    acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;"
                    "c=texture2D(W," + lean_coord(k, "wt1") + ");w=c*255.0;" +
@@ -497,7 +504,7 @@ struct Emit {
                    acc("s0", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;" +
                    "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
                    acc("s1", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
-        return act_named(k, "0.5") +
+        return act_named(k, act_row()) +
                "vec4 c=texture2D(W," + w0 + ");vec4 w=c*255.0-128.0;" +
                acc("s0", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
                "c=texture2D(W," + w1 + ");w=c*255.0-128.0;" +
@@ -562,7 +569,7 @@ struct Emit {
         }
         const string w0 = lb ? lean_coord(k, "wt0") : coord(k, "r0");
         const string w1 = lb ? lean_coord(k, "wt1") : coord(k, "r1");
-        return (lb ? act_named_lean(k, "0.5") : act_named(k, "0.5")) + xs +
+        return (lb ? act_named_lean(k, act_row()) : act_named(k, act_row())) + xs +
                "vec4 c=texture2D(W1," + w0 + ");vec4 w=" + dec + ";" +
                acc("s10", k) + "+=w.x*a0+w.y*a1+w.z*a2+w.w*a3;" +
                "c=texture2D(W2," + w0 + ");w=" + dec + ";" +
@@ -617,7 +624,7 @@ struct Emit {
         const string Q = q(k);
         const string rows2 = to_string(2 * s.rows);
         if (lean_body()) {
-            return act_named_lean(k, "0.5") + "xsum+=a0+a1+a2+a3;"
+            return act_named_lean(k, act_row()) + "xsum+=a0+a1+a2+a3;"
                    "vec4 c1=texture2D(W," + lean_coord(k, "wt0") + ");"
                    "vec4 c2=texture2D(W," + lean_coord(k, "wt1") + ");"
                    "vec4 w1=c1*255.0;vec4 w2=c2*255.0;" +
@@ -633,7 +640,7 @@ struct Emit {
                    "vec4 x=X4Q(X," + Q + "*4," + AXW + ".0);" +
                    acc("s1", k) + "+=w1.x*x.x+w1.y*x.y+w1.z*x.z+w1.w*x.w;" +
                    acc("s2", k) + "+=w2.x*x.x+w2.y*x.y+w2.z*x.z+w2.w*x.w;";
-        return act_named(k, "0.5") +
+        return act_named(k, act_row()) +
                "vec4 c1=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
                "(float(r)+0.5)/float(" + rows2 + ")));"
                "vec4 c2=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + COLS4 + "),"
@@ -649,7 +656,7 @@ struct Emit {
                    "vec4 x=X4Q(X," + q(k) + "*4," + AXW + ".0);" +
                    acc("s", k) + "+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;";
         return "vec4 c=texture2D(W," + coord(k, "r") + ");vec4 w=c*255.0-128.0;" +
-               act_assign(k, "0.5") +
+               act_assign(k, act_row()) +
                acc("s", k) + "+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);";
     }
     string body_add_xrow(int k) const {
@@ -702,8 +709,8 @@ struct Emit {
         return "vec4 c0=texture2D(W," + w0 + ");" +
                "vec4 c1=texture2D(W," + w1 + ");" +
                "vec4 w0=" + dec +
-               (lb ? act_named_lean(k, s.xrow.c_str()) + "xsum+=a0+a1+a2+a3;"
-                   : act_named(k, s.xrow.c_str())) +
+               (lb ? act_named_lean(k, add_pair_xrow()) + "xsum+=a0+a1+a2+a3;"
+                   : act_named(k, add_pair_xrow())) +
                acc("s0", k) + "+=w0.x*a0+w0.y*a1+w0.z*a2+w0.w*a3;" +
                acc("s1", k) + "+=w1.x*a0+w1.y*a1+w1.z*a2+w1.w*a3;";
     }
@@ -711,10 +718,17 @@ struct Emit {
     string body_i16(int k) const {
         const string Q = q(k);
         const string TW = to_string((s.cols + 1) / 2);
+        // `batched_y`: the same fetch as X2Q with the batch row in place of the
+        // single row.  X2Q is a macro with the row baked in (xformat owns the
+        // codec bodies), so the height-batched form names the same decoder and
+        // moves only the coordinate -- which is why a router reads back the
+        // numbers the serial projection produces.
+        const string xf = s.batched_y
+            ? "vec2 x=x_i16pairq(texture2D(X,vec2((float(" + Q + ")+0.5)/float(" + TW + "),ay)))"
+            : "vec2 x=X2Q(X,2*" + Q + "," + AXW + ".0)";
         return "vec4 c=texture2D(W,vec2((float(" + Q + ")+0.5)/float(" + TW + "),"
                "(float(r)+0.5)/float(" + ROWS + ")));"
-               "float u0=x_i16raw(c.gr);float u1=x_i16raw(c.ab);"
-               "vec2 x=X2Q(X,2*" + Q + "," + AXW + ".0);" +
+               "float u0=x_i16raw(c.gr);float u1=x_i16raw(c.ab);" + xf + ";" +
                acc("s", k) + "+=u0*x.x;if(2*" + Q + "+1<" + to_string(s.cols) + ")" +
                acc("s", k) + "+=u1*x.y;";
     }
@@ -769,7 +783,7 @@ struct Emit {
                "for(int t=0;t<4;t++){int c=" + Q + "*32+t*8;"
                "vec4 w=texture2D(W,vec2((float(" + Q + "*4+t)+0.5)/float(" + TEXW + "),"
                "(float(r)+0.5)/float(" + ROWS + ")));" +
-               q4_taps() + q4_act("c") +
+               q4_taps() + q4_act("c", act_row()) +
                "float d0=l0*xa.x+h0*xa.y;"
                "float d1=l1*xa.z+h1*xa.w;"
                "float d2=l2*xb.x+h2*xb.y;"
@@ -851,7 +865,7 @@ struct Emit {
                "float sb2=x_i16raw(p2.rg)*ps2,mb2=x_i16raw(p2.ba)*ps2;"
                "float xsum=0.0,d1=0.0,d2=0.0,e1=0.0,e2=0.0;"
                "for(int q=0;q<4;q++){int c=" + Q + "*32+q*8;" +
-               q4_act("c") + q4_xsum() +
+               q4_act("c", act_row()) + q4_xsum() +
                wtap("d1", "W1", R0, 0) + wtap("d2", "W2", R0, 1) +
                wtap("e1", "W1", R1, 2) + wtap("e2", "W2", R1, 3) + "}" +
                "s10+=sa1*d1+ma1*xsum;s20+=sa2*d2+ma2*xsum;"
@@ -873,7 +887,7 @@ struct Emit {
                "float sb=x_i16raw(pb.rg)*ps,mb=x_i16raw(pb.ba)*ps;"
                "float xsum=0.0,dota=0.0,dotb=0.0;"
                "for(int q=0;q<4;q++){int c=" + Q + "*32+q*8;" +
-               q4_act("c") + q4_xsum() +
+               q4_act("c", act_row()) + q4_xsum() +
                "vec4 w0=texture2D(W,vec2((float(" + Q + "*4+q)+0.5)/float(" + TEXW + ")," + R0 + "));"
                "dota+=dot4(w0,xa,xb);"
                "w0=texture2D(W,vec2((float(" + Q + "*4+q)+0.5)/float(" + TEXW + ")," + R1 + "));"
@@ -902,7 +916,7 @@ struct Emit {
                "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
                "float xsum=0.0,dota=0.0,dotb=0.0;"
                "for(int q=0;q<4;q++){int c=" + Q + "*32+q*8;" +
-               q4_act("c") + q4_xsum() +
+               q4_act("c", act_row()) + q4_xsum() +
                "float c0=(float(" + Q + "*8+q*2)+0.5)*itw,c1=c0+itw;"
                "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));" +
                D8("dota", "wq0", "wq1") +
@@ -939,7 +953,7 @@ struct Emit {
                "ma1=x_i16raw(q1.ba)*ps1;ma2=x_i16raw(q2.ba)*ps2;"
                "mb1=x_i16raw(p1.ba)*ps1;mb2=x_i16raw(p2.ba)*ps2;}"
                "int c=" + Q + "*8;" +
-               q4_act("c") + q4_xsum() +
+               q4_act("c", act_row()) + q4_xsum() +
                "float c0=(float(" + Q + "*2)+0.5)*itw,c1=c0+itw;"
                "vec4 wt0=texture2D(W1,vec2(c0,v0r)),wt1=texture2D(W1,vec2(c1,v0r));"
                "d1+=" + DOT8("wt0", "wt1") + ";"
@@ -971,7 +985,7 @@ struct Emit {
                "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
                "float xsum=0.0,d=0.0;"
                "for(int t=0;t<4;t++){int c=" + Q + "*32+t*8;" +
-               q4_act("c") + q4_xsum() +
+               q4_act("c", act_row()) + q4_xsum() +
                "float c0=(float(" + Q + "*8+t*2)+0.5)*itw,c1=c0+itw;"
                "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
                "d+=" + DOT8("w0", "w1") + ";}" +
@@ -1006,22 +1020,24 @@ struct Emit {
     }
     // The four activation texels of one eight-column step, from the hoisted
     // coordinate.  Identical dA/dB decode to q4_act's inline form.
-    string q4_lean_act(const char* idx) const {
+    string q4_lean_act(const char* idx, const char* row = "0.5") const {
         const string I = string(idx);
-        return "vec4 t0=texture2D(X,vec2(xq+float(" + I + "*4+0)*q4ix,0.5));"
-               "vec4 t1=texture2D(X,vec2(xq+float(" + I + "*4+1)*q4ix,0.5));"
-               "vec4 t2=texture2D(X,vec2(xq+float(" + I + "*4+2)*q4ix,0.5));"
-               "vec4 t3=texture2D(X,vec2(xq+float(" + I + "*4+3)*q4ix,0.5));"
+        const string R = string(row);
+        return "vec4 t0=texture2D(X,vec2(xq+float(" + I + "*4+0)*q4ix," + R + "));"
+               "vec4 t1=texture2D(X,vec2(xq+float(" + I + "*4+1)*q4ix," + R + "));"
+               "vec4 t2=texture2D(X,vec2(xq+float(" + I + "*4+2)*q4ix," + R + "));"
+               "vec4 t3=texture2D(X,vec2(xq+float(" + I + "*4+3)*q4ix," + R + "));"
                "float a0=dA(t0),a1=dB(t0),a2=dA(t1),a3=dB(t1),"
                "a4=dA(t2),a5=dB(t2),a6=dA(t3),a7=dB(t3);"
                "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
     }
-    string q4_lean_act_at() const {
+    string q4_lean_act_at(const char* row = "0.5") const {
         // The flat gate has no inner step loop: its four texels are j=0..3.
-        return "vec4 t0=texture2D(X,vec2(xq+float(0)*q4ix,0.5));"
-               "vec4 t1=texture2D(X,vec2(xq+float(1)*q4ix,0.5));"
-               "vec4 t2=texture2D(X,vec2(xq+float(2)*q4ix,0.5));"
-               "vec4 t3=texture2D(X,vec2(xq+float(3)*q4ix,0.5));"
+        const string R = string(row);
+        return "vec4 t0=texture2D(X,vec2(xq+float(0)*q4ix," + R + "));"
+               "vec4 t1=texture2D(X,vec2(xq+float(1)*q4ix," + R + "));"
+               "vec4 t2=texture2D(X,vec2(xq+float(2)*q4ix," + R + "));"
+               "vec4 t3=texture2D(X,vec2(xq+float(3)*q4ix," + R + "));"
                "float a0=dA(t0),a1=dB(t0),a2=dA(t1),a3=dB(t1),"
                "a4=dA(t2),a5=dB(t2),a6=dA(t3),a7=dB(t3);"
                "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
@@ -1041,7 +1057,7 @@ struct Emit {
                "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
                ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
                fnum(0.5 / x_texels(s.cols, s.act)) + ";"
-               "for(int t=0;t<4;t++){" + q4_lean_act("t") +
+               "for(int t=0;t<4;t++){" + q4_lean_act("t", act_row()) +
                "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
                "float c0=wq+float(t*2)*itw,c1=c0+itw;"
                "vec4 w0=texture2D(W,vec2(c0,vr)),w1=texture2D(W,vec2(c1,vr));"
@@ -1067,7 +1083,7 @@ struct Emit {
                "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
                ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
                fnum(0.5 / x_texels(s.cols, s.act)) + ";"
-               "for(int q=0;q<4;q++){" + q4_lean_act("q") +
+               "for(int q=0;q<4;q++){" + q4_lean_act("q", act_row()) +
                "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
                "float c0=wq+float(q*2)*itw,c1=c0+itw;"
                "vec4 wq0=texture2D(W,vec2(c0,v0r)),wq1=texture2D(W,vec2(c1,v0r));" +
@@ -1100,7 +1116,7 @@ struct Emit {
                "sb1=p1.r*u1s+p1.g*v1s;sb2=p2.r*u2s+p2.g*v2s;"
                "ma1=x_i16raw(q1.ba)*ps1;ma2=x_i16raw(q2.ba)*ps2;"
                "mb1=x_i16raw(p1.ba)*ps1;mb2=x_i16raw(p2.ba)*ps2;}" +
-               q4_lean_act_at() +
+               q4_lean_act_at(act_row()) +
                "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
                "vec4 wt0=texture2D(W1,vec2(wq,v0r)),wt1=texture2D(W1,vec2(wq+itw,v0r));"
                "d1+=" + DOT8("wt0", "wt1") + ";"
@@ -1238,14 +1254,15 @@ struct Emit {
     }
     // shaders_q4.cpp's q4_act(): the inline dA/dB form for I16_2, the generic
     // X4Q form otherwise.  c is the loop body's int column expression.
-    string q4_act(const string& c) const {
+    string q4_act(const string& c, const char* row = "0.5") const {
         if (!s.inline_decode || s.act != XFormat::I16_2)
             return "vec4 xa=X4Q(X," + c + "," + AXW + ".0);"
                    "vec4 xb=X4Q(X," + c + "+4," + AXW + ".0);";
-        return "vec4 t0=texture2D(X,vec2((float(" + c + "/2)+0.5)/" + AXW + ".0,0.5));"
-               "vec4 t1=texture2D(X,vec2((float(" + c + "/2+1)+0.5)/" + AXW + ".0,0.5));"
-               "vec4 t2=texture2D(X,vec2((float(" + c + "/2+2)+0.5)/" + AXW + ".0,0.5));"
-               "vec4 t3=texture2D(X,vec2((float(" + c + "/2+3)+0.5)/" + AXW + ".0,0.5));"
+        const string R = string(row);
+        return "vec4 t0=texture2D(X,vec2((float(" + c + "/2)+0.5)/" + AXW + ".0," + R + "));"
+               "vec4 t1=texture2D(X,vec2((float(" + c + "/2+1)+0.5)/" + AXW + ".0," + R + "));"
+               "vec4 t2=texture2D(X,vec2((float(" + c + "/2+2)+0.5)/" + AXW + ".0," + R + "));"
+               "vec4 t3=texture2D(X,vec2((float(" + c + "/2+3)+0.5)/" + AXW + ".0," + R + "));"
                "float a0=dA(t0),a1=dB(t0),a2=dA(t1),a3=dB(t1),"
                "a4=dA(t2),a5=dB(t2),a6=dA(t3),a7=dB(t3);"
                "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
@@ -1290,7 +1307,7 @@ struct Emit {
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
-                       kDec16A + kDec16B + kEnc16Mul;
+                       batched_y_prelude() + kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8TripleLogits:
                 // The third lane needs the fragment-depth extension, and the
                 // directive has to precede every other token, so it is the
@@ -1316,6 +1333,7 @@ struct Emit {
                        (s.wrow ? wrow_scale(s.rows, "WS1", "wsr1", "ws1") +
                                  wrow_scale(s.rows, "WS2", "wsr2", "ws2")
                                : "") +
+                       batched_y_prelude() +
                        (s.inline_decode ? kDec16A + kDec16B : std::string()) + qz_sl();
             case KFamily::Q8PairFused:
                 if (s.act != XFormat::I16_2)
@@ -1323,7 +1341,7 @@ struct Emit {
                            (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "");
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" +
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
-                       kDec16A + kDec16B + kEnc16Mul;
+                       batched_y_prelude() + kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8Add:
                 if (!add_inline())
                     return head(s.act) + x_residual_glsl(s.res) +
@@ -1347,13 +1365,14 @@ struct Emit {
                 return "precision highp float;uniform sampler2D W,X,R" +
                        string(s.bias ? ",B" : "") + ";uniform float ws;" +
                        (s.xrow == "0.5" ? "" : "uniform float xr;") + WD +
-                       kDec16A + kDec16B + kEnc16Raw;
+                       batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
             case KFamily::Q8SingleRow:
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + x_proj_glsl(s.proj) +
                            "uniform sampler2D W,X;uniform float ws;" + WD;
                 return "precision highp float;" + x_proj_glsl(s.proj) +
-                       "uniform sampler2D W,X;uniform float ws;" + WD + kDec16A + kDec16B;
+                       "uniform sampler2D W,X;uniform float ws;" + WD + batched_y_prelude() +
+                       kDec16A + kDec16B;
             case KFamily::Q8BatchRow:
                 // The batch kernel's uniforms are xh/xw (the staging texture's
                 // own dimensions), never a literal: one call packs rows of
@@ -1367,7 +1386,7 @@ struct Emit {
                        "uniform float xh;uniform float xw;" + WD + kDec16A + kDec16B;
             case KFamily::I16Row:
                 return head(s.act) + x_proj_glsl(s.out) +
-                       "uniform sampler2D W,X;uniform float ws;";
+                       "uniform sampler2D W,X;uniform float ws;" + batched_y_prelude();
             case KFamily::I16Add:
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
@@ -1407,12 +1426,12 @@ struct Emit {
                        qz_sl();
             case KFamily::Q4AddPair:
                 return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
-                       "uniform sampler2D W,P,X,R;uniform float ps;" +
+                       "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude() +
                        "float dot4(vec4 w0,vec4 xa,vec4 xb){" + q4_taps("w0") +
                        "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
             case KFamily::Q4Row:
                 return q4_head() + x_proj_glsl(s.out) +
-                       "uniform sampler2D W,P,X;uniform float ps;";
+                       "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude();
             case KFamily::Q4Add:
                 return head(s.act) + x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
@@ -1423,13 +1442,14 @@ struct Emit {
                        "uniform sampler2D W,P,X,R;uniform float ps;";
             case KFamily::Q4AddPair4:
                 return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
-                       "uniform sampler2D W,P,X,R;uniform float ps;";
+                       "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude();
             case KFamily::Q4PairSwiglu4:
                 return q4_head() + hid_scale_def(s.hs) +
-                       "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" + qz_sl();
+                       "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" +
+                       batched_y_prelude() + qz_sl();
             case KFamily::Q4Row4:
                 return q4_head() + x_proj_glsl(s.out) +
-                       "uniform sampler2D W,P,X;uniform float ps;";
+                       "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude();
             case KFamily::Q8PairSwigluMerged:
             case KFamily::Q8AddPairMerged: return string();   // never reaches Emit
         }
@@ -1439,7 +1459,8 @@ struct Emit {
     string prologue() const {
         switch (s.family) {
             case KFamily::Q8PairLogits:
-                return string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
+                return string("void main(){") + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
                        (s.wrow ? "vec2 s=wsr2(r0);" : "");
             case KFamily::Q8TripleLogits:
                 // Three whole rows per fragment: the family is only emitted for
@@ -1455,37 +1476,44 @@ struct Emit {
                            "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
                            "int r2=min(r0+2," + to_string(s.rows - 1) + ");"
                            "int r3=min(r0+3," + to_string(s.rows - 1) + ");";
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
                        (s.wrow ? "vec2 s1=wsr12(r0),s2=wsr22(r0);" : "") +
                        (fold_on() ? "float xsum=0.0;" : "");
             case KFamily::Q8PairFused:
-                return string("void main(){int r=int(gl_FragCoord.x);") +
+                return string("void main(){") + batched_y_prologue() + "int r=int(gl_FragCoord.x);" +
                        (s.wrow ? "vec2 s=wsr2(r);" : "");
             case KFamily::Q8BatchRow:
                 return "void main(){int r=int(gl_FragCoord.x);int b=int(gl_FragCoord.y);"
                        "float ay=(float(b)+0.5)/xh;";
+            case KFamily::Q8SingleRow:
+            case KFamily::Q4Row4:
+                return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::Q8Add:
             case KFamily::Q8AddXRow:
-            case KFamily::Q8SingleRow:
             case KFamily::I16Row:
+                return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::I16Add:
             case KFamily::Q4Pair:
             case KFamily::Q4Add4:
-            case KFamily::Q4Row:
             case KFamily::Q4Add:
-            case KFamily::Q4Row4:
                 return "void main(){int r=int(gl_FragCoord.x);";
+            case KFamily::Q4Row:
+                return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::Q4PairSwiglu:
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
                        "float u0=float(r0),u1=float(r1);";
             case KFamily::Q4AddPair:
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
             case KFamily::Q4AddPair4:
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
             case KFamily::Q4PairSwiglu4:
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
                        "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
                        ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");"
@@ -1507,7 +1535,8 @@ struct Emit {
                        "float res1=Y1Q(R,r1," + to_string(x_texels(s.rows, s.res)) + ".0);";
             case KFamily::Q8AddPair: {
                 const string rw = to_string((s.rows + 1) / 2);
-                string out = string("void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;") +
+                string out = string("void main(){") + batched_y_prologue() +
+                             "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
                              (s.wrow ? "vec2 sc=wsr2(r0);" : "");
                 if (!s.inline_decode || s.act != XFormat::I16_2 || s.res != XFormat::I16_2 || s.out != XFormat::I16_2) {
                     out += "float res0=Y1Q(R,r0," + to_string(x_texels(s.rows, s.res)) + ".0);"
@@ -1517,7 +1546,8 @@ struct Emit {
                                "float b1=Y1(B,r1," + to_string(x_texels(s.rows, s.res)) + ".0);";
                     return out;
                 }
-                out += "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + rw + "),0.5));"
+                out += "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + rw + ")," +
+                       string(act_row()) + "));"
                        "float res0=dA(rc),res1=dB(rc);";
                 if (s.bias)
                     out += "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw + "),0.5));"
@@ -1683,11 +1713,21 @@ struct Emit {
             }
             case KFamily::Q4AddPair: {
                 const string TX = to_string(x_texels(s.rows, s.res));
+                // The residual is read per batch row when the height axis is on:
+                // the pair store writes rows 2t/2t+1 of the fragment's own row.
+                if (s.batched_y)
+                    return "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + TX + "),ay));"
+                           "float res0=dA(rc),res1=dB(rc);"
+                           "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
                 return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
                        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
             }
             case KFamily::Q4AddPair4: {
                 const string TX = to_string(x_texels(s.rows, s.res));
+                if (s.batched_y)
+                    return "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + TX + "),ay));"
+                           "float res0=dA(rc),res1=dB(rc);"
+                           "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
                 return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
                        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
             }
@@ -1840,6 +1880,44 @@ bool kg_supported_impl(const KMatvec& s) {
     if (s.rows <= 0 || s.cols <= 0 || s.strip < 1) return false;
     const int steps = kg_steps(s);
     if (steps <= 0 || steps % s.strip) return false;
+    if (s.batched_y) {
+        if (s.act != XFormat::I16_2 || !s.inline_decode) return false;
+        switch (s.family) {
+            case KFamily::Q8PairLogits:
+            case KFamily::Q8SingleRow:
+            case KFamily::Q8PairFused:
+            case KFamily::Q4Row4:
+            case KFamily::Q4PairSwiglu4:
+                break;
+            // The projection store's i16 matrix -- a MoE router, the one
+            // projection a routed model routes on (PREFILL_2D).
+            case KFamily::I16Row:
+                if (s.pack != KOutPack::Proj) return false;
+                break;
+            case KFamily::Q8PairSwiglu:
+                if (s.rows_per_frag != 2 || s.lowreg) return false;
+                break;
+            case KFamily::Q8AddPair:
+                if (s.res != XFormat::I16_2 || s.out != XFormat::I16_2 || s.xrow != "0.5")
+                    return false;
+                break;
+            case KFamily::Q4AddPair4:
+                if (s.res != XFormat::I16_2 || s.out != XFormat::I16_2) return false;
+                break;
+            // The *packed* q4 residual add: a routed model's w2 chunks are not
+            // RGBA4 (docs/quantization.md), so a MoE 2D prefill has to keep the
+            // nibble view the serial path draws.
+            case KFamily::Q4AddPair:
+                if (s.res != XFormat::I16_2 || s.out != XFormat::I16_2) return false;
+                break;
+            // The packed-nibble projection: a MoE container's qkv/wo keep the
+            // packed view (the packer marks only the expert gates RGBA4).
+            case KFamily::Q4Row:
+                break;
+            default:
+                return false;
+        }
+    }
     switch (s.family) {
         case KFamily::Q8FfnMulgate:
             return s.weight == KWeightCodec::Q8 && s.strip == 1 &&
