@@ -318,7 +318,13 @@ string att_kv_rope(const AttnConfig& c) {
     // inside the segment (the viewport already put the draw there).  A write
     // kernel therefore fetches y = pos, not pos - SEGK*SEG.
     const string rt = seg_seq_tex(c, "RT"), vs = seg_seq_tex(c, "VS");
-    const string rty = c.p2d ? "(float(int(gl_FragCoord.y))+0.5)/float(SEQ)"
+    // p2d writes row `SEGK*SEG + off` of the *global* sequence, but the plane it
+    // reads (the rope table, the V step plane) and the cache row it writes are
+    // the segment's own, so the y it needs is the local one -- and the driver
+    // puts the draw at that row.  A one-segment session has SEG == SEQ and the
+    // same text this always had.
+    const string rty = c.p2d ? (c.nseg > 1 ? "(float(int(gl_FragCoord.y))+0.5)/float(SEG)"
+                                            : "(float(int(gl_FragCoord.y))+0.5)/float(SEQ)")
                       : c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)"
                       : c.nseg > 1 ? "((float(pos)+0.5)/float(SEG))"
                                    : "(pos+0.5)/float(SEQ)";
@@ -454,7 +460,8 @@ string att_qrot(const AttnConfig& c) {
     // Segmented: the rope plane for this position's segment, at the offset
     // inside it (the dispatch passes the global `pos`).
     const string rt = seg_seq_tex(c, "RT");
-    const string rty = c.p2d ? "((pos+float(int(gl_FragCoord.y))+0.5)/float(SEQ))"
+    const string rty = c.p2d ? ((c.nseg > 1 ? "((pos+float(int(gl_FragCoord.y))+0.5)/float(SEG))"
+                                              : "((pos+float(int(gl_FragCoord.y))+0.5)/float(SEQ))"))
                              : seg_rope_y(c);
     // Two head dims per fragment, written as a q16 pair.  The scores pass then
     // decodes two q values per fetch instead of one 24-bit texel each, which is
@@ -529,11 +536,14 @@ string att_score(const AttnConfig& c) {
                           : "0.5";
     // Segmented: this program owns the pairs of one slice, so its own x is the
     // LOCAL pair index inside its score texture while the causal test needs the
-    // GLOBAL position.  Both are derived from T here, once.
+    // GLOBAL position.  Both are derived from T here, once.  Under p2d the grid
+    // is one batch's rows and `pos` is handed in locally as well (PREFILL_2D),
+    // so the causal test compares two local positions and needs no SEGK.
     const SegRef kv0 = seg_ref(c, "KV", "t0", "KV", "(float(t0)+0.5)/float(SEQ)");
     const SegRef kv1 = seg_ref(c, "KV", "t1", "KV", "(float(t1)+0.5)/float(SEQ)");
-    const string g0 = c.nseg > 1 ? "(SEGK*SEG+2*T)" : "t0";
-    const string g1 = c.nseg > 1 ? "(SEGK*SEG+2*T+1)" : "t1";
+    const bool seg_glob = c.nseg > 1 && !c.p2d;
+    const string g0 = seg_glob ? "(SEGK*SEG+2*T)" : "t0";
+    const string g1 = seg_glob ? "(SEGK*SEG+2*T+1)" : "t1";
     // The Q texture's width.  The serial Q plane is dim/2 wide; the v5 form
     // reads the qkv projection's own target, whose width includes the K/V half
     // (1536 rows -> 768 texels for the self-attention, 512 rows -> 256 for the
@@ -585,11 +595,25 @@ string att_stats(const AttnConfig& c) {
     // range halved -- floor at the start, ceil at the end.  `SEGK*SEG/2` with
     // integer division drops the last position of every slice whose length is
     // odd (SEG=205 lost one position in each of ten slices).
-    const string p_lo = c.nseg > 1 ? "(SEGK*SEG)/2" : "0";
-    const string p_hi = c.nseg > 1 ? "min(SEQ,(SEGK+1)*SEG)/2+1" : "SEQ/2";
+    // p2d scans its own slice in local indices: the grid's x is the local pair
+    // index (score_w = (SEG+1)/2 wide) and `pos` is the batch's position in that
+    // slice's own frame, so a query's causal bound is local too.  A slice before
+    // the batch is handed its real distance from the batch (`off + (sg-k)*SEG`),
+    // which is past every pair -- and more than a bound: the range end's extra
+    // pair is included only if the query reaches it (`t0`/`t0+1`), so the
+    // distance decides one V term.
+    const bool seg_local = c.nseg > 1 && c.p2d;
+    // The p2d bound is the serial one rebased: the same pairs are scanned, which
+    // includes the pair the serial range's `+1` puts past a full slice's end --
+    // the score grid clamps that fetch to its last texel, so the range is part of
+    // the reference's arithmetic and a 2D batch that scanned strictly inside its
+    // slice would differ from it by one key's weight.
+    const string p_lo = c.nseg > 1 && !c.p2d ? "(SEGK*SEG)/2" : "0";
+    const string p_hi = c.nseg > 1 && !c.p2d ? "min(SEQ,(SEGK+1)*SEG)/2+1"
+                       : seg_local ? "min(SEG,SEQ-SEGK*SEG)/2+1" : "SEQ/2";
     const string t_lo = p_lo;
     const string t_hi = p_hi;
-    const string tloc = c.nseg > 1 ? "(T-(SEGK*SEG)/2)" : "T";
+    const string tloc = c.nseg > 1 && !c.p2d ? "(T-(SEGK*SEG)/2)" : "T";
     const string sdiv = c.nseg > 1 ? "(SEG+1)/2" : "SEQ/2";
     // Pass 2 (use_gmax > 0.5) exponentiates against the folded global max, so
     // the segments' sums add directly and the fold's only rounding is the one
@@ -597,8 +621,13 @@ string att_stats(const AttnConfig& c) {
     const string gm_decl = c.nseg > 1 ? "uniform sampler2D GM;uniform float use_gmax;" : "";
     // nseg == 1 has no second pass and no GM: the shipped text uses `mx`
     // directly, and this must stay byte-identical (gate/shader_hashes.sh).
+    // GM is one texel a head on a one-row session; under p2d it is a plane of
+    // rows, one a query, so the fetch takes this fragment's row.
+    const string gm_y = c.p2d
+        ? ("(float(int(gl_FragCoord.y))+0.5)/float(" + std::to_string(c.stats_rows) + ")")
+        : "0.5";
     const string mx_use = c.nseg > 1
-        ? "float mxg=(use_gmax>0.5)?dec24s(texture2D(GM,vec2((float(h)+0.5)/float(HEADS),0.5)),SCS):mx;"
+        ? "float mxg=(use_gmax>0.5)?dec24s(texture2D(GM,vec2((float(h)+0.5)/float(HEADS)," + gm_y + ")),SCS):mx;"
         : string();
     const string mx_var = c.nseg > 1 ? "mxg" : "mx";
     const string qpos = c.p2d ? "qpos" : "pos";
@@ -672,17 +701,23 @@ string att_v(const AttnConfig& c, XFormat out) {
     // The KV cache and the V step plane of segment k hold the positions of that
     // slice only, so a GLOBAL position has to be rebased: t0 - SEGK*SEG.  The
     // score grid is addressed by the local pair index instead, which is why
-    // that one goes through tloc.
-    const string l0 = c.nseg > 1 ? "(t0-SEGK*SEG)" : "t0";
-    const string l1 = c.nseg > 1 ? "(t1-SEGK*SEG)" : "t1";
+    // that one goes through tloc.  Under p2d every index is local already (the
+    // program scans its own slice and the driver passes a local pos), so nothing
+    // is rebased.
+    const bool seg_local = c.nseg > 1 && c.p2d;
+    const string l0 = c.nseg > 1 && !c.p2d ? "(t0-SEGK*SEG)" : "t0";
+    const string l1 = c.nseg > 1 && !c.p2d ? "(t1-SEGK*SEG)" : "t1";
     const SegRef vs0 = seg_ref(c, "VS", l0, "VS", "(float(t0)+0.5)/float(SEQ)");
     const SegRef vs1 = seg_ref(c, "VS", l1, "VS", "(float(t1)+0.5)/float(SEQ)");
     const SegRef kv0 = seg_ref(c, "KV", l0, "KV", "(float(t0)+0.5)/float(SEQ)");
     const SegRef kv1 = seg_ref(c, "KV", l1, "KV", "(float(t1)+0.5)/float(SEQ)");
-    // Same pairing as att_stats: the pair range is floor(start/2) .. ceil(end/2).
-    const string t_lo = c.nseg > 1 ? "(SEGK*SEG)/2" : "0";
-    const string t_hi = c.nseg > 1 ? "min(SEQ,(SEGK+1)*SEG)/2+1" : "SEQ/2";
-    const string tloc = c.nseg > 1 ? "(T-(SEGK*SEG)/2)" : "T";
+    // Same pairing as att_stats: the pair range is floor(start/2) .. ceil(end/2),
+    // local to the slice under p2d (where the scan walks its own (SEG+1)/2 pairs
+    // and the causal break is the local query position).
+    const string t_lo = c.nseg > 1 && !c.p2d ? "(SEGK*SEG)/2" : "0";
+    const string t_hi = c.nseg > 1 && !c.p2d ? "min(SEQ,(SEGK+1)*SEG)/2+1"
+                       : seg_local ? "min(SEG,SEQ-SEGK*SEG)/2+1" : "SEQ/2";
+    const string tloc = c.nseg > 1 && !c.p2d ? "(T-(SEGK*SEG)/2)" : "T";
     const string sdiv = c.nseg > 1 ? "(SEG+1)/2" : "SEQ/2";
     const string prob_bind = "S,ST,KV,VS";
     const string strow = c.p2d
@@ -790,11 +825,19 @@ string att_v_fold_shader(const AttnConfig& c, XFormat out, int nseg, bool accumu
     // its value in .gba with a zero top byte; reading .rgba as a 24-bit number
     // is a different format).
     const int N = (out == XFormat::I8_4) ? 4 : (out == XFormat::F32 ? 1 : 2);
+    // p2d: the partials are a plane, one row a query (PREFILL_2D on a segmented
+    // session), so every read is X1R at this fragment's row instead of X1 at row
+    // 0.  The row count is the batch's target height (HB), a uniform because the
+    // last group is shorter than the plane.
+    auto rd = [&](const string& tex, const string& idx, const string& w) {
+        return c.p2d ? "X1R(" + tex + "," + idx + "," + w + ",yr)"
+                     : "X1(" + tex + "," + idx + "," + w + ")";
+    };
     string reads;
     for (int k = 0; k < nseg; ++k) {
         for (int v = 0; v < N; ++v) {
             const string idx = to_string(N) + "*t+" + to_string(v);
-            reads += "a" + to_string(v) + "+=X1(V" + to_string(k) + "," + idx + ",VW);";
+            reads += "a" + to_string(v) + "+=" + rd("V" + to_string(k), idx, "VW") + ";";
         }
     }
     string accs;
@@ -809,16 +852,20 @@ string att_v_fold_shader(const AttnConfig& c, XFormat out, int nseg, bool accumu
     // carry across channels.
     if (accumulate)
         for (int v = 0; v < N; ++v)
-            reads = "a" + to_string(v) + "+=X1(ACC," + to_string(N) + "*t+" +
-                    to_string(v) + ",VW);" + reads;
+            reads = "a" + to_string(v) + "+=" + rd("ACC", to_string(N) + "*t+" +
+                    to_string(v), "VW") + ";" + reads;
     string decl, init;
     for (int k = 0; k < nseg; ++k) decl += "uniform sampler2D V" + to_string(k) + ";";
     if (accumulate) decl += "uniform sampler2D ACC;";
     for (int v = 0; v < N; ++v) init += "float a" + to_string(v) + "=0.0;";
     return "precision highp float;\n" + x_glsl(out) +
+           (c.p2d ? x_row_glsl(out) : string()) +
            (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
            att_defs(c) + decl + "uniform float VW;"
-           "void main(){int t=int(gl_FragCoord.x);" + init + reads + enc;
+           + (c.p2d ? "uniform float HB;" : string()) +
+           "void main(){int t=int(gl_FragCoord.x);"
+           + (c.p2d ? "float yr=(float(int(gl_FragCoord.y))+0.5)/float(HB);" : string()) +
+           init + reads + enc;
 }
 
 string top2_fast(int rows, int chunk, XFormat proj) {

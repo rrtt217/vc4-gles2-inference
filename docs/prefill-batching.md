@@ -187,11 +187,59 @@ Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
   of `TIMING` (24.9 s against 16.2 s).  Startup precompilation (`PRECOMPILE=1`,
   below) eliminates both the prefill and first-decode link stalls.
 
+### Long context: a batch inside one KV slice
+
+A split KV cache (`att_nseg_ > 1`, `docs/long-context.md`) gives the 2D prefill
+no new geometry, only a boundary: a batch writes **one** KV/VS slice, so
+`Session::p2d_runs()` splits a group where the slice changes and hands each part
+a `pos0` inside its slice (`att_seg_len()`/`att_seg_off()`); a one-position
+remainder takes the serial step, because the 2D kernels are two rows at least
+and the split is arithmetic, not a policy.  Every writing pass -- the V step
+plane, the rope'd K/V row, the rotated Q -- uses the batch's own slice and the
+offset inside it, and the batch's own program is the slice's (`SEG`/`SEGK` are
+in its text, so `x_kv_rope_2d(segk)` and friends take the slice number).
+
+Attention is over the whole prefix, so a batch in slice `sg` scans slices
+`0..sg`: each past slice is all-past, its own slice is bounded by the queries.
+Two details make that byte-identical to the serial split path rather than merely
+equivalent:
+
+- **The batch's position in a slice's own frame.**  A past slice is handed
+  `pos = off + (sg-k)*SEG` -- the serial path's global position minus that
+  slice's base -- not a "big enough" bound.  The serial scan's range end puts
+  one pair past a full slice, and whether its second half is added depends on
+  exactly how far the query is past that end (`t1 = SEG+1 <= p`), so a bound
+  loses one V term and moves an LSB.
+- **The join is one row a query.**  The (max, sum) pair is a `heads x H` plane
+  and its fold is the serial fold's host arithmetic one row at a time; the value
+  fold reads a plane of per-slice partials at the fragment's row (`x_row_glsl`,
+  the format's own read with the row as an argument) and sums them in float,
+  because packed fixed point cannot be added by the blender.
+
+Two preconditions from the serial split apply unchanged: `KV_VSTEP` planes and
+the rope table are per slice, and each slice's program is a separate compile (so
+`precompile_attention` loops the slices and links the fold too).
+
+Evidence, 2026-12-07 (`GPU_LAYER=1 KV=q16 SEQ=768`, MiniMind3 q8, `SEG_CAP`
+forcing the split on a machine whose own limit would not, `--greedy --gen 1`,
+`LOGITS_OUT cmp -s` `PREFILL_2D=0` vs `8`):
+- 72/73/80/88/89/97/193-token prompts at `SEG_CAP=72` (a 72-position slice:
+  2 slices for the short prompts, 3 for 193), and 97 tokens at `SEG_CAP=64`/`32`,
+  193 at `128`/`64`/`8`: **EXACT** at every arm -- `SEG_CAP=8` is 96 slices and
+  exercises the fold's rounds.  The failing arm before the per-slice position
+  frame above was one LSB in one position's slab of the value partial, which
+  reached the logits as 0.2: the model is chaotic, so the *attention output* is
+  what localizes it and `LOGITS_OUT` is the gate.
+- MoE q8/q4 (`SEG_CAP=72`, 193 tokens) and LFM2.5 QAD q4 (hybrid conv, 193
+  tokens): EXACT.
+- `GL_AUDIT` `self_sampled=0` (`draws` 99809 serial vs 9127 at `SEG_CAP=72`,
+  `--gen 8`), `--chat --greedy` prints the same reply on both arms.
+
 ### What it refuses
 
 RWKV, the encoder-decoder and BiCrossGate blocks, an unchunked FFN (`!ffn_chunked`,
 where serial `SplitPair` quantizes `w1`/`w3` through `q24` between passes), a
-segmented KV cache (`att_nseg_ > 1`), a container with a bias row, an FFN path
+container with a bias row, an FFN path
 with no 2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format
 outside int8 / int4, non-`i16` activation/residual/FFN streams, serial-only
 diagnostic probes and overrides (`CPU_FFN`, `STAGE_DUMP`, `HIDDEN_DUMP`,

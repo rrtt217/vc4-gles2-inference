@@ -395,6 +395,32 @@ vector<Case> cases() {
     add(v, "att_v_fold_add2", [] { AttnConfig f = attn_base(); return att_v_fold_shader(f, XFormat::I16_2, 2, true); });
     add(v, "att_v_fold_3", [] { AttnConfig f = attn_base(); return att_v_fold_shader(f, XFormat::I16_2, 3); });
 
+    // 2D height-batched prefill on a *segmented* session (PREFILL_2D when SEQ
+    // exceeds the GL target limit): every pass of the attention is a slice's own
+    // program, the score/sum scans are in the slice's frame, and the value fold
+    // reads a plane of rows.  These are the texts the two-slice layout runs.
+    for (int segk = 0; segk < 2; ++segk) {
+        c = attn_base();
+        c.kv.bits = 16; c.kv.vpt = 2;
+        c.nseg = 2;
+        c.seg = 1024;
+        c.segk = segk;
+        c.p2d = true;
+        c.qbatch = 8;
+        c.stats_batched = true;
+        c.stats_rows = 8;
+        c.v_batch = true;
+        c.q_width = c.dim / 2;
+        c.q_rows = 8;
+        add_attn(v, "attn_q8_kv16_p2d_seg2_s" + std::to_string(segk), c);
+    }
+    add(v, "att_v_fold_2d_2", [] {
+        AttnConfig f = attn_base(); f.p2d = true;
+        return att_v_fold_shader(f, XFormat::I16_2, 2); });
+    add(v, "att_v_fold_2d_3_add", [] {
+        AttnConfig f = attn_base(); f.p2d = true;
+        return att_v_fold_shader(f, XFormat::I16_2, 3, true); });
+
     c = attn_base();
     c.qk_norm = false;
     c.rope_half = true;

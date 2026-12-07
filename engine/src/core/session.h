@@ -6,6 +6,7 @@
 #include "core/model.h"
 #include "gpu/gpu.h"
 #include <string>
+#include <utility>
 #include <vector>
 
 class Session {
@@ -107,6 +108,10 @@ public:
     bool precompile_wanted() const;
     void precompile_programs(bool need_decode);
     vector<float> step_2d(const vector<int>& toks, int pos0, bool want_logits);
+    // Long context: the runs one 2D prefill group splits into, one a KV/VS
+    // slice (a 2D batch writes exactly one).  Each entry is (offset, length)
+    // inside the group; a single-slice session gets one run covering it.
+    vector<std::pair<int, int>> p2d_runs(int pos0, int n) const;
     int step_group_greedy(const vector<int>& toks, int pos0);
 
     CandidateResult step_candidates(int token, int pos, int topk, float temp, float top_p);

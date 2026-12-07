@@ -123,6 +123,14 @@ float x_unpack(const uint8_t* row, int index, XFormat f);
 // "precision highp float;\n" and then this block.
 std::string x_glsl(XFormat f);
 
+// The same read as `X1`, with the *row* as an argument: `X1R(T,I,TW,Y)`.  A
+// height-batched pass (PREFILL_2D) reads row y of a packed plane while every
+// other consumer reads row 0, and `X1` hardcodes 0.5.  Only the formats a 2D
+// session can hold have it (I16_2), and the value fold is its one caller.
+// Emitted instead of a second hand-written decode: gate/check_codecs.py refuses
+// a shader that re-types a layout, and this is that layout.
+std::string x_row_glsl(XFormat f);
+
 // Residual-stream variants use distinct R1/R2 names so a shader can read an
 // int8 activation and a q16 residual with different layouts in one pass.
 std::string x_residual_glsl(XFormat f);

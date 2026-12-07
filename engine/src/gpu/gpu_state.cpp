@@ -482,6 +482,12 @@ void GPU::reset_targets(){
         v_parts_.clear();
         stats_gmax_ = Target();
         v_fold_tmp_ = Target();
+        p2d_score_parts_.clear();
+        p2d_stats_parts_.clear();
+        p2d_v_parts_.clear();
+        p2d_stats_gmax_ = Target();
+        p2d_v_fold_tmp_ = Target();
+        p2d_v_fold_tmp2_ = Target();
         v_fold_tmp2_ = Target();
         att_nseg_ = 1;
         att_seg_ = 0;

@@ -460,17 +460,23 @@ GLuint GPU::x_v(int segk, bool accumulate){
             [&]{ return ::att_v(c, act_fmt_); });
     }
 
-GLuint GPU::x_v_fold(int n, bool accumulate){
+GLuint GPU::x_v_fold(int n, bool accumulate, bool p2d){
         AttnConfig c = att_cfg();
+        // Under p2d the partials are a plane and the fold reads the row from
+        // gl_FragCoord.y (PREFILL_2D on a segmented session): a different text,
+        // so a different key and name.
+        c.p2d = p2d;
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)n);
         k = key64(k, (uint64_t)accumulate);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)p2d);
         return x_prog_cached(k,
             [&]{ return "xvf_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
-                        "_" + to_string(n) + (accumulate ? "_add" : ""); },
+                        "_" + to_string(n) + (p2d ? "_2d" : "") +
+                        (accumulate ? "_add" : ""); },
             [&]{ return att_v_fold_shader(c, act_fmt_, n, accumulate); });
     }
 
@@ -904,9 +910,15 @@ GLuint GPU::x_rms_norm_2d(bool use_eps_uniform){
                       rms_norm_2d(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform));
 }
 
-GLuint GPU::x_kv_rope_2d(){
-        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+// The 2D attention programs a segmented session needs one of per slice: SEG is
+// in the text (the rope plane, the V step plane and the score grid are a slice
+// long) and so is SEGK, and a program that owns one slice binds one texture.
+// `segk == 0` keeps every shipped key and name, so a one-slice session's cache
+// behaviour and digests do not move.
+GLuint GPU::x_kv_rope_2d(int segk){
+        AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
         uint64_t k = key64(0x517cc1b727220a95ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
@@ -916,7 +928,7 @@ GLuint GPU::x_kv_rope_2d(){
         k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
         k = key64(k, (uint64_t)c.kv.vstep);
         return x_prog_cached(k,
-            [&]{ return std::string("xkv_2d"); },
+            [&]{ return std::string("xkv_2d") + seg_suffix(segk); },
             [&]{ return att_kv_rope(c); });
 }
 
@@ -940,24 +952,26 @@ GLuint GPU::x_qnorm_2d(){
             [&]{ return att_qnorm_scale(c); });
 }
 
-GLuint GPU::x_qrot_2d(){
-        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+GLuint GPU::x_qrot_2d(int segk){
+        AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
         uint64_t k = key64(0x517cc1b727220a98ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)c.rope_none);
         k = key64(k, (uint64_t)c.qk_norm);
         k = key64(k, (uint64_t)c.qkv_pair);
         return x_prog_cached(k,
-            [&]{ return std::string("xqr_2d"); },
+            [&]{ return std::string("xqr_2d") + seg_suffix(segk); },
             [&]{ return att_qrot(c); });
 }
 
-GLuint GPU::x_score_2d(int qb, bool q_from_qkv){
-        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+GLuint GPU::x_score_2d(int qb, bool q_from_qkv, int segk){
+        AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
         c.qbatch = qb;
         c.q_from_qkv = q_from_qkv;
         c.q_width = q_from_qkv ? p2d_qkv_.w : c.dim / 2;
         c.q_rows = qb;
         uint64_t k = key64(0x517cc1b727220a99ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)(uint32_t)qb);
         k = key64(k, (uint64_t)q_from_qkv);
         k = key64(k, (uint64_t)(uint32_t)c.q_width);
@@ -966,39 +980,43 @@ GLuint GPU::x_score_2d(int qb, bool q_from_qkv){
         k = key64(k, (uint64_t)c.qk_norm);
         return x_prog_cached(k,
             [&]{ return "xsc_2d_" + to_string(qb) + (c.causal ? "_c" : "_bi") +
-                        (c.rope_none ? "_nr" : "") + (q_from_qkv ? "_qkvq" : ""); },
+                        (c.rope_none ? "_nr" : "") + (q_from_qkv ? "_qkvq" : "") +
+                        seg_suffix(segk); },
             [&]{ return att_score(c); });
 }
 
-GLuint GPU::x_stats_2d(int qb){
-        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+GLuint GPU::x_stats_2d(int qb, int segk){
+        AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
         c.qbatch = qb;
         c.stats_batched = true;
         c.stats_rows = qb;
         uint64_t k = key64(0x517cc1b727220a9aull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)(uint32_t)qb);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         return x_prog_cached(k,
             [&]{ return "xst_2d_" + to_string(qb) + (c.causal ? "_c" : "_bi") +
-                        (c.rope_none ? "_nr" : ""); },
+                        (c.rope_none ? "_nr" : "") + seg_suffix(segk); },
             [&]{ return ::att_stats(c); });
 }
 
-GLuint GPU::x_v_2d(int qb){
-        AttnConfig c = att_cfg(); c.p2d = true; c.qkv_triple = false;
+GLuint GPU::x_v_2d(int qb, int segk){
+        AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
         c.qbatch = qb;
         c.v_batch = true;
         c.stats_batched = true;
         c.stats_rows = qb;
         uint64_t k = key64(0x517cc1b727220a9bull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)(uint32_t)qb);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
         return x_prog_cached(k,
             [&]{ return "xv_2d_" + to_string(qb) + "_" + x_format_name(act_fmt_) +
-                        (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : ""); },
+                        (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : "") +
+                        seg_suffix(segk); },
             [&]{ return ::att_v(c, act_fmt_); });
 }
 
@@ -1101,13 +1119,27 @@ void GPU::precompile_attention(int p2d_H){
         static const bool qn_inline_env = !env_zero("ATTN_FUSE");
         const bool qn_inline = att_qk_norm_ && !att_rope_none_ && qn_inline_env;
         if (p2d_H >= 2) {
+                // A slice's programs are its own (SEG and SEGK are in the text)
+                // and the batch in the last slice scans all of them, so compile
+                // one of each kind per slice -- plus the fold that joins them.
                 if (kv_.vstep) x_vscale_2d();
-                x_kv_rope_2d();
                 if (att_qk_norm_ && !qn_inline) x_qnorm_2d();
-                x_qrot_2d();
-                x_score_2d(p2d_H);
-                x_stats_2d(p2d_H);
-                x_v_2d(p2d_H);
+                for (int sg = 0; sg < att_nseg_; ++sg) {
+                        x_kv_rope_2d(sg);
+                        x_qrot_2d(sg);
+                        x_score_2d(p2d_H, false, sg);
+                        x_stats_2d(p2d_H, sg);
+                        x_v_2d(p2d_H, sg);
+                }
+                if (att_nseg_ > 1) {
+                        const int units = std::min(8, max_texture_units());
+                        const int per_round = std::max(1, units - 1);
+                        int round = 0;
+                        for (int base = 0; base < att_nseg_; base += per_round, ++round) {
+                                const int n = std::min(per_round, att_nseg_ - base);
+                                x_v_fold(n, round > 0, true);
+                        }
+                }
                 return;
         }
         if (kv_.vstep) x_vscale();

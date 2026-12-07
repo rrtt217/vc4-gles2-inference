@@ -2060,7 +2060,7 @@ bool Session::prefill_2d_ok() const {
         // kernel width has no 2D path -- and no serial GPU conv either.
         if (m_.hybrid && m_.conv_k != 3) return false;
         if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
-        if (gpu_.att_nseg_ > 1 || gpu_.ffn_fmt_ != XFormat::I16_2)
+        if (gpu_.ffn_fmt_ != XFormat::I16_2)
                 return false;
         if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
                 return false;
@@ -2271,6 +2271,24 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
         return gpu_.rmsnorm_2d(cur->tex, gpu_.rms_final_tex_, H, n, gpu_.xf_, n - 1);
 }
 
+// Long context: the sequence is cut into `att_nseg_` KV/VS slices, and a 2D
+// batch writes exactly one of them -- its rows go into one cache texture, at
+// the offset inside that slice, and the attention it runs scans every slice up
+// to that one.  So a group that crosses a boundary is two batches, split where
+// the slice changes.  A single-slice session (the shipped layout) gets one run
+// covering the whole group.
+vector<std::pair<int, int>> Session::p2d_runs(int pos0, int n) const {
+        vector<std::pair<int, int>> out;
+        int done = 0;
+        while (done < n) {
+                const int at = pos0 + done;
+                const int room = gpu_.att_seg_len() - gpu_.att_seg_off(at);
+                out.push_back({done, std::min(n - done, room > 0 ? room : 1)});
+                done += out.back().second;
+        }
+        return out;
+}
+
 vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logits) {
         const int n = (int)toks.size();
         if (n < 2 || !prefill_2d_ok()) {
@@ -2279,9 +2297,30 @@ vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logi
                         lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
                 return lg;
         }
-        GLuint xf = step_2d_final_xf(toks, pos0, want_logits);
-        if (g_stop || !want_logits || !xf) return {};
-        return gpu_.logits_from(m_.logits_tiles, xf);
+        const vector<std::pair<int, int>> runs = p2d_runs(pos0, n);
+        vector<float> lg;
+        for (size_t i = 0; i < runs.size(); ++i) {
+                const int off = runs[i].first, len = runs[i].second;
+                const bool last = (i + 1 == runs.size());
+                if (len < 2) {
+                        // One position left in the slice: the serial step.  A 2D
+                        // batch is two rows at least, and the split is arithmetic,
+                        // not a policy -- writing that row 2D would mean a batch of
+                        // one, which no 2D kernel was measured as.
+                        for (int b = 0; b < len; ++b)
+                                lg = step(toks[off + b], pos0 + off + b, want_logits && last);
+                        if (g_stop) return {};
+                        continue;
+                }
+                const vector<int> sub(toks.begin() + off, toks.begin() + off + len);
+                GLuint xf = step_2d_final_xf(sub, pos0 + off, want_logits && last);
+                if (g_stop) return {};
+                if (want_logits && last) {
+                        if (!xf) return {};
+                        return gpu_.logits_from(m_.logits_tiles, xf);
+                }
+        }
+        return lg;
 }
 
 bool Session::precompile_wanted() const {
@@ -2676,7 +2715,11 @@ int Session::step_group_greedy(const vector<int>& toks, int pos0) {
                 return g_stop ? -1 : step_greedy(toks[n - 1], pos0 + n - 1);
         }
         if (prefill_2d_ok()) {
-                if (!greedy_fast_ok()) {
+                // A group that crosses a KV/VS slice boundary is split into
+                // runs (p2d_runs), and the GPU-argmax shortcut reads the logits
+                // of one batch's last row; a split group takes the readback path,
+                // which iterates the runs and asks for the final row's logits.
+                if (!greedy_fast_ok() || p2d_runs(pos0, n).size() > 1) {
                         vector<float> lg = step_2d(toks, pos0, true);
                         if (g_stop || lg.empty()) return -1;
                         return argmax_token(lg);

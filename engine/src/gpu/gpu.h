@@ -369,6 +369,14 @@ public:
     Target& p2d_bf_c() { return p2d_bf_c_; }
     Target& p2d_router() { return p2d_router_; }
 
+    // Long context: a 2D prefill batch writes one KV/VS slice, so the session
+    // splits a group at the slice boundary and hands each part a pos0 inside its
+    // slice.
+    int att_seg_len() const { return att_seg_ > 0 ? att_seg_ : (1 << 30); }
+    int att_seg_of(int pos) const { return seg_of(pos); }
+    int att_seg_off(int pos) const { return seg_off(pos); }
+    bool att_seg_split() const { return seg_split(); }
+
     GLuint upload_hidden_2d(const vector<vector<float>>& xs, int H);
     GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
     GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
@@ -620,13 +628,13 @@ private:
     GLuint x_rms_split_2d();
     GLuint x_rms_reduce_2d();
     GLuint x_rms_norm_2d(bool use_eps_uniform);
-    GLuint x_kv_rope_2d();
+    GLuint x_kv_rope_2d(int segk = 0);
     GLuint x_vscale_2d();
     GLuint x_qnorm_2d();
-    GLuint x_qrot_2d();
-    GLuint x_score_2d(int qb, bool q_from_qkv = false);
-    GLuint x_stats_2d(int qb);
-    GLuint x_v_2d(int qb);
+    GLuint x_qrot_2d(int segk = 0);
+    GLuint x_score_2d(int qb, bool q_from_qkv = false, int segk = 0);
+    GLuint x_stats_2d(int qb, int segk = 0);
+    GLuint x_v_2d(int qb, int segk = 0);
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
@@ -654,7 +662,7 @@ private:
     GLuint x_rms_reduce();
     GLuint x_rms_norm(bool use_eps_uniform);
     GLuint x_v(int segk = 0, bool accumulate = false);
-    GLuint x_v_fold(int n, bool accumulate = false);
+    GLuint x_v_fold(int n, bool accumulate = false, bool p2d = false);
     GLuint x_vscale();
     GLuint x_kv_rope(int segk = 0);
     GLuint x_qnorm();
@@ -925,6 +933,16 @@ private:
     Target p2d_h_a_, p2d_h_b_;
     Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
     Target p2d_qkv_, p2d_qscale_, p2d_qrot_, p2d_scores_, p2d_stats_, p2d_att_out_;
+    // Long context + 2D prefill: a batch lives inside one KV slice, but the
+    // attention it runs scans every slice up to its own, so those passes need a
+    // grid, a (max,sum) pair and a value partial a slice -- one row a query --
+    // and a folded per-row max.  A one-slice session keeps using the three
+    // single targets above.
+    vector<Target> p2d_score_parts_, p2d_stats_parts_, p2d_v_parts_;
+    Target p2d_stats_gmax_;
+    // The 2D value fold's ping-pong pair, used only when there are more slices
+    // than texture units (the one-row fold's rule, one row a query).
+    Target p2d_v_fold_tmp_, p2d_v_fold_tmp2_;
     Target p2d_ffn_a_, p2d_ffn_b_;
     // The MoE 2D prefill's reordered scratch (PREFILL_2D on a routed model):
     // `hc_a`/`hc_b` hold the residual stream with the batch's rows grouped by
@@ -1250,6 +1268,14 @@ private:  // matvec input (qkv/wo/gate/logits)
     void att_scores_2d(int layer, int pos0, int n, int H);
     void att_stats_2d(int pos0, int n, int H);
     void att_v_2d(int layer, int pos0, int n, int H);
+    // The per-slice 2D planes: the score grid, the (max,sum) pair and the value
+    // partial of slice k, all one row a query (docs/long-context.md §6).
+    Target& p2d_score_part(int k, int H);
+    Target& p2d_stats_part(int k, int H);
+    Target& p2d_v_part(int k, int H);
+    // The H-row forms of the two folds: `used` slices of `rows` queries each.
+    void att_stats_fold_2d(int used, int rows, bool final);
+    void att_v_fold_2d(int used, int rows, int H, int w);
     GLuint ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
                                     int H, int n, Target& out, int hs, int row0 = 0);
 

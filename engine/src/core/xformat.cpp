@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -493,6 +494,33 @@ std::string x_glsl(XFormat f) {
             break;
     }
     return s;
+}
+
+std::string x_row_glsl(XFormat f) {
+    // X1 with the row as an argument.  The 2D value fold (att_v_fold_shader)
+    // reads one row a query out of a plane of per-slice value partials, and
+    // there is no other pass that reads a packed plane at a row the caller
+    // chooses -- so this is a small, single-purpose addition to the format's
+    // read macros rather than a general "row" family.  I16_2 is the only 2D
+    // activation layout (PREFILL_2D requires it), and the other cases abort
+    // instead of silently reading row 0: a 2D session whose fold read the wrong
+    // row would sum the first query's partials into every query.
+    switch (f) {
+        case XFormat::I16_2:
+            return
+                "#define X1R(T,I,TW,Y) ((((I)/2)*2)==(I) ? x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(TW),(Y))).rg) "
+                ": x_i16(texture2D(T,vec2((float((I)/2)+0.5)/(TW),(Y))).ba))\n";
+        case XFormat::I16_1:
+        case XFormat::I8_4:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+        case XFormat::F32:
+        case XFormat::BF16:
+            break;
+    }
+    std::fprintf(stderr, "x_row_glsl: no row-parameterised read for %s\n",
+                 x_format_name(f));
+    std::abort();
 }
 
 std::string x_residual_glsl(XFormat f) {
