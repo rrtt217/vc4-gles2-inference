@@ -85,6 +85,7 @@ void GPU::clear_conv_state(){
 }
 
 GLuint GPU::conv_mul(GLuint a, XFormat af, GLuint b, XFormat bf, Target& out){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         const int tw = x_texels(att_dim_, act_fmt_);
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         // The program text carries both source layouts, so the cache key must
@@ -99,8 +100,7 @@ GLuint GPU::conv_mul(GLuint a, XFormat af, GLuint b, XFormat bf, Target& out){
         bind_tex(1, b);
         set_sampler(p, "B", 1);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        draw_tri();
         return out.tex;
 }
 
@@ -125,6 +125,7 @@ void GPU::set_conv_kernel(int layer, const float* w, int dim, int k){
 }
 
 GLuint GPU::conv3(GLuint s0, GLuint s1, GLuint g, GLuint ktex, Target& out){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         // The output is a q16 pair (two channels per texel): the second gate
         // reads it as I16_2, and the matvec_add after that reads the gate's own
         // I16_2 output.
@@ -143,12 +144,12 @@ GLuint GPU::conv3(GLuint s0, GLuint s1, GLuint g, GLuint ktex, Target& out){
         bind_tex(3, ktex);
         set_sampler(p, "K", 3);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        draw_tri();
         return out.tex;
 }
 
 GLuint GPU::conv_copy(GLuint src, Target& out){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         const int tw = x_texels(att_dim_, act_fmt_);
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("conv_copy", copy_act(att_dim_, act_fmt_));
@@ -158,8 +159,7 @@ GLuint GPU::conv_copy(GLuint src, Target& out){
         bind_tex(0, src);
         set_sampler(p, "A", 0);
         setup_attrib(p);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        ++draws_;
+        draw_tri();
         return out.tex;
 }
 
