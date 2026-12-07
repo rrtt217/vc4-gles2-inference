@@ -166,6 +166,12 @@ Measured on 2026-10-31 with the q4-capable engine and `minimind3.q4`:
 - q4 decode: ~0.77 s/token vs ~0.50 s/token for q8 (optimized q4 shader);
 - q8 KV output drifts from q16 at longer generations.
 
+**That speed row has since reversed.**  `Q4_LEAN` (default on since `417f753`)
+took MiniMind3 q4 from 185.7 to **164.7** ms/token on the board, and q8 sits at
+**167.9** with `ATTN_FUSE` + `MV_LEAN` (2026-12-02/03), so q4 is now the faster
+of the two rather than 1.5x the slower.  The 0.77/0.50 s figures are a record of
+the 2026-10-31 engine, not a current expectation.
+
 Full numbers and caveats: [benchmarks.md](benchmarks.md#pi-zero-decode).
 
 

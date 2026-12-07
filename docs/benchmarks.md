@@ -1263,7 +1263,7 @@ regression baseline.  Each points at the document that owns the explanation.
 |---|---|---|---|
 | MiniMind3 q8 | — | **272.5036** Xe (`SEQ=768`, 2026-12-02 `ATTN_FUSE` + `MV_LEAN`) / **276.1908** Pi (`SEQ=256`, 2026-12-02) | `AGENTS.md` |
 | MiniMind3 q4 | — | **326.2876** Xe (`SEQ=768`, 2026-12-02; a *format* pin, expect ~1% drift when the q4 path is rearranged) / **326.7886** Pi (`SEQ=512`, 2026-12-02) | `AGENTS.md` |
-| MiniMind2 i16 | — | 280.2156 | `docs/quantization.md` |
+| MiniMind3 i16 | — | 280.2156 (2026-11-14; not a regression pin — `regression.sh` pins q8 and q4) | `docs/checkpoint-container.md` |
 | SmolLM2-135M | `RMS_STORE=f32`; `--res q24` at pack time | **7.7157** Xe / **14.2941** Pi (SEQ=512) | `docs/smollm2-135m.md` |
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |

@@ -24,7 +24,8 @@ The data lives next to the tools, so a re-run needs no download:
 ## The models in the tables
 
 Every row below is one of these containers, on the same machine: laptop, Intel
-Iris Xe (ADL GT2), Mesa 26.2.5, `GPU_LAYER=1 KV=q16`.
+Iris Xe (ADL GT2), `GPU_LAYER=1 KV=q16`.  The rows were measured 2026-11-12 to
+2026-11-19, on the Mesa 26.2.5 the laptop ran then.
 
 | Model | Container | What it is |
 |---|---|---|
