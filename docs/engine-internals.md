@@ -38,7 +38,8 @@ The engine uses this form in all FBO-sampling shaders.
 > 0x33/0x66/0x99/0xff before the draw, see `docs/test-hooks.md`) plus
 > `QKV_DUMP=1` shows the target still holding the clear pattern after the draw:
 > the draw was not executed, it did not merely read stale input.  With
-> `PREFILL_PAIR=0` and one 1536 draw per layer, every layer's qkv comes back
+> serial prefill (`PREFILL_2D=0`; the 2026-11-08 run used the retired
+> `PREFILL_PAIR=0`) and one 1536 draw per layer, every layer's qkv comes back
 > with **layer 0's** hash - the first full-width draw into the target lands and
 > every later one is dropped.  Narrower draws (1535+1, 1024+512, 768+768) always
 > land, so the whole target gets written.
@@ -370,14 +371,28 @@ composable on top.
 
 Found 2026-11-11 while comparing with llama.cpp (pre-existing at `d802cb8`):
 a `--prompt` that tokenises to more than the container's `SEQ` prints
-`[context full]` and then **aborts at exit** with `corrupted size vs.
-prev_size`, i.e. something wrote past an allocation during the attempt.  A
-600-token prompt into a `SEQ=512` container reproduces it every time; the same
-run through `--ppl` (which resets per window) does not.
+`[context full]` and then **aborts at exit** with a glibc heap error, i.e.
+something wrote past an allocation during the attempt.  A 600-token prompt into
+a `SEQ=512` container reproduces it every time; the same run through `--ppl`
+(which resets per window) does not.
 
 The guard that prints the message runs before the token that would overflow, so
-the write is most likely the *pair* prefill writing rows `pos, pos+1`.  Not
-fixed; treat `SEQ` as a hard prompt limit and repack with a larger `--seq`.
+the write is somewhere after it.  Not fixed; treat `SEQ` as a hard prompt limit
+and repack with a larger `--seq`.
+
+The write is **not** in the prefill path.  Re-measured 2026-12-07, `--gen 8
+--greedy`, two containers:
+
+| container | prompt | `GPU_LAYER` unset | `GPU_LAYER=1` |
+|---|---|---|---|
+| `stories15M.q8` (`SEQ=256`) | ~630 tok | aborts 5/5, `PREFILL_2D=0` and `8` alike | exits 0 5/5, both |
+| `minimind2-small.q8` (`SEQ=512`) | 766 tok | aborts 3/3 | exits 0 3/3 |
+
+So the CPU layer loop is where it lives, and the prefill mode does not reach
+it: `PREFILL_2D=0` and `PREFILL_2D=8` abort identically, and the pair prefill
+the original attribution named is retired (`PREFILL_PAIR`, 2026-12-06) and was
+never on that loop.  glibc now reports `double free or corruption (out)` or
+segfaults rather than the 2026-11-11 `corrupted size vs. prev_size`.
 
 ### 4e. The activation grid is absolute, so a matvec input carries its own scale
 
@@ -573,7 +588,7 @@ Iris Xe, 15M I16: Top-K can be faster than full logits; measure on the target.
 
 ## Kernel generator coverage
 
-`src/shaders/kernel_gen.cpp` owns the shipped tile matvec bodies (`kg_matvec_*`), covering q8, packed-nibble and 4x4 `Q4_FMT=rgba4` q4, two-position `P2`, `t3` pairs, BiCross `mulgate`, context-row `AddXRow`, and `FFN_MERGE` families.
+`src/shaders/kernel_gen.cpp` owns the shipped tile matvec bodies (`kg_matvec_*`), covering q8, packed-nibble and 4x4 `Q4_FMT=rgba4` q4, `t3` pairs, BiCross `mulgate`, context-row `AddXRow`, and `FFN_MERGE` families.
 
 Two mechanical gates guard every builder change:
 
@@ -620,14 +635,14 @@ without contradicting counter evidence:
 
 | Rejected idea | Measured outcome |
 |---|---|
-| `FFN_NOFLUSH=1` (2026-11-03) | **Slower**: 253–266 vs 234–239 ms/token; `glFlush` lets GPU start while CPU builds next draw |
+| `FFN_NOFLUSH=1` (2026-11-03; the switch was removed in `77b0ca7`) | **Slower**: 253–266 vs 234–239 ms/token; `glFlush` lets GPU start while CPU builds next draw |
 | Unroll qk-norm 96-fetch scans (2026-11-03) | Noise (fetch-count bound: 230.0 -> 230.7 ms median); reverted |
 | Hoist k-norm scalar out of `att_kv_rope` (2026-11-03) | Cannot stay bit-exact: 24-bit store perturbs K by ~1e-5 |
 | Fold `qrot` into `qkv` matvec (2026-11-03) | Blocked on qk-norm checkpoints (needs raw q rows, single RGBA8 output) |
 | Shrink score viewport to `(pos+2)/2` (2026-11-03) | **+4%** on scores lap despite bit-exactness |
 | Removing all FBO finishes / `NF_FFN` / MRT RoPE+KV | Stale FBOs (output wrong), slower on VC4, or long output diverged (`MAE ~0.38`) |
 | Pair q4 qkv rows (2026-11-04 .. 06) | Neither bit-exact nor faster |
-| Batch prefill at `B=4` (2026-11-05) | Extra passes outweigh shared fetch; 2-position P2 is the ceiling (`docs/prefill-batching.md`) |
+| Batch prefill at `B=4` (2026-11-05) | Extra passes outweigh shared fetch; what did land is the height-batched `PREFILL_2D` ([`prefill-batching.md`](prefill-batching.md)) |
 | `GPU_ARGMAX=1` by default (2026-11-15) | +2 ms/token dense, +8 ms/token hybrid (readback is ~6 ms vs ~14 ms GPU reduce); kept opt-in |
 | 4-row matvec widening / MRT / fp16 / V3DLib | Blocked on stock driver or TMU-stall slower (see [benchmarks.md](benchmarks.md) & [vc4-glsl-costs.md](vc4-glsl-costs.md)) |
 
