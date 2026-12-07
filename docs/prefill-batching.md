@@ -163,7 +163,9 @@ router syncs and more draws a token (measured: 1.85x against 2.13x on q4).
 
 The lever that would move the rest is the FFN's own draw count: `FFN_MERGE`
 folds a routed expert's four draws into two on the serial path, and `PREFILL_2D`
-refuses that switch today because the 2D path has no merged kernel.
+refuses that switch today because the 2D path has no merged kernel.  The two
+per-layer MoE row permutations (`perm_row_2d`) can also collapse into the
+following norm pass.
 
 Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
 `GPU_LAYER=1 KV=q16`, `PREFILL_REPEAT=3`, the warm repeats):
@@ -214,7 +216,9 @@ equivalent:
   and its fold is the serial fold's host arithmetic one row at a time; the value
   fold reads a plane of per-slice partials at the fragment's row (`x_row_glsl`,
   the format's own read with the row as an argument) and sums them in float,
-  because packed fixed point cannot be added by the blender.
+  because packed fixed point cannot be added by the blender.  The stats fold is
+  a host readback of one plane per slice that a two-sampler max/add shader would
+  move onto the GPU.
 
 Two preconditions from the serial split apply unchanged: `KV_VSTEP` planes and
 the rope table are per slice, and each slice's program is a separate compile (so
