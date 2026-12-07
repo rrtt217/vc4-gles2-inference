@@ -483,6 +483,20 @@ shape, `seq`, KV packing, prompt and tool hashes, token count); the builder only
 triggers the build and then `verify` refuses a cache whose sidecar no longer
 matches.
 
+Three more files in this directory have no other home:
+
+- **`run.sh`** — `cd` into `server/` and `exec python3 server.py "$@"`, so the
+  launch line works from the repository root.  `run-pi.sh` is the Pi form and
+  adds the flags above; `run.sh` adds nothing.
+- **`ab_nocache.sh <port> <outfile>`** — the cold arm of a prefix-cache A/B.  It
+  waits for `/health`, then sends one fixed request (a `system_status` tool plus
+  `现在几点了？`, greedy, 16 tokens) and records `wall=` next to the reply.  Run it
+  against a server started *without* `--prefix-cache` and compare with the warm
+  arm.
+- **`eval_baseline.json`** — a recorded `eval_suite.py` run against
+  `http://127.0.0.1:8014`: 15/15 passed, `cma_free_kb` 72956 → 63272, with each
+  case's detail and seconds.  It is the diff target for a fresh `eval.json`.
+
 ## Limitations
 
 - One request at a time; the Pi has one GL context and one KV cache.

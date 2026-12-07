@@ -151,7 +151,7 @@ JSON/schema 档慢（要把每个 token 在一组栈上模拟），能用
 `--model-id` 按顺序对应 `--model`，没给就用容器文件名。请求里的 `model` 字段选择容器，
 **同一时刻只驻留一个**：Pi Zero 的 CMA 只放得下一个，而引擎换模型时保留 EGL 上下文和已编译程序，
 所以切换的代价是一次容器读取加上载（板上 6.12 s + 2.99 s），而不是重启进程（那还要再付 4.23 s 上下文
-和 1.89 s 程序链接，见 `docs/benchmarks.md`）。切换发生在第一个指定了另一个模型的请求上，并打印
+和 1.89 s 程序链接，见 [`engine/README.md`](../engine/README.md)）。切换发生在第一个指定了另一个模型的请求上，并打印
 `[model] <id> resident, load <ms> ms`；已驻留的模型不会每请求重载。容器自带的聊天模板随之切换，
 所以 `/health` 的 `template` 与"无模板即 400"的判定都跟着当前模型走。未知模型名返回 400 并列出可用的 id。
 
@@ -203,6 +203,41 @@ POST /v1/chat/completions
 
 实测：杀掉 worker 后 `/health` 立刻变 503，随后一次对话请求在重建后正常返回
 （`restarts: 1`，缓存重新加载）。
+
+## 采样控制
+
+请求体逐请求转发，不在 worker 启动时固定：
+
+| 字段 | 范围 | 说明 |
+|---|---|---|
+| `temperature` | 0 = greedy | |
+| `top_p` | (0, 1] | |
+| `top_k` | >= 0，0 关闭 | 在 `top_p` 之前硬截断；MiniMind3 建议 50 |
+| `seed` | 整数 | |
+| `repetition_penalty` | 0.5–2.0 | OpenAI 没有，但本地运行时都有 |
+| `frequency_penalty` | -2.0–2.0 | OpenAI 范围 |
+| `presence_penalty` | -2.0–2.0 | OpenAI 范围 |
+| `no_repeat_ngram` | 0–8 | 0 关闭 |
+| `min_p` | 0.0–1.0 | 0 关闭 |
+
+它们作为可选的 tab 分隔 worker 列 6–10 传递，`top_k` 是第 12 列（第 11 列是
+base64 的请求 JSON）；只发五列的客户端（或旧服务器）照常工作，取值在服务器和
+引擎两侧都会被钳制。工具 JSON 建议用 greedy（`temperature: 0`）——惩罚项是给散文用的。
+
+## 请求统计
+
+`python3 server.py --stats-file stats.jsonl` 每个对话请求追加一行 JSON：耗时、
+prompt/缓存命中/prefill/生成 token 数、finish reason、是否流式、工具数量和 HTTP 状态。
+`run-pi.sh` 默认打开（用 `STATS=` 覆盖）。
+
+```sh
+python3 server/stats_report.py server/stats.jsonl       # 人类可读摘要
+python3 server/stats_report.py server/stats.jsonl --json --hours 24
+```
+
+它回答这块板子上真正要紧的问题——**前缀缓存到底命中了没有？** 报告会把 prompt
+token 中的缓存占比和耗时分位数并排打印。Pi 上前三个请求：中位耗时 8.3 s，p95 12.5 s，
+缓存命中 93.3% 的 prompt token。
 
 ## 确定性工具（模型不参与）
 
@@ -259,6 +294,18 @@ python3 server/build_prefix_cache.py verify --tools system_status --cache server
 `eval_suite.py` 对活服务跑固定用例（身份、算术、工具路由、多轮、长 prompt、流式、
 畸形请求）并写 JSON 便于对比；引擎会在缓存旁边写 sidecar `.json`（容器大小与 mtime、形状、`seq`、KV 打包、
 prompt 与工具哈希、token 数）；脚本只负责触发构建，`verify` 在元数据不匹配时拒绝加载。
+
+这个目录里还有三个文件没有别处可查：
+
+- **`run.sh`** —— `cd` 进 `server/` 再 `exec python3 server.py "$@"`，让启动行可以在
+  仓库根目录直接用。`run-pi.sh` 是 Pi 版本，会加上上面那些参数；`run.sh` 什么都不加。
+- **`ab_nocache.sh <port> <outfile>`** —— 前缀缓存 A/B 的冷端。它等 `/health` 就绪，
+  然后发一个固定请求（一个 `system_status` 工具加 `现在几点了？`，greedy，16 token），
+  把 `wall=` 和回复一起记下来。对着一个**没带** `--prefix-cache` 启动的服务器跑，
+  再和热端对比。
+- **`eval_baseline.json`** —— 一次针对 `http://127.0.0.1:8014` 的 `eval_suite.py` 记录：
+  15/15 通过，`cma_free_kb` 72956 → 63272，每个用例的 detail 和秒数都在里面。
+  它是新 `eval.json` 的对比基准。
 
 非流式：
 
@@ -352,6 +399,30 @@ Chatbox 会在 system prompt 后追加 `Additional info` / `## Runtime` 元数�
 worker 的 token/KV 复用、磁盘 `MMKV1` 格式和 packed KV 模式见
 [../docs/prefix-cache.md](../docs/prefix-cache.md)。
 
+## 工具定义会被规范化
+
+前缀缓存按精确 token 匹配，所以 prompt 里的工具块必须逐字节稳定。渲染之前，
+`canonical_tools()` 会把名字命中服务器工具包的工具改写成服务器自己的定义，并把
+已知的那些按包内顺序排序；未知工具原样通过。
+
+Pi 上实测，一个 `system_status` 工具加一句短用户消息：
+
+| 客户端发送 | prompt | prefill token | 耗时 |
+|---|---:|---:|---:|
+| 服务器的定义（改动前） | 295 | 242 | 83.1 s |
+| 服务器的定义（改动后） | 295 | 18 | 14.4 s |
+| 改写过描述的定义（改动后） | 295 | 18 | 1.0 s* |
+
+\* 第二次运行复用了第一次留在引擎里的 KV。
+
+所以改写描述（或者少给一个字段、调整工具顺序）的客户端不再为它付一次完整 prefill——
+这就是 83 s 和一次缓存命中之间的差别。
+
+**工具头要小。** MiniMind3 的训练上下文是 768（`docs/long-context.md`），而容器打包的
+`seq` 是 256；单工具头已经 234 token（用 `build --tools system_status` 测得）。
+用全部五个本地工具建缓存会产生 802 token 的头，引擎对 768 的窗口会拒绝
+（"cache prompt empty or too long"）。在意延迟和质量就只发零个或一个工具。
+
 ## 上下文超限
 
 超长对话不再直接失败：
@@ -369,10 +440,46 @@ Pi 实测：单条 2880 字符消息被裁剪后正常回答（prefill 占大头
 
 `max_tokens` 超过窗口时先在这里被截到 256，再由引擎钳到剩余窗口，从不报错。
 
+## 停止序列
+
+```json
+{"messages": [{"role": "user", "content": "..."}], "stop": ["\n\n", "END"]}
+```
+
+最多四个字符串，每个 64 字符。命中时截断文本并置 `finish_reason: "stop"`。流式会
+扣住最后 `len(stop)-1` 个字符，避免跨 token 的停止序列漏给客户端。
+
+## Python 开销
+
+Python 层只做 HTTP 解析、消息与工具列表归一化、JSON/SSE 分帧和管道 I/O。在本笔记本上
+用完全缓存的 79 token prompt、生成 8 个 token 测得：
+
+| 路径 | 耗时 |
+|---|---:|
+| 直接走 worker | 118.0 ms |
+| HTTP 服务器 | 119 ms |
+
+所以缓存请求的 Python/HTTP 开销**约 1 ms**，首次冷请求约 19 ms。它不是瓶颈。在 Pi Zero 上，
+同样的几十毫秒绝对开销相对 ~190 ms/token 的 decode（`docs/benchmarks.md`）和以秒计的
+prefill 可以忽略；真正的开销是模型 prefill、attention 和 KV 缓存大小。
+
 ## 限制
 
-- 只支持内置工具；外部工具由客户端执行。
-- Python 层不是瓶颈；缓存请求的 HTTP 开销约 1 ms。
+- 同一时刻一个请求；Pi 只有一个 GL 上下文和一个 KV 缓存。
+- 没有 auth/TLS；绑到 localhost 或者放在反向代理后面。
+- 前缀缓存是单链；分叉的对话会退回到公共前缀，可能重新 prefill 大部分 prompt。
+- `n > 1` 未实现。`stop` 已实现（字符串或列表，最多 4 × 64 字符）；流式下可能
+  还会变成停止序列的尾巴会被扣住而不是发出去。采样惩罚项逐请求生效（见上）。
+- 内置工具的**执行**只限 `localtools.py` 里的五个确定性工具（`system_status`、
+  `get_current_time`、`calculate_math`、`network_info`、`disk_usage`），且只在客户端
+  用 `tool_choice` 点名时；一般情况仍是客户端侧的 `tool_calls` 流程。
+- worker 默认带 `GPU_LAYER=1`；要 CPU attention 路径用 `--no-gpu-layer`。
+- 这不是多租户服务器。排队靠一把 Python 锁，第二个请求等第一个。
+- **同一时刻只能有一个 GPU 客户端。** worker 把模型和 KV 缓存放在 CMA 里；再起一个
+  `engine_mm3`（基准测试、另一个服务器）会把它挤死并杀掉 worker。跑基准前先停服务器。
+  症状：`/health` 仍然正常，`/v1/chat/completions` 返回
+  `{"error": {"message": "engine worker exited"}}`。
 - 模型/缓存必须在目标机器上匹配；不要在笔记本和 Pi 之间复制 KV cache。
 
-完整协议和事件格式见英文 [README.md](README.md)。
+worker 请求行的列格式、控制行与事件格式见英文 [README.md](README.md) 的
+"Worker protocol"。
