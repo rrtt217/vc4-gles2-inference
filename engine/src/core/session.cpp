@@ -1843,14 +1843,18 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                 }
                 case ExecOpKind::ConvBlock: {
                     Target& dst = slot_target(op.dst_slot);
+                    // Under LAYER_PROFILE the block's own draws each close a
+                    // stage, so the outer `conv` mark would double count them.
+                    std::function<void(const char*)> sub;
+                    if (prof) sub = [&](const char* name) { mark(name, op.layer); };
                     gpu_.conv_block(m_.conv_in_b[op.layer], m_.conv_in_c[op.layer],
                                     m_.conv_in_x[op.layer], m_.conv_out[op.layer],
                                     slot_tex(op.in_slot), slot_tex(op.res_slot),
-                                    op.layer, dst);
+                                    op.layer, dst, prof ? &sub : nullptr);
                     active_h = op.dst_slot;
                     if (d.stage_dump)
                         gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "x1", 4096);
-                    if (op.mark_after) mark("conv", op.layer);
+                    if (op.mark_after && !prof) mark("conv", op.layer);
                     break;
                 }
                 case ExecOpKind::Attention: {

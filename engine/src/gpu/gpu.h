@@ -8,6 +8,7 @@
 #include <EGL/eglext.h>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -462,7 +463,8 @@ public:
     GLuint conv_copy(GLuint src, Target& out);
     GLuint conv_block(const Mat& in_b, const Mat& in_c, const Mat& in_x,
                       const Mat& out_proj, GLuint xb, GLuint residual,
-                      int layer, Target& out);
+                      int layer, Target& out,
+                      const std::function<void(const char*)>* submark = nullptr);
 
     // RWKV-7 (Goose) fused GPU layer loop (docs/rwkv7.md).
     // init_rwkv uploads the per-channel constant vectors (*64 into I24_1) and

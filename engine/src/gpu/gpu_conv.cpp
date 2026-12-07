@@ -165,10 +165,18 @@ GLuint GPU::conv_copy(GLuint src, Target& out){
 
 GLuint GPU::conv_block(const Mat& in_b, const Mat& in_c, const Mat& in_x,
                        const Mat& out_proj, GLuint xb, GLuint residual,
-                       int layer, Target& out){
+                       int layer, Target& out,
+                       const std::function<void(const char*)>* submark){
+        // LAYER_PROFILE marks the whole block as one stage, which cannot say
+        // which of its draws costs what; `submark` closes a stage after each of
+        // them instead, so the split is reproducible from the same switch.
+        auto sub = [&](const char* name) { if (submark) (*submark)(name); };
         matvec_to(in_b, xb, conv_t_b_);
+        sub("conv.in_b");
         matvec_to(in_c, xb, conv_t_c_);
+        sub("conv.in_c");
         matvec_to(in_x, xb, conv_t_x_);
+        sub("conv.in_x");
         if (getenv("CONV_DEBUG") && layer == 0) {
             auto dump_q24 = [&](Target& t, const char* nm) {
                 vector<int32_t> raw = read_i32(t, t.w, 1);
@@ -194,11 +202,15 @@ GLuint GPU::conv_block(const Mat& in_b, const Mat& in_c, const Mat& in_x,
         // texel to decode, and the misread turns the whole conv block to noise.
         const GLuint gated = conv_mul(conv_t_b_.tex, proj_fmt_, conv_t_x_.tex,
                                       proj_fmt_, conv_slot(layer, nxt));
+        sub("conv.gate");
         const GLuint cv = conv3(conv_slot(layer, prev).tex, conv_slot(layer, cur).tex, gated,
                                 conv_k_tex_[layer], conv_cv_);
+        sub("conv.tap3");
         conv_cur_[layer] = (uint8_t)nxt;
         const GLuint y = conv_mul(conv_t_c_.tex, proj_fmt_, cv, act_fmt_, conv_y_);
+        sub("conv.cmul");
         matvec_add(out_proj, y, residual, out, act_fmt_);
+        sub("conv.out");
         if (getenv("CONV_DEBUG") && layer == 0 && out.tex) {
             vector<uint8_t> b = read_bytes(out, out.w, 1);
             fprintf(stderr, "GPUConv x1r");
