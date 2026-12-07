@@ -6,7 +6,7 @@
 // (2048) - a matrix taller than that cannot be uploaded, so the sweep must
 // stop there and the probe must check the upload.  Q4_MV4 selects the vec4
 // tap/dot form (default off; it measured 21% slower at 2432 rows, which was
-// an empty-texture draw - see docs/performance.md 8c).
+// an empty-texture draw).
 // It started as the test for WORKLOG item 0 (Q4_EXACTFAST): with the integer
 // unpack the gate ran 0.24 ms instead of 11.92 ms with 16/32 bytes different,
 // i.e. the vc4 backend dropped the loop and the result was wrong.  The engine

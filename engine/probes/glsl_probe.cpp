@@ -5,7 +5,7 @@
 // reaches the backend as fround_even and ABORTS the process, and the ESSL 1.00
 // integer form (b/16, b-h*16) is exact but costs more ops than the float decode.
 // Each linked variant decodes all 256 byte values on four channels: bad=N/1024.
-// See docs/performance.md.
+// See docs/benchmarks.md.
 // modes: es2 (client 2), es3 (client 2 + MESA_GLES_VERSION_OVERRIDE=3.0),
 //        es3ctx (client 3).  The overrides must be set before eglInitialize.
 // build: make -C engine probes/glsl_probe_pi CROSS_SYSROOT=<sysroot>

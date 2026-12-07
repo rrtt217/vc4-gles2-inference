@@ -178,7 +178,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         // 8-bit KV: an opt-in per-head, per-position grid for V (max/127),
         // because V head ranges differ by an order of magnitude while K is
         // qk-normed.  Off by default: it buys q4 6% of PPL but costs q8 6%
-        // and one extra pass per layer (docs/performance.md).  K always keeps
+        // and one extra pass per layer (docs/benchmarks.md).  K always keeps
         // the global KVSCALE grid.
         L.vstep = L.bits == 8 && env_flag("KV_VSTEP");
         kv_ = L;

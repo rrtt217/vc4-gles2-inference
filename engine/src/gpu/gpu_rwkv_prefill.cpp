@@ -136,9 +136,9 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // VC4's draw cap: a single draw may cover at most kDrawCap *fragments*
         // (gpu_internal.h), so a batch of B rows shrinks the strip width to keep
         // width*B inside it.  That keeps the board's draw count per token the
-        // serial path's -- which is the safe reading of the cap while
-        // docs/performance.md's own question ("width or fragments?") is open on
-        // the board -- and RWKV_PREFILL_STRIP overrides it for the experiment.
+        // serial path's -- which is the safe reading of the cap while "width or
+        // fragments?" is open on the board -- and RWKV_PREFILL_STRIP overrides
+        // it for the experiment.
         static const char* strip_env = getenv("RWKV_PREFILL_STRIP");
         const int strip_cap = (strip_env && atoi(strip_env) > 0) ? atoi(strip_env) : kDrawCap;
         for (size_t i = 0; i < G; ++i) {

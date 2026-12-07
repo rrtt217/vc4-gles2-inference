@@ -1,7 +1,7 @@
 // Does this driver actually give us a 4-bit-per-channel texture?
 //
 // The q4 weight path is 4 bits per weight, and every decode of it in the engine
-// pays a floor (docs/performance.md, 2026-11-04: the unpack is FLOOR-bound).
+// pays a floor (the unpack is FLOOR-bound).
 // `GL_UNSIGNED_SHORT_4_4_4_4` is the one format where the sampler does the
 // split in hardware, so whether it works decides a whole family of designs --
 // and whether it works is a driver question, not a spec question.

@@ -217,7 +217,7 @@ void GPU::init_egl(){
         // An ES 3.0 context still accepts ESSL 1.00 shaders -- backward
         // compatibility is in the specification -- so every kernel that does not
         // ask for ES3 keeps its text and its numerics (measured: the context
-        // version alone costs nothing; docs/performance.md 2026-11-18).
+        // version alone costs nothing; docs/benchmarks.md 2026-11-18).
         EGLint attrs3[] = {
             EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,

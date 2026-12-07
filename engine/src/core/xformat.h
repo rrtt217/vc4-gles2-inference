@@ -42,7 +42,7 @@ enum class XFormat : uint8_t {
     // Unlike I16_2 it has no absolute rail -- the same two bytes a texel buy
     // range instead of precision -- which is the band between "q16 overflows"
     // (the residual above +-128) and "f32 costs twice the memory and 21% of the
-    // decode" (docs/performance.md, 2026-11-18).  ESSL 3.00 for the bit-cast,
+    // decode" (docs/benchmarks.md, 2026-11-18).  ESSL 3.00 for the bit-cast,
     // like F32.
     BF16 = 5,
 };

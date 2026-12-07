@@ -5,7 +5,7 @@
 // (vc4_formats.c: rt = RT_NO), so find_supported_format skips both two-byte
 // candidates and takes DEFAULT_RGBA_FORMATS; the retry that would drop the
 // render-target binding only runs when nothing matches, and RGBA8 always
-// matches.  docs/performance.md, 2026-11-15.
+// matches.  docs/benchmarks.md, 2026-11-15.
 //
 // Importing our own buffer goes around that function.  Three things are needed:
 // the modifier has to be *queried* (this board says 0x0700000000000001, not a

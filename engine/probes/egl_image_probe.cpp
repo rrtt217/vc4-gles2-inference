@@ -6,7 +6,7 @@
 // render to B4G4R4A4 (`vc4_formats.c`: rt = RT_NO), so `find_supported_format`
 // skips both two-byte candidates and takes DEFAULT_RGBA_FORMATS; the retry that
 // would drop the render-target binding only runs when nothing matches, and RGBA8
-// always matches.  docs/performance.md (2026-11-15) has the measurements.
+// always matches.  docs/benchmarks.md (2026-11-15) has the measurements.
 //
 // Importing our own buffer goes around that function.  Three things are needed
 // and each one cost a round:

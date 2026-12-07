@@ -352,7 +352,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
             const char* res = sw_enum("RES");
             // bf16: f32's exponent range at q16's two bytes a value -- the rung
             // between "q16 rails at +-128" and "f32 costs 21% more decode"
-            // (docs/performance.md, 2026-11-18).
+            // (docs/benchmarks.md, 2026-11-18).
             if (res && !strcmp(res, "bf16")) gpu_.res_fmt_ = XFormat::BF16;
             else if (res && !strcmp(res, "f32")) gpu_.res_fmt_ = XFormat::F32;
             else if (res && !strcmp(res, "i24")) gpu_.res_fmt_ = XFormat::I24_1;

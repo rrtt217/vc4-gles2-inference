@@ -156,8 +156,8 @@ public:
 
     // Everything this context created that is *scene* rather than *program*:
     // weight textures, per-layer tables, scratch/FBO targets, the upload cache.
-    // Shader programs are the expensive part (docs/performance.md, "Where the
-    // first token goes": 13 links cost 1.89 s on the board) and they survive
+    // Shader programs are the expensive part (13 program links cost 1.89 s of a
+    // first token on the board, engine/README.md) and they survive
     // release_scene(), which is what makes replacing a model in one process
     // worth anything at all.  Handles are recorded as they are created, so a
     // swap cannot silently leave a texture behind (that would be a CMA leak on

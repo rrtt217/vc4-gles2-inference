@@ -564,8 +564,8 @@ GPU::~GPU(){
     }
 
 // Every allocation failure on this box is a memory failure first; print the
-// budget with it.  CMA is the Pi's binding constraint (docs/performance.md: the
-// MoE model at q8 takes it and the session's FBOs fail), and the CmaTotal line
+// budget with it.  CMA is the Pi's binding constraint (the 198M MoE at q8 takes
+// it and the session's FBOs fail), and the CmaTotal line
 // is what bounds it -- CmaFree is only "what a caller can still probably get",
 // and it is not occupancy (see the Q4_TEX_STATS note below).  A desktop driver
 // has no CMA at all, so the line adapts.

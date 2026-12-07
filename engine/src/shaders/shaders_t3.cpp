@@ -19,7 +19,7 @@ using std::to_string;
 // a `//T3` marker that link_program() keys on (the q4 nibble split does the same
 // with "&15").  probes/t3mv_probe priced this against q8 on both machines: on
 // VC4 the uint decode is 2.44 ns/MAC against q8's 2.98 (the ES2 float decode is
-// 7.5, i.e. worse than q8), on Iris Xe it is no faster.  docs/performance.md
+// 7.5, i.e. worse than q8), on Iris Xe it is no faster.  docs/benchmarks.md
 // 2026-11-18.
 // One iteration reads ONE weight texel and ONE activation texel, the shape the
 // q8 kernel has -- not the 16-weights-a-texel shape the bandwidth wants.

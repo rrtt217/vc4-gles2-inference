@@ -29,7 +29,7 @@ string head(XFormat xf) {
 // Shared GLSL fragments.  These are constants rather than GLSL helper
 // functions on purpose: the hot matvec loops must keep the decode inline (VC4
 // compiles a helper that takes a texture fetch as an argument much slower -
-// 177 against 283 MMAC/s, docs/performance.md), so the emitted program carries
+// 177 against 283 MMAC/s, docs/benchmarks.md), so the emitted program carries
 // the text either way.  Defining it once means a change to the decode is made
 // once, and --dump-shaders proves the emitted bytes did not move.
 //
@@ -52,7 +52,7 @@ const string kDec16B =
 // own rpi3 piglit list still fails fs-exp-*/exp2-*/log2-*/pow-*.  Measured on
 // the board: 4.6e-05 worst relative error over the attention range against Xe's
 // 2.2e-06, and the poly below is 1.5e-06 on the board / 1.1e-06 on Xe for
-// +0.4-1.8% decode (docs/performance.md, 2026-11-17).
+// +0.4-1.8% decode (docs/benchmarks.md, 2026-11-17).
 //
 // It is one axis and not one per block because the SiLU carries five of the
 // eight sites (`a/(1+exp(-a))` in the FFN kernels) and doubles as the sigmoid

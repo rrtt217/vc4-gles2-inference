@@ -3,7 +3,7 @@
 // The q4 split layout (Q4_SPLIT) turned nibbles into floats through an RGBA4
 // texture and the cheap-decode idea needed the sample to be exact.  This probe
 // answers that for both formats, and it is the evidence behind the "q4 decode is
-// FLOOR-bound" conclusion in docs/performance.md:
+// FLOOR-bound" conclusion:
 //
 //   pass 1  RGBA4, texel v = (v,v,v,v) for v = 0..15:
 //             round(c*255) - the 4->8 bit replication (17v if the unit expands)

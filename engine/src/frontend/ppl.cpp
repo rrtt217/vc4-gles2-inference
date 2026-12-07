@@ -9,7 +9,7 @@
 //   - the text goes in *with* BOS (this path feeds raw text, no template);
 //   - a window warms up on `warm` tokens before scoring `stride` of them, because
 //     a window that starts mid-text is cold and a cold window is not a perplexity
-//     (docs/performance.md, 2026-11-12).
+//     (docs/benchmarks.md, 2026-11-12).
 
 #include "core/common.h"
 #include "core/model.h"

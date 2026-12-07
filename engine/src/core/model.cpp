@@ -372,7 +372,7 @@ void Model::apply_q4_fmt(){
         // measurement rules ask for.
         // Default on.  The view used to cost twice the packed one in VRAM,
         // because glTexImage2D cannot produce a two-byte surface on this driver
-        // (docs/performance.md 2026-11-15); gpu_dmabuf.cpp imports the surface
+        // (docs/benchmarks.md 2026-11-15); gpu_dmabuf.cpp imports the surface
         // itself as a T-tiled dma-buf and the cost is now +1.2% instead of +61%
         // (51524 kB of V3D BOs against 50892) with -23% on a q4 token.
         // Q4_FMT=0 keeps the packed view for an A/B.
@@ -381,7 +381,7 @@ void Model::apply_q4_fmt(){
         // The hybrid is not refused any more: the failure that looked like a
         // 4-bit-format problem was the board running out of CMA while its other
         // services held most of it, and it reproduced on the packed view as
-        // well (docs/performance.md, 2026-11-15).  Verified on Xe: the 4-bit
+        // well (docs/benchmarks.md, 2026-11-15).  Verified on Xe: the 4-bit
         // view answers identically to the packed one on lfm2.5-230M q4
         // ("我是一个聊天机器人..." and "The capital of France is Paris." for both).
         // If a board with little CMA free cannot hold the model, the upload now

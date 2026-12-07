@@ -409,7 +409,7 @@ static const SwitchDef kSwitches[] = {
     // to the flat 8-wide gate (FLAT, FLAT8, FLAT8M, FLAT8G, FLAT8B), and the
     // flat 8-wide body IS the default now, so the road is the conclusion.  They
     // were deleted on 2026-11-17 (194 lines, shader_hashes.txt unchanged, which
-    // is what makes the deletion safe to believe); docs/performance.md keeps
+    // is what makes the deletion safe to believe); docs/benchmarks.md keeps
     // what they measured.
     {"Q4_4X4_FLAT", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
      "dead: the 4-wide flat gate arm; the flat 8-wide body is the default"},
