@@ -506,13 +506,14 @@ vector<float> Session::embedding(int token, bool exact_f32){
         auto q = [&](float v) { return f32 ? v : quantize_act_f(v); };
         if (m_.has_i16_emb) {
             float s = m_.emb_scale[token];
+            const int16_t* e = m_.emb_i16_ptr();
             for (int i = 0; i < m_.dim; ++i)
-                x[i] = q((float)m_.emb_i16[(size_t)token * m_.dim + i] * s);
+                x[i] = q((float)e[(size_t)token * m_.dim + i] * s);
         } else if (m_.has_q6_emb) {
             // q6 row: 4-bit low plane, 2-bit high plane, both row-major.
             const float s = m_.emb_scale[token];
-            const uint8_t* lo = m_.emb_q6_lo.data() + (size_t)token * (m_.dim / 2);
-            const uint8_t* hi = m_.emb_q6_hi.data() + (size_t)token * (m_.dim / 4);
+            const uint8_t* lo = m_.emb_q6_lo_ptr() + (size_t)token * (m_.dim / 2);
+            const uint8_t* hi = m_.emb_q6_hi_ptr() + (size_t)token * (m_.dim / 4);
             for (int i = 0; i < m_.dim; ++i) {
                 const int lb = (i & 1) ? (lo[i / 2] >> 4) : (lo[i / 2] & 15);
                 const int hb = (hi[i / 4] >> (2 * (i & 3))) & 3;
@@ -522,8 +523,9 @@ vector<float> Session::embedding(int token, bool exact_f32){
             }
         } else if (m_.has_q8_emb) {
             float s = m_.emb_scale[token];
+            const int8_t* e = m_.emb_q8_ptr();
             for (int i = 0; i < m_.dim; ++i)
-                x[i] = q((float)m_.emb_q8[(size_t)token * m_.dim + i] * s);
+                x[i] = q((float)e[(size_t)token * m_.dim + i] * s);
         } else {
             for (int i = 0; i < m_.dim; ++i)
                 x[i] = q(m_.emb_f32[(size_t)token * m_.dim + i]);
@@ -1843,14 +1845,18 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                 }
                 case ExecOpKind::ConvBlock: {
                     Target& dst = slot_target(op.dst_slot);
+                    // Under LAYER_PROFILE the block's own draws each close a
+                    // stage, so the outer `conv` mark would double count them.
+                    std::function<void(const char*)> sub;
+                    if (prof) sub = [&](const char* name) { mark(name, op.layer); };
                     gpu_.conv_block(m_.conv_in_b[op.layer], m_.conv_in_c[op.layer],
                                     m_.conv_in_x[op.layer], m_.conv_out[op.layer],
                                     slot_tex(op.in_slot), slot_tex(op.res_slot),
-                                    op.layer, dst);
+                                    op.layer, dst, prof ? &sub : nullptr);
                     active_h = op.dst_slot;
                     if (d.stage_dump)
                         gpu_.dump_cpu_row(read_hidden(dst), gpu_.act_fmt_, "x1", 4096);
-                    if (op.mark_after) mark("conv", op.layer);
+                    if (op.mark_after && !prof) mark("conv", op.layer);
                     break;
                 }
                 case ExecOpKind::Attention: {

@@ -179,7 +179,7 @@ same answer from Xe and from the board:
 | | decode | note |
 |---|---:|---|
 | Iris Xe | 37.8 ms/token | prefill 0.75 s |
-| Pi Zero (VC4) | 1288 ms/token | median of 3, 2026-11-20; prefill 28.2 s |
+| Pi Zero (VC4) | 1283.5 ms/token | median of 6, 2026-12-07, `SEQ=512`; the 2026-11-20 reading was 1288 (median of 3); prefill 28.2 s then, 8.4 s with `PREFILL_2D` |
 
 The board decode dropped from 1323 ms/token with the signbit weight decode
 (`6fee221`, 2026-11-20): the sign is bit-cast into a float
@@ -194,8 +194,10 @@ shape's floor on VC4: the fetch-only arm is 0.66, the decode adds ~1.4 at its
 algebraic minimum (~8 ops/weight), and the T-MAC group-LUT idea does not
 transfer -- a random-access texture LUT pays the 100-cycle TMU latency with no
 register/L1 to hold it (the vec4-LUT arm measured +22%), which is why T-MAC is
-CPU-only.  The remaining ~43% of a layer is attention draws and rmsnorm elementwise
-(`LAYER_PROFILE`), the format-agnostic fusion lever, not decode.  Prefill on
+CPU-only.  The rest of a layer is attention and rmsnorm, and at this build they
+are **11%** of the layer's fragment time (attention 103.99 ms a token against
+the FFN gate's 538.97), not the ~43% an earlier reading implied; the
+format-agnostic fusion lever is smaller than the decode lever here.  Prefill on
 this body runs through `PREFILL_2D` by default (`PREFILL_2D=0` restores the
 serial loop; `PREFILL_PAIR` was retired on 2026-12-06 and `PREFILL_BATCH` on
 2026-12-07).
@@ -221,15 +223,14 @@ on the board, one step at a time: 1704 -> 1516 ms/token with that gate pair, and
 fetches a value, and a parity test that only existed because the first version
 copied the q24 reader's shape) and read both halves directly.
 
-Attention is the one phase that is not arithmetic-bound: 56.6 M MAC for 633 ms of
-a 2224-ms token, i.e. 168 draws a token.  That is VC4's fixed per-draw cost, not
-the 2-bit decode, and it is the next lever.
+Attention is no longer the phase that carries the token: at this build it is 144
+draws and 104 ms of fragment time a token, of which the qkv draw is 81%.  The
+per-pass numbers are in "Where a token goes on the board" below.
 
 `T3_EXPAND=1` still expands a t3 body to the q8 levels it stands for, at load
 time and 4x the memory.  That is the packer's acceptance route and the oracle the
 2-bit kernels are diffed against (KL 0.0218 against the float32 forward), not a
 shipping path -- on the board the expansion is OOM-killed at 280 MB.
-
 Three things the 2-bit kernel needs that the q8 one does not, all of them
 VC4-only in effect and all of them measurable with `probes/t3mv_probe`:
 
@@ -263,6 +264,89 @@ this model the two are I16_2 and I16_1, every odd row gained exactly 255/256, an
 the reply collapsed to one token on both drivers (`CPU_ADD_GPU=1` reproduces it
 on the CPU loop, which is the same-path A/B that isolates it).
 
+## Where a token goes on the board
+
+Pi Zero, `RMS_STORE=f32 GPU_LAYER=1 KV=q16 SEQ=512`, the t3 container, greedy
+`--gen 16` with `IGNORE_EOS=1` (2026-12-07).  Six timed runs read 1270.90 /
+1274.12 / 1280.84 / 1286.19 / 1297.95 / 1334.99 ms a token, median **1283.5**;
+two later runs read 1390.67 and 1722.15 while the board was swapping, so the
+median is the number and the spread is the board, not the engine.  The three
+instruments are the same as LFM2.5's (`TIMING`, `PROFILE_CPU`,
+`LAYER_PROFILE=1 PERFCNT=1 LOGITS_PERFCNT=1`) and the same rule applies: a
+counter run adds a `glFinish` a mark, so its wall is only good for the `gpu`/ms
+ratio.
+
+### The four buckets
+
+    wall 1283.5 = exec 1052.1 (82.0%) + stall 68.1 (5.3%) + idle 71.9 (5.6%) + other 91.4 (7.1%)
+
+This is the opposite shape to LFM2.5 on the same board (55.0% exec, 20.8%
+stall): the 2-bit body is arithmetic rather than fetch, so 82% of a token is the
+QPU issuing instructions and the stall bucket -- the price of the format's fetch
+count -- is 5%.  **A faster weight fetch buys nothing here; a cheaper decode
+does.**
+
+### The stages
+
+| stage | draws | frag | exec | idle | stall |
+|---|---:|---:|---:|---:|---:|
+| ffn gate | 144 | 538.97 | 524.36 | 15.06 | 14.62 |
+| w2 | 48 | 259.00 | 252.62 | 29.32 | 6.38 |
+| head (logits, 48 tiles) | 48 | 143.91 | 114.31 | 0.33 | 29.60 |
+| attention (24 layers) | 144 | 103.99 | 93.36 | 12.83 | 10.63 |
+| wo | 24 | 65.20 | 63.27 | 7.96 | 1.92 |
+| rmsnorm (att + ffn) | 96 | 8.90 | 4.08 | 6.30 | 4.82 |
+| rms_final | 2 | 0.18 | 0.09 | 0.13 | 0.10 |
+| embed | 0 | 0.00 | 0.00 | 0.00 | 0.00 |
+| **total** | **506** | **1120.16** | **1052.08** | **71.93** | **68.08** |
+
+The FFN gate and w2 are **71%** of the fragment time and the head 13%; attention
+is 9.3% and the two rmsnorm passes together 0.8%.  19 draws a layer plus the
+head's 48 tiles is the whole token (`DRAWS_CHECK` 506).
+
+### The attention block, pass by pass
+
+`BLOCK_PROFILE=1 PERFCNT=1 PC_TMU=1`, 24 layers, per token (ms).  The passes
+sum to the `attention` row above (104.01 against 103.99 frag).
+
+| pass | frag | exec | idle | waiting-TMU |
+|---|---:|---:|---:|---:|
+| qkv | 84.73 | 82.82 | 5.41 | 0.39 |
+| scores | 13.77 | 6.26 | 2.07 | 2.46 |
+| v | 4.78 | 4.03 | 1.57 | 0.26 |
+| rope | 0.54 | 0.11 | 0.95 | 0.01 |
+| stats | 0.19 | 0.14 | 1.33 | 0.02 |
+| probs | 0.00 | 0.00 | 0.00 | 0.00 |
+| **block** | **104.01** | **93.36** | **11.33** | **3.13** |
+
+The qkv draw is 81% of the block and is arithmetic like the rest of the body
+(97% of its fragment cycles retire an instruction); `scores` is the only pass
+with real TMU waiting, 2.46 of the block's 3.13 ms.
+
+### The CPU side
+
+`PROFILE_CPU=1` alone, steady decode, ms a step.  The families cover all 506
+draws.
+
+| family | draws | scope | in `glDrawArrays` | setup | `glFinish` | GL calls | the rest |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| attention | 144 | 558.45 | 519.05 | 39.40 | 1.87 | 10.18 | 29.22 |
+| rmsnorm | 98 | 246.40 | 196.50 | 49.90 | 1.22 | 8.10 | 41.80 |
+| ffn | 144 | 143.49 | 64.14 | 79.35 | 9.32 | 10.29 | 69.06 |
+| matvec | 72 | 117.70 | 71.39 | 46.31 | 0.96 | 6.78 | 39.53 |
+| logits | 48 | 44.86 | 15.97 | 28.89 | 0.00 | 2.38 | 26.51 |
+| **step** | **506** | **1110.90** | **867.05** | **243.85** | **13.42** | **37.73** | **206.12** |
+
+`wall 1270.7 = 867.1 inside glDrawArrays + 13.4 in glFinish + 390.2 other`, and
+159.8 ms of the step is outside every family scope.  The logits read-back is
+7.7-8.8 ms for 73448 floats (`READBACK_TIME=1`, one 40.6 ms outlier).
+
+The attention family's 3.60 ms a draw is the shape of the model, not an
+anomaly: the t3 qkv kernel is long, and on VC4 a submit that finds the pipeline
+busy waits.  As on LFM2.5, read the two views as overlapping -- the QPU is busy
+1192.1 ms of the 1283.5 ms token, and the CPU profile is a second, independent
+accounting of the same milliseconds.
+
 ## Not done
 
 - **Only the 2-bit kind fits the board.** q8 is 434 MB and q4 is 337 MB (the q4
@@ -270,14 +354,14 @@ on the CPU loop, which is the same-path A/B that isolates it).
   has; the t3 container is 167.5 MB and is what runs there. The ES2 float decode
   is 2.5x *slower* than q8, so the 2-bit kernels are ESSL 3.00 only -- on a
   driver without integer shifts the kind has no fast form.
-- **1.32 s/token is the number, and attention is now the largest remaining
-  piece of it.**  The 2-bit matvec prices at 2.44 ns/MAC on VC4 in
-  `probes/t3mv_probe` (1.22x q8's 2.98) and the model pays it over 358 M
-  parameters; the fused `w1/w3` gate and the paired qkv are what took the board
-  from 2224 to 1323 ms/token, so the draws that are left are the ones the
-  arithmetic cannot remove: 56.6 M MAC of attention for 633 ms of the token, 168
-  draws, at VC4's fixed cost a draw.  Getting below that means fewer draws per
-  block, not a smaller matvec.
+- **1.28 s/token is the number, and the FFN gate and w2 are 71% of it.**  The
+  2-bit matvec prices at 2.44 ns/MAC on VC4 in `probes/t3mv_probe` (1.22x q8's
+  2.98) and the model pays it over 358 M parameters; the fused `w1/w3` gate and
+  the paired qkv are the draws that carry it.  Attention
+  is not the largest remaining piece at this build -- 144 draws and 104 ms of
+  fragment time against the FFN's 539 -- so the levers are the decode and the
+  job count of the gate, not the attention block.  The per-stage table is in
+  "Where a token goes on the board".
 - **`ACT=i8` on the 2-bit body is correct and not worth it.**  With the t3 add
   kernels fixed (`5b66ebc`) the 8-bit stream answers the same text as the q16
   one; it costs 0.24 nats/token (2026-11-21, Xe, 247 tokens: 35.6726 ->

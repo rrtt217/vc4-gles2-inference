@@ -62,11 +62,11 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | MiniMind3-MoE q4 | **222.8** | 768 | 2026-11-21 | 131 MB, top-1 routing; median of three (222.8 / 216.9 / 227.2), was 322.0 on the 2026-11-13 build |
 | vertex100 q4 | **487.0** | 512 | 2026-11-13 | stops after 15 tokens |
 | void1 q4 | **554.8** | 1024 | 2026-11-13 | 259-entry byte tokenizer, `TOK_NO_PREFIX=1` |
-| LFM2.5-QAD q4 | **566.3** | — | 2026-11-16 | hybrid (conv + attention), `IGNORE_EOS` |
+| LFM2.5-QAD q4 | **551.0** | 512 | **2026-12-07** | hybrid (conv + attention), `IGNORE_EOS`, `--gen 16`; median of five (536.4 / 551.0 / 560.8 / 831.1 / 547.0), the 831 a board outlier; the 2026-11-16 reading was 566.3 |
 | SmolLM2-135M | **630.7** | 512 | 2026-11-18 | `RMS_STORE=f32` is required; 164 MB in a 320 MB CMA |
 | RWKV-7 0.1B q8r | **1138** GPU / **969** CPU | 512 | 2026-11-17 | the GPU loop is draw-bound on VC4 and slightly slower than the CPU one; the 3.3x GPU win is Xe-only |
 | pocket 0.3B | **1168** | — | 2026-11-18 | `RMS_STORE=f32`; the default i24 rms store answers `杭州是中国中国中国…` |
-| BitCPM-CANN-0.5B t3 | **1288** | — | 2026-11-20 | 2-bit matvec, 167.5 MB file; signbit weight decode (`6fee221`), median of 3, was 1323 |
+| BitCPM-CANN-0.5B t3 | **1283.5** | 512 | **2026-12-07** | 2-bit matvec, 167.5 MB file; median of six (1270.9-1335.0), `RMS_STORE=f32`; signbit weight decode (`6fee221`), was 1288 on 2026-11-20 |
 
 **MiniMind3 q4 is faster than q8** (164.7 against 167.9): `Q4_LEAN` removes 19.05 ms/token on top of the flat 8-wide q4 gate (`185.7`, itself down from 304.4 before 2026-11-16), keeping q4 ahead of q8 (`ATTN_FUSE` + `MV_LEAN`).
 

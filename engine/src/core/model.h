@@ -34,6 +34,24 @@ public:
     vector<int16_t> emb_i16;
     vector<float> emb_scale;
     bool has_q8_emb = false, has_i16_emb = false;
+    // The embedding planes borrow the container mapping exactly like a Mat's
+    // ext8 does (MODEL_BORROW, the default): page cache the kernel reclaims,
+    // never anonymous memory it has to swap.  It is the largest single
+    // allocation a decode keeps -- 66 MB on LFM2.5, 75 MB on BitCPM -- for the
+    // one row a token the host reads out of it.
+    const int8_t* emb_q8_ext = nullptr;
+    const uint8_t* emb_q6_lo_ext = nullptr;
+    const uint8_t* emb_q6_hi_ext = nullptr;
+    const int16_t* emb_i16_ext = nullptr;
+    // Those bytes as one range, which release_map() keeps mapped: the upload
+    // ends the mapping for every other tensor, and the host still reads here.
+    const uint8_t* emb_ext = nullptr;
+    size_t emb_ext_bytes = 0;
+
+    const int8_t* emb_q8_ptr() const { return emb_q8_ext ? emb_q8_ext : emb_q8.data(); }
+    const uint8_t* emb_q6_lo_ptr() const { return emb_q6_lo_ext ? emb_q6_lo_ext : emb_q6_lo.data(); }
+    const uint8_t* emb_q6_hi_ptr() const { return emb_q6_hi_ext ? emb_q6_hi_ext : emb_q6_hi.data(); }
+    const int16_t* emb_i16_ptr() const { return emb_i16_ext ? emb_i16_ext : emb_i16.data(); }
 
     vector<Mat> qkv, wo, w13, w1, w3, w2, logits_tiles;
     vector<Mat> w1a, w1b, w3a, w3b, w2a, w2b;
