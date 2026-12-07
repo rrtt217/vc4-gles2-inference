@@ -14,6 +14,14 @@ the same PPL as their legacy source (measured 2026-11-14 on Xe, `docs/benchmarks
 | minimind3 q4  | 330.5302 | **330.5302** |
 | minimind3 i16 | 280.2156 | **280.2156** |
 
+Those are the 2026-11-14 baseline.  What the table establishes is that the
+container reproduces its legacy source, and that has to be re-read at the
+current baseline rather than against these absolute values: the Xe q8 pin has
+moved twice since (`270.3170 -> 270.9168` on the 2026-12-01 strip K=2
+rebaseline, then `-> 272.5036` with `ATTN_FUSE` + `MV_LEAN` on 2026-12-02).
+Today's pins are in [`benchmarks.md`](benchmarks.md), "Per-model numbers that
+are state".
+
 With only `MODEL=` set, the container supplies the tokenizer (81,371 B
 embedded), the template name and the default system prompt:
 
@@ -114,7 +122,7 @@ Each record is `<HHI>` (key, type, length) followed by the payload; `type` is 1
 | 4 | `u8 kind`, `default system\0`, `template name\0` |
 | 5 | `<I` capability flags (mirror of the header) |
 | 6 | `name\0` |
-| 7 | `<i` tokenizer blob length |
+| 7 | `<i` tokenizer blob length.  Inspection only: the engine takes the blob from tensor kind `0x30` and its length from that record, and `mmcf_dump.py` is the reader |
 | 8 | `<6i` bos, eos, stop, pad, unk, im_start (all `-1` = absent) |
 | 9 | `u8 n`, then n × (`name\0`, `u32 len`, **Jinja template text**).  The default variant is stored with an empty name and read as `default` |
 | 10 | `<BB`, then optionally `sp_prefix` (1 = the tokenizer prefixes every text run with its space marker), `tok_kind` (0 = BPE merge, 1 = SentencePiece unigram) and `greedy` (1 = longest match over a flat vocabulary).  See below |
@@ -308,8 +316,8 @@ Tensor ids: `1` embedding, `2` embedding scale, `3` rms_att, `4` rms_ffn,
 `5` rms_final, `6` q_norm, `7` k_norm, `8` embedding_i16, `0x10` qkv, `0x11`
 wo, `0x12` w1, `0x13` w3, `0x14` w13, `0x15` w2, `0x16` router (MoE),
 `0x17` conv in_proj, `0x18` conv depthwise kernel (f32, dim x k), `0x19` conv
-out_proj (the LFM2 hybrid block; see "Hybrid layers"), `0x20`
-`logits_tile` (`0x20`), `tokenizer_blob` (`0x30`), the v5 encoder-decoder kinds
+out_proj (the LFM2 hybrid block; see "Hybrid layers"), `0x20` `logits_tile`,
+`0x30` `tokenizer_blob`, the v5 encoder-decoder kinds
 (`0x31`–`0x3C`, see "v5"), and BiCrossGate (`0x3D` `bicross_q`, `0x3E`
 `bicross_gate`).  Per-layer tensors carry the layer in the
 high byte (`id | layer << 8`).  q4 needs three tensors per matrix (nibbles,
@@ -487,7 +495,10 @@ different kernel.  `docs/benchmarks.md` has the measurements.
   `n_experts`, or a router tensor in a container without key 13 -> refuse with
   the layer/expert in the message.  A file that loads must be runnable; the
   alternative is an answer computed from three of four experts.
-- Missing tokenizer blob -> fall back to `TOKENIZER=`, warn once.
+- Missing tokenizer blob -> warn once and fall back to `TOKENIZER=`.  A
+  *present* blob does not protect the run: `TOKENIZER=` is read first
+  (`app.cpp`), so setting it silently overrides the container's own tokenizer.
+  `AGENTS.md` lists this as a global trap for that reason.
 - Missing template -> the compiled default; there is no `--template` flag.
 - `capabilities & 1 == 0` and `--chat` -> refuse with a clear message (exit 2).
   A file that *does* advertise chat enters chat mode on its own when the caller
@@ -548,12 +559,14 @@ The 83 KB of overhead is the header (64), the TLV block (154), the table
 
 1. `Model::load()` recognises `"MMCF"` before the legacy magics and calls a new
    `load_mmcf`.
-2. Parse the header, reject `version != 2` and `file_size != st_size`, walk the
-   TLV block into the existing `Model` fields (dim, layers, rope, qk_norm, ...).
+2. Parse the header, reject a `version` outside 2/3/4/5 and `file_size !=
+   st_size`, walk the TLV block into the existing `Model` fields (dim, layers,
+   rope, qk_norm, ...).
 3. Build one `Mat` per tensor: `q8u8` points `ext8` at `map_ + data_offset +
    offset` (no copy, no bias); `f32`/`i16` are borrowed the same way.
-4. `Tokenizer::load_memory(blob, len)` for the embedded blob; keep
-   `TOKENIZER=` as the fallback.
+4. `Tokenizer::load_memory(blob, len)` for the embedded blob.  `TOKENIZER=` is
+   not a fallback: it is checked first (`app.cpp`), so setting it *overrides* a
+   container that carries its own.
 5. Chat template and `default_system` from key 4 replace the compiled default.
 6. Acceptance: the converted file must print the same greedy text and the same
    PPL as the source on both machines, and `UPLOAD_TIME=1` must show the q8
