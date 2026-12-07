@@ -621,6 +621,60 @@ One fragment on VC4 writes 24 bits of `gl_FragDepthEXT` in addition to RGBA8 col
 - **Closed for `QKV_R3`**: although `x_q8_pair_logits_k1` cuts qkv `exec` time by `-11.1%` (2026-12-04 board counter measurement: `1.7074` to `1.5180` ms), `QKV_R3` adds `+0.89` ms/layer fragment cost across readers (`rope`, `qnorm`, `qrot`, extra sampler branch) plus `+0.90–0.99` ms/draw of QPU idle, five times larger than the kernel saving.
 - **Reusable VC4 driver facts**: tiled GL render targets never trigger `vc4_create_sampler_view` shadow copies (unlike raster/linear textures); tile-buffer ZS store adds a linear `9.8–10.1` us/bin idle cost (`13` us/tile) up to 512 bins; fetch-bound shaders follow the same linear idle law (`25.8` us + `2.60` us/tile) as compute-bound ones (`24.1` us + `2.04` us/tile), ruling out warp starvation.
 
+### What the third lane is worth, and which heads can have it
+
+**Eligibility is the first question, and the answer is narrower than the switch
+suggests.** A tile needs `I16_2` activations, `cols % 4`, `rows % 3 == 0` and
+**no per-row scale plane**. A head with a row-scale plane is a `--head-dedup`
+head (tied embedding rows carry one scale each) or a container packed with
+per-row scales, and both large-vocabulary models the project runs are of that
+kind: LFM2.5 and BitCPM emit **zero** `xq8t3` specs under
+`KG_TRACE=1 LOGITS_R3=1` (verified 2026-12-07 on three binaries, including the
+one that introduced the switch). The tell without running anything is
+`mmcf_dump.py --tensors`: no `logits_tile.*` tensor means the head is a view
+into the embedding and therefore carries a scale per row; a `q8 rows ... per-row
+scale plane(s)` line in the summary means the same for a packed one. A
+`--head-dedup` head would need a `wrow` arm of `Q8TripleLogits`, which does not
+exist: the row-scale plane packs two rows a texel, so row `3t+2` needs a third
+fetch the pair family never spells.
+
+**The kernel does pay, at the strip the engine ships (`MV_LOOP_STRIP=2`, lean)**
+-- the cell the probe never measured, since `three_lane_probe` hardcodes
+`strip=1`. Interleaved A/B, one binary, `PERFCNT=1 LOGITS_PERFCNT=1`, greedy,
+Pi Zero (2026-12-07):
+
+| head | arm | frag | exec | idle | stall | quads |
+|---|---|---:|---:|---:|---:|---:|
+| stories42M q8 (21 tiles, dim 512) | off | 28.479 | 23.209 | 0.141 | 5.130 | 16 384 000 |
+| | on | **23.858** | **19.667** | 0.678 | 3.513 | 13 772 800 |
+| MiniMind3 q8 (5 tiles, dim 768) | off | 8.506 | 6.946 | 0.120 | 1.440 | 4 915 200 |
+| | on | **7.108** | **5.876** | 1.007 | 0.225 | 4 144 128 |
+
+`exec` falls to **0.848** and **0.846** of the pair's -- the same ratio at two
+different widths, so it is the kernel and not a shape, and it does not spill at
+K=2. `stall` falls 31–84% and `idle` rises 0.54–0.89 ms, which is the depth
+attachment's per-draw ZS store. **So the mechanism is sound; the reason it does
+not reach the token is the read-back.**
+
+**The read-back is dearer per byte in depth than in colour**: `three_lane_probe
+readback` prices 512 px of colour at `0.0994` ms and the same 512 px plus depth
+at `0.2206` ms (+121.9%), and the engine pays **+2.88 ms** a token on
+stories42M (3.76 -> 6.64) and **+1.12 ms** on MiniMind3 (1.15 -> 2.27). Net of
+that, the GPU-side win is 1.74 ms and 0.28 ms a token -- under 1%, inside the
+board's run-to-run spread, which is why the 2026-12-04 wall A/B saw nothing.
+
+**The defect is that the plane is 768 wide when 512 is used.**
+`logits_pass` starts `tw` at `kLogitsGridPacked` and only grows it, and
+`read_logits_full` reads the full colour plane *and* a full depth plane, so
+under r3 a third of both reads is waste. Narrowing `tw` to the widest tile
+actually drawn and reading depth over the triple columns only is safe while r3
+is on, because r3 already disables both GPU reductions that divide the
+vocabulary index by `kLogitsGridPacked` (`logits_candidates_from` returns the
+full read-back; `logits_argmax_ok` refuses). Padding the last tile to a
+multiple of 3 would make every tile triple. None of this is implemented: the
+switch stays off, and it stays off for LFM2.5 and BitCPM regardless, because
+their heads are ineligible.
+
 ## Open unattributed measurements
 
 Two measured idle excesses have no named mechanism yet; neither blocks any shipping decision and both are recorded here rather than left implicit:

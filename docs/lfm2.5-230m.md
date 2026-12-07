@@ -481,16 +481,37 @@ One row per stage, all of them inside a counter region, so the columns close:
 The head is 30% of the fragment time and the two FFN matvecs 41%; the conv
 block's four projections are 15% and its three elementwise passes **0.3%**.
 
-### The head is bandwidth, and it is the floor
+### The head is issue-bound, not bandwidth-bound
 
-64402 rows tiled 42 times, **65.9 MB of weights a token at 553 MB/s = ~120 ms**
-against the 126.58 ms measured (the board's measured fetch ceiling is
-0.8-1.0 GB/s).  QPU idle inside those draws is 0.30 ms of 126.58, and each tile
-samples a *different* weight texture, so neither a viewport merge nor a
+64402 rows tiled 42 times, 65.9 MB of weights a token against 126.58 ms of
+fragment time.  **The rate that comparison implies is not a measurement**:
+65.9 MB / 126.58 ms is 521 MB/s, i.e. 1.92 ns a MAC (q8 is one byte a MAC), so
+the figure is the stage's own measured time restated as a bandwidth and cannot
+explain the stage it was derived from.  The board's streaming ceiling *is*
+measured, and it is higher: `probes/wband_probe` streams 0.48 GB/s at one
+in-flight fetch and **1.79 GB/s at sixteen** ([`benchmarks.md`](benchmarks.md),
+"The weight stream"), so 65.9 MB of weights is 37 ms of pure fetch at the
+ceiling, not 120.  The kernel's inner loop carries 2 fetches an iteration, which
+sits near 0.78 GB/s and 84 ms -- a real term, but the counters say the stage is
+not waiting on it: **exec is 100.24 of 126.58 ms (79%) and idle is 0.30 ms**, so
+the QPU is issuing instructions almost the whole time and the rest is fetch and
+delay-slot stall (26.34 ms).
+
+The lever that follows is therefore **fewer instructions per weight, not fewer
+bytes**, which is why halving the head's bytes does not halve its time.  Each
+tile samples a *different* weight texture, so neither a viewport merge nor a
 bigger-tile repack can pay: 2048-row tiles would give 32 jobs, ~7 ms of CPU and
 0 ms of GPU.  qkv never pairs on this model -- `QKV_PAIR=1` leaves the formats
 line at `qkv_pair 0` and the draw count at 260, because the pair kernel is
 INT8/T3 only -- so the q4 qkv is unpaired at every geometry.
+
+**The third lane (`LOGITS_R3`) is not available on this container.**  It needs a
+head without a per-row scale plane, and this head is `--head-dedup`'d: there are
+no `logits_tile.*` tensors (`mmcf_dump.py --tensors` lists none), so the engine
+builds the tiles as views into the embedding, whose rows carry one scale each.
+`logits_r3_tile()` then refuses every tile, and `KG_TRACE=1 LOGITS_R3=1` emits
+**zero** `xq8t3` specs.  See [`engine-internals.md`](engine-internals.md), "The
+third lane", for the K=2 counter measurement on a head that does qualify.
 
 ### The conv block, draw by draw
 
