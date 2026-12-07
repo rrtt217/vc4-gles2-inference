@@ -265,7 +265,11 @@ host and a value fold over a plane of per-slice partials.  Measured
 forcing the split, `LOGITS_OUT cmp -s` against `PREFILL_2D=0`): EXACT at
 `SEG_CAP=72` (72/73/80/88/89/97/193-token prompts), `64`/`32` (97), `128`/`64`
 (193) and `8` (193, 96 slices -- the fold's rounds), on MoE q8/q4 and on the
-LFM2.5 hybrid.  The one thing that is not free is the *position frame*: a past slice
+LFM2.5 hybrid; on the board (`SEQ=4096`, SEG=2048) EXACT at a 356-token and a
+2841-token prompt -- the second crosses the boundary -- and at `SEG_CAP=256`
+(16 slices).  Prefill at 2841 tokens: 1087.8 -> 550.5 s (382.9 -> 193.8
+ms/token, 1.98x, one run an arm), where the scan's own work is unchanged and
+only the draws fall.  The one thing that is not free is the *position frame*: a past slice
 is handed the batch's position in that slice's own frame, because the serial
 scan's range end puts one pair past a full slice and whether its second half is
 added depends on how far the query is past that end.

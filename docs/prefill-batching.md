@@ -234,6 +234,22 @@ forcing the split on a machine whose own limit would not, `--greedy --gen 1`,
   tokens): EXACT.
 - `GL_AUDIT` `self_sampled=0` (`draws` 99809 serial vs 9127 at `SEG_CAP=72`,
   `--gen 8`), `--chat --greedy` prints the same reply on both arms.
+- Pi Zero (`engine_mm3_pi.m4`, ARMv6/VFPv2, `GPU_LAYER=1 KV=q16 SEQ=4096` ->
+  SEG=2048, nseg=2, `--gen 1 --greedy`): `LOGITS_OUT` EXACT at a 356-token and a
+  2841-token prompt (the second crosses the 2048 boundary, so its later groups
+  scan two slices) and at `SEG_CAP=256` (nseg=16) on the same 356 tokens; no new
+  V3D/DRM/CMA line in `dmesg`; the board's default-path PPL pins did not move
+  (`276.1908` q8 `SEQ=256`, `326.7886` q4 `SEQ=512`).
+
+**What the split costs the batch, on the board (2026-12-07, one run an arm).**
+356 tokens: prefill 86.2 -> 30.1/37.2 s (ttft 91.7 -> 30.3/37.5 s).  2841
+tokens: prefill **1087.8 -> 550.5 s** (382.9 -> 193.8 ms/token, ttft 1094.9 ->
+550.9 s) -- **1.98x**, not the 3x of a one-slice window, because a batch in
+slice 1 scans both slices and the scan's *work* is the same in either path (the
+2D batch parallelises the queries, not the keys).  Once the scan dominates the
+draw-count saving, the board's long-context prefill gain settles near 2x; the
+serial numbers carry a 7.0 s first-decode link that `PRECOMPILE=1` removes from
+the 2D arm (0.1-0.3 s).
 
 ### What it refuses
 
