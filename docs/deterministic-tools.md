@@ -12,12 +12,16 @@ MiniMind3 64M with three tools in the prompt produced these failures on the Pi:
 | `256*37` | `<tool_call>{"name":"calculate_math","arguments":{"expression":"32 + 45 * 3"}}` |
 | system status | `get_current_time` |
 
+The first row is now partly answered by the alias table below: `get_status` and
+`get_status_task` resolve to `system_status` instead of costing a generation and
+failing.
+
 Each of those costs a full generation: 299 prompt tokens means 185 s of prefill
 on a cold cache, plus ~0.5 s per generated token.  The result is then wrong.
 
 ## The shape of the fix
 
-Three deterministic tools live in the server process.  They are ordinary Python,
+Five deterministic tools live in the server process.  They are ordinary Python,
 no model, no GPU:
 
 | tool | arguments | result |
@@ -27,6 +31,19 @@ no model, no GPU:
 | `calculate_math` | `expression` | exact arithmetic |
 | `network_info` | — | non-loopback IPv4 interfaces (ioctl, no shell), default gateway from `/proc/net/route`, DNS from `/etc/resolv.conf` |
 | `disk_usage` | `path` (optional) | `statvfs` totals in MB; rejects relative paths and `..` |
+
+### The names the model invents resolve
+
+`TOOL_ALIASES` in `server/localtools.py` maps the tool names the 64M model has
+been observed to emit onto real ones, and `resolve_tool_name()` applies it
+before the lookup: `get_status` / `get_status_task` / `system_status_task` /
+`status` → `system_status`, `time` / `current_time` / `get_time` →
+`get_current_time`, `math` / `calculate` / `calc` → `calculate_math`, `network`
+/ `ifconfig` → `network_info`, `disk` / `df` / `storage` → `disk_usage`.  An
+unknown name still raises `ToolError` and is never executed.
+
+This is the same idea as the deterministic route, one level down: the model is
+not asked to name the tool correctly either.
 
 ### Math is not `eval`
 
@@ -112,7 +129,9 @@ therefore safe: the KV chain only advances on real generations.
 ## What is deliberately not here
 
 - No shell, no Python execution, no arbitrary file access, no GPIO writes.
-- No side-effecting tools yet (`set_timer`, `network_info` need a policy first).
+- No side-effecting tools: all five only read (`/proc`, `statvfs`, `ioctl`,
+  `/etc/resolv.conf`).  A tool that writes needs a policy first, which is why
+  `set_timer` was never added.
 - The model path is unchanged when the client does not name a tool, so existing
   behaviour and the `tool_calls` contract are preserved.
 

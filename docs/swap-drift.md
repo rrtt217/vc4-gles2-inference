@@ -7,8 +7,9 @@ from a fresh process.  This page is the record of the second one: what the
 invariant is, why it exists, and the order in which the evidence appeared,
 because that order is how the next one will be found.
 
-The rule it produced is in [AGENTS.md](../AGENTS.md) ("Switching models without
-restarting the engine") and the acceptance is
+The rule it produced is in
+[`engine/src/gpu/AGENTS.md`](../engine/src/gpu/AGENTS.md) ("Switching models
+without restarting") and the acceptance is
 [`engine/scripts/swap_matrix.py`](../engine/scripts/swap_matrix.py); this page is
 the reasoning behind both, dated 2026-11-14.
 
