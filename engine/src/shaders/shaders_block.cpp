@@ -168,6 +168,26 @@ string swiglu_pair2row(int hidden, XFormat out, int hs) {
     return head(XFormat::I16_2) + HD + rd + body;
 }
 
+string swiglu_pair2row_2d(int hidden, XFormat out, int hs) {
+    need_dim("swiglu_pair2row_2d", hidden);
+    (void)out;
+    const string NP = to_string((hidden + 1) / 2);
+    const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
+    const string rd = "float i16(vec2 c){return x_i16raw(c)/256.0;}";
+    const string body =
+        "uniform sampler2D A,B;uniform float xh;"
+        "void main(){float ay=(float(int(gl_FragCoord.y))+0.5)/xh;"
+        "int t=int(gl_FragCoord.x);"
+        "vec4 ca=texture2D(A,vec2((float(t)+0.5)/float(" + NP + "),ay));"
+        "vec4 cb=texture2D(B,vec2((float(t)+0.5)/float(" + NP + "),ay));"
+        "float g0=i16(ca.rg),g1=i16(ca.ba);"
+        "float u0=i16(cb.rg),u1=i16(cb.ba);"
+        "float y0=(g0/(1.0+" + EXP("-g0") + "))*u0;"
+        "float y1=(g1/(1.0+" + EXP("-g1") + "))*u1;"
+        "gl_FragColor=x_st2(y0" + HM + ",y1" + HM + ");}";
+    return head(XFormat::I16_2) + HD + rd + body;
+}
+
 string swiglu(int hidden, bool fused, XFormat out, int hs) {
     need_dim("swiglu", hidden);
     const string H = to_string(hidden);
@@ -926,7 +946,7 @@ static string gelu_fwd() {
 // matvec result and one of the activation stream and writes one -- no
 // cross-fragment addressing and no second program text per half (`half` is a
 // uniform).
-std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act) {
+std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act, bool batched_y) {
     need_dim("bicross_act", dim);
     const string D = to_string(dim), PW = to_string(x_texels(2 * dim, pf));
     const string XW = to_string(x_texels(dim, xf));
@@ -971,7 +991,21 @@ std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act) {
                            : ("(" + t + "/(1.0+" + EXP(("-(" + t + ")").c_str()) + "))");
     };
     string body;
-    if (pr)
+    if (batched_y && pr && xf == XFormat::I16_2)
+        body = "void main(){float ay=(float(int(gl_FragCoord.y))+0.5)/xh;"
+               "int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
+               "int h0=i0/" + D + ";int h1=i1/" + D + ";"
+               "int x0=i0-" + D + "*h0;int x1=i1-" + D + "*h1;"
+               "vec2 p0=x_i16pair(texture2D(X,vec2((float(x0/2)+0.5)/float(" + XW + "),ay)));"
+               "vec2 p1=x_i16pair(texture2D(X,vec2((float(x1/2)+0.5)/float(" + XW + "),ay)));"
+               "float xv0=(mod(float(x0),2.0)<0.5)?p0.x:p0.y;"
+               "float xv1=(mod(float(x1),2.0)<0.5)?p1.x:p1.y;"
+               "float v0=x_projdec(texture2D(A,vec2((float(i0)+0.5)/float(" + PW + "),ay)))*xv0;"
+               "float v1=x_projdec(texture2D(A,vec2((float(i1)+0.5)/float(" + PW + "),ay)))*xv1;"
+               "float a0=(h0==0)?" + A1v("v0") + ":" + A2v("v0") + ";"
+               "float a1=(h1==0)?" + A1v("v1") + ":" + A2v("v1") + ";"
+               "gl_FragColor=XST2(a0,a1);}";
+    else if (pr)
         body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
                "int h0=i0/" + D + ";int h1=i1/" + D + ";"
                "float v0=x_projdec(texture2D(A,vec2((float(i0)+0.5)/float(" + PW + "),0.5)))"
@@ -993,7 +1027,7 @@ std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act) {
                "float a=(h==0)?" + A1v("v") + ":" + A2v("v") + ";"
                "gl_FragColor=XST1(a);}";
     return head(out) + poly_src() + x_proj_glsl(pf) + erf_src() + gelu_fwd() +
-        "uniform sampler2D A,X;uniform float dummy;" + body;
+        "uniform sampler2D A,X;uniform float " + string(batched_y ? "xh;" : "dummy;") + body;
 }
 
 // A*B, two different samplers, both full-width activation streams, result in
@@ -1004,38 +1038,40 @@ std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act) {
 // BiCrossGate block needs it because its two operands are the *projection*
 // store (matvec outputs) while the result belongs in the activation stream --
 // and no existing kernel reads two operands with two non-activation formats.
-std::string mul2(int dim, XFormat out, XFormat af, XFormat bf) {
+std::string mul2(int dim, XFormat out, XFormat af, XFormat bf, bool batched_y) {
     need_dim("mul2", dim);
     const string AW = to_string(x_texels(dim, af)), BW = to_string(x_texels(dim, bf));
     const string D = to_string(dim);
     const bool pr = x_per_texel(out) == 2;
+    const string Y = batched_y ? "ay" : "0.5";
     // The projection store is addressed by value index -- which is what the
     // multiply below needs; the q16 stream is addressed by pair.
     auto rd = [&](const char* tex, XFormat f, const string& i) {
         if (f == XFormat::I16_2) {
             const string TW = to_string(x_texels(dim, f));
             return string("x_i16(texture2D(") + tex + ",vec2((float(int(" + i +
-                   ")/2)+0.5)/" + TW + ".0,0.5))." +
+                   ")/2)+0.5)/" + TW + ".0," + Y + "))." +
                    "(((" + i + ")&1)==0?rg:ba)";
         }
         return string("x_projdec(texture2D(") + tex + ",vec2((float(" + i +
-               ")+0.5)/" + to_string(dim) + ".0,0.5)))";
+               ")+0.5)/" + to_string(dim) + ".0," + Y + ")))";
     };
+    const string yp = batched_y ? "float ay=(float(int(gl_FragCoord.y))+0.5)/xh;" : "";
     string body;
     if (pr)
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+        body = "void main(){" + yp + "int t=int(gl_FragCoord.x);int i0=2*t;"
                "float a0=" + rd("A", af, "i0") + ";float a1=" + rd("A", af, "i0+1") + ";"
                "float b0=" + rd("B", bf, "i0") + ";float b1=" + rd("B", bf, "i0+1") + ";"
                "gl_FragColor=XST2(a0*b0,a1*b1);}";
     else
-        body = "void main(){int i=int(gl_FragCoord.x);"
+        body = "void main(){" + yp + "int i=int(gl_FragCoord.x);"
                "gl_FragColor=XST1(" + rd("A", af, "i") + "*" + rd("B", bf, "i") + ");}";
     // x_projdec comes from x_proj_glsl for whichever operand uses it; the q16
     // macro X1 is NOT used here, because it is defined by the *output* format
     // (head(out)) and reading a projection texel through it produced 0.25 every
     // second value.
     return head(out) + x_codec_glsl(af) + x_proj_glsl(af) + x_proj_glsl(bf) +
-        "uniform sampler2D A,B;" + body;
+        "uniform sampler2D A,B;" + string(batched_y ? "uniform float xh;" : "") + body;
 }
 
 // Squared ReLU on the I24 stream.  The formula is generic; the stream is fixed

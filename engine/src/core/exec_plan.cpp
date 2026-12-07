@@ -120,10 +120,17 @@ FfnPath choose_chunked_path(const std::vector<LayerFfnView>& views,
                          caps.res_fmt == XFormat::I16_2;
     if (caps.ffn_merge && i16_all && even_chunks &&
         all_views(views, [](const LayerFfnView& v) {
+            const bool gate_wr = v.w1a->has_row_scale();
+            const bool add_wr = v.w2a->has_row_scale();
             return v.w1a->type == WeightType::INT8 && v.w3a->type == WeightType::INT8 &&
                    v.w1b->type == WeightType::INT8 && v.w3b->type == WeightType::INT8 &&
                    v.w2a->type == WeightType::INT8 && v.w2b->type == WeightType::INT8 &&
-                   !v.w1a->has_row_scale() && !v.w2a->has_row_scale();
+                   v.w3a->has_row_scale() == gate_wr && v.w1b->has_row_scale() == gate_wr &&
+                   v.w3b->has_row_scale() == gate_wr && v.w2b->has_row_scale() == add_wr;
+        }) &&
+        all_views(views, [&](const LayerFfnView& v) {
+            return v.w1a->has_row_scale() == views[0].w1a->has_row_scale() &&
+                   v.w2a->has_row_scale() == views[0].w2a->has_row_scale();
         })) {
         return FfnPath::Merged;
     }
@@ -161,6 +168,32 @@ FfnPath choose_chunked_path(const std::vector<LayerFfnView>& views,
     }
 
     return FfnPath::ChunkedSerial;
+}
+
+FfnPath choose_split_path(const std::vector<LayerFfnView>& views,
+                          const ExecCaps& caps, int width) {
+    const bool pair_ok = caps.ffn_pair && caps.ffn_fmt == XFormat::I16_2 &&
+                         all_views(views, [](const LayerFfnView& v) {
+                             return v.w1->type == v.w3->type &&
+                                    wf_can(v.w1->type, WStage::FfnPair);
+                         });
+    if (!pair_ok) return FfnPath::SplitSerial;
+    if (caps.ffn_fuse && ((width & 1) == 0) &&
+        all_views(views, [](const LayerFfnView& v) {
+            return wf_can(v.w1->type, WStage::FfnFusedGate) &&
+                   (v.w1->type == WeightType::INT8 || v.w1->type == WeightType::INT4);
+        })) {
+        const WeightType wt = views[0].w1->type;
+        const bool uniform_type = all_views(views, [wt](const LayerFfnView& v) {
+            return v.w1->type == wt;
+        });
+        if (uniform_type) {
+            return (wt == WeightType::INT4)
+                ? FfnPath::SplitFusedGateInt4
+                : FfnPath::SplitFusedGateInt8;
+        }
+    }
+    return FfnPath::SplitPair;
 }
 
 }  // namespace
@@ -204,6 +237,8 @@ const char* ffn_path_name(FfnPath p) {
         case FfnPath::BicrossCpu: return "bicross_cpu";
         case FfnPath::BicrossFused: return "bicross_fused";
         case FfnPath::BicrossSplit: return "bicross_split";
+        case FfnPath::SplitFusedGateInt8: return "split_fused_i8";
+        case FfnPath::SplitFusedGateInt4: return "split_fused_i4";
         case FfnPath::SplitPair: return "split_pair";
         case FfnPath::SplitSerial: return "split_serial";
         case FfnPath::FusedW13Pair: return "fused_w13_pair";
@@ -220,6 +255,8 @@ ExecTier ffn_path_tier(FfnPath p) {
         case FfnPath::ChunkedFusedGateInt4:
         case FfnPath::ChunkedPair:
         case FfnPath::BicrossFused:
+        case FfnPath::SplitFusedGateInt8:
+        case FfnPath::SplitFusedGateInt4:
         case FfnPath::SplitPair:
         case FfnPath::FusedW13Pair:
             return ExecTier::Tier2;
@@ -596,11 +633,15 @@ ExecPlan build_exec_plan(const Model& m, const ExecCaps& caps, const PlanDiag& d
                     fail_plan(plan, "missing BiCross matrices at layer " + std::to_string(l));
                     return plan;
                 }
+                const bool proj_ok = caps.proj_fmt == XFormat::I24_1 || caps.proj_fmt == XFormat::F32;
                 const bool fused = caps.bicross_fuse &&
+                                   proj_ok &&
                                    caps.act_fmt == XFormat::I16_2 &&
                                    caps.ffn_fmt == XFormat::I16_2 &&
                                    all_views(ffn_views, [](const LayerFfnView& v) {
-                                       return v.w1->type == WeightType::INT8;
+                                       return v.w1->type == WeightType::INT8 ||
+                                              v.w1->type == WeightType::INT4 ||
+                                              v.w1->type == WeightType::INT16;
                                    });
                 const FfnPath path = fused ? FfnPath::BicrossFused : FfnPath::BicrossSplit;
                 {
@@ -642,13 +683,8 @@ ExecPlan build_exec_plan(const Model& m, const ExecCaps& caps, const PlanDiag& d
                 fail_plan(plan, "missing split FFN w3/w2 matrix at layer " + std::to_string(l));
                 return plan;
             }
-            const bool pair_ok = caps.ffn_pair && caps.ffn_fmt == XFormat::I16_2 &&
-                                 all_views(ffn_views, [](const LayerFfnView& v) {
-                                     return v.w1->type == WeightType::INT8 &&
-                                            v.w3->type == WeightType::INT8;
-                                 });
-            const FfnPath path = pair_ok ? FfnPath::SplitPair : FfnPath::SplitSerial;
-            const Slot ffn_out = (path == FfnPath::SplitPair) ? Slot::FfnHa : Slot::FfnH;
+            const FfnPath path = choose_split_path(ffn_views, caps, width);
+            const Slot ffn_out = (path == FfnPath::SplitSerial) ? Slot::FfnH : Slot::FfnHa;
             {
                 ExecOp op;
                 op.kind = ExecOpKind::FfnDense;

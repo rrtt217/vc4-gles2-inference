@@ -49,6 +49,8 @@ enum class FfnPath : uint8_t {
     BicrossCpu,
     BicrossFused,
     BicrossSplit,
+    SplitFusedGateInt8,
+    SplitFusedGateInt4,
     SplitPair,
     SplitSerial,
     FusedW13Pair,
@@ -87,7 +89,7 @@ struct ExecCaps {
     XFormat act_fmt = XFormat::I16_2;
     XFormat res_fmt = XFormat::I16_2;
     XFormat ffn_fmt = XFormat::I16_2;
-    XFormat proj_fmt = XFormat::I16_2;
+    XFormat proj_fmt = XFormat::I24_1;
     bool ffn_merge = false;
     bool ffn_pair = true;
     bool ffn_fuse = true;

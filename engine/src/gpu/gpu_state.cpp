@@ -449,6 +449,8 @@ void GPU::reset_targets(){
         p2d_att_out_ = Target();
         p2d_ffn_a_ = Target();
         p2d_ffn_b_ = Target();
+        p2d_t3_a_ = Target();
+        p2d_t3_b_ = Target();
         p2d_hc_a_ = Target();
         p2d_hc_b_ = Target();
         p2d_bf_c_ = Target();
@@ -459,6 +461,11 @@ void GPU::reset_targets(){
         p2d_conv_g_ = Target();
         p2d_conv_cv_ = Target();
         p2d_conv_y_ = Target();
+        p2d_bic_q_ = Target();
+        p2d_bic_ac_ = Target();
+        p2d_bic_g_ = Target();
+        p2d_bic_m_ = Target();
+        p2d_bic_up_ = Target();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model
         // will bind: `init_persistent()` is skipped for a v5 container (it has no
@@ -541,6 +548,7 @@ void GPU::release_scene(){
         enc_rows_.clear();
         q_norm_tex_.clear();
         k_norm_tex_.clear();
+        merged_ws_tex_.clear();
         gl_state_forget_bindings();
         glFinish();
         // A deletion that goes wrong shows up here and nowhere else: nothing in

@@ -1363,7 +1363,8 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
 
 void GPU::att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n){
         if (!wf_accepts(qkv.type, act_fmt_)) wf_no_activation("att_qkv_draw_2d", qkv.type, act_fmt_);
-        const bool pair = att_qkv_pair_ && qkv.type == WeightType::INT8;
+        const bool pair = att_qkv_pair_ &&
+                          (qkv.type == WeightType::INT8 || qkv.type == WeightType::T3);
         const int ow = pair ? (qkv.rows + 1) / 2 : qkv.rows;
         if (p2d_qkv_.tex == 0 || p2d_qkv_.w != ow || p2d_qkv_.h != H)
                 p2d_qkv_ = make_target(ow, H);
@@ -1371,11 +1372,15 @@ void GPU::att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n){
         const bool wr_pair = pair && qkv.has_row_scale();
         GLuint p = 0;
         if (pair) {
-                p = x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
+                p = (qkv.type == WeightType::T3)
+                  ? x_t3_pair_2d(qkv, wr_pair)
+                  : x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
         } else if (qkv.type == WeightType::INT4) {
                 p = x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4);
         } else if (qkv.type == WeightType::INT8) {
                 p = x_q8_2d(qkv.rows, qkv.cols, wr);
+        } else if (qkv.type == WeightType::T3) {
+                p = x_t3_2d(qkv, wr);
         } else {
                 wf_no_kernel("att_qkv_draw_2d", qkv.type);
         }

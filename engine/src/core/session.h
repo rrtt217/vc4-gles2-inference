@@ -212,7 +212,9 @@ private:
     // path, not a fast path: CPU_FFN=1 has to be able to say whether the three
     // new kernels agree.
     vector<float> bicross_ffn(const vector<float>& x, int l);
+    bool bicross_fuse_ok(const Mat& up) const;
     GLuint run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool dump);
+    GLuint run_bicross_gpu_2d(const Mat& up, int l, GLuint x, int H, int n, bool fused);
     // The FFN's hidden stream on the fused path, for all three block shapes
     // (SwiGLU pair, fused W13, BiCrossGate).  Empty Mats mean "this model does
     // not use that form"; a BiCross model has no w3 at all.

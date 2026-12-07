@@ -1309,11 +1309,48 @@ int main() {
                                          XFormat::I16_2, true, false);
             check_batched("q4_add_pair/packed", qap);
         }
+        // T3 families + I24_1 unpacked residual adds under batched_y
+        for (int K : {1, 2}) {
+            for (bool wr : {false, true}) {
+                KMatvec tr = kg_t3_row(1024, 1024, XFormat::I16_2, XFormat::I24_1, wr, 1024, 1);
+                tr.strip = K;
+                check_batched(wr ? "t3_row/wr" : "t3_row", tr);
+
+                KMatvec ta = kg_t3_add(1024, 1024, XFormat::I16_2, XFormat::I24_1,
+                                       XFormat::I24_1, wr, 1024, 1);
+                ta.strip = K;
+                check_batched(wr ? "t3_add/wr" : "t3_add", ta);
+
+                KMatvec q8a = kg_q8_add(384, 384, wr);
+                q8a.res = XFormat::I24_1; q8a.out = XFormat::I24_1; q8a.strip = K;
+                check_batched(wr ? "q8_add/i24/wr" : "q8_add/i24", q8a);
+            }
+        }
+        for (bool wr : {false, true}) {
+            KMatvec tp = kg_t3_pair(4096, 1024, XFormat::I16_2, wr, 1024, 2);
+            check_batched(wr ? "t3_pair/wr" : "t3_pair", tp);
+
+            KMatvec tap = kg_t3_add_pair(1024, 4096, XFormat::I16_2, XFormat::I16_2,
+                                         XFormat::I16_2, wr, 512, 1);
+            check_batched(wr ? "t3_add_pair/wr" : "t3_add_pair", tap);
+        }
+        {
+            KMatvec q4a = kg_q4_add(384, 384, XFormat::I16_2, XFormat::I24_1, XFormat::I24_1, false);
+            check_batched("q4_add/i24", q4a);
+            KMatvec q4a4 = kg_q4_add4(384, 384, XFormat::I16_2, XFormat::I24_1, XFormat::I24_1);
+            check_batched("q4_add4/i24", q4a4);
+        }
         // Refused families / formats under batched_y
         {
-            KMatvec s = kg_t3_row(768, 768, XFormat::I16_2, XFormat::I24_1, false, 768, 1);
+            KMatvec s = kg_q8_add(384, 384, false);
             s.batched_y = true;
-            check_unsupported("batched_y/t3_row", s);
+            check_unsupported("batched_y/q8_add res=i16_1", s);
+        }
+        {
+            KMatvec s = kg_t3_add_pair(1024, 1024, XFormat::I16_2, XFormat::I24_1,
+                                       XFormat::I16_2, false, 512, 1);
+            s.batched_y = true;
+            check_unsupported("batched_y/t3_add_pair res=i24_1", s);
         }
         {
             // The i16 row is supported *as a projection*: the batch row cannot
@@ -1348,6 +1385,36 @@ int main() {
             s.res = XFormat::I16_1;
             s.batched_y = true;
             check_unsupported("batched_y/add_pair res=i16_1", s);
+        }
+        // Merged FFN wrow support + odd-chunk refusal
+        {
+            KMatvec ms = kg_q8_pair_swiglu_merged(1216, 1216, 768, XFormat::I16_2, 0, true);
+            std::string src = kg_matvec(ms);
+            CHECK(!src.empty());
+            CHECK(src.find("WS1") != std::string::npos && src.find("WS2") != std::string::npos);
+            KMatvec ma = kg_q8_add_pair_merged(768, 1216, XFormat::I16_2, XFormat::I16_2, XFormat::I16_2, true);
+            std::string asrc = kg_matvec(ma);
+            CHECK(!asrc.empty());
+            CHECK(asrc.find("WSA") != std::string::npos && asrc.find("WSB") != std::string::npos);
+            KMatvec odd = kg_q8_pair_swiglu_merged(1215, 1217, 768, XFormat::I16_2, 0, true);
+            check_unsupported("merged_swiglu/odd wrow", odd);
+        }
+        // BiCross mulgate (q8 / i16 / q4 / q4x4) + batched_y
+        {
+            for (bool by : {false, true}) {
+                KMatvec m8 = kg_q8_ffn_mulgate(1152, 384, XFormat::I16_2, XFormat::I24_1, true);
+                m8.batched_y = by;
+                CHECK(!kg_matvec(m8).empty());
+                KMatvec m16 = kg_i16_ffn_mulgate(1152, 384, XFormat::I16_2, XFormat::I24_1);
+                m16.batched_y = by;
+                CHECK(!kg_matvec(m16).empty());
+                KMatvec m4 = kg_q4_ffn_mulgate(1152, 384, XFormat::I16_2, XFormat::I24_1, false, false);
+                m4.batched_y = by;
+                CHECK(!kg_matvec(m4).empty());
+                KMatvec m44 = kg_q4_ffn_mulgate(1152, 384, XFormat::I16_2, XFormat::I24_1, true, false);
+                m44.batched_y = by;
+                CHECK(!kg_matvec(m44).empty());
+            }
         }
     }
 

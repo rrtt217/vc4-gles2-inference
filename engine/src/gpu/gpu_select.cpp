@@ -216,15 +216,34 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         return x_prog(key, mv_gen_hard(s, key));
     }
 
-GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow){
+GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow, bool batched_y){
         // The generator's since 2026-12-03: the two formats are still in the key
         // because the text embeds both (the projection store's decoder and the
         // activation's), and K=1 is the retired builder's text byte for byte.
         std::string key = "xq8mg_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
-                          (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_k1(kg_q8_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_,
-                                                       wrow), key));
+                          (wrow ? "_wr" : "") + (batched_y ? "_2d" : "");
+        KMatvec s = kg_q8_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_, wrow);
+        s.batched_y = batched_y;
+        return x_prog(key, mv_gen_k1(s, key));
+    }
+
+GLuint GPU::x_i16_ffn_mulgate(int rows, int cols, bool batched_y){
+        std::string key = "xi16mg_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
+                          (batched_y ? "_2d" : "");
+        KMatvec s = kg_i16_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_);
+        s.batched_y = batched_y;
+        return x_prog(key, mv_gen_k1(s, key));
+    }
+
+GLuint GPU::x_q4_ffn_mulgate(int rows, int cols, bool fmt4, bool batched_y){
+        std::string key = string(fmt4 ? "xq4mg4_" : "xq4mg_") + to_string(rows) + "_" +
+                          to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                          x_format_name(proj_fmt_) + (batched_y ? "_2d" : "");
+        KMatvec s = kg_q4_ffn_mulgate(rows, cols, act_fmt_, proj_fmt_, fmt4, gpu_q4_shift());
+        s.batched_y = batched_y;
+        return x_prog(key, mv_q4_gen(s, key));
     }
 
 GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
@@ -715,18 +734,19 @@ GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
 // The FFN_MERGE families: two chunk loops in one main each, so the emitter has
 // no strip axis for them and K=1 is the only form.  The keys are the ones the
 // callers built themselves before the families were the generator's.
-GLuint GPU::x_ffn_merged_swiglu(int n1, int n2, int cols, int hs){
+GLuint GPU::x_ffn_merged_swiglu(int n1, int n2, int cols, int hs, bool wrow){
         std::string key = "xq8psm_" + to_string(n1) + "_" + to_string(n2) + "_" +
                           to_string(cols) + "_" + x_format_name(ffn_fmt_) +
-                          (hs ? "_h" + to_string(hs) : "");
-        return x_prog(key, mv_gen_k1(kg_q8_pair_swiglu_merged(n1, n2, cols, ffn_fmt_, hs), key));
+                          (hs ? "_h" + to_string(hs) : "") + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(kg_q8_pair_swiglu_merged(n1, n2, cols, ffn_fmt_, hs, wrow), key));
 }
 
-GLuint GPU::x_matvec_add_merged(int rows, int cols_half, XFormat xf){
+GLuint GPU::x_matvec_add_merged(int rows, int cols_half, XFormat xf, bool wrow){
         std::string key = "xq8am_" + to_string(rows) + "_" + to_string(cols_half) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(res_fmt_);
+                          x_format_name(xf) + "_" + x_format_name(res_fmt_) +
+                          (wrow ? "_wr" : "");
         return x_prog(key, mv_gen_k1(kg_q8_add_pair_merged(rows, cols_half, xf, res_fmt_,
-                                                        res_fmt_), key));
+                                                        res_fmt_, wrow), key));
 }
 
 GLuint GPU::x_top2_fast_packed(int rows, int chunk){
@@ -888,6 +908,85 @@ GLuint GPU::x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fm
         return x_prog(key, mv_q4_gen(s, key));
 }
 
+GLuint GPU::x_q8_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
+        const bool inl = q8_ap_inline();
+        KMatvec s = kg_q8_add(rows, cols, wrow);
+        s.act = xf;
+        s.res = rf;
+        s.out = res_fmt_;
+        s.inline_decode = inl;
+        s.strip = mv_strip_k();
+        s.batched_y = true;
+        std::string key = "xq8a_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_i4_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
+        const bool inl = q4_inline("w2");
+        const string key = string(fmt4 ? "xi4a4_2d_" : "xi4a_2d_") + to_string(rows) + "_" +
+                           to_string(cols) + "_" + x_format_name(xf) + "_" +
+                           x_format_name(rf) + "_" + x_format_name(res_fmt_) +
+                           (inl ? "" : "_gen");
+        KMatvec s = fmt4 ? kg_q4_add4(rows, cols, xf, rf, res_fmt_)
+                         : kg_q4_add(rows, cols, xf, rf, res_fmt_, gpu_q4_shift());
+        s.inline_decode = inl;
+        s.batched_y = true;
+        return x_prog(key, mv_q4_gen(s, key));
+}
+
+GLuint GPU::x_t3_2d(const Mat& m, bool wrow){
+        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
+        const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
+        KMatvec s = kg_t3_row(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles);
+        s.strip = mv_strip_k();
+        s.batched_y = true;
+        std::string key = "xt3_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
+                          to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_t3_add_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow){
+        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
+        const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
+        KMatvec s = kg_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
+        s.strip = mv_strip_k();
+        s.batched_y = true;
+        std::string key = "xt3a_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
+GLuint GPU::x_t3_pair_2d(const Mat& m, bool wrow){
+        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
+        const int tiles = m.t3_tiles();
+        KMatvec s = kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles);
+        s.batched_y = true;
+        std::string key = "xt3p_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(s, key));
+}
+
+GLuint GPU::x_t3_add_pair_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow){
+        const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
+        const int tiles = m.t3_tiles();
+        KMatvec s = kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
+        s.batched_y = true;
+        std::string key = "xt3ap_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        return x_prog(key, mv_gen_k1(s, key));
+}
+
+GLuint GPU::x_swiglu_pair2row_2d(int hidden, int hs){
+        return x_prog("xswp2_2d_" + to_string(hidden) + "_" + x_format_name(ffn_fmt_) +
+                          (hs ? "_h" + to_string(hs) : ""),
+                      ::swiglu_pair2row_2d(hidden, ffn_fmt_, hs));
+}
+
 GLuint GPU::x_perm_row_2d(int tw, int H){
         std::string key = "perm_row_2d_" + to_string(tw) + "_" + to_string(H);
         return x_prog(key, ::perm_row_2d(tw, H));
@@ -1041,8 +1140,8 @@ void GPU::precompile_matvec_to(const Mat& m, bool p2d){
                     case WeightType::INT8: x_q8_2d(m.rows, m.cols, wr); break;
                     case WeightType::INT4: x_i4_2d(m.rows, m.cols, m.fmt4); break;
                     case WeightType::INT16: x_i16_2d(m.rows, m.cols, proj_fmt_); break;
+                    case WeightType::T3: x_t3_2d(m, wr); break;
                     case WeightType::INT6:
-                    case WeightType::T3:
                         break;
                 }
                 return;
@@ -1060,11 +1159,23 @@ void GPU::precompile_matvec_add(const Mat& m, XFormat xf, bool p2d){
         if (!wf_accepts(m.type, xf)) return;
         const bool wr = wf(m.type).wrow && m.has_row_scale();
         if (p2d) {
-                if (!res_pack_) return;
-                if (m.type == WeightType::INT4)
-                        x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4);
-                else if (m.type == WeightType::INT8)
-                        x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false);
+                switch (m.type) {
+                    case WeightType::INT4:
+                        if (res_pack_) x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                        else x_i4_add_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                        break;
+                    case WeightType::INT8:
+                        if (res_pack_) x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false);
+                        else x_q8_add_2d(m.rows, m.cols, xf, res_fmt_, wr);
+                        break;
+                    case WeightType::T3:
+                        if (res_pack_) x_t3_add_pair_2d(m, xf, res_fmt_, wr);
+                        else x_t3_add_2d(m, xf, res_fmt_, wr);
+                        break;
+                    case WeightType::INT16:
+                    case WeightType::INT6:
+                        break;
+                }
                 return;
         }
         switch (m.type) {
@@ -1091,14 +1202,20 @@ void GPU::precompile_matvec_add(const Mat& m, XFormat xf, bool p2d){
 void GPU::precompile_qkv(const Mat& qkv, bool p2d){
         if (p2d) {
                 if (!wf_accepts(qkv.type, act_fmt_)) return;
-                const bool pair = att_qkv_pair_ && qkv.type == WeightType::INT8;
+                const bool pair = att_qkv_pair_ &&
+                                  (qkv.type == WeightType::INT8 || qkv.type == WeightType::T3);
                 if (pair) {
-                        x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, qkv.has_row_scale());
+                        if (qkv.type == WeightType::T3)
+                                x_t3_pair_2d(qkv, qkv.has_row_scale());
+                        else
+                                x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, qkv.has_row_scale());
                 } else if (qkv.type == WeightType::INT4) {
                         x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4);
                 } else if (qkv.type == WeightType::INT8) {
                         const bool wr = wf(qkv.type).wrow && qkv.has_row_scale();
                         x_q8_2d(qkv.rows, qkv.cols, wr);
+                } else if (qkv.type == WeightType::T3) {
+                        x_t3_2d(qkv, wf(qkv.type).wrow && qkv.has_row_scale());
                 }
                 return;
         }
@@ -1198,6 +1315,10 @@ void GPU::precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs){
         } else if (w1.type == WeightType::INT8) {
                 const bool wr = w1.has_row_scale() && w3.has_row_scale();
                 x_q8_pair_swiglu_2d(rows, w1.cols, wr, hs);
+        } else if (w1.type == WeightType::T3) {
+                x_t3_pair_2d(w1, w1.has_row_scale());
+                x_t3_pair_2d(w3, w3.has_row_scale());
+                x_swiglu_pair2row_2d(rows, hs);
         }
 }
 
@@ -1241,9 +1362,9 @@ void GPU::precompile_ffn_fused_w13(const Mat& w13, int hidden, int hs, bool pair
 }
 
 void GPU::precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs,
-                                XFormat in_fmt){
-        x_ffn_merged_swiglu(n1, n2, w1a.cols, hs);
-        x_matvec_add_merged(w2a.rows, w2a.cols, in_fmt);
+                                XFormat in_fmt, bool gate_wrow, bool add_wrow){
+        x_ffn_merged_swiglu(n1, n2, w1a.cols, hs, gate_wrow);
+        x_matvec_add_merged(w2a.rows, w2a.cols, in_fmt, add_wrow);
 }
 
 void GPU::precompile_perm_row_2d(int tw, int H){

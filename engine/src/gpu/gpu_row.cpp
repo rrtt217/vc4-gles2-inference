@@ -259,6 +259,28 @@ GLuint GPU::bicross_act(GLuint q, GLuint x, int dim, int act, int half, Target& 
         return out.tex;
 }
 
+GLuint GPU::bicross_act_2d(GLuint q, GLuint x, int dim, int act, int H, int n_rows, Target& out){
+        const int ow = x_texels(2 * dim, act_fmt_);
+        if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
+        GLuint p = x_prog("bicross2d_" + to_string(dim) + "_" + to_string(act) + "_" +
+                              to_string((int)proj_fmt_) + "_" + to_string((int)act_fmt_),
+                          ::bicross_act(dim, proj_fmt_, act_fmt_, act_fmt_, act, true));
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, q); set_sampler(p, "A", 0);
+        bind_tex(1, x); set_sampler(p, "X", 1);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, 0, w, n_rows);
+                draw_tri();
+        }
+        ffn_sync();
+        return out.tex;
+}
+
 // Two full-width streams multiplied.  The dense path had no such kernel: the
 // swiglu family reads both operands from one texture, and the tree's two A*B
 // kernels are the LFM2 conv block's and RWKV's.
@@ -284,24 +306,71 @@ GLuint GPU::mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, Target& ou
         return out.tex;
 }
 
-GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out){
+GLuint GPU::mul2_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, int H, int n_rows, Target& out){
+        const int ow = x_texels(dim, ffn_fmt_);
+        if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
+        GLuint p = x_prog("mul2_2d_" + to_string(dim) + "_" + to_string((int)af) + "_" +
+                              to_string((int)bf) + "_" + to_string((int)ffn_fmt_),
+                          ::mul2(dim, ffn_fmt_, af, bf, true));
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, a); set_sampler(p, "A", 0);
+        bind_tex(1, b); set_sampler(p, "B", 1);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, 0, w, n_rows);
+                draw_tri();
+        }
+        return out.tex;
+}
+
+GLuint GPU::ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out, int H, int n_rows){
         // The result is the FFN hidden stream, so the target is sized in
         // ffn_fmt_, not act_fmt_ -- the same rule mul2 follows and the same one
         // that made ACT=bf16 answer garbage when it was act_fmt_.
         const int ow = x_texels(n, ffn_fmt_);
-        if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
+        if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
+        const bool batched_y = H > 1;
         const bool wr = up.type == WeightType::INT8 && up.has_row_scale();
-        GLuint p = x_q8_ffn_mulgate(n, up.cols, wr);
+        GLuint p = 0;
+        switch (up.type) {
+            case WeightType::INT8:
+                p = x_q8_ffn_mulgate(n, up.cols, wr, batched_y);
+                break;
+            case WeightType::INT4:
+                p = x_q4_ffn_mulgate(n, up.cols, up.fmt4, batched_y);
+                break;
+            case WeightType::INT16:
+                p = x_i16_ffn_mulgate(n, up.cols, batched_y);
+                break;
+            case WeightType::INT6:
+            case WeightType::T3:
+                break;
+        }
+        if (!p) wf_no_kernel("ffn_mulgate", up.type);
         bind_fbo(out.fbo);
-        viewport(0, 0, ow, 1);
         use_program(p);
         bind_tex(0, up.tex); set_sampler(p, "W", 0);
         bind_tex(1, x); set_sampler(p, "X", 1);
         bind_tex(2, gate); set_sampler(p, "G", 2);
-        uniform1f(uloc(p, "ws"), up.scale);
-        if (wr) { bind_tex(3, up.row_scale_tex); set_sampler(p, "WS", 3); }
+        if (up.type == WeightType::INT4) {
+                bind_tex(3, up.q4_param_tex); set_sampler(p, "P", 3);
+                uniform1f(uloc(p, "ps"), up.q4_param_scale);
+        } else {
+                uniform1f(uloc(p, "ws"), up.scale);
+                if (wr) { bind_tex(3, up.row_scale_tex); set_sampler(p, "WS", 3); }
+        }
+        if (batched_y) uniform1f(uloc(p, "xh"), (float)H);
         setup_attrib(p);
-        draw_tri();
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, 0, w, n_rows);
+                draw_tri();
+        }
         // The same finish as ffn_pair_swiglu_chunk: this is a fused FFN producer
         // and the down matvec samples it next.
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();

@@ -141,15 +141,17 @@ public:
     // The BiCrossGate FFN (metadata key 23): one half of act(qk*x) into the
     // activation stream, and the two-stream multiply the block closes with.
     GLuint bicross_act(GLuint qtex, GLuint x, int n, int act, int half, Target& out);
+    GLuint bicross_act_2d(GLuint qtex, GLuint x, int n, int act, int H, int n_rows, Target& out);
     // The two operands are separate streams and each carries its own format:
     // in the BiCrossGate block they are both the *projection* store (i24),
     // not the activation stream, and decoding them as the latter read an
     // i24 texel as two q16 pairs -- every second value came out 0.25.
     GLuint mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int n, Target& out);
+    GLuint mul2_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int n, int H, int n_rows, Target& out);
     // BiCrossGate's last matvec: up(x) times the gate's projection store, in one
-    // pass instead of `mul2` + the down matvec.  q8 weights only for now; the
-    // block keeps the two-pass path for every other weight type.
-    GLuint ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out);
+    // pass instead of `mul2` + the down matvec.  Supports q8, q4, and i16 (1D and 2D).
+    GLuint ffn_mulgate(const Mat& up, GLuint x, GLuint gate, int n, Target& out,
+                       int H = 1, int n_rows = 1);
     // swish(x + b) in one pass: the bias add and the activation are one
     // elementwise expression and two formats.
     GLuint act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFormat f);
@@ -238,6 +240,11 @@ public:
     GLuint ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden,
                              Target& ab, Target& out, int hs = 0);
     void matvec_pair_to_row(const Mat& m, GLuint x, Target& out, int row);
+    GLuint swiglu_pair2row_2d(Target& a, Target& b, int hidden, int H, int n, Target& out,
+                              int hs = 0, int row0 = 0);
+    GLuint ffn_t3_pair_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden,
+                                int H, int n, Target& out, int hs = 0, int row0 = 0);
+    void matvec_pair_to_2d(const Mat& m, GLuint x, int H, int n, Target& out, int row0 = 0);
 
     GLuint swiglu_split(Target& a, Target& b);
 
@@ -311,8 +318,8 @@ public:
     void alloc_enc_h_batch();
     // FFN_MERGE (probe switch): the two chunk pairs in one draw each.  The text
     // is the generator's and has no strip axis.
-    GLuint x_ffn_merged_swiglu(int n1, int n2, int cols, int hs);
-    GLuint x_matvec_add_merged(int rows, int cols_half, XFormat xf);
+    GLuint x_ffn_merged_swiglu(int n1, int n2, int cols, int hs, bool wrow = false);
+    GLuint x_matvec_add_merged(int rows, int cols_half, XFormat xf, bool wrow = false);
     // One q8 projection draw for every position (matvec_q8_batch); the
     // per-position form is matvec_to_row.
     void cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out);
@@ -583,7 +590,8 @@ public:
     void precompile_ffn_pair(const Mat& w1, const Mat& w3, int hidden, int hs);
     void precompile_ffn_serial(const Mat& w1, const Mat& w3, int hidden, int hs);
     void precompile_ffn_fused_w13(const Mat& w13, int hidden, int hs, bool pair);
-    void precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs, XFormat in_fmt);
+    void precompile_ffn_merged(const Mat& w1a, const Mat& w2a, int n1, int n2, int hs,
+                               XFormat in_fmt, bool gate_wrow = false, bool add_wrow = false);
     void precompile_perm_row_2d(int tw, int H);
     void precompile_logits(const vector<Mat>& tiles);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
@@ -624,6 +632,13 @@ private:
     GLuint x_i4_pair_swiglu_2d(int rows, int cols, int hs = 0, bool fmt4 = false);
     GLuint x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool bias = false);
     GLuint x_i4_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_q8_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false);
+    GLuint x_i4_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_t3_2d(const Mat& m, bool wrow = false);
+    GLuint x_t3_add_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
+    GLuint x_t3_pair_2d(const Mat& m, bool wrow = false);
+    GLuint x_t3_add_pair_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
+    GLuint x_swiglu_pair2row_2d(int hidden, int hs = 0);
     GLuint x_perm_row_2d(int tw, int H);
     GLuint x_rms_split_2d();
     GLuint x_rms_reduce_2d();
@@ -638,7 +653,9 @@ private:
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
-    GLuint x_q8_ffn_mulgate(int rows, int cols, bool wrow = false);
+    GLuint x_q8_ffn_mulgate(int rows, int cols, bool wrow = false, bool batched_y = false);
+    GLuint x_i16_ffn_mulgate(int rows, int cols, bool batched_y = false);
+    GLuint x_q4_ffn_mulgate(int rows, int cols, bool fmt4 = false, bool batched_y = false);
     GLuint x_q8_pair_fused(int rows, int cols, bool wrow = false);
     GLuint x_i4_pair(int rows, int cols);
     GLuint x_i4_pair_swiglu(int rows, int cols, int hs = 0, bool fmt4 = false);
@@ -944,6 +961,7 @@ private:
     // than texture units (the one-row fold's rule, one row a query).
     Target p2d_v_fold_tmp_, p2d_v_fold_tmp2_;
     Target p2d_ffn_a_, p2d_ffn_b_;
+    Target p2d_t3_a_, p2d_t3_b_;
     // The MoE 2D prefill's reordered scratch (PREFILL_2D on a routed model):
     // `hc_a`/`hc_b` hold the residual stream with the batch's rows grouped by
     // expert (and ping-pong through the two FFN chunks' adds), `bf_c` the FFN
@@ -954,6 +972,7 @@ private:
     // slices (B, C, x), the gate B*x whose rows are the layer's x[pos0..], the
     // convolution's result, and the second gate C*cv.
     Target p2d_conv_b_, p2d_conv_c_, p2d_conv_x_, p2d_conv_g_, p2d_conv_cv_, p2d_conv_y_;
+    Target p2d_bic_q_, p2d_bic_ac_, p2d_bic_g_, p2d_bic_m_, p2d_bic_up_;
     vector<GLuint> grp_in_;
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;
@@ -1044,6 +1063,8 @@ private:  // matvec input (qkv/wo/gate/logits)
     int max_target_dim_ = 0;
     int max_tex_units_ = 8;
     vector<GLuint> q_norm_tex_, k_norm_tex_;
+    std::unordered_map<uint64_t, GLuint> merged_ws_tex_;
+    GLuint merged_row_scale_tex(const Mat& a, const Mat& b);
     GLuint vbo_ = 0;
     Target probe_;
     GLuint probe_zero_tex_ = 0;

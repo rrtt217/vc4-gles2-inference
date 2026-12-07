@@ -181,14 +181,23 @@ void test_ffn_merge_eligibility_and_lowering() {
         CHECK_LL((int)p.final_hidden, (int)Slot::HiddenA);
     }
     {
-        // Row-scaled weights cannot use Merged; lowered to ChunkedFusedGateInt8.
+        // Uniform row-scaled weights can use Merged.
         Model wr = make_chunked_model(1, 64, 128, 64, WeightType::INT8, true);
         ExecCaps caps;
         caps.ffn_merge = true;
         ExecPlan p = build_exec_plan(wr, caps);
         assert_no_slot_hazard(p);
-        CHECK(find_op(p, 0, ExecOpKind::FfnMergedSwiglu) == nullptr);
-        const ExecOp* ffn = find_op(p, 0, ExecOpKind::FfnSplitChunked);
+        const ExecOp* fg = find_op(p, 0, ExecOpKind::FfnMergedSwiglu);
+        const ExecOp* ma = find_op(p, 0, ExecOpKind::MatvecAddMerged);
+        CHECK(fg && fg->ffn_path == FfnPath::Merged);
+        CHECK(ma && ma->ffn_path == FfnPath::Merged);
+
+        // Mixed row-scale within the gate lowers away from Merged.
+        wr.w3a[0].row_scale.clear();
+        ExecPlan p_mix = build_exec_plan(wr, caps);
+        assert_no_slot_hazard(p_mix);
+        CHECK(find_op(p_mix, 0, ExecOpKind::FfnMergedSwiglu) == nullptr);
+        const ExecOp* ffn = find_op(p_mix, 0, ExecOpKind::FfnSplitChunked);
         CHECK(ffn && ffn->ffn_path == FfnPath::ChunkedFusedGateInt8);
     }
     {
@@ -339,6 +348,26 @@ void test_bicross_fused_split_and_cpu_oracle() {
         CHECK(bf && bf->ffn_path == FfnPath::BicrossFused && bf->tier == ExecTier::Tier2);
     }
     {
+        Model mq4 = m;
+        mq4.w1[0].type = WeightType::INT4;
+        mq4.w1[1].type = WeightType::INT4;
+        ExecCaps caps;
+        ExecPlan p = build_exec_plan(mq4, caps);
+        assert_no_slot_hazard(p);
+        const ExecOp* bf = find_op(p, 0, ExecOpKind::BicrossFfn);
+        CHECK(bf && bf->ffn_path == FfnPath::BicrossFused && bf->tier == ExecTier::Tier2);
+    }
+    {
+        Model mi16 = m;
+        mi16.w1[0].type = WeightType::INT16;
+        mi16.w1[1].type = WeightType::INT16;
+        ExecCaps caps;
+        ExecPlan p = build_exec_plan(mi16, caps);
+        assert_no_slot_hazard(p);
+        const ExecOp* bf = find_op(p, 0, ExecOpKind::BicrossFfn);
+        CHECK(bf && bf->ffn_path == FfnPath::BicrossFused && bf->tier == ExecTier::Tier2);
+    }
+    {
         ExecCaps caps;
         caps.bicross_fuse = false;
         ExecPlan p = build_exec_plan(m, caps);
@@ -377,10 +406,27 @@ void test_unchunked_split_and_fused_w13() {
         ExecPlan p = build_exec_plan(split, caps);
         assert_no_slot_hazard(p);
         const ExecOp* ffn = find_op(p, 0, ExecOpKind::FfnDense);
-        CHECK(ffn && ffn->ffn_path == FfnPath::SplitPair && ffn->dst_slot == Slot::FfnHa);
+        CHECK(ffn && ffn->ffn_path == FfnPath::SplitFusedGateInt8 && ffn->dst_slot == Slot::FfnHa);
         CHECK(ffn && ffn->tier == ExecTier::Tier2);
 
+        ExecCaps no_fuse = caps;
+        no_fuse.ffn_fuse = false;
+        ExecPlan p_pair = build_exec_plan(split, no_fuse);
+        assert_no_slot_hazard(p_pair);
+        const ExecOp* ffn_p = find_op(p_pair, 0, ExecOpKind::FfnDense);
+        CHECK(ffn_p && ffn_p->ffn_path == FfnPath::SplitPair && ffn_p->dst_slot == Slot::FfnHa);
+        CHECK(ffn_p && ffn_p->tier == ExecTier::Tier2);
+
+        split.w1[0].type = WeightType::INT4;
+        split.w3[0].type = WeightType::INT4;
+        ExecPlan p_i4 = build_exec_plan(split, caps);
+        assert_no_slot_hazard(p_i4);
+        const ExecOp* ffn_i4 = find_op(p_i4, 0, ExecOpKind::FfnDense);
+        CHECK(ffn_i4 && ffn_i4->ffn_path == FfnPath::SplitFusedGateInt4 && ffn_i4->dst_slot == Slot::FfnHa);
+        CHECK(ffn_i4 && ffn_i4->tier == ExecTier::Tier2);
+
         split.w1[0].type = WeightType::INT16;
+        split.w3[0].type = WeightType::INT16;
         ExecPlan p_i16 = build_exec_plan(split, caps);
         assert_no_slot_hazard(p_i16);
         const ExecOp* ffn_s = find_op(p_i16, 0, ExecOpKind::FfnDense);

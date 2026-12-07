@@ -299,14 +299,30 @@ void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XF
                         int H, int n, int row0){
         CpuScope cs(this, CPU_MATVEC);
         if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add_2d", m.type, xf);
-        if (!res_pack_ || (m.type != WeightType::INT8 && m.type != WeightType::INT4))
-                wf_no_kernel("matvec_add_2d", m.type);
-        const int ow = (m.rows + 1) / 2;
+        const bool pair = res_pack_ && (m.type == WeightType::INT8 ||
+                                        m.type == WeightType::T3);
+        const bool pair4 = res_pack_ && m.type == WeightType::INT4;
+        const int ow = (pair || pair4) ? (m.rows + 1) / 2 : m.rows;
         if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
         const bool wr = wf(m.type).wrow && m.has_row_scale();
-        GLuint p = (m.type == WeightType::INT4)
-                 ? x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4)
-                 : x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false);
+        GLuint p = 0;
+        switch (m.type) {
+            case WeightType::INT8:
+                p = res_pack_ ? x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false)
+                              : x_q8_add_2d(m.rows, m.cols, xf, res_fmt_, wr);
+                break;
+            case WeightType::INT4:
+                p = res_pack_ ? x_i4_add_pair_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4)
+                              : x_i4_add_2d(m.rows, m.cols, xf, res_fmt_, m.fmt4);
+                break;
+            case WeightType::T3:
+                p = res_pack_ ? x_t3_add_pair_2d(m, xf, res_fmt_, wr)
+                              : x_t3_add_2d(m, xf, res_fmt_, wr);
+                break;
+            case WeightType::INT16:
+            case WeightType::INT6:
+                break;
+        }
         if (!p) wf_no_kernel("matvec_add_2d", m.type);
         bind_fbo(out.fbo);
         use_program(p);
@@ -353,8 +369,8 @@ void GPU::matvec_to_2d(const Mat& m, GLuint x, int H, int n, Target& out){
             case WeightType::INT8: p = x_q8_2d(m.rows, m.cols, wr); break;
             case WeightType::INT4: p = x_i4_2d(m.rows, m.cols, m.fmt4); break;
             case WeightType::INT16: p = x_i16_2d(m.rows, m.cols, proj_fmt_); break;
+            case WeightType::T3: p = x_t3_2d(m, wr); break;
             case WeightType::INT6:
-            case WeightType::T3:
                 break;
         }
         if (!p) wf_no_kernel("matvec_to_2d", m.type);

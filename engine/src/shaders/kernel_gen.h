@@ -40,6 +40,9 @@ enum class KFamily : uint8_t {
     // rows a fragment, one q8 dot each, the swiglu store carrying qz()*g/256.
     // The gate store is a *projection* (proj) read back through x_projdec.
     Q8FfnMulgate,
+    I16FfnMulgate,
+    Q4FfnMulgate,
+    Q4FfnMulgate4,
     Q8PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
     Q8PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
     Q8Add,         // one row, q16 base plus a packed residual, q16 add store
@@ -168,13 +171,17 @@ KMatvec kg_q8_pair_swiglu_fold(int rows, int cols, bool wrow, int hs);
 KMatvec kg_q8_pair_swiglu_lowreg(int rows, int cols, bool wrow, int hs);
 KMatvec kg_q8_pair_swiglu4(int rows, int cols, int hs);
 KMatvec kg_q8_pair_fused(int rows, int cols, bool wrow);
-KMatvec kg_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs);
-KMatvec kg_q8_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of);
+KMatvec kg_q8_pair_swiglu_merged(int n1, int n2, int cols, XFormat act, int hs,
+                                  bool wrow = false);
+KMatvec kg_q8_add_pair_merged(int rows, int cols_half, XFormat act, XFormat res, XFormat of,
+                              bool wrow = false);
 KMatvec kg_q8_add(int rows, int cols, bool wrow);
 KMatvec kg_q8_add_pair(int rows, int cols, bool wrow, bool bias, const char* xrow = "0.5");
 KMatvec kg_q8_add_xrow(int rows, int cols, bool wrow);
 KMatvec kg_q8_single_row(int rows, int cols, XFormat proj, bool wrow);
 KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wrow);
+KMatvec kg_i16_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj);
+KMatvec kg_q4_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool fmt4, bool q4_shift);
 KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow);
 
 KMatvec kg_i16_row(int rows, int cols, XFormat act, XFormat of);

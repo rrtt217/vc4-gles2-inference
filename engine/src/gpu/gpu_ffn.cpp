@@ -11,6 +11,7 @@
 #include "shaders/shaders.h"
 #include "core/xformat.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -119,12 +120,43 @@ GLuint GPU::ffn_fused(const Mat& w13, GLuint x, int hidden, int hs){
         return ffn_fused_serial(w13, x, hidden, hs);
     }
 
+GLuint GPU::merged_row_scale_tex(const Mat& a, const Mat& b){
+        const uint64_t key = ((uint64_t)a.row_scale_tex << 32) | (uint64_t)b.row_scale_tex;
+        auto it = merged_ws_tex_.find(key);
+        if (it != merged_ws_tex_.end()) return it->second;
+        const int W = 4;
+        const int npa = (a.rows + 1) / 2, npb = (b.rows + 1) / 2;
+        const int np = npa + npb;
+        vector<uint8_t> rs((size_t)np * W * 4, 0);
+        auto pack = [&](const Mat& m, int base_np) {
+                for (int r = 0; r < m.rows; ++r) {
+                        long q = lrint((double)m.row_scale[(size_t)r] * 65536.0);
+                        if (q < 0) q = 0;
+                        if (q > 65535) q = 65535;
+                        uint8_t* o = &rs[((size_t)(base_np + r / 2) * W) * 4];
+                        if ((r & 1) == 0) { o[0] = (uint8_t)(q >> 8); o[1] = (uint8_t)q; }
+                        else              { o[2] = (uint8_t)(q >> 8); o[3] = (uint8_t)q; }
+                }
+        };
+        pack(a, 0);
+        pack(b, npa);
+        GLuint t = make_texture(W, np, rs.data());
+        merged_ws_tex_.emplace(key, t);
+        return t;
+}
+
 GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, const Mat& w3b,
                               GLuint x, int n1, int n2, int hs){
         CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int aw = x_texels(n1 + n2, ffn_fmt_);
         if (ffn_hm_.tex == 0 || ffn_hm_.w != aw) ffn_hm_ = make_target(aw, 1);
-        GLuint p = x_ffn_merged_swiglu(n1, n2, w1a.cols, hs);
+        const bool wr = w1a.has_row_scale() && w3a.has_row_scale() &&
+                        w1b.has_row_scale() && w3b.has_row_scale();
+        // Materialise any cached WS textures before bind_tex(0, ...): make_texture()
+        // activates GL_TEXTURE0 and would overwrite unit 0 (W1A) on the first call.
+        const GLuint ws1 = wr ? merged_row_scale_tex(w1a, w1b) : 0;
+        const GLuint ws2 = wr ? merged_row_scale_tex(w3a, w3b) : 0;
+        GLuint p = x_ffn_merged_swiglu(n1, n2, w1a.cols, hs, wr);
         bind_fbo(ffn_hm_.fbo);
         viewport(0, 0, aw, 1);
         use_program(p);
@@ -137,6 +169,10 @@ GLuint GPU::ffn_merged_swiglu(const Mat& w1a, const Mat& w3a, const Mat& w1b, co
         uniform1f(uloc(p, "ws2a"), w3a.scale);
         uniform1f(uloc(p, "ws1b"), w1b.scale);
         uniform1f(uloc(p, "ws2b"), w3b.scale);
+        if (wr) {
+                bind_tex(5, ws1); set_sampler(p, "WS1", 5);
+                bind_tex(6, ws2); set_sampler(p, "WS2", 6);
+        }
         setup_attrib(p);
         draw_tri();
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
@@ -150,7 +186,8 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         const int rw = (w2a.rows + 1) / 2;
         if (out.tex == 0 || out.w != rw) out = make_target(rw, 1);
-        GLuint p = x_matvec_add_merged(w2a.rows, w2a.cols, xf);
+        const bool wr = w2a.has_row_scale() && w2b.has_row_scale();
+        GLuint p = x_matvec_add_merged(w2a.rows, w2a.cols, xf, wr);
         bind_fbo(out.fbo);
         viewport(0, 0, rw, 1);
         use_program(p);
@@ -160,6 +197,10 @@ void GPU::matvec_add_merged(const Mat& w2a, const Mat& w2b, GLuint x, GLuint res
         bind_tex(3, residual);set_sampler(p, "R", 3);
         uniform1f(uloc(p, "wsa"), w2a.scale);
         uniform1f(uloc(p, "wsb"), w2b.scale);
+        if (wr) {
+                bind_tex(4, w2a.row_scale_tex); set_sampler(p, "WSA", 4);
+                bind_tex(5, w2b.row_scale_tex); set_sampler(p, "WSB", 5);
+        }
         setup_attrib(p);
         draw_tri();
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
@@ -578,10 +619,67 @@ GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int
         return out.tex;
 }
 
+void GPU::matvec_pair_to_2d(const Mat& m, GLuint x, int H, int n, Target& out, int row0){
+        const int tw = (m.rows + 1) / 2;
+        if (out.tex == 0 || out.w != tw || out.h != H) out = make_target(tw, H);
+        const bool wr = m.has_row_scale();
+        GLuint p = x_t3_pair_2d(m, wr);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x);     set_sampler(p, "X", 1);
+        uniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "xh"), (float)H);
+        if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, tw);
+        for (int x0 = 0; x0 < tw; x0 += strip) {
+                const int w = std::min(strip, tw - x0);
+                viewport(x0, row0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+}
+
+GLuint GPU::swiglu_pair2row_2d(Target& a, Target& b, int hidden, int H, int n, Target& out,
+                               int hs, int row0){
+        const int aw = x_texels(hidden, ffn_fmt_);
+        if (out.tex == 0 || out.w != aw || out.h != H) out = make_target(aw, H);
+        GLuint p = x_swiglu_pair2row_2d(hidden, hs);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, a.tex); set_sampler(p, "A", 0);
+        bind_tex(1, b.tex); set_sampler(p, "B", 1);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, aw);
+        for (int x0 = 0; x0 < aw; x0 += strip) {
+                const int w = std::min(strip, aw - x0);
+                viewport(x0, row0, w, n);
+                draw_tri();
+        }
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return out.tex;
+}
+
+GLuint GPU::ffn_t3_pair_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden,
+                                 int H, int n, Target& out, int hs, int row0){
+        matvec_pair_to_2d(w1, x, H, n, p2d_t3_a_, row0);
+        matvec_pair_to_2d(w3, x, H, n, p2d_t3_b_, row0);
+        return swiglu_pair2row_2d(p2d_t3_a_, p2d_t3_b_, hidden, H, n, out, hs, row0);
+}
+
 GLuint GPU::ffn_pair_swiglu_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int rows,
                                      int H, int n, Target& out, int hs, int row0){
-        if (ffn_fmt_ != XFormat::I16_2 || w1.type != w3.type ||
-            (w1.type != WeightType::INT8 && !(w1.type == WeightType::INT4 && w1.fmt4 && w3.fmt4))) {
+        if (ffn_fmt_ != XFormat::I16_2 || w1.type != w3.type) {
+                fprintf(stderr, "ffn_pair_swiglu_chunk_2d: unsupported config\n");
+                abort();
+        }
+        if (w1.type == WeightType::T3)
+                return ffn_t3_pair_chunk_2d(w1, w3, x, rows, H, n, out, hs, row0);
+        if (w1.type != WeightType::INT8 && !(w1.type == WeightType::INT4 && w1.fmt4 && w3.fmt4)) {
                 fprintf(stderr, "ffn_pair_swiglu_chunk_2d: unsupported config\n");
                 abort();
         }

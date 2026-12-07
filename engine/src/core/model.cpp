@@ -251,6 +251,25 @@ void Model::split_ffn(int max_dim){
         // upload limit, so the 0.1B on the board is a P5 item, not a reader
         // one.
         if (is_rwkv()) return;
+        if (!is_encdec() && !is_bicross() && !is_moe() && !w13.empty() && w1.empty() &&
+            (int)w13.size() == layers) {
+                bool can_split = true;
+                for (int l = 0; l < layers; ++l) {
+                        if (w13[l].rows != 2 * hidden || (hidden % wf_row_align(w13[l].type)) != 0) {
+                                can_split = false;
+                                break;
+                        }
+                }
+                if (can_split) {
+                        w1.resize(layers);
+                        w3.resize(layers);
+                        for (int l = 0; l < layers; ++l) {
+                                w1[l] = slice_rows(w13[l], 0, hidden);
+                                w3[l] = slice_rows(w13[l], hidden, 2 * hidden);
+                        }
+                        w13.clear();
+                }
+        }
         if (is_moe()) {
                 // The 2048-row texture/viewport limit applies to the expert FFN,
                 // not to the (unused) dense width.  Each expert is chunked on
@@ -386,12 +405,8 @@ void Model::apply_q4_fmt(){
         // ("我是一个聊天机器人..." and "The capital of France is Paris." for both).
         // If a board with little CMA free cannot hold the model, the upload now
         // says so with the size, the texture budget and CmaFree.
-        // Only the fused, chunked gate reads the 4-bit view.  The unchunked
-        // path (ffn_split -> matvec_to_row + swiglu_2row) reads packed nibbles.
-        if (!ffn_chunked) {
-                if (v) cerr << "Q4_FMT: the unchunked FFN path is not supported; using the packed view\n";
-                return;
-        }
+        // Both chunked and unchunked split FFN gates (as well as qkv/wo/w2)
+        // support the 4-bit RGBA4 view; `w13` fused matrices are not marked.
         // With the *sized* GL_RGBA4 internal format the surface is two bytes a
         // texel (PIPE_FORMAT_B4G4R4A4_UNORM), so the view holds the same bytes
         // as the packed one: twice the texels, half the bytes each.  The unsized
@@ -414,6 +429,10 @@ void Model::apply_q4_fmt(){
                         for (int l = 0; l < layers; ++l) { want(w1[l]); want(w3[l]); want(w2[l]); }
                 if ((int)qkv.size() >= layers)
                         for (int l = 0; l < layers; ++l) { want(qkv[l]); want(wo[l]); }
+                if ((int)bicross_q.size() >= layers)
+                        for (int l = 0; l < layers; ++l) {
+                                want(bicross_q[l]); want(bicross_gate[l]);
+                        }
                 // The hybrid's conv block: three 1024-row slices of in_proj plus
                 // out_proj, all INT4 and all through matvec_to / matvec_add,
                 // which already have a 4x4 kernel.  They used to keep the packed

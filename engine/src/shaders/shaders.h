@@ -231,6 +231,8 @@ std::string swiglu_pair(int hidden, XFormat out, int hs = 0);
 std::string swiglu_2row(int hidden, XFormat out, int hs = 0);
 // the FFN gate when the weights are 2-bit: `A` is two rows of q16 pairs
 std::string swiglu_pair2row(int hidden, XFormat out, int hs = 0);
+// 2D batched version: gate pairs in `A` and up pairs in `B`, row-addressed by gl_FragCoord.y.
+std::string swiglu_pair2row_2d(int hidden, XFormat out, int hs = 0);
 // EXP=drv|poly: one switch for every exponential the shaders emit (the SiLU in
 // the FFN kernels, the sigmoid in the RWKV gate kernels, and the attention
 // weights).  See shaders_common.cpp for the evidence.
@@ -359,6 +361,6 @@ std::string act_swish_biased(int dim, XFormat xf, XFormat f);
 // gelu(erf) -- and `mul2` multiplies two full-width streams from two samplers.
 // Neither existed: the swiglu family reads both operands from one texture, and
 // the two A*B kernels in the tree are gated to the LFM2 conv block and to RWKV.
-std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act);
-std::string mul2(int dim, XFormat out, XFormat af, XFormat bf);
+std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act, bool batched_y = false);
+std::string mul2(int dim, XFormat out, XFormat af, XFormat bf, bool batched_y = false);
 std::string act_sqrelu(int dim);

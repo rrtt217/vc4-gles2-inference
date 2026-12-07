@@ -757,6 +757,19 @@ GLuint Session::run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool
     return r;
 }
 
+GLuint Session::run_bicross_gpu_2d(const Mat& up, int l, GLuint x, int H, int n, bool fused){
+    gpu_.matvec_to_2d(m_.bicross_q[l], x, H, n, gpu_.p2d_bic_q_);
+    gpu_.bicross_act_2d(gpu_.p2d_bic_q_.tex, x, m_.dim,
+                        (m_.bicross_acts & 0xFF) | (((m_.bicross_acts >> 8) & 0xFF) << 8),
+                        H, n, gpu_.p2d_bic_ac_);
+    gpu_.matvec_to_2d(m_.bicross_gate[l], gpu_.p2d_bic_ac_.tex, H, n, gpu_.p2d_bic_g_);
+    if (fused)
+        return gpu_.ffn_mulgate(up, x, gpu_.p2d_bic_g_.tex, m_.hidden, gpu_.p2d_bic_m_, H, n);
+    gpu_.matvec_to_2d(up, x, H, n, gpu_.p2d_bic_up_);
+    return gpu_.mul2_2d(gpu_.p2d_bic_g_.tex, gpu_.proj_fmt_, gpu_.p2d_bic_up_.tex,
+                        gpu_.proj_fmt_, m_.hidden, H, n, gpu_.p2d_bic_m_);
+}
+
 // The FFN's hidden stream, on the fused path.  One place, because the block now
 // has three shapes and every call site used to spell the choice out: a SwiGLU
 // pair (w1/w3), a fused W13, or the BiCrossGate block (q + gate + w1-as-up).
@@ -764,21 +777,20 @@ GLuint Session::run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool
 // true and `ffn_split` was handed a null w3 -- which surfaced as a 0-wide
 // target rather than as a wrong answer, but only because the width came from
 // the empty Mat.
+bool Session::bicross_fuse_ok(const Mat& up) const {
+    static const bool fuse = !env_zero("BICROSS_FUSE");
+    const bool wt_ok = up.type == WeightType::INT8 ||
+                       up.type == WeightType::INT4 ||
+                       up.type == WeightType::INT16;
+    const bool proj_ok = gpu_.proj_fmt_ == XFormat::I24_1 || gpu_.proj_fmt_ == XFormat::F32;
+    return fuse && wt_ok && proj_ok &&
+           gpu_.act_fmt_ == XFormat::I16_2 && gpu_.ffn_fmt_ == XFormat::I16_2;
+}
+
 GLuint Session::ffn_hidden(const Mat& w1, const Mat& w3, const Mat& w13,
                           int width, int l, GLuint x, int hs){
-    if (m_.is_bicross()) {
-        // The gate's store and up(x) meet in one pass, so the block pays one
-        // pass a layer instead of two: on VC4 a pass is ~1 ms whatever it
-        // carries (docs/miniyuanyuan.md, "What a pass costs").  The fused kernel
-        // exists for q8 weights with an I16_2 activation and an I16_2 hidden;
-        // everything else -- i16, q4, or either format axis moved off i16 pairs
-        // -- keeps the two passes below, which is why the axis sweep and the
-        // i16 reference container still exercise the old path.
-        static const bool fuse = !env_zero("BICROSS_FUSE");
-        const bool fused = fuse && w1.type == WeightType::INT8 &&
-                           gpu_.act_fmt_ == XFormat::I16_2 && gpu_.ffn_fmt_ == XFormat::I16_2;
-        return run_bicross_gpu(w1, l, x, fused, env_set("BICROSS_DUMP"));
-    }
+    if (m_.is_bicross())
+        return run_bicross_gpu(w1, l, x, bicross_fuse_ok(w1), env_set("BICROSS_DUMP"));
     if (w1.rows) return gpu_.ffn_split(w1, w3, x, width, hs);
     return gpu_.ffn_fused(w13, x, width, hs);
 }
@@ -1968,6 +1980,12 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                     const FfnMats f = ffn_mats(m_, op.layer, op.uses_expert ? expert : -1);
                     const GLuint in_tex = slot_tex(op.in_slot);
                     switch (op.ffn_path) {
+                        case FfnPath::SplitFusedGateInt8:
+                            gpu_.ffn_pair_swiglu_chunk(*f.w1, *f.w3, in_tex, op.width, gpu_.ffn_h_a_, op.hs);
+                            break;
+                        case FfnPath::SplitFusedGateInt4:
+                            gpu_.ffn_pair_i4_swiglu_chunk(*f.w1, *f.w3, in_tex, op.width, gpu_.ffn_h_a_, op.hs);
+                            break;
                         case FfnPath::SplitPair:
                             gpu_.ffn_split_pair(*f.w1, *f.w3, in_tex, op.width, op.hs);
                             break;
@@ -2030,11 +2048,10 @@ int Session::prefill_2d_size() const {
 bool Session::prefill_2d_ok() const {
         if (!gpu_layer_ || !gpu_attn_) return false;
         if (prefill_2d_size() < 2) return false;
-        if (m_.is_rwkv() || m_.is_encdec() || m_.is_bicross())
+        if (m_.is_rwkv() || m_.is_encdec())
                 return false;
-        // Serial only uses fused gate+up+SwiGLU when `ffn_chunked` is true;
-        // unchunked `SplitPair` quantizes w1 and w3 through `q24` between passes.
-        if (!m_.ffn_chunked) return false;
+        // Both chunked and unchunked split FFN support fused gate+up+SwiGLU
+        // (`ok_ffn` below checks the per-matrix width/format rules).
         // Serial-only diagnostic hooks and overrides: 2D prefill omits these
         // probes (`MOE_DUMP` is implemented in `ffn_moe_2d`).
         if (getenv("CPU_FFN") || getenv("STAGE_DUMP") || getenv("HIDDEN_DUMP") ||
@@ -2043,8 +2060,10 @@ bool Session::prefill_2d_ok() const {
             env_flag("DUP_PROFILE"))
                 return false;
         // All 2D matvec/norm/attention kernels require the q16 pair activation
-        // and residual layouts (`batched_y` only emits ACT=i16 and RES=i16).
-        if (gpu_.act_fmt_ != XFormat::I16_2 || gpu_.res_fmt_ != XFormat::I16_2)
+        // layout (`batched_y` only emits ACT=i16) and either the q16 pair
+        // (`I16_2`) or 24-bit unpacked (`I24_1`) residual layout.
+        if (gpu_.act_fmt_ != XFormat::I16_2 ||
+            (gpu_.res_fmt_ != XFormat::I16_2 && gpu_.res_fmt_ != XFormat::I24_1))
                 return false;
         // MoE: the serial layer loop routes with one top-1 argmax over a
         // normalized gate, and MOE_FIXED is a debug override of that decision.
@@ -2064,6 +2083,9 @@ bool Session::prefill_2d_ok() const {
                 return false;
         if (env_zero("FFN_PAIR") || env_zero("FFN_FUSE") || env_set("FFN_MERGE"))
                 return false;
+        if (m_.is_bicross() && ((m_.dim & 1) != 0 ||
+            (gpu_.proj_fmt_ != XFormat::I24_1 && gpu_.proj_fmt_ != XFormat::F32)))
+                return false;
         const bool q4_inl_qkv = GPU::q4_inline_stage("qkv");
         const bool q4_inl_gate = GPU::q4_inline_stage("gate");
         const bool q4_inl_w2 = GPU::q4_inline_stage("w2");
@@ -2076,26 +2098,38 @@ bool Session::prefill_2d_ok() const {
         // gate that required one view would refuse the board's container.
         auto ok_proj = [&](const Mat& mat) {
                 return mat.type == WeightType::INT8 ||
-                       (mat.type == WeightType::INT4 && q4_inl_qkv);
+                       (mat.type == WeightType::INT4 && q4_inl_qkv) ||
+                       (mat.type == WeightType::T3 && mat.cols % 8 == 0);
         };
-        // The FFN gate/up pair is the one pass whose 2D kernel only carries the
-        // RGBA4 view (`Q4PairSwiglu4`): the packed gate has no height-batched
-        // form, and the pair store is a different text.
+        // The FFN gate/up pair takes int8, RGBA4 q4 (`Q4PairSwiglu4`), or
+        // 2-bit ternary (`T3Pair` + `swiglu_pair2row_2d`).
         auto ok_w = [&](const Mat& mat) {
                 return (mat.type == WeightType::INT8 && q8_inl_sw) ||
-                       (mat.type == WeightType::INT4 && mat.fmt4 && q4_inl_gate);
+                       (mat.type == WeightType::INT4 && mat.fmt4 && q4_inl_gate) ||
+                       (mat.type == WeightType::T3 && mat.cols % 8 == 0);
         };
         // A 2D residual add (wo, conv out_proj, FFN w2 chunks): carries both
-        // q4 views and requires inline activation decode.
+        // q4 views, int8, and t3; I16_2 residual uses pair kernels while I24_1
+        // uses single-row unpacked residual kernels.
         auto ok_add = [&](const Mat& mat) {
                 return (mat.type == WeightType::INT8 && q8_inl_ap) ||
-                       (mat.type == WeightType::INT4 && q4_inl_w2);
+                       (mat.type == WeightType::INT4 && q4_inl_w2) ||
+                       (mat.type == WeightType::T3 && mat.cols % 8 == 0);
         };
         // The FFN shapes one layer's 2D path draws: a dense layer's, or -- on a
         // MoE container -- one expert's (the dense fields are empty there, and
         // every expert of every layer has to fit).
         auto ok_ffn = [&](const FfnMats& f) {
                 if (f.w13 != nullptr) return false;
+                if (m_.is_bicross()) {
+                        if (!f.w1 || !f.w2) return false;
+                        const bool up_ok = f.w1->type == WeightType::INT8 ||
+                                           f.w1->type == WeightType::INT4 ||
+                                           f.w1->type == WeightType::INT16;
+                        if (!up_ok || !ok_add(*f.w2)) return false;
+                        if ((f.width & 1) != 0) return false;
+                        return true;
+                }
                 if (m_.ffn_chunked) {
                         if (!f.w1a || !f.w3a || !f.w1b || !f.w3b || !f.w2a || !f.w2b)
                                 return false;
@@ -2137,9 +2171,17 @@ bool Session::prefill_2d_ok() const {
                         if ((m_.conv_out[l].rows & 1) != 0) return false;
                 } else {
                         if (!ok_proj(m_.qkv[l]) || !ok_add(m_.wo[l])) return false;
-                        if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8) return false;
+                        if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8 &&
+                            m_.qkv[l].type != WeightType::T3)
+                                return false;
                 }
                 if (!m_.is_moe() && !ok_ffn(ffn_mats(m_, l, -1))) return false;
+                if (m_.is_bicross()) {
+                        if ((size_t)l >= m_.bicross_q.size() || (size_t)l >= m_.bicross_gate.size())
+                                return false;
+                        if (!ok_router(m_.bicross_q[l]) || !ok_router(m_.bicross_gate[l]))
+                                return false;
+                }
         }
         return true;
 }
@@ -2252,7 +2294,12 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                 }
                 const FfnMats f = ffn_mats(m_, l, -1);
                 const int hs = m_.hid_shift(l);
-                if (m_.ffn_chunked) {
+                if (m_.is_bicross()) {
+                        GLuint hffn = run_bicross_gpu_2d(*f.w1, l, xbf, H, n,
+                                                         bicross_fuse_ok(*f.w1));
+                        gpu_.matvec_add_2d(*f.w2, hffn, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
+                        std::swap(cur, nxt);
+                } else if (m_.ffn_chunked) {
                         GLuint ha, hb;
                         gpu_.ffn_split_chunked_2d(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
                                                   m_.ffn_chunk, f.width - m_.ffn_chunk, H, n,
@@ -2351,7 +2398,25 @@ void Session::precompile_programs(bool need_decode) {
                                 if (!did_attn) { gpu_.precompile_attention(H); did_attn = true; }
                                 gpu_.precompile_matvec_add(m_.wo[l], gpu_.act_fmt_, true);
                         }
-                        if (m_.is_moe()) {
+                        if (m_.is_bicross()) {
+                                const FfnMats f = ffn_mats(m_, l, -1);
+                                gpu_.precompile_matvec_to(m_.bicross_q[l], true);
+                                gpu_.precompile_matvec_to(m_.bicross_gate[l], true);
+                                const bool fused = f.w1 && bicross_fuse_ok(*f.w1);
+                                if (fused) {
+                                        if (f.w1->type == WeightType::INT8)
+                                                gpu_.x_q8_ffn_mulgate(f.width, f.w1->cols,
+                                                                      f.w1->has_row_scale(), true);
+                                        else if (f.w1->type == WeightType::INT4)
+                                                gpu_.x_q4_ffn_mulgate(f.width, f.w1->cols,
+                                                                      f.w1->fmt4, true);
+                                        else if (f.w1->type == WeightType::INT16)
+                                                gpu_.x_i16_ffn_mulgate(f.width, f.w1->cols, true);
+                                } else if (f.w1) {
+                                        gpu_.precompile_matvec_to(*f.w1, true);
+                                }
+                                if (f.w2) gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
+                        } else if (m_.is_moe()) {
                                 gpu_.precompile_matvec_to(m_.router[l], true);
                                 gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.res_fmt_), H);
                                 gpu_.precompile_perm_row_2d(x_texels(m_.dim, gpu_.act_fmt_), H);
@@ -2436,8 +2501,9 @@ void Session::precompile_programs(bool need_decode) {
                                 for_expert_or_dense([&](int e) {
                                         const FfnMats f = ffn_mats(m_, op.layer, e);
                                         if (f.w1a && f.w2a)
-                                                gpu_.precompile_ffn_merged(*f.w1a, *f.w2a, op.n1, op.n2,
-                                                                           op.hs, gpu_.ffn_fmt_);
+                                                gpu_.precompile_ffn_merged(
+                                                    *f.w1a, *f.w2a, op.n1, op.n2, op.hs, gpu_.ffn_fmt_,
+                                                    f.w1a->has_row_scale(), f.w2a->has_row_scale());
                                 });
                                 break;
                             case ExecOpKind::MatvecAddMerged:
@@ -2471,6 +2537,10 @@ void Session::precompile_programs(bool need_decode) {
                                 for_expert_or_dense([&](int e) {
                                         const FfnMats f = ffn_mats(m_, op.layer, e);
                                         switch (op.ffn_path) {
+                                            case FfnPath::SplitFusedGateInt8:
+                                            case FfnPath::SplitFusedGateInt4:
+                                                gpu_.precompile_ffn_fused_gate(*f.w1, *f.w3, op.width, op.hs);
+                                                break;
                                             case FfnPath::SplitPair:
                                                 if (f.w1 && f.w3)
                                                         gpu_.precompile_ffn_pair(*f.w1, *f.w3, op.width, op.hs);
@@ -2492,6 +2562,20 @@ void Session::precompile_programs(bool need_decode) {
                                 break;
                             case ExecOpKind::BicrossCpuOracle:
                             case ExecOpKind::BicrossFfn:
+                                for_expert_or_dense([&](int e) {
+                                        const FfnMats f = ffn_mats(m_, op.layer, e);
+                                        if (!f.w1) return;
+                                        if (op.ffn_path == FfnPath::BicrossFused) {
+                                                if (f.w1->type == WeightType::INT8)
+                                                        gpu_.x_q8_ffn_mulgate(op.width, f.w1->cols,
+                                                                              f.w1->has_row_scale(), false);
+                                                else if (f.w1->type == WeightType::INT4)
+                                                        gpu_.x_q4_ffn_mulgate(op.width, f.w1->cols,
+                                                                              f.w1->fmt4, false);
+                                                else if (f.w1->type == WeightType::INT16)
+                                                        gpu_.x_i16_ffn_mulgate(op.width, f.w1->cols, false);
+                                        }
+                                });
                                 break;
                         }
                 }
