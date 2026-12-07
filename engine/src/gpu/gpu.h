@@ -283,13 +283,10 @@ public:
     GLuint attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                            GLuint kv = 0, bool stage_kv = true);
 
-    // Prefill query batching (PREFILL_BATCH, docs/prefill-batching.md): the
-    // attention-internal passes of N positions fuse into one score draw while
-    // the residual chain stays serial.  att_qkv_draw + kv_rope_write +
-    // att_qrot_stage run per position (phase 1), att_scores_batch once per
-    // group (phase 2), att_stats_row / att_v_row per position against the
-    // batched score texture (phase 3).  Every kernel is the serial text with
-    // the row substituted, so the logits are byte-identical.
+    // Batched-query attention helpers shared with the v5 encoder: att_stage
+    // stages rotated Q into qrot_batch_ and K/V into the cache when the v5
+    // batch front is unavailable, att_scores_batch scores N queries in one
+    // draw, and att_stats_row / att_v_row reduce against scores_batch_.
     void att_qkv_draw(const Mat& qkv, GLuint x);
     // v5: the q/k/v bias the next qkv draw must add, 0 for none.  Set around a
     // block rather than passed through attention_block, so the block's draw
@@ -362,13 +359,7 @@ public:
     bool enc_front_batch_ok() const;
     GLuint bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
                           XFormat f, int row);
-    // N hidden upload slots and the per-position residual targets the group
-    // loop ping-pongs through (grp_tmp_ is the shared wo output / x1 scratch).
-    GLuint upload_hidden_grp(const vector<float>& x, int b, int n);
-    Target& grp_h(int b, int n);
     Target& v5_h(int b, int n);
-    Target& grp_tmp();
-    Target& grp_w2a();
     Target& p2d_h_a() { return p2d_h_a_; }
     Target& p2d_h_b() { return p2d_h_b_; }
     Target& p2d_hc_a() { return p2d_hc_a_; }
@@ -936,16 +927,11 @@ public:
     Target& cd_c() { return cd_c_; }
     Target& cd_d() { return cd_d_; }
 private:
-    // Prefill query batching: the staged rotated Q (dim/2 x n) and the batched
-    // score texture (seq/2 x heads*n), plus the group's residual store.
+    // v5 encoder batched attention planes: staged rotated Q (dim/2 x n) when
+    // ATTB_SERIAL / !enc_front_batch_ok(), the batched score grid
+    // (seq/2 x heads*n), and per-position activation-stream row targets.
     Target qrot_batch_, scores_batch_;
-    vector<Target> grp_h_;
-    // The v5 encoder's per-position rows.  Separate from grp_h_ because the
-    // width differs: grp_h_ is the widest of res/act/ffn (the dense group
-    // loop writes it in more than one format), while every writer and reader
-    // of a v5 row is the activation stream.
     vector<Target> v5_h_;
-    Target grp_tmp_, grp_w2a_;
     // Tier 2 full-layer 2D height-batched prefill (PREFILL_2D=2|4|8).
     Target p2d_h_a_, p2d_h_b_;
     Target p2d_rms_part_, p2d_rms_stat_, p2d_xb_;
@@ -973,7 +959,6 @@ private:
     // convolution's result, and the second gate C*cv.
     Target p2d_conv_b_, p2d_conv_c_, p2d_conv_x_, p2d_conv_g_, p2d_conv_cv_, p2d_conv_y_;
     Target p2d_bic_q_, p2d_bic_ac_, p2d_bic_g_, p2d_bic_m_, p2d_bic_up_;
-    vector<GLuint> grp_in_;
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;
     vector<Target> kv_cache_;

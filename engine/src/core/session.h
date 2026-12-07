@@ -90,14 +90,9 @@ public:
     // "default off" is not a guard for someone who turns it on.
     int rwkv_batch_state_ = 0;
 
-    // Prefill query batching (PREFILL_BATCH, docs/prefill-batching.md): N
-    // positions' attention-internal passes share one score draw -- the grid is
-    // seq/2 x heads*N and adjacent rows of a head coalesce their KV fetches --
-    // while the residual chain (wo, FFN) stays serial per position.  Format
-    // agnostic: no weight kernel changes, so t3/q8/q4 and every KV axis take
-    // it.  Byte-identical to the serial loop: every kernel is the serial text
-    // with the row substituted.  Returns the last position's logits when
-    // want_logits.
+    // Grouped prefill entry backed by Tier 2 2D height-batched prefill
+    // (PREFILL_2D=2|4|8, docs/prefill-batching.md), falling back to serial
+    // step() when ineligible.
     bool group_ok() const;
     int group_size() const;
     vector<float> step_group(const vector<int>& toks, int pos0, bool want_logits);

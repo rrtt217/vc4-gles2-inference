@@ -2013,16 +2013,12 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
         return xf;
     }
 
-// ---- Prefill query batching (PREFILL_BATCH) --------------------------------
-// The attention-internal passes of N positions fuse into one score draw; the
-// residual chain stays serial.  Unlike the pair path this changes no weight
-// kernel, so it is format agnostic: t3, q8, q4, fused-W13, every KV axis and
-// the hid_shift FFN scale all take it.  What it refuses is what has no dense
-// attention block to fuse (RWKV) or routes per position (MoE).
-//
-// PREFILL_2D is the Tier 2 form of the same batching: every pass of the layer
-// -- norm, qkv, attention, wo, FFN -- reads a W x H target whose height is the
-// batch, so the whole prefill is one draw per pass instead of one per position.
+// ---- Prefill batching (PREFILL_2D) -----------------------------------------
+// PREFILL_2D evaluates a batch of H positions as a W x H target: every pass of
+// the layer -- norm, qkv, attention, wo, FFN -- reads height-batched rows, so
+// each layer pays one draw per pass instead of one per position (while
+// preserving byte-identical numerics on eligible dense, unchunked/chunked
+// split FFN, T3, BiCrossGate, and I24_1 residual models).
 // A hybrid model (LFM2.5) takes it too: the conv block has a 2D form of its own
 // (gpu_conv.cpp) in which the batch's height axis is the convolution's time
 // axis, and the two rows the block needs from before the batch come from the
@@ -2041,7 +2037,6 @@ int Session::prefill_2d_size() const {
                 const int n = atoi(v);
                 return (n == 2 || n == 4 || n == 8) ? n : 0;
         }
-        if (env_int("PREFILL_BATCH", 0) >= 2) return 0;
         return 8;
 }
 
@@ -2592,79 +2587,21 @@ void Session::precompile_programs(bool need_decode) {
 }
 
 int Session::group_size() const {
-        if (prefill_2d_ok()) return prefill_2d_size();
-        int n = env_int("PREFILL_BATCH", 0);
-        if (n < 2) return 0;
-        if (n > 16) n = 16;
-        return n;
+        return prefill_2d_ok() ? prefill_2d_size() : 0;
 }
 
 bool Session::group_ok() const {
-        if (prefill_2d_ok()) return true;
-        if (!gpu_layer_) return false;
-        if (group_size() < 2) return false;
-        if (m_.is_rwkv()) return false;
-        if (m_.hybrid) return false;
-        if (m_.is_moe()) return false;
-        return true;
+        return prefill_2d_ok();
 }
 
 vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_logits){
         const int n = (int)toks.size();
-        if (prefill_2d_ok() && n >= 2)
+        if (n >= 2 && prefill_2d_ok())
                 return step_2d(toks, pos0, want_logits);
-        if (n < 2 || !group_ok()) {
-            vector<float> lg;
-            for (int b = 0; b < n; ++b)
-                lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
-            return lg;
-        }
-        // Every position's embedding, packed before the layer loop.
-        vector<GLuint> h(n);
+        vector<float> lg;
         for (int b = 0; b < n; ++b)
-            h[b] = gpu_.upload_hidden_grp(embedding(toks[b]), b, n);
-        for (int l = 0; l < m_.layers; ++l) {
-            if (g_stop) return {};
-            // Phase 1: stage each position's K/V and rotated Q.  The residual
-            // h[b] is untouched here, so the order across positions is free;
-            // each position's own draw sequence is the serial block's.
-            for (int b = 0; b < n; ++b) {
-                GLuint xb = gpu_.rmsnorm(h[b], gpu_.rms_att_tex_[l], gpu_.xb_);
-                gpu_.att_stage(m_.qkv[l], xb, l, pos0 + b, b, n);
-            }
-            // Phase 2: one score draw for the whole group, causal per row.
-            gpu_.att_scores_batch(l, pos0, n);
-            // Phase 3: the serial per-position sequence.  stats and v read the
-            // batched score rows; wo and the FFN are the serial kernels, and
-            // the residual ping-pongs grp_h(b) <-> grp_tmp exactly as the
-            // serial path ping-pongs hidden_a_ <-> hidden_b_.
-            for (int b = 0; b < n; ++b) {
-                if (g_stop) return {};
-                gpu_.att_stats_row(pos0 + b, b, n);
-                gpu_.att_v_row(l, pos0 + b, b, n);
-                gpu_.matvec_add(m_.wo[l], gpu_.att_out_.tex, h[b], gpu_.grp_tmp(), gpu_.act_fmt_);
-                GLuint x1 = gpu_.grp_tmp().tex;
-                GLuint xbf = gpu_.rmsnorm(x1, gpu_.rms_ffn_tex_[l], gpu_.xbf_);
-                const FfnMats f = ffn_mats(m_, l, -1);
-                const int hs = m_.hid_shift(l);
-                if (m_.ffn_chunked) {
-                    GLuint ha, hb;
-                    gpu_.ffn_split_chunked(*f.w1a, *f.w3a, *f.w1b, *f.w3b, xbf,
-                                           m_.ffn_chunk, f.width - m_.ffn_chunk, ha, hb, hs);
-                    gpu_.matvec_add(*f.w2a, ha, x1, gpu_.grp_w2a(), gpu_.ffn_fmt_);
-                    gpu_.matvec_add(*f.w2b, hb, gpu_.grp_w2a().tex, gpu_.grp_h(b, n), gpu_.ffn_fmt_);
-                } else {
-                    GLuint hffn;
-                    hffn = ffn_hidden(f.w1 ? *f.w1 : Mat(), f.w3 ? *f.w3 : Mat(),
-                                  f.w13 ? *f.w13 : Mat(), f.width, l, xbf, hs);
-                    gpu_.matvec_add(*f.w2, hffn, x1, gpu_.grp_h(b, n), gpu_.ffn_fmt_);
-                }
-                h[b] = gpu_.grp_h(b, n).tex;
-            }
-        }
-        if (g_stop || !want_logits) return {};
-        GLuint xf = gpu_.rmsnorm(h[n - 1], gpu_.rms_final_tex_, gpu_.xf_);
-        return gpu_.logits_from(m_.logits_tiles, xf);
+            lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
+        return lg;
 }
 
 vector<float> Session::step(int token, int pos, bool want_logits){
@@ -2791,32 +2728,27 @@ int Session::step_greedy(int token, int pos){
 
 int Session::step_group_greedy(const vector<int>& toks, int pos0) {
         const int n = (int)toks.size();
-        if (n < 2 || !group_ok()) {
+        if (n < 2 || !prefill_2d_ok()) {
                 for (int b = 0; b + 1 < n; ++b) {
                         if (g_stop) return -1;
                         step(toks[b], pos0 + b, false);
                 }
                 return g_stop ? -1 : step_greedy(toks[n - 1], pos0 + n - 1);
         }
-        if (prefill_2d_ok()) {
-                // A group that crosses a KV/VS slice boundary is split into
-                // runs (p2d_runs), and the GPU-argmax shortcut reads the logits
-                // of one batch's last row; a split group takes the readback path,
-                // which iterates the runs and asks for the final row's logits.
-                if (!greedy_fast_ok() || p2d_runs(pos0, n).size() > 1) {
-                        vector<float> lg = step_2d(toks, pos0, true);
-                        if (g_stop || lg.empty()) return -1;
-                        return argmax_token(lg);
-                }
-                GLuint xf = step_2d_final_xf(toks, pos0, true);
-                if (g_stop || !xf) return -1;
-                int t = gpu_.logits_argmax_from(m_.logits_tiles, xf);
-                if (t >= 0) return t;
-                vector<float> lg = gpu_.read_logits_full(m_.logits_tiles);
+        // A group that crosses a KV/VS slice boundary is split into
+        // runs (p2d_runs), and the GPU-argmax shortcut reads the logits
+        // of one batch's last row; a split group takes the readback path,
+        // which iterates the runs and asks for the final row's logits.
+        if (!greedy_fast_ok() || p2d_runs(pos0, n).size() > 1) {
+                vector<float> lg = step_2d(toks, pos0, true);
+                if (g_stop || lg.empty()) return -1;
                 return argmax_token(lg);
         }
-        vector<float> lg = step_group(toks, pos0, true);
-        if (g_stop || lg.empty()) return -1;
+        GLuint xf = step_2d_final_xf(toks, pos0, true);
+        if (g_stop || !xf) return -1;
+        int t = gpu_.logits_argmax_from(m_.logits_tiles, xf);
+        if (t >= 0) return t;
+        vector<float> lg = gpu_.read_logits_full(m_.logits_tiles);
         return argmax_token(lg);
 }
 
@@ -3104,12 +3036,11 @@ vector<float> Session::bicross_ffn(const vector<float>& x, int l){
 }
 
 // ---- v5: the encoder-decoder path -----------------------------------------
-// The encoder is run layer-outer over every source position, which is the same
-// order `step_group` uses for a prefill batch: stage each position's K/V for
-// this layer, one batched score draw, then each position's stats/V and its
-// residual chain.  What differs from the dense loop is the block, not the
-// machinery: post-norm (the LayerNorm follows each residual add), a bias on
-// every projection, a non-gated FFN, and no rotation.
+// The encoder runs layer-outer over every source position: stage each
+// position's K/V for this layer, one batched score draw, then each position's
+// stats/V and its residual chain.  What differs from the dense block is the
+// post-norm order (the LayerNorm follows each residual add), a bias on every
+// projection, a non-gated FFN, and no rotation.
 //
 // The cross-attention reads its K/V on the host for now.  That is a deliberate
 // bring-up step, not the shape of the finished path: the encoder output and the
@@ -3181,12 +3112,9 @@ void Session::encdec_encode(const vector<int>& src) {
         // The embedding plus the position table, on the host: this block adds
         // its positions to the embedding rather than rotating q/k, so there is
         // no kernel to add them later.
-        // `h[b]` is the live handle for position b, and it moves as the layer
-        // writes its residual -- the same ping-pong `step_group` keeps.  Reading
-        // `grp_h(b,n)` instead (which is what this loop did first) reads a fresh
-        // *zero* target: upload_hidden_grp writes grp_in_[b], not grp_h_[b], and
-        // every value after that is a normalised zero.  That is the whole
-        // "maxabs 0.00390625" -- one q16 step off zero.
+        // `h[b]` is the live Target texture handle for position b as layers
+        // ping-pong through `v5_h(b, n)` / `ln_*` rather than a bare texture
+        // without an FBO (so every post-norm pass can sample the previous residual).
         vector<GLuint> h(n);
         for (int b = 0; b < n; ++b) {
                 // exact_f32: `embedding()` otherwise rounds the row onto the q16

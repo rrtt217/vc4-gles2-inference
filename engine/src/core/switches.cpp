@@ -289,8 +289,6 @@ static const SwitchDef kSwitches[] = {
     // ---- Prefill ----------------------------------------------------------
     {"PREFILL_REPEAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,
      "replay the prefill n times, for timing"},
-    {"PREFILL_BATCH", "", SwKind::Int, "0..16", SwStatus::Probe, SwAxis::Prefill,
-     "fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial"},
     {"PREFILL_2D", "", SwKind::Int, "0|2|4|8", SwStatus::Permanent, SwAxis::Prefill,
      "full-layer 2D height-batched prefill for N positions (default 8; 0 = serial, 2, 4, or 8)"},
     {"PRECOMPILE", "", SwKind::Str, "0|1", SwStatus::Permanent, SwAxis::Prefill,
@@ -457,6 +455,8 @@ static const SwitchDef kSwitches[] = {
      "2026-12-06 retired with PREFILL_PAIR"},
     {"PAIR_PROFILE", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
      "2026-12-06 retired with PREFILL_PAIR"},
+    {"PREFILL_BATCH", "", SwKind::Str, "", SwStatus::Retired, SwAxis::Retired,
+     "2026-12-07 retired: <2% on Pi Zero and missing SEG/FFN_MERGE coverage after PREFILL_2D expanded; group fallback removed"},
 };
 
 // The legacy spellings, and what they mean now.  Two kinds live here:

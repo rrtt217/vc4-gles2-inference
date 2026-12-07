@@ -196,8 +196,9 @@ transfer -- a random-access texture LUT pays the 100-cycle TMU latency with no
 register/L1 to hold it (the vec4-LUT arm measured +22%), which is why T-MAC is
 CPU-only.  The remaining ~43% of a layer is attention draws and rmsnorm elementwise
 (`LAYER_PROFILE`), the format-agnostic fusion lever, not decode.  Prefill on
-this body runs through the serial loop or `PREFILL_BATCH` (the two-position pair
-prefill path was retired on 2026-12-06).
+this body runs through `PREFILL_2D` by default (`PREFILL_2D=0` restores the
+serial loop; `PREFILL_PAIR` was retired on 2026-12-06 and `PREFILL_BATCH` on
+2026-12-07).
 
 The board figure is the point of the kind: 167.5 MB of container, 85 MB of
 texture, and 358 M parameters that the q8 body (435 MB) and the q4 body (337 MB)

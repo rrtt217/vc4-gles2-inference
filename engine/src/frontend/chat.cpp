@@ -300,7 +300,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
             if (!cand.complete) { logits = std::move(cand.full); cand_mode = false; }
         } else if (session.group_ok() && i + (cand_mode ? 2 : 1) < tokens.size() &&
                    pos + (cand_mode ? 2 : 1) < app.model.seq) {
-            // Prefill batching (PREFILL_2D / PREFILL_BATCH).  May include the
+            // Prefill batching (PREFILL_2D).  May include the
             // last prompt token unless top-k candidates are requested on it.
             size_t n = (size_t)session.group_size();
             n = std::min(n, tokens.size() - i - (cand_mode ? 1 : 0));

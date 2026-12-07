@@ -585,5 +585,5 @@ else
 fi
 # Fixed-scope statements: these are not gated here, whatever the flags say.
 echo "rwkv loop:  $RWKV_LOOP (the RWKV pins are whoever exported them)"
-echo "not covered: ACT8 arms (diagnostic only); PREFILL_BATCH"
+echo "not covered: ACT8 arms (diagnostic only)"
 echo "ACCEPT"

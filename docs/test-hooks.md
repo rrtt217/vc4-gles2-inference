@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-189 switches: 34 permanent, 128 probe, 27 retired; 16 legacy spellings are translated.
+189 switches: 34 permanent, 127 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -241,7 +241,6 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `PRECOMPILE` | `0\|1` | precompile GPU shader programs at startup (default on when PREFILL_2D is active; 0 disables, 1 forces on) |
 | `PREFILL_2D` | `0\|2\|4\|8` | full-layer 2D height-batched prefill for N positions (default 8; 0 = serial, 2, 4, or 8) |
-| `PREFILL_BATCH` | `0..16` | fuse N positions' attention score passes into one draw (0 = off); the residual chain stays serial |
 | `PREFILL_REPEAT` | value | replay the prefill n times, for timing |
 
 ### The encoder-decoder block (v5)
@@ -317,6 +316,7 @@ same table with what *this* environment resolved to).
 | `LEGACY_Q8` | value | dead: gone with the legacy q8 reader (the container states its precision) |
 | `PAIR_PROFILE` | value | 2026-12-06 retired with PREFILL_PAIR |
 | `PAIR_WROW` | value | 2026-12-06 retired with PREFILL_PAIR |
+| `PREFILL_BATCH` | value | 2026-12-07 retired: <2% on Pi Zero and missing SEG/FFN_MERGE coverage after PREFILL_2D expanded; group fallback removed |
 | `PREFILL_PAIR` | value | 2026-12-06 retired: slower on Pi Zero VC4 (-5% to -17% on q8 after MV_LOOP_STRIP=2 and MV_LEAN=1), adds ~970 ms shader compile, non-exact on q8 after serial strip/lean; P2 path removed |
 | `Q4_4X4_FLAT` | value | dead: the 4-wide flat gate arm; the flat 8-wide body is the default |
 | `Q4_4X4_FLAT8` | value | dead: the flat 8-wide arm; it became the default and the arm was removed |
@@ -582,14 +582,6 @@ conclusion from its output.
   form; `f32` the bit-cast one, same memory as `i24`, needs ESSL 3.00.
   `RES` overrides a container's own q24 declaration (which is what
   `RES_FMT=i24_1` used to do, in the other direction).
-
-- `PREFILL_BATCH=n` — prefill query batching: n positions' attention score
-  passes share one draw (grid `seq/2 x heads*n`), while stats/v read the
-  batched score rows and the residual chain (wo, FFN) stays serial per
-  position.  Format agnostic — no weight kernel changes — and byte-identical
-  to the serial loop (every kernel is the serial text with the row
-  substituted).  `PREFILL_BATCH=0` (the default) keeps the serial loop;
-  the A/B runs inside one binary.  See [`prefill-batching.md`](prefill-batching.md).
 
 - `FFN_FLUSH=0`, `FFN_SYNC=1`, `LAYER_SAFE_FINISH=1`, `FORCE_GLFINISH=1` —
   finish/flush policy.  `LAYER_SAFE_FINISH=1` restores the fully-finished

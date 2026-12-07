@@ -1069,15 +1069,13 @@ void GPU::kv_rope_write(int layer, int pos){
         att_finish();
     }
 
-// ---- Prefill query batching (PREFILL_BATCH) --------------------------------
-// Phase 1 stages each position's rotated Q into row b of qrot_batch_ and its
-// K/V into the cache (att_qkv_draw + kv_rope_write, the serial draws).  Phase 2
-// scores the whole group in ONE draw: the grid is seq/2 x heads*n, row r =
-// h*n + b, and adjacent rows of a head share its K slice -- the 2x2 fragment
-// quads coalesce their KV fetches, which is the measured win (att_out_probe:
-// qN_serial 5.3 ns/MAC against q1's 15.8, same per-fragment arithmetic).  Phase
-// 3 runs stats and v per position against the batched score rows; the residual
-// chain (wo, FFN) stays serial in Session::step_group.
+// ---- Batched-query attention helpers (v5 encoder & PREFILL_2D) -------------
+// att_stage / att_qrot_stage stage each position's rotated Q into row b of
+// qrot_batch_ and its K/V into the cache when the v5 encoder batch front is
+// inactive (ATTB_SERIAL or !enc_front_batch_ok()).  att_scores_batch scores N
+// queries in one draw (seq/2 x heads*n, row r = h*n + b, adjacent rows
+// coalescing KV fetches in 2x2 quads).  att_stats_row / att_v_row reduce row b
+// from scores_batch_.
 
 void GPU::att_stage(const Mat& qkv, GLuint x, int layer, int pos, int b, int n){
         att_qkv_draw(qkv, x);

@@ -64,40 +64,13 @@ rows of a head read the same K slice and the 2x2 fragment quads coalesce their
 KV fetches.  `q1` stays at ~16 ns/MAC even at 4096 fragments, so this is not a
 small-grid occupancy artifact.
 
-## The shipped design
-
-`PREFILL_BATCH=n` (0 = off, the default; 2..16, currently capped at 16 in
-`engine/src/core/session.cpp` and `engine/src/core/switches.cpp`) runs the prefill in groups of
-n positions, three phases a layer:
-
-1. **stage**, per position: rmsnorm, the qkv draw, the KV write, the rotated Q
-   rendered into row b of an n-row staging texture -- the serial draws, in the
-   serial order.  The residual is untouched here, so the order across
-   positions is free.
-2. **score**, once per group: one draw, grid `seq/2 x heads*n`, row
-   `h*n + b`, causal up to `pos0 + b`.
-3. **finish**, per position: stats and v read the batched score rows through
-   `row = h*n + qrow0`; wo and the FFN are the serial kernels, the residual
-   ping-ponging per-position targets exactly as the serial path ping-pongs
-   `hidden_a_`/`hidden_b_`.
-
-Every kernel is the serial text with the row substituted (the
-`matvec_q8_batch` trick), which is what makes the logits byte-identical; the
-serial shader text is emitted verbatim when `qbatch == 1`, so the digests do
-not move.  No weight kernel changes, so the path is **format agnostic**: t3,
-q8, q4, fused-W13, every KV axis and the hid_shift FFN scale all take it.  It
-refuses what has no dense attention block to fuse (RWKV, hybrid conv) or
-routes per position (MoE).  `--ppl` groups each window's warm-up run, so the
-perplexity gate exercises the path.
-
 ## PREFILL_2D: a layer in one draw (`W x H`)
 
-`PREFILL_2D=0|2|4|8` (**8 by default**; `0` restores serial, and unset `PREFILL_2D`
-yields to an explicit `PREFILL_BATCH >= 2`) evaluates a group of H positions as
+`PREFILL_2D=0|2|4|8` (**8 by default**; `0` restores serial) evaluates a group of H positions as
 one height-batched target: every pass of a layer -- rmsnorm, qkv, the KV write,
-the rotated q, score, stats, v, wo, the FFN and the hybrid's conv block --
-reads a `W x H` texture whose **height is the batch**, so a layer costs one draw
-a pass instead of one a position.  The programs are the `*_2d` selectors in
+the rotated q, score, stats, v, wo, the FFN, BiCrossGate, and the hybrid's conv
+block -- reads a `W x H` texture whose **height is the batch**, so a layer costs
+one draw a pass instead of one a position.  The programs are the `*_2d` selectors in
 `engine/src/gpu/gpu_select.cpp`; each takes its batch row from `gl_FragCoord.y`
 with H as a uniform, and the serial text is emitted verbatim when the 2D flag is
 off, which is why the dense path moved no digest.
@@ -257,16 +230,15 @@ the 2D arm (0.1-0.3 s).
 
 ### What it refuses
 
-RWKV, the encoder-decoder and BiCrossGate blocks, an unchunked FFN (`!ffn_chunked`,
-where serial `SplitPair` quantizes `w1`/`w3` through `q24` between passes), a
-container with a bias row, an FFN path
-with no 2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format
-outside int8 / int4, non-`i16` activation/residual/FFN streams, serial-only
-diagnostic probes and overrides (`CPU_FFN`, `STAGE_DUMP`, `HIDDEN_DUMP`,
-`QKV_DUMP`, `ATT_DUMP`, `FFN_DUMP`, `PASS_DUP`, `MATVEC_DUP`, `ATTN_DUP`,
-`DUP_PROFILE=1`), and -- on a routed model -- `top_k > 1` or `MOE_FIXED`.
-`PREFILL_BATCH` is unchanged and still refuses a hybrid: it batches only the
-attention internals.
+RWKV, the encoder-decoder, a container with a bias row, an FFN path with no
+2D kernel (`FFN_MERGE`, `FFN_PAIR=0`, `FFN_FUSE=0`), a weight format without
+2D kernels (pure `INT16` body weights — `INT8`, `INT4`, and `T3` all have 2D
+paths, while `Model::split_ffn()` splits fused `w13` at load time when
+row-aligned), non-`I16_2` activation/FFN streams or residuals outside
+`I16_2`/`I24_1`, serial-only diagnostic probes and overrides (`CPU_FFN`,
+`STAGE_DUMP`, `HIDDEN_DUMP`, `QKV_DUMP`, `ATT_DUMP`, `FFN_DUMP`, `PASS_DUP`,
+`MATVEC_DUP`, `ATTN_DUP`, `DUP_PROFILE=1`), and -- on a routed model --
+`top_k > 1`, unnormalised gates, or `MOE_FIXED`.
 
 The q4 views follow the container, not the switch: a MoE q4 container keeps
 `qkv`/`wo`/`w2` in the packed nibble stream and marks only the expert gate/up
@@ -339,9 +311,9 @@ Evidence, 2026-12-06 (`cd0c9bb`, `GPU_LAYER=1 KV=q16 PREFILL_2D=8 --gen 8|16 --g
 
 With `PRECOMPILE=1` resolving cold shader link stalls, `PREFILL_2D=8` is default-on:
 - Xe (`PREFILL_2D` unset): all `21/21` non-RWKV/non-encdec containers under `models/`
-  match `PREFILL_2D=0` `LOGITS_OUT cmp -s` (`EXACT`, with unchunked FFN models
-  such as `minimind2-small.q8` and `stories42M.q8` falling back cleanly to serial);
-  explicit `PREFILL_BATCH=8`, `ATT_DUMP=4`, and `STAGE_DUMP=1` fall back automatically;
+  match `PREFILL_2D=0` `LOGITS_OUT cmp -s` (`EXACT`, at `52c529a` unchunked FFN
+  models such as `minimind2-small.q8` and `stories42M.q8`, plus `ATT_DUMP=4`,
+  `STAGE_DUMP=1`, and the since-retired `PREFILL_BATCH=8` fell back cleanly);
   `swap_matrix.py --gen 8` reports `RESULT: PASS`; `regression.sh` (`ALLOW_UNPINNED=1 RWKV=''`,
   dense + `MiniMind3-MoE q8`) reports `ACCEPT` (`272.5036` / `326.2876`).
 - Pi Zero (`PREFILL_2D` unset, `--chat`): `--build-prefix-cache` saves a byte-identical
@@ -354,7 +326,37 @@ With `PRECOMPILE=1` resolving cold shader link stalls, `PREFILL_2D=8` is default
   default-on smoke matches `PREFILL_2D=0` (`27` programs precompiled, `shader=0.0ms`,
   `prefill=4.827s`, `decode_avg=290.90ms/token`) with 0 new V3D/DRM/CMA lines in `dmesg`.
 
-## Retired two-position pair (`PREFILL_PAIR`, removed 2026-12-06)
+## Retired prefill modes
+
+### Retired query-batch prefill (`PREFILL_BATCH`, removed 2026-12-07)
+
+`PREFILL_BATCH=n` (`2..16`; 0 by default) batched only the attention score pass
+(`seq/2 x heads*n`) across N positions while keeping QKV, RoPE, stats, V, wo,
+RMSNorm, and FFN serial per position (`step_group` / `grp_*`).  It was **removed
+on 2026-12-07**:
+
+- On Pi Zero VC4 (`BitCPM` T3, `GPU_LAYER=1 KV=q16 RMS_STORE=f32`, 2026-11-20),
+  warm prefill measured `-1.9%` at ~18 tokens (`24.85 -> 24.38 s`) and `-1.0%`
+  at ~150 tokens (`201.7 -> 199.7 s`) — below the board's 2% resolution
+  (`fb48114`) — because score is a small fraction of a short prefill (~2.0 ms of
+  ~16 ms attention at `pos <= 22`, `PROFATT`).
+- Once `PREFILL_2D` covered unchunked split FFN, `w13` splitting at load time,
+  `T3`, `BiCrossGate`, and `I24_1` residuals, only pure `i16` weights and
+  diagnostic/non-`I16_2` arms fell outside 2D, while `step_group` lacked
+  segmented-KV (`att_nseg_ > 1`: `maxdiff 20.18` at `SEG_CAP=64`) and
+  `FFN_MERGE=1` support.
+- The underlying batched attention helpers (`att_stage`, `att_scores_batch`,
+  `att_stats_row`, `att_v_row`, `AttnConfig::qbatch > 1`) stay because the v5
+  encoder and `PREFILL_2D` share them; at `SEQ=1024`, the isolated fused score
+  probe still prices at 44.7 ms vs 131.0 ms serial (2.9x).
+
+Evidence preserved before removal (2026-11-20): Iris Xe `PREFILL_BATCH`
+matched serial logits byte for byte at batch 2/3/4/5/8/16 on BitCPM t3/q8 and
+MiniMind3 q8 (`SEQ=256` PPL 35.6726; fixing `gpu_ffn.cpp`
+`ffn_t3_pair_chunk` moved serial t3 PPL `41.3734 -> 35.6726`), and Pi Zero
+matched `PREFILL_BATCH=0` vs `8` byte for byte (`SEQ=256` PPL 34.1065).
+
+### Retired two-position pair (`PREFILL_PAIR`, removed 2026-12-06)
 
 The earlier two-position FFN pair path (`step_pair()` / P2 layout: one texel
 holding position A in `.rg` and position B in `.ba`, sharing weight fetches
@@ -381,42 +383,6 @@ lane utilization while keeping numerics exact:
 
 A cosine of 0.99 is a failure.  A cross-GPU comparison is not an
 acceptance at all (`AGENTS.md`, Measurement rules).
-
-On Iris Xe (2026-11-20) `PREFILL_BATCH` is byte-identical to the serial loop at
-batch 2/3/4/5/8/16 on the BitCPM t3 and q8 containers and on MiniMind3 q8,
-and the SEQ=256 PPL is equal to the digit (35.6726, both arms).  The
-acceptance also caught a latent defect in the serial t3 FFN -- the pair
-chunk's first call reallocated its two-row target between the two row draws,
-dropping the gate row; fixed in `gpu_ffn.cpp` (`ffn_t3_pair_chunk`), which
-moved the serial t3 PPL 41.3734 -> 35.6726.
-
-On the Pi Zero (2026-11-20, same container and prompt) `LOGITS_OUT` is
-byte-identical between `PREFILL_BATCH=0` and `8`, and the SEQ=256 PPL is
-34.1065 on both arms (the board's container is a different pack one corpus
-token apart from the laptop's, so the two machines' PPLs are not comparable
-to each other; each is comparable to its own history).
-
-## What it buys on the board
-
-Warm prefill (`PREFILL_REPEAT`, the cold pass discarded; completion mode,
-t3 container, `GPU_LAYER=1 KV=q16 RMS_STORE=f32`, Pi Zero, 2026-11-20):
-
-| prompt | serial | batch 8 | delta |
-|---|---:|---:|---:|
-| ~18 tokens | 24.85 s | 24.38 s | -1.9% |
-| ~150 tokens | 201.7 s | 199.7 s | -1.0% |
-
-**Below the board's 2% resolution** (`fb48114`), so the default stays 0.
-The mechanism is real in isolation -- at the engine's own SEQ=1024 shape the
-probe still prices the fused score set at 44.7 ms against 131.0 ms serial
-(2.9x) -- but the score pass is a small fraction of a position at these
-prompt lengths (2.0 ms of the ~16 ms attention block at pos <= 22,
-`PROFATT`), most of its grid is causal-masked early-exits, and the batched
-stats/v passes read a score texture N times as tall.  The path is accepted
-and available for workloads where the score fraction grows (long context,
-many heads); enabling it there is a measurement decision, not a correctness
-one.  Fusing stats and v into the same draw is the remaining lever, and the
-fraction arithmetic above is the reason it has not been spent.
 
 ## Measuring before building
 

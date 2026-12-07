@@ -256,56 +256,16 @@ GLuint GPU::upload_hidden_fmt(const vector<float>& x, XFormat f){
         return hidden_in_;
     }
 
-// ---- Prefill query batching: the group's residual store --------------------
-// N upload slots (one per position, packed before the layer loop) and N
-// residual targets the group loop ping-pongs through grp_tmp_.  The width is
-// the widest of the three stream formats, so a wo (act) or w2 (ffn) write into
-// a residual slot never outruns the texture whatever the axis settings.
-
-static int grp_width(int dim, XFormat res, XFormat act, XFormat ffn){
-        return std::max(x_texels(dim, res), std::max(x_texels(dim, act), x_texels(dim, ffn)));
-}
-
-GLuint GPU::upload_hidden_grp(const vector<float>& x, int b, int n){
-        const int rw = grp_width(att_dim_, res_fmt_, act_fmt_, ffn_fmt_);
-        while ((int)grp_in_.size() < n) grp_in_.push_back(make_texture(rw, 1, nullptr));
-        const int tw = x_texels((int)x.size(), res_fmt_);
-        vector<uint8_t> data = x_pack(x, res_fmt_);
-        bind_upload_tex(grp_in_[b]);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, 1, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
-        layer_finish("NF_UPLOAD");
-        return grp_in_[b];
-}
+// ---- v5 encoder: per-position row targets ---------------------------------
 
 Target& GPU::v5_h(int b, int n){
         // A textured row is addressed by act_fmt_'s texel count, so the
-        // texture has to *be* that wide.  grp_width's max(res, act, ffn)
-        // sized these 512 texels for a 256-texel f32 row, and the fetch at
-        // u=(i+0.5)/256 then read every other texel: RES=f32 alone gave an
-        // encoder r1[0] of 1.45 against the reference's 0.31.
+        // texture has to *be* that wide (`RES=f32` vs `ACT=i16` reads the
+        // activation stream here).
         const int w = x_texels(att_dim_, act_fmt_);
         if ((int)v5_h_.size() < n) v5_h_.resize(n);
         if (v5_h_[b].tex == 0 || v5_h_[b].w != w) v5_h_[b] = make_target(w, 1);
         return v5_h_[b];
-}
-
-Target& GPU::grp_h(int b, int n){
-        const int rw = grp_width(att_dim_, res_fmt_, act_fmt_, ffn_fmt_);
-        if ((int)grp_h_.size() < n) grp_h_.resize(n);
-        if (grp_h_[b].tex == 0 || grp_h_[b].w != rw) grp_h_[b] = make_target(rw, 1);
-        return grp_h_[b];
-}
-
-Target& GPU::grp_tmp(){
-        const int rw = grp_width(att_dim_, res_fmt_, act_fmt_, ffn_fmt_);
-        if (grp_tmp_.tex == 0 || grp_tmp_.w != rw) grp_tmp_ = make_target(rw, 1);
-        return grp_tmp_;
-}
-
-Target& GPU::grp_w2a(){
-        const int rw = grp_width(att_dim_, res_fmt_, act_fmt_, ffn_fmt_);
-        if (grp_w2a_.tex == 0 || grp_w2a_.w != rw) grp_w2a_ = make_target(rw, 1);
-        return grp_w2a_;
 }
 
 
@@ -463,11 +423,8 @@ void GPU::upload_v5_rows(const Model& m, XFormat qkf){
 }
 
 // Upload a row into a *Target* rather than into a bare texture: a v5 position
-// needs its residual to be readable and to have an FBO, and `upload_hidden_grp`
-// hands back a make_texture() with no framebuffer at all -- which is fine for a
-// draw source and wrong for anything a caller later reads or draws into.  The
-// group slots (`grp_h(b, n)`) are Targets, so the encoder writes there and the
-// ping-pong is the same one the prefill group loop keeps.
+// needs its residual to be readable and to have an FBO so the encoder can draw
+// and sample it cleanly across layers (`v5_h(b, n)`).
 GLuint GPU::upload_into(Target& t, const vector<float>& x){
         return upload_into_fmt(t, x, res_fmt_);
     }
