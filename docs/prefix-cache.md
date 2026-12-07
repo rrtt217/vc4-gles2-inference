@@ -132,7 +132,8 @@ acceptable as a default**:
 q16 first-step logits: cosine ~0.9998, MAE ~0.05, max ~0.30.  Use q16 if
 reducing KV memory; q8 needs per-head/block scales or better calibration.
 
-The `MMKV1` header (version 2) binds the model metadata, the `KV` value and its
+The `MMKV1` header — version 2 is the base, 3 and 4 add a plane and a history
+(see below) — binds the model metadata, the `KV` value and its
 codec (`i24`/`q16`/`q8`/`bf16`/`f32`), `KV_GRID`, `qk_norm`, `rope_half`, and
 the activation format (`ACT`).  The codec has its own flag bits because bf16
 and q16 share the width, the bits and the default scale; without them a cache
@@ -158,6 +159,30 @@ python3 server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.kv
 
 The cache header records the packing mode and the `KV_GRID` grid; loading
 with a different `--kv-pack` or `KV_GRID` is rejected.
+
+## Version 3: the per-head V-step plane
+
+`KV=q8` with `KV_VSTEP` keeps a second plane beside the KV rows: one texel per
+KV head per position, holding that head's V step.  A cache written without it
+cannot be resumed by a process that expects it and vice versa, so version 3
+records the plane's width.  The writer picks the version from the plane
+(`hybrid ? 4 : vsw > 0 ? 3 : 2`), so the default path still writes 2.
+
+The header gains one `u32` (`vsw`) between `width` and `kscale`, and the reader
+requires `vsw == (kv_vstep ? att_kv_heads : 0)` **exactly** — the flag bits do
+not carry it.  The body gains `vsw * n * 4` bytes per layer, read back with
+`glReadPixels` on write and uploaded into `vs_targets_[l]` on load.
+
+The field is present in *every* version >= 3 file, including a version 4 file
+whose V-step plane is absent: the reader reads it whenever `version >= 3`, so a
+v4 writer that skipped it would shift every later header field and mismatch the
+whole header.
+
+So the on-disk order is: per-layer KV rows, then per-layer V-step planes when
+`vsw > 0`, then per-layer conv rows in a version 4 file.  `load_prefix_cache`
+accepts versions 2, 3 and 4 and refuses everything else.  The sidecar `.json`
+records both `version` and `vstep`, so `build_prefix_cache.py verify` can see
+the plane without opening the binary.
 
 ## Version 4: the hybrid conv history
 
