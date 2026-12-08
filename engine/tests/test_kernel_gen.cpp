@@ -1435,6 +1435,39 @@ int main() {
                 CHECK(!kg_matvec(m44).empty());
             }
         }
+        // v5 fused kernels: Q8PairSwishBias + Q8PairLogits with bias
+        {
+            for (bool by : {false, true}) {
+                for (bool lean : {false, true}) {
+                    for (int K : {1, 2}) {
+                        KMatvec sb = kg_q8_pair_swish_bias(2048, 512, false);
+                        sb.strip = K;
+                        sb.lean = lean;
+                        sb.batched_y = by;
+                        std::string s = kg_matvec(sb);
+                        CHECK(!s.empty());
+                        CHECK(s.find("uniform sampler2D W,X,B;") != std::string::npos);
+                        CHECK(s.find("exp(-v0)") != std::string::npos ||
+                              s.find("x_exp(-v0)") != std::string::npos);
+
+                        KMatvec plb = kg_q8_pair_logits(1536, 512, false, /*bias=*/true);
+                        plb.strip = K;
+                        plb.lean = lean;
+                        plb.batched_y = by;
+                        std::string p = kg_matvec(plb);
+                        CHECK(!p.empty());
+                        CHECK(p.find("uniform sampler2D W,X,B;") != std::string::npos);
+                        CHECK(p.find("dA(bt)") != std::string::npos);
+                    }
+                }
+            }
+            KMatvec bad_sb = kg_q8_pair_swish_bias(2048, 512, false);
+            bad_sb.act = XFormat::I8_4;
+            check_unsupported("pair_swish_bias/act=i8", bad_sb);
+            KMatvec bad_plb = kg_q8_pair_logits(1536, 512, false, /*bias=*/true);
+            bad_plb.act = XFormat::I8_4;
+            check_unsupported("pair_logits_bias/act=i8", bad_plb);
+        }
     }
 
     printf("%s\n", checks::g_fail ? "kernel_gen: FAILED" : "kernel_gen: ok");

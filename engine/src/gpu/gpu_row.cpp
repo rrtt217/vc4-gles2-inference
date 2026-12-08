@@ -220,6 +220,36 @@ GLuint GPU::act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat x
         return out.tex;
 }
 
+GLuint GPU::matvec_swish_bias(const Mat& m, GLuint x, GLuint bias, Target& out){
+        if (m.type == WeightType::INT8 && act_fmt_ == XFormat::I16_2 && bias != 0 &&
+            (m.cols % 4) == 0 && m.rows >= 2) {
+                CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+                const int pairs = (m.rows + 1) / 2;
+                if (out.tex == 0 || out.w != pairs || out.h != 1)
+                        out = make_target(pairs, 1);
+                const bool wr = wf(m.type).wrow && m.has_row_scale();
+                GLuint p = x_q8_pair_swish_bias(m.rows, m.cols, wr, false);
+                bind_fbo(out.fbo);
+                use_program(p);
+                bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                bind_tex(1, x); set_sampler(p, "X", 1);
+                bind_tex(2, bias); set_sampler(p, "B", 2);
+                if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+                uniform1f(uloc(p, "ws"), m.scale);
+                setup_attrib(p);
+                const int strip = std::min(kDrawCap, pairs);
+                for (int x0 = 0; x0 < pairs; x0 += strip) {
+                        const int w = std::min(strip, pairs - x0);
+                        viewport(x0, 0, w, 1);
+                        draw_tri();
+                }
+                layer_finish("NF_MAT");
+                return out.tex;
+        }
+        matvec_to(m, x, cd_d_);
+        return act_swish_biased(cd_d_.tex, bias, out, m.rows, proj_fmt_, act_fmt_);
+}
+
 
 GLuint GPU::act_swish(GLuint x, Target& out, int dim, XFormat f){
         CpuScope cs(this, CPU_FFN);   // PROFILE_CPU

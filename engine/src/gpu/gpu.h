@@ -156,6 +156,9 @@ public:
     // swish(x + b) in one pass: the bias add and the activation are one
     // elementwise expression and two formats.
     GLuint act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFormat f);
+    // Fused v5 FFN first projection: swish(m * x + bias) in one paired pass
+    // (2 rows/frag, I16_2 -> I16_2), falling back to matvec_to + act_swish_biased.
+    GLuint matvec_swish_bias(const Mat& m, GLuint x, GLuint bias, Target& out);
 
     // Everything this context created that is *scene* rather than *program*:
     // weight textures, per-layer tables, scratch/FBO targets, the upload cache.
@@ -288,7 +291,7 @@ public:
     // stages rotated Q into qrot_batch_ and K/V into the cache when the v5
     // batch front is unavailable, att_scores_batch scores N queries in one
     // draw, and att_stats_row / att_v_row reduce against scores_batch_.
-    void att_qkv_draw(const Mat& qkv, GLuint x);
+    void att_qkv_draw(const Mat& qkv, GLuint x, Target* dst_override = nullptr);
     // v5: the q/k/v bias the next qkv draw must add, 0 for none.  Set around a
     // block rather than passed through attention_block, so the block's draw
     // sequence is untouched.
@@ -353,8 +356,10 @@ public:
     void alloc_qkv_batch();
     // `triple` is the caller's answer to "is dst the three-row plane?": only
     // the decode path's qkv_target_ is (att_qkv_triple_), while the encoder's
-    // batch plane stays two rows a fragment.
-    void att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple);
+    // batch plane stays two rows a fragment.  Returns true when `bias` was
+    // folded directly into the projection shader.
+    bool att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple,
+                         GLuint bias = 0);
     void att_qkv_batch(const Mat& qkv, GLuint x, int row);
     void kv_write_batch(int layer, int n);
     bool enc_front_batch_ok() const;
@@ -701,7 +706,8 @@ private:
     // attention block used to call the builder directly, which is why qkv never
     // took the strip when the default moved to 2; this keeps its text (and the
     // PPL pins) at K=1 while putting it behind the generator like the rest.
-    GLuint x_q8_pair_logits_k1(int rows, int cols, bool wrow);
+    GLuint x_q8_pair_logits_k1(int rows, int cols, bool wrow, bool bias = false);
+    GLuint x_q8_pair_swish_bias(int rows, int cols, bool wrow, bool batched_y = false);
     // QKV_R3: the triple family at the qkv front's pinned strip (K=1), which
     // is the only form the board measured (probes/three_lane_probe's draws
     // mode: 1.94 against 2.72 ms a 1536x768 tile).
@@ -924,6 +930,7 @@ public:
     Target ln_stat_;   // v5: row 0 (mean, sd)*2^-k, row 1 k
     Target ln_partial_; // v5: 64 lanes, sum(x) then sum(x^2), f32 bit-cast
     Target qkv_biased_;  // v5: the biased qkv, swapped with qkv_target_
+    Target cross_q_target_;  // v5: dedicated dim/2 cross-attention Q target
     Target qkv_target_, att_scores_, att_stats_, att_probs_, att_out_, qrot_target_, qscale_target_;
     // v5 scratch (session.cpp): the LN output, r, the FFN hidden, one matvec
     // output.  Owned here so release_scene()/reset_targets() cover them.
@@ -1263,7 +1270,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     // v5's cross-attention keeps its K/V in a plane of its own, built once by
     // `encdec_encode`, and the decoder runs these passes against it with no host
     // round trip.
-    void att_scores(int layer, int pos, GLuint kv = 0);
+    void att_scores(int layer, int pos, GLuint kv = 0, const Target* q_override = nullptr);
 
     void att_stats(int pos);
     // The multi-segment (max, sum) fold (docs/long-context.md).

@@ -3268,11 +3268,9 @@ void Session::encdec_encode(const vector<int>& src) {
                                         for (uint8_t v : q) hh = (hh ^ v) * 1099511628211ull;
                                         cerr << "ENCDEC ln1_b n" << q.size() << " h" << hex << hh << dec << "\n";
                                 }
-                                gpu_.matvec_to(m.u_enc_w1[l], x1, gpu_.cd_d());
-                                GLuint hf = gpu_.act_swish_biased(gpu_.cd_d().tex,
-                                                                  gpu_.enc_rows_.enc_fc1_b[l],
-                                                                  gpu_.cd_b(), F,
-                                                                  gpu_.proj_fmt_, gpu_.act_fmt_);
+                                GLuint hf = gpu_.matvec_swish_bias(m.u_enc_w1[l], x1,
+                                                                   gpu_.enc_rows_.enc_fc1_b[l],
+                                                                   gpu_.cd_b());
                                 if (env_flag("ENCDEC_DUMP") && l == 0 && b == 0) {
                                         const vector<uint8_t> qs = gpu_.read_row(gpu_.cd_b(), 0);
                                         unsigned long long hh = 1469598103934665603ull;
@@ -3576,7 +3574,7 @@ vector<float> Session::encdec_step(int token, int pos) {
         EncLap lap(gpu_, env_set("LAYER_PROFILE"),
                    env_set("LAYER_PROFILE") && gpu_.pc_available());
         const Model& m = m_;
-        const int D = m.dim, F = m.enc_ffn;
+        const int D = m.dim;
         const float s = m.enc_scale_embed ? sqrtf((float)D) : 1.0f;
         vector<float> y = embedding(token, /*exact_f32=*/true);
         const float* p = m.pos_table.data() + (size_t)pos * D;
@@ -3648,12 +3646,9 @@ vector<float> Session::encdec_step(int token, int pos) {
                                         gpu_.enc_rows_.ln2b[l], gpu_.cd_a(), m.rms_eps,
                                         "dec", l, 2, pos);
                 lap.mark("decLN2", l);
-                gpu_.matvec_to(m.w1[l], y2, gpu_.cd_d());
-                lap.mark("decW1", l);
-                GLuint hid = gpu_.act_swish_biased(gpu_.cd_d().tex, gpu_.enc_rows_.fc1_b[l],
-                                                   gpu_.cd_b(), F, gpu_.proj_fmt_,
-                                                   gpu_.act_fmt_);
-                lap.mark("decSwishB", l);
+                GLuint hid = gpu_.matvec_swish_bias(m.w1[l], y2,
+                                                    gpu_.enc_rows_.fc1_b[l], gpu_.cd_b());
+                lap.mark("decW1SwishB", l);
                 if (dec_fused)
                         gpu_.matvec_add_bias_rf(m.w2[l], hid, y2, gpu_.enc_rows_.fc2_b_rf[l],
                                                 gpu_.cd_d(), gpu_.act_fmt_, gpu_.act_fmt_);

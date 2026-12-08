@@ -44,6 +44,7 @@ enum class KFamily : uint8_t {
     Q4FfnMulgate,
     Q4FfnMulgate4,
     Q8PairSwiglu,  // gate + up: two rows, two weight planes, two swiglu pairs
+    Q8PairSwishBias,  // two rows, +bias, swish, q16 pair out (v5 FFN)
     Q8PairFused,   // gate + up in one W13 plane: rows r and r+rows a fragment
     Q8Add,         // one row, q16 base plus a packed residual, q16 add store
     Q8AddPair,     // two rows, q16 pair plus a packed residual
@@ -160,7 +161,8 @@ struct KMatvec {
 
 // The shipped axes, one factory a family.  A caller that leaves the spec
 // untouched gets the K=1 text the hand-written builder emits.
-KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow);
+KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow, bool bias = false);
+KMatvec kg_q8_pair_swish_bias(int rows, int cols, bool wrow);
 // The pair logits with the third row in gl_FragDepth.  rows must be a multiple
 // of 3 and the row scale plane is refused (a fragment would need a third scale
 // the pair fetches do not carry), so the caller keeps the two-row family for

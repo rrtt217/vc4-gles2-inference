@@ -365,18 +365,11 @@ void GPU::upload_v5_rows(const Model& m, XFormat qkf){
                 // only agreed while both were x16_2.
                 r.qkv_b[l] = upload_bias(qkv, qkf);
                 r.o_b[l] = one(m.bias_dim_row(B + Model::kRowO), D);
-                // The cross query's bias rides `qkv_target_`'s width, not `dim`:
-                // `att_scores` reads the q out of that target through `RQKVQ`,
-                // whose texel divisor is the compile-time `QKVTW` (3*dim).  A
-                // `dim`-wide bias add shrank the target to a third and every
-                // three samples landed on the same texel -- the q came out
-                // replicated three times and the translation repeated one token.
-                {
-                        vector<float> pad(m.bias_dim_row(B + Model::kRowCQ),
-                                          m.bias_dim_row(B + Model::kRowCQ) + D);
-                        pad.resize((size_t)3 * D, 0.0f);
-                        r.cq_b[l] = upload_bias(pad, qkf);
-                }
+                // Cross-attention Q draws into its own dim/2 target (`cross_q_target_`),
+                // so `cq_b` is uploaded at its true dim width without 3*dim zero-padding.
+                r.cq_b[l] = upload_bias(vector<float>(m.bias_dim_row(B + Model::kRowCQ),
+                                                      m.bias_dim_row(B + Model::kRowCQ) + D),
+                                        qkf);
                 // The projection's format (`PROJ`), not a literal: the
                 // matvec store is proj_fmt_ and `att_cross_kv` reads both
                 // with one `X1`.

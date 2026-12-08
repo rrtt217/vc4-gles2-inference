@@ -720,14 +720,26 @@ GLuint GPU::x_q8_triple_logits_k1(int rows, int cols){
         return x_prog(key, mv_gen_hard(s, key));
 }
 
-GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow){
-        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
+GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow, bool bias){
+        KMatvec s = kg_q8_pair_logits(rows, cols, wrow, bias);
         s.act = act_fmt_;
         s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
         s.lean = mv_lean();
         std::string key = "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (s.lean ? "_lean" : "");
+                          (bias ? "_b" : "") + (s.lean ? "_lean" : "");
+        return x_prog(key, mv_gen_hard(s, key));
+    }
+
+GLuint GPU::x_q8_pair_swish_bias(int rows, int cols, bool wrow, bool batched_y){
+        KMatvec s = kg_q8_pair_swish_bias(rows, cols, wrow);
+        s.act = act_fmt_;
+        s.strip = mv_strip_k();
+        s.lean = mv_lean();
+        s.batched_y = batched_y;
+        std::string key = "xq8psb_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                          (s.lean ? "_lean" : "") + (batched_y ? "_2d" : "");
         return x_prog(key, mv_gen_hard(s, key));
     }
 
