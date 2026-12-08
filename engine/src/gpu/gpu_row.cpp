@@ -29,9 +29,11 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                 if (ln_partial_.tex == 0 || ln_partial_.w != 32)
                         ln_partial_ = make_target(32, 1);
                 {
-                        GLuint ps = x_prog("lnsp16_" + to_string(dim) + "_" +
-                                               x_format_name(res_fmt_),
-                                           ln_stats_split16(dim, res_fmt_));
+                        uint64_t k = key64(0x51000006ull, (uint64_t)(uint32_t)dim);
+                        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+                        GLuint ps = x_prog_cached(k,
+                            [&]{ return "lnsp16_" + to_string(dim) + "_" + x_format_name(res_fmt_); },
+                            [&]{ return ln_stats_split16(dim, res_fmt_); });
                         bind_fbo(ln_partial_.fbo);
                         viewport(0, 0, 32, 1);
                         use_program(ps);
@@ -53,9 +55,13 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                         fprintf(stderr, "LNS %s%d ln%d p%d mean %.3f sd %.3f\n",
                                 kind ? kind : "?", layer, site_no, pos, mu, sd);
                 }
-                GLuint pn = x_prog("lnaf_" + to_string(dim) + "_" + to_string((int)res_fmt_) +
-                                   "_" + to_string((int)act_fmt_),
-                                   ln_apply_q16_fused(dim, res_fmt_, act_fmt_));
+                uint64_t kn = key64(0x51000007ull, (uint64_t)(uint32_t)dim);
+                kn = key64(kn, (uint64_t)(uint32_t)res_fmt_);
+                kn = key64(kn, (uint64_t)(uint32_t)act_fmt_);
+                GLuint pn = x_prog_cached(kn,
+                    [&]{ return "lnaf_" + to_string(dim) + "_" + to_string((int)res_fmt_) +
+                                "_" + to_string((int)act_fmt_); },
+                    [&]{ return ln_apply_q16_fused(dim, res_fmt_, act_fmt_); });
                 if (batch) {
                         bind_fbo(batch->fbo);
                         viewport(0, batch_row, ow, 1);
