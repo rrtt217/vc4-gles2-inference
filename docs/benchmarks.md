@@ -58,7 +58,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | **MiniYuanYuan q8** | **252.2** | 512 | **2026-11-28** | BiCrossGate FFN, 12L d384; `QKV_PAIR=0` required on VC4 (the row-pair int8 qkv kernel is refused); the gate folded into the up matvec, 266.1 with `BICROSS_FUSE=0`; PPL 69.8373 either way |
 | MiniYuanYuan q4 | **279.5** | 512 | **2026-11-28** | the same block on the two-pass path (the fused kernel is q8-only); PPL 69.3326 — q4 is *slower* than q8 here, unlike MiniMind3 |
 | MiniYuanYuan i16 | **342.3** | 512 | **2026-11-28** | the same block, 46.0 MB; PPL 70.1238 |
-| **OPUS-MT en-zh q8** | **375** | 512 | **2026-11-27** | 77M encoder-decoder; encode 3.53 s for a 29-token source, 199 draws/token, `IGNORE_EOS` runs the full 16 tokens (the translation stops at 14) |
+| **OPUS-MT en-zh q8** | **189.0** | 512 | **2026-12-08** | 77M encoder-decoder (`27a9522`); 29-token source encodes in **0.761 s** (`180` warm draws, `enc_2d` + viewport clamp, vs 3.609 s / 1,974 draws on `fbcf03f`), decode `157` draws/token (`KV=q16`, `ln_apply_q16_fused`, `x_prog_cached`, clean warm `189.0 / 193.1 ms/token`, vs 359.1 ms / 199 draws on `fbcf03f`), `IGNORE_EOS` `--gen 16` |
 | MiniMind3-MoE q4 | **222.8** | 768 | 2026-11-21 | 131 MB, top-1 routing; median of three (222.8 / 216.9 / 227.2), was 322.0 on the 2026-11-13 build |
 | vertex100 q4 | **487.0** | 512 | 2026-11-13 | stops after 15 tokens |
 | void1 q4 | **554.8** | 1024 | 2026-11-13 | 259-entry byte tokenizer, `TOK_NO_PREFIX=1` |
@@ -92,6 +92,7 @@ has it.  Current rows, each with the conditions that produced it:
 | SmolLM2-135M | `smollm2-135m.q8q24.mmcf` | **11.3** ms/token | `RMS_STORE=f32`, `SEQ=512`, 88 tok/s derived from two gen lengths |
 | BitCPM-CANN-0.5B q8 | `bitcpm-0.5b.q8.mmcf` | **52.5** ms/token | `RMS_STORE=f32`, `--gen 64`, three runs (46.3 / 53.8 / 52.5) |
 | BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **37.8** ms/token | `RMS_STORE=f32`, 2-bit matvec, prefill 0.75 s |
+| OPUS-MT en-zh q8 | `opus.q8.mmcf` | **18.5** ms/token | `SEQ=512`, `IGNORE_EOS`, `--gen 16`, 29-token encode `0.081 s` (`526014b`), `translate.jsonl` `en->zh` (`n=15`) `chrF=0.4002` |
 
 Draw counts explain much of the difference between the two machines: SmolLM2
 is 515 draws/token on Xe against 454 on the board, and VC4 is draw-bound at
