@@ -20,6 +20,7 @@ using std::to_string;
 GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
                    const char* kind, int layer, int site_no, int pos,
                    Target* batch, int batch_row){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         const int dim = att_dim_;
         const int ow = x_texels(dim, act_fmt_);
         if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
@@ -107,6 +108,7 @@ GLuint GPU::bias_add_wide(GLuint x, GLuint b, Target& out, int dim){
 }
 
 GLuint GPU::bias_add_f(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFormat f){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         const int tw = x_texels(dim, f);
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("badd_" + to_string(dim) + "_" + to_string((int)xf) + "_" +
@@ -135,6 +137,7 @@ void GPU::alloc_ln_batch(){
 }
 
 void GPU::ln_stats_batch(GLuint xbatch, int n){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         if (n <= 0) return;
         alloc_ln_batch();
         GLuint ps = x_prog("lnspr_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
@@ -161,6 +164,7 @@ void GPU::ln_stats_batch(GLuint xbatch, int n){
 
 GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out,
                          float eps, int out_row){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
         (void)eps;
         const int ow = x_texels(att_dim_, act_fmt_);
         if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
@@ -182,6 +186,7 @@ GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out
 
 GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
                            XFormat f, int row){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         const int tw = x_texels(dim, f);
         GLuint p = x_prog("baddb_" + to_string(dim) + "_" + to_string((int)xf) + "_" +
                               to_string((int)f),
@@ -199,6 +204,7 @@ GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
 // swish(x + b): one draw where the two passes it replaces took three (the
 // 2048-wide bias add splits into strips), and one texture round trip fewer.
 GLuint GPU::act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat xf, XFormat f){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int tw = x_texels(dim, f);
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("swishb_" + to_string(dim) + "_" + to_string((int)xf) + "_" +
@@ -216,6 +222,7 @@ GLuint GPU::act_swish_biased(GLuint x, GLuint b, Target& out, int dim, XFormat x
 
 
 GLuint GPU::act_swish(GLuint x, Target& out, int dim, XFormat f){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int tw = x_texels(dim, f);
         if (out.tex == 0 || out.w != tw) out = make_target(tw, 1);
         GLuint p = x_prog("swish_" + to_string(dim) + "_" + to_string((int)f),

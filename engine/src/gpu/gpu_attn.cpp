@@ -412,6 +412,7 @@ void GPU::alloc_qkv_batch(){
 }
 
 void GPU::att_qkv_batch(const Mat& qkv, GLuint x, int row){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         alloc_qkv_batch();
         // The batch plane is the pair layout whatever the decode path does:
         // its readers take the row from gl_FragCoord.y and there is one draw a
@@ -439,6 +440,7 @@ bool GPU::enc_front_batch_ok() const{
 }
 
 void GPU::kv_write_batch(int layer, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (!enc_front_batch_ok() || n <= 0 || enc_qkv_src_ == 0) return;
         GLuint p = x_kv_batch(n);
         bind_fbo(kv_part(layer, 0).fbo);
@@ -1167,6 +1169,7 @@ void GPU::alloc_enc_h_batch(){
 }
 
 void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (n <= 0 || m.rows <= 0 || xb == 0) return;
         const bool wrow = wf(m.type).wrow && wf_can(m.type, WStage::Batch) && m.has_row_scale();
         const GLuint p = x_q8_batch(m.rows, m.cols, wrow);
@@ -1198,6 +1201,7 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
 }
 
 void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuint bias){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (layer < 0 || (size_t)layer >= cross_kv_.size() || cross_kv_[layer].tex == 0 ||
             proj == 0 || n <= 0) return;
         const int half = kv_.texels / 2;
@@ -1224,6 +1228,7 @@ void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuin
 // K at x=0, V at x=kv_dim/2 -- so one draw is one half of one position's row, and
 // the kernel is the attention's own KV encoder (same grid, so nothing can drift).
 void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (layer < 0 || (size_t)layer >= cross_kv_.size() || cross_kv_[layer].tex == 0) return;
         const int half = kv_.texels / 2;
         GLuint p = x_prog(string("xkv_") + (v_half ? "v" : "k") + "_" +
@@ -1242,6 +1247,7 @@ void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
 }
 
 void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (scores_batch_.tex == 0 || scores_batch_.w != att_seq_ / 2 ||
             scores_batch_.h != att_heads_ * n)
             scores_batch_ = make_target(att_seq_ / 2, att_heads_ * n);
@@ -1264,6 +1270,7 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
 }
 
 void GPU::att_stats_row(int pos, int b, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         GLuint p = x_stats_row(n);
         bind_fbo(att_stats_.fbo);
         viewport(0, 0, att_heads_, 1);
@@ -1289,6 +1296,7 @@ void GPU::alloc_stats_batch(){
 }
 
 void GPU::att_stats_batch(int pos, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (n <= 0) return;
         alloc_stats_batch();
         GLuint p = x_stats_batch(n);
@@ -1310,6 +1318,7 @@ void GPU::alloc_enc_ctx(){
 }
 
 void GPU::att_v_batch(int layer, int pos, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (n <= 0) return;
         alloc_enc_ctx();
         GLuint p = x_v_batch(n);
@@ -1333,6 +1342,7 @@ void GPU::att_v_batch(int layer, int pos, int n){
 }
 
 void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         GLuint p = x_v_row(n, stats_batched);
         bind_fbo(att_out_.fbo);
         viewport(0, 0, att_out_.w, 1);
