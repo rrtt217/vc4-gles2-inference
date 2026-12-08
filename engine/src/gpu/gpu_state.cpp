@@ -418,6 +418,7 @@ void GPU::reset_targets(){
         cross_kv_.clear();
         cross_proj_ = Target();
         enc_h_batch_ = Target();
+        enc_ffn_batch_ = Target();
         stats_batch_ = Target();
         enc_ctx_ = Target();
         ln_part_b_ = Target();

@@ -24,6 +24,55 @@ GLuint GPU::ln_q16(GLuint x, GLuint w, GLuint b, Target& out, float eps,
         const int dim = att_dim_;
         const int ow = x_texels(dim, act_fmt_);
         if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
+        const bool fused = (x_per_texel(act_fmt_) == 2);
+        if (fused) {
+                if (ln_partial_.tex == 0 || ln_partial_.w != 32)
+                        ln_partial_ = make_target(32, 1);
+                {
+                        GLuint ps = x_prog("lnsp16_" + to_string(dim) + "_" +
+                                               x_format_name(res_fmt_),
+                                           ln_stats_split16(dim, res_fmt_));
+                        bind_fbo(ln_partial_.fbo);
+                        viewport(0, 0, 32, 1);
+                        use_program(ps);
+                        bind_tex(0, x); set_sampler(ps, "X", 0);
+                        setup_attrib(ps);
+                        draw_tri();
+                }
+                layer_finish("NF_LN");
+                if (getenv("ENCDEC_DUMP")) {
+                        sync();
+                        const vector<uint8_t> buf = read_bytes(ln_partial_, 32, 1);
+                        double sx = 0.0, sxx = 0.0;
+                        for (int p = 0; p < 16; ++p) {
+                                sx += x_unpack(buf.data(), p, XFormat::F32);
+                                sxx += x_unpack(buf.data(), p + 16, XFormat::F32);
+                        }
+                        const double mu = sx / (double)dim;
+                        const double sd = sqrt(std::max(sxx / (double)dim - mu * mu, 0.0) + (double)eps);
+                        fprintf(stderr, "LNS %s%d ln%d p%d mean %.3f sd %.3f\n",
+                                kind ? kind : "?", layer, site_no, pos, mu, sd);
+                }
+                GLuint pn = x_prog("lnaf_" + to_string(dim) + "_" + to_string((int)res_fmt_) +
+                                   "_" + to_string((int)act_fmt_),
+                                   ln_apply_q16_fused(dim, res_fmt_, act_fmt_));
+                if (batch) {
+                        bind_fbo(batch->fbo);
+                        viewport(0, batch_row, ow, 1);
+                } else {
+                        bind_fbo(out.fbo);
+                        viewport(0, 0, ow, 1);
+                }
+                use_program(pn);
+                bind_tex(0, x); set_sampler(pn, "X", 0);
+                bind_tex(1, ln_partial_.tex); set_sampler(pn, "S", 1);
+                bind_tex(2, w); set_sampler(pn, "W", 2);
+                bind_tex(3, b); set_sampler(pn, "B", 3);
+                uniform1f(uloc(pn, "eps"), eps);
+                setup_attrib(pn);
+                draw_tri();
+                return batch ? batch->tex : out.tex;
+        }
         // S is two rows: (mean*2^-k, sd*2^-k) and k.  The statistics are a
         // split scan (64 lanes: sum(x), sum(x^2)) and a reduce, not one serial
         // fragment: the pair is scale-free, so a residual far from O(1) no
@@ -184,6 +233,26 @@ GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out
         return out.tex;
 }
 
+GLuint GPU::ln_apply_2d(GLuint xbatch, GLuint w, GLuint b, Target& out, int n){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
+        const int ow = x_texels(att_dim_, act_fmt_);
+        if (out.tex == 0 || out.w != ow || out.h != att_seq_)
+                out = make_target(ow, att_seq_);
+        GLuint p = x_prog("lna2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
+                              "_" + x_format_name(act_fmt_) + "_" + to_string(att_seq_),
+                          ln_apply_q16_2d(att_dim_, res_fmt_, act_fmt_, att_seq_));
+        bind_fbo(out.fbo);
+        viewport(0, 0, ow, n);
+        use_program(p);
+        bind_tex(0, xbatch); set_sampler(p, "X", 0);
+        bind_tex(1, ln_stat_b_.tex); set_sampler(p, "S", 1);
+        bind_tex(2, w); set_sampler(p, "W", 2);
+        bind_tex(3, b); set_sampler(p, "B", 3);
+        setup_attrib(p);
+        draw_tri();
+        return out.tex;
+}
+
 GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
                            XFormat f, int row){
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
@@ -248,6 +317,33 @@ GLuint GPU::matvec_swish_bias(const Mat& m, GLuint x, GLuint bias, Target& out){
         }
         matvec_to(m, x, cd_d_);
         return act_swish_biased(cd_d_.tex, bias, out, m.rows, proj_fmt_, act_fmt_);
+}
+
+GLuint GPU::matvec_swish_bias_2d(const Mat& m, GLuint x, GLuint bias, Target& out,
+                                 int H, int n, int row0){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        const int pairs = (m.rows + 1) / 2;
+        if (out.tex == 0 || out.w != pairs || out.h != H)
+                out = make_target(pairs, H);
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        GLuint p = x_q8_pair_swish_bias(m.rows, m.cols, wr, /*batched_y=*/true);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x); set_sampler(p, "X", 1);
+        bind_tex(2, bias); set_sampler(p, "B", 2);
+        if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        uniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, pairs);
+        for (int x0 = 0; x0 < pairs; x0 += strip) {
+                const int w = std::min(strip, pairs - x0);
+                viewport(x0, row0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+        return out.tex;
 }
 
 

@@ -296,7 +296,7 @@ void GPU::draw(const Mat& m, GLuint x, Target& t, int row ){
     }
 
 void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
-                        int H, int n, int row0){
+                        int H, int n, int row0, GLuint bias){
         CpuScope cs(this, CPU_MATVEC);
         if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add_2d", m.type, xf);
         const bool pair = res_pack_ && (m.type == WeightType::INT8 ||
@@ -305,10 +305,11 @@ void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XF
         const int ow = (pair || pair4) ? (m.rows + 1) / 2 : m.rows;
         if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
         const bool wr = wf(m.type).wrow && m.has_row_scale();
+        const bool use_bias = bias != 0 && m.type == WeightType::INT8 && res_pack_;
         GLuint p = 0;
         switch (m.type) {
             case WeightType::INT8:
-                p = res_pack_ ? x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, false)
+                p = res_pack_ ? x_q8_add_pair_2d(m.rows, m.cols, xf, res_fmt_, wr, use_bias)
                               : x_q8_add_2d(m.rows, m.cols, xf, res_fmt_, wr);
                 break;
             case WeightType::INT4:
@@ -341,6 +342,11 @@ void GPU::matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XF
                 set_sampler(p, "R", 2);
                 uniform1f(uloc(p, "ws"), m.scale);
                 if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+                if (use_bias) {
+                        const int bu = wr ? 4 : 3;
+                        bind_tex(bu, bias);
+                        set_sampler(p, "B", bu);
+                }
         }
         uniform1f(uloc(p, "xh"), (float)H);
         setup_attrib(p);

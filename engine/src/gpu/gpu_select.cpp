@@ -844,15 +844,15 @@ GLuint GPU::x_i4_2d(int rows, int cols, bool fmt4){
         return x_prog(k, mv_gen_hard(s, k));
 }
 
-GLuint GPU::x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow){
-        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
+GLuint GPU::x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow, bool bias){
+        KMatvec s = kg_q8_pair_logits(rows, cols, wrow, bias);
         s.act = act_fmt_;
         s.strip = 1;
         s.lean = mv_lean();
         s.batched_y = true;
         std::string key = "xq8pl1_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (s.lean ? "_lean" : "");
+                          (bias ? "_b" : "") + (s.lean ? "_lean" : "");
         return x_prog(key, mv_gen_hard(s, key));
 }
 

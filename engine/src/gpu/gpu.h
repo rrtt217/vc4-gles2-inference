@@ -115,8 +115,9 @@ public:
     void ln_stats_batch(GLuint xbatch, int n);
     GLuint ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out, float eps,
                         int out_row = 0);
+    GLuint ln_apply_2d(GLuint xbatch, GLuint w, GLuint b, Target& out, int n);
     Target ln_part_b_, ln_stat_b_;
-    Target ln_r1_, ln_r2_;
+    Target ln_r1_, ln_r2_, enc_ffn_batch_;
     void alloc_ln_batch();
     // The q/k/v projection target's own layout: a fixed q16 pair (or I24)
     // shared with the rope/score/KV readers, not res_fmt_.  The bias add and
@@ -131,6 +132,7 @@ public:
     GLuint upload_bias(const vector<float>& b, XFormat f);
     GLuint upload_into(Target& t, const vector<float>& x);
     GLuint upload_into_fmt(Target& t, const vector<float>& x, XFormat f);
+    GLuint upload_into_fmt_2d(Target& t, const vector<vector<float>>& xs, int H, XFormat f);
     void attach_dump_fbo(Target& t);
     GLuint bias_add(GLuint x, GLuint b, Target& out);
     GLuint bias_add_wide(GLuint x, GLuint b, Target& out, int dim);
@@ -159,6 +161,8 @@ public:
     // Fused v5 FFN first projection: swish(m * x + bias) in one paired pass
     // (2 rows/frag, I16_2 -> I16_2), falling back to matvec_to + act_swish_biased.
     GLuint matvec_swish_bias(const Mat& m, GLuint x, GLuint bias, Target& out);
+    GLuint matvec_swish_bias_2d(const Mat& m, GLuint x, GLuint bias, Target& out,
+                                int H, int n, int row0 = 0);
 
     // Everything this context created that is *scene* rather than *program*:
     // weight textures, per-layer tables, scratch/FBO targets, the upload cache.
@@ -361,6 +365,7 @@ public:
     bool att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple,
                          GLuint bias = 0);
     void att_qkv_batch(const Mat& qkv, GLuint x, int row);
+    void att_qkv_batch_2d(const Mat& qkv, GLuint x, int H, int n, int row0 = 0);
     void kv_write_batch(int layer, int n);
     bool enc_front_batch_ok() const;
     GLuint bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
@@ -385,7 +390,7 @@ public:
     GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
     GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
     void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
-                       int H, int n, int row0 = 0);
+                       int H, int n, int row0 = 0, GLuint bias = 0);
     // The projection-only draw of the 2D matvec family (no residual add): the
     // three LFM2 in_proj slices of a conv layer, which the serial path draws
     // through matvec_to/`draw`.  One value a texel in PROJ, like `draw`.
@@ -625,7 +630,7 @@ private:
     GLuint x_q8_2d(int rows, int cols, bool wrow = false);
     GLuint x_i4_2d(int rows, int cols, bool fmt4 = false);
     GLuint x_i16_2d(int rows, int cols, XFormat proj);
-    GLuint x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow);
+    GLuint x_q8_pair_logits_k1_2d(int rows, int cols, bool wrow, bool bias = false);
     GLuint x_q8_pair_swiglu_2d(int rows, int cols, bool wrow = false, int hs = 0);
     GLuint x_i4_pair_swiglu_2d(int rows, int cols, int hs = 0, bool fmt4 = false);
     GLuint x_q8_add_pair_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool bias = false);
