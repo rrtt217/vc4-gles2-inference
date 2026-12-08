@@ -346,23 +346,38 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
         // interleaved without a second build.
         const char* v = getenv("Q8AP_INLINE");
         const bool inl = !(v && strcmp(v, "0") == 0);
-        // rf is the base's format and res_fmt_ the store's; both belong in the
-        // key, and the fast path only applies when all three coincide.
-        KMatvec s = kg_q8_add_pair(rows, cols, wrow, bias);
-        s.act = xf;
-        s.res = rf;
-        s.out = res_fmt_;
-        s.inline_decode = inl;
-        s.strip = mv_strip_k();
-        s.lean = mv_lean();
-        std::string key = "xq8ap_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
-                          (wrow ? "_wr" : "") + (bias ? "_b" : "") +
-                          (res_fmt_ == XFormat::I16_2
-                               ? std::string()
-                               : std::string("_") + x_format_name(res_fmt_)) +
-                          (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = mv_strip_k();
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x51000001ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)xf);
+        k = key64(k, (uint64_t)(uint32_t)rf);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)bias);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8ap_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(xf) + "_" + x_format_name(rf) + (inl ? "" : "_gen") +
+                       (wrow ? "_wr" : "") + (bias ? "_b" : "") +
+                       (res_fmt_ == XFormat::I16_2
+                            ? std::string()
+                            : std::string("_") + x_format_name(res_fmt_)) +
+                       (lean ? "_lean" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_add_pair(rows, cols, wrow, bias);
+                s.act = xf;
+                s.res = rf;
+                s.out = res_fmt_;
+                s.inline_decode = inl;
+                s.strip = strip;
+                s.lean = lean;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
@@ -652,7 +667,18 @@ GLuint GPU::x_v_row(int n, bool stats_batched){
                       ::att_v(c, act_fmt_));
 }
 
-GLuint GPU::x_prob(){ return x_prog("xpr", att_prob(att_cfg())); }
+GLuint GPU::x_prob(){
+        AttnConfig c = att_cfg();
+        uint64_t k = key64(0x51000005ull, att_cfg_epoch_);
+        k = key64(k, (uint64_t)c.causal);
+        k = key64(k, (uint64_t)c.rope_none);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.texels);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
+        k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
+        return x_prog_cached(k,
+            []{ return std::string("xpr"); },
+            [&]{ return att_prob(c); });
+}
 
 GLuint GPU::x_top2_fast(int rows, int chunk){
         return x_prog("xt2f_" + to_string(rows) + "_" + to_string(chunk) + "_" +
@@ -667,28 +693,28 @@ GLuint GPU::x_top2(int rows, int chunk){
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
-        KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
-        s.act = act_fmt_;
-        s.strip = mv_strip_k();
-        s.lean = mv_lean();
-        std::string key = "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (s.lean ? "_lean" : "");
-        // PROG_CACHE=1 (probe): a vocabulary head is one shape repeated over
-        // every tile (only the last tile is short), yet each call regenerates
-        // the full GLSL text and re-hashes it in x_prog.  The key names the
-        // text, so a hit is the same program object.  Off by default.
-        static const bool cache_on = env_flag("PROG_CACHE") &&
-                                     !env_set("GLSL_OVERRIDE") && !env_set("GLSL_DUMP");
-        std::string ckey = key;
-        if (s.strip > 1) ckey += "_k" + to_string(s.strip);   // mv_gen_hard's suffix
-        if (cache_on) {
-                auto c = prog_cache_.find(ckey);
-                if (c != prog_cache_.end()) return c->second;
-        }
-        GLuint p = x_prog(key, mv_gen_hard(s, key));
-        if (cache_on) prog_cache_[ckey] = p;
-        return p;
+        (void)env_flag("PROG_CACHE");   // retired probe: x_prog_cached is always on
+        const int strip = mv_strip_k();
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x51000002ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                       (lean ? "_lean" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
+                s.act = act_fmt_;
+                s.strip = strip;
+                s.lean = lean;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_q8_triple_logits(int rows, int cols, bool wrow){
@@ -721,26 +747,52 @@ GLuint GPU::x_q8_triple_logits_k1(int rows, int cols){
 }
 
 GLuint GPU::x_q8_pair_logits_k1(int rows, int cols, bool wrow, bool bias){
-        KMatvec s = kg_q8_pair_logits(rows, cols, wrow, bias);
-        s.act = act_fmt_;
-        s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
-        s.lean = mv_lean();
-        std::string key = "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (bias ? "_b" : "") + (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x51000003ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)bias);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8pl1_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                       (bias ? "_b" : "") + (lean ? "_lean" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_pair_logits(rows, cols, wrow, bias);
+                s.act = act_fmt_;
+                s.strip = 1;   // pinned: the qkv front keeps its K=1 text and pins
+                s.lean = lean;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_q8_pair_swish_bias(int rows, int cols, bool wrow, bool batched_y){
-        KMatvec s = kg_q8_pair_swish_bias(rows, cols, wrow);
-        s.act = act_fmt_;
-        s.strip = mv_strip_k();
-        s.lean = mv_lean();
-        s.batched_y = batched_y;
-        std::string key = "xq8psb_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (s.lean ? "_lean" : "") + (batched_y ? "_2d" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = mv_strip_k();
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x51000004ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)batched_y);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8psb_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                       (lean ? "_lean" : "") + (batched_y ? "_2d" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_pair_swish_bias(rows, cols, wrow);
+                s.act = act_fmt_;
+                s.strip = strip;
+                s.lean = lean;
+                s.batched_y = batched_y;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 // The FFN_MERGE families: two chunk loops in one main each, so the emitter has

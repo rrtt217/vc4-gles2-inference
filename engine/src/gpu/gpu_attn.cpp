@@ -1289,7 +1289,8 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
             scores_batch_ = make_target(att_seq_ / 2, att_heads_ * n);
         GLuint p = x_score_batch(n, q_tex != 0);
         bind_fbo(scores_batch_.fbo);
-        viewport(0, 0, att_seq_ / 2, att_heads_ * n);
+        const int w = std::min(att_seq_ / 2, (pos0 + n + 1) / 2);
+        viewport(0, 0, w, att_heads_ * n);
         use_program(p);
         bind_tex(0, q_tex ? q_tex : qrot_batch_.tex);
         set_sampler(p, "Q", 0);
