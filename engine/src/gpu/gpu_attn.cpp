@@ -1420,14 +1420,16 @@ void GPU::att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n){
                 p = (qkv.type == WeightType::T3)
                   ? x_t3_pair_2d(qkv, wr_pair)
                   : x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
-        } else if (qkv.type == WeightType::INT4) {
-                p = x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4);
-        } else if (qkv.type == WeightType::INT8) {
-                p = x_q8_2d(qkv.rows, qkv.cols, wr);
-        } else if (qkv.type == WeightType::T3) {
-                p = x_t3_2d(qkv, wr);
         } else {
-                wf_no_kernel("att_qkv_draw_2d", qkv.type);
+                switch (qkv.type) {
+                    case WeightType::INT4: p = x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4); break;
+                    case WeightType::INT8: p = x_q8_2d(qkv.rows, qkv.cols, wr); break;
+                    case WeightType::T3:   p = x_t3_2d(qkv, wr); break;
+                    case WeightType::INT6:
+                    case WeightType::INT16:
+                        wf_no_kernel("att_qkv_draw_2d", qkv.type);
+                        break;
+                }
         }
         bind_fbo(p2d_qkv_.fbo);
         use_program(p);

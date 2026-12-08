@@ -53,76 +53,84 @@ std::vector<uint8_t> x_pack(const float* values, int count, XFormat f) {
     std::vector<uint8_t> out((size_t)texels * 4, 0);
     for (int t = 0; t < texels; ++t) {
         uint8_t* p = out.data() + (size_t)t * 4;
-        if (f == XFormat::I16_1) {
-            const int16_t q = quantize_act(values[t]);
-            p[0] = (uint8_t)((uint16_t)q >> 8);
-            p[1] = (uint8_t)q;
-            p[2] = 0;
-            p[3] = 255;
-        } else if (f == XFormat::I24_1) {
-            // offset-binary int24: u = clamp(v*256) + 2^23, big-endian in g,b,a
-            // (the top byte stays 0, which keeps the decode a plain float).
-            long q = lrintf(values[t] * 256.0f);
-            q = std::max(-8388608L, std::min(8388607L, q)) + 8388608L;
-            p[0] = 0;
-            p[1] = (uint8_t)((q >> 16) & 0xFF);
-            p[2] = (uint8_t)((q >> 8) & 0xFF);
-            p[3] = (uint8_t)(q & 0xFF);
-        } else if (f == XFormat::F32) {
-            // IEEE-754 bits, big-endian in rgba.  No grid, no clamp, no scale.
-            uint32_t u = 0;
-            const float v = values[t];
-            memcpy(&u, &v, 4);
-            p[0] = (uint8_t)(u >> 24);
-            p[1] = (uint8_t)(u >> 16);
-            p[2] = (uint8_t)(u >> 8);
-            p[3] = (uint8_t)u;
-        } else if (f == XFormat::BF16) {
-            // Two bfloat16 values a texel, round-to-nearest-even: the top 16
-            // bits of the float after adding 0x7FFF + the bit that makes ties
-            // even.  Matches x_bf16i in the GLSL below, so a host-packed row and
-            // a shader-written row decode the same way.
-            for (int k = 0; k < 2; ++k) {
-                const int i = 2 * t + k;
+        switch (f) {
+            case XFormat::I16_1: {
+                const int16_t q = quantize_act(values[t]);
+                p[0] = (uint8_t)((uint16_t)q >> 8);
+                p[1] = (uint8_t)q;
+                p[2] = 0;
+                p[3] = 255;
+                break;
+            }
+            case XFormat::I24_1: {
+                // offset-binary int24: u = clamp(v*256) + 2^23, big-endian in g,b,a
+                // (the top byte stays 0, which keeps the decode a plain float).
+                long q = lrintf(values[t] * 256.0f);
+                q = std::max(-8388608L, std::min(8388607L, q)) + 8388608L;
+                p[0] = 0;
+                p[1] = (uint8_t)((q >> 16) & 0xFF);
+                p[2] = (uint8_t)((q >> 8) & 0xFF);
+                p[3] = (uint8_t)(q & 0xFF);
+                break;
+            }
+            case XFormat::F32: {
+                // IEEE-754 bits, big-endian in rgba.  No grid, no clamp, no scale.
                 uint32_t u = 0;
-                if (i < count) memcpy(&u, &values[i], 4);
-                const uint32_t r = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-                p[2 * k] = (uint8_t)(r >> 8);
-                p[2 * k + 1] = (uint8_t)(r & 0xFF);
+                const float v = values[t];
+                memcpy(&u, &v, 4);
+                p[0] = (uint8_t)(u >> 24);
+                p[1] = (uint8_t)(u >> 16);
+                p[2] = (uint8_t)(u >> 8);
+                p[3] = (uint8_t)u;
+                break;
             }
-        } else if (f == XFormat::S24_1) {
-            // Played on a value a texel, 1/4096: the sum form's step.  Nothing
-            // host-packs a sum today (the rms partial sums are written by the
-            // shader), and it is here because "a format has every row of the
-            // contract" is the rule -- the alternative is this function silently
-            // returning I8_4 bytes, which is what it did before.
-            long q = lrintf(values[t] * 4096.0f);
-            q = std::max(0L, std::min(16777215L, q + 8388608L));
-            p[0] = (uint8_t)((q >> 24) & 0xFF);
-            p[1] = (uint8_t)((q >> 16) & 0xFF);
-            p[2] = (uint8_t)((q >> 8) & 0xFF);
-            p[3] = (uint8_t)(q & 0xFF);
-        } else if (f == XFormat::I16_2) {
-            const int16_t q0 = quantize_act(values[2 * t]);
-            const int16_t q1 = 2 * t + 1 < count ? quantize_act(values[2 * t + 1]) : 0;
-            p[0] = (uint8_t)((uint16_t)q0 >> 8);
-            p[1] = (uint8_t)q0;
-            p[2] = (uint8_t)((uint16_t)q1 >> 8);
-            p[3] = (uint8_t)q1;
-        } else if (f == XFormat::I8_4) {
-            for (int k = 0; k < 4; ++k) {
-                const int i = 4 * t + k;
-                int q = i < count ? (int)lrintf(values[i] * 16.0f) : 0;
-                q = std::max(-127, std::min(127, q));
-                p[k] = (uint8_t)(q + 128);
+            case XFormat::BF16: {
+                // Two bfloat16 values a texel, round-to-nearest-even: the top 16
+                // bits of the float after adding 0x7FFF + the bit that makes ties
+                // even.  Matches x_bf16i in the GLSL below, so a host-packed row and
+                // a shader-written row decode the same way.
+                for (int k = 0; k < 2; ++k) {
+                    const int i = 2 * t + k;
+                    uint32_t u = 0;
+                    if (i < count) memcpy(&u, &values[i], 4);
+                    const uint32_t r = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+                    p[2 * k] = (uint8_t)(r >> 8);
+                    p[2 * k + 1] = (uint8_t)(r & 0xFF);
+                }
+                break;
             }
-        } else {
-            // An explicit stop, not a default: `else` meant `I8_4` and a format
-            // the packer did not know wrote 8-bit bytes that every reader then
-            // decoded as its own -- the one failure mode this API exists to
-            // make impossible.  The contract in xformat.h is the list.
-            fprintf(stderr, "x_pack: %s has no host pack\n", x_format_name(f));
-            abort();
+            case XFormat::S24_1: {
+                // Played on a value a texel, 1/4096: the sum form's step.  Nothing
+                // host-packs a sum today (the rms partial sums are written by the
+                // shader), and it is here because "a format has every row of the
+                // contract" is the rule -- the alternative is this function silently
+                // returning I8_4 bytes, which is what it did before.
+                long q = lrintf(values[t] * 4096.0f);
+                q = std::max(0L, std::min(16777215L, q + 8388608L));
+                p[0] = (uint8_t)((q >> 24) & 0xFF);
+                p[1] = (uint8_t)((q >> 16) & 0xFF);
+                p[2] = (uint8_t)((q >> 8) & 0xFF);
+                p[3] = (uint8_t)(q & 0xFF);
+                break;
+            }
+            case XFormat::I16_2: {
+                const int16_t q0 = quantize_act(values[2 * t]);
+                const int16_t q1 = 2 * t + 1 < count ? quantize_act(values[2 * t + 1]) : 0;
+                p[0] = (uint8_t)((uint16_t)q0 >> 8);
+                p[1] = (uint8_t)q0;
+                p[2] = (uint8_t)((uint16_t)q1 >> 8);
+                p[3] = (uint8_t)q1;
+                break;
+            }
+            case XFormat::I8_4: {
+                for (int k = 0; k < 4; ++k) {
+                    const int i = 4 * t + k;
+                    int q = i < count ? (int)lrintf(values[i] * 16.0f) : 0;
+                    q = std::max(-127, std::min(127, q));
+                    p[k] = (uint8_t)(q + 128);
+                }
+                break;
+            }
         }
     }
     return out;
