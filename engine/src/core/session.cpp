@@ -3181,6 +3181,8 @@ void Session::encdec_encode(const vector<int>& src) {
         cd_n_ = n;
         const float s = m.enc_scale_embed ? sqrtf((float)m.dim) : 1.0f;
         const int E = m.enc_layers, D = m.dim, F = m.enc_ffn;
+        ProgressScope enc_prog("encode", (uint64_t)(E + m.layers), "lay");
+        uint64_t prog_done = 0;
         // The embedding plus the position table, on the host: this block adds
         // its positions to the embedding rather than rotating q/k, so there is
         // no kernel to add them later.
@@ -3266,6 +3268,7 @@ void Session::encdec_encode(const vector<int>& src) {
                         gpu_.ln_apply_2d(gpu_.ln_r1_.tex, gpu_.enc_rows_.enc_ln2[l],
                                          gpu_.enc_rows_.enc_ln2b[l], gpu_.enc_h_batch_, n);
                         lap.mark("encLN2Apply", l);
+                        enc_prog.set(++prog_done);
                 }
         } else for (int l = 0; l < E; ++l) {
                 gpu_.set_qkv_bias(gpu_.enc_rows_.enc_qkv_b[l]);
@@ -3539,6 +3542,7 @@ void Session::encdec_encode(const vector<int>& src) {
                         }
                 }
                 lap.mark("encFFN", l);
+                enc_prog.set(++prog_done);
                 }
         }
         // The encoder output and each decoder layer's cross K/V, read back once.
@@ -3636,6 +3640,7 @@ void Session::encdec_encode(const vector<int>& src) {
                         }
                 }
                 lap.mark("encCrossKV", l, /*rearm=*/l + 1 < m.layers);
+                enc_prog.set(++prog_done);
         }
         gpu_.set_causal(true);
 }

@@ -238,7 +238,13 @@ int main(int argc, char** argv) {
             else if (reps == 1 && max_gen <= 1) app.gpu.cpu_prof_decode_begin();
             int tok = app.model.decoder_start_id;
             for (int i = 0; i < max_gen; ++i) {
-                    vector<float> lg = session.encdec_step(tok, i);
+                    vector<float> lg;
+                    if (i == 0 && rep == 0) {
+                            ProgressScope dec_sh("shaders", "prg");
+                            lg = session.encdec_step(tok, i);
+                    } else {
+                            lg = session.encdec_step(tok, i);
+                    }
                     if (reps == 1 && i == 0 && max_gen > 1) app.gpu.cpu_prof_decode_begin();
                     if (lg.empty()) { fprintf(stderr, "encdec: no logits at %d\n", i); break; }
                     int best = 0;

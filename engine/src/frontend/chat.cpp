@@ -1115,7 +1115,13 @@ void Chat::run_encdec_turn(const std::string& user) {
     bool hit_eos = false;
     for (int i = 0; i < max_gen; ++i) {
         if (g_stop) { tt.cut = "decode"; app.gpu.sync(); break; }
-        vector<float> lg = session.encdec_step(tok, i);
+        vector<float> lg;
+        if (i == 0) {
+            ProgressScope dec_sh("shaders", "prg");
+            lg = session.encdec_step(tok, i);
+        } else {
+            lg = session.encdec_step(tok, i);
+        }
         if (lg.empty()) {
             fprintf(stderr, "encdec: no logits at %d\n", i);
             break;
