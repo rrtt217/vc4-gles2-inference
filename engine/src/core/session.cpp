@@ -3665,7 +3665,8 @@ vector<float> Session::encdec_step(int token, int pos) {
                 lap.mark("decW2", l);
                 h = gpu_.ln_q16(dec_fused ? gpu_.cd_d().tex : gpu_.cd_c().tex,
                                 gpu_.enc_rows_.ln3[l],
-                                gpu_.enc_rows_.ln3b[l], gpu_.cd_d(), m.rms_eps,
+                                gpu_.enc_rows_.ln3b[l],
+                                dec_fused ? gpu_.cd_c() : gpu_.cd_d(), m.rms_eps,
                                 "dec", l, 3, pos);
                 const bool disarm_for_logits = (l + 1 == m.layers) && env_set("LOGITS_PERFCNT");
                 lap.mark("decLN3", l, /*rearm=*/!disarm_for_logits);

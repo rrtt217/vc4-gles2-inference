@@ -1186,12 +1186,9 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         uniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
         uniform1f(uloc(p, "ws"), m.scale);
         setup_attrib(p);
-        // VC4's 1024-fragment draw cap: a batch of n rows shrinks the strip so
-        // width*n stays inside it (the RWKV chunked path's rule).  On a
-        // finish-per-draw backend the draws are serial anyway, so the cap is
-        // the board's correctness bound, not a performance choice.
-        int strip = std::min(kDrawCap, m.rows);
-        if (needs_finish()) strip = std::max(1, std::min(strip, kDrawCap / n));
+        // VC4's 1024-fragment draw cap is width-only (probes/prefill2d_probe),
+        // so rows up to kDrawCap fit in a single height-n draw.
+        const int strip = std::min(kDrawCap, m.rows);
         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                 const int w = std::min(std::max(1, strip), m.rows - x0);
                 viewport(x0, 0, w, n);
