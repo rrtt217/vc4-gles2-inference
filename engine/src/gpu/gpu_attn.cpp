@@ -314,7 +314,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
 
     }
 
-void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple){
+bool GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple, GLuint bias){
         CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair)) {
             const bool wr = qkv.has_row_scale();
@@ -332,6 +332,9 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
                 exit(2);
             }
             triple = triple && triple_ok;
+            const bool fold_bias = bias != 0 && qkv.type == WeightType::INT8 && !triple &&
+                                   act_fmt_ == XFormat::I16_2 && (qkv.cols % 4) == 0 &&
+                                   qkv.rows >= 2;
             const int pairs = (qkv.rows + 1) / 2;
             const int triples = (qkv.rows + 2) / 3;
             // A t3 qkv holds both rows of the pair in one texel, so its
@@ -345,7 +348,7 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
                 } else if (triple) {
                     p = x_q8_triple_logits_k1(qkv.rows, qkv.cols);
                 } else {
-                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
+                    p = x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr, fold_bias);
                 }
             }
             bind_fbo(dst.fbo);
@@ -370,34 +373,34 @@ void GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
             bind_tex(1, x); set_sampler(p, "X", 1);
             uniform1f(uloc(p, "ws"), qkv.scale);
             if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
+            if (fold_bias) { bind_tex(3, bias); set_sampler(p, "B", 3); }
             setup_attrib(p);
             draw_tri();
             // The state belongs to this draw alone: every other pass draws into
             // a colour-only target, and leaving the test on across the block
             // would make the driver store a depth plane nothing writes.
             if (triple) glDisable(GL_DEPTH_TEST);
+            return fold_bias;
         } else {
             att_qkv_unpaired_ = true;
             matvec_to_row(qkv, x, dst, row);
+            return false;
         }
 }
 
-void GPU::att_qkv_draw(const Mat& qkv, GLuint x){
-        att_qkv_draw_to(qkv, x, qkv_target_, 0, att_qkv_triple_);
+void GPU::att_qkv_draw(const Mat& qkv, GLuint x, Target* dst_override){
+        Target& dst = dst_override ? *dst_override : qkv_target_;
+        const bool folded = att_qkv_draw_to(qkv, x, dst, 0,
+                                            dst_override ? false : att_qkv_triple_,
+                                            att_qkv_bias_);
         // v5: a block whose projection carries a bias (Marian biases q/k/v
-        // separately).  The add writes into a second target and the two swap, so
-        // kv_rope_write and att_qrot_stage keep reading `qkv_target_` and none of
-        // their text moves -- the same "flag, not a new kernel" rule the causal
-        // and rope switches follow.
-        if (att_qkv_bias_) {
-                // In and out are the qkv target's own layout, not res: the
-                // rope/score/KV readers decode q16 pairs from this texture, and
-                // the bias is uploaded in the same one (upload_v5_rows).  It
-                // used to be bias_add_wide (res on both sides), which was only
-                // right while ACT, RES and the pair layout were all x16_2.
-                bias_add_f(qkv_target_.tex, att_qkv_bias_, qkv_biased_, 3 * att_dim_,
+        // separately).  When Q8PairLogits folds the bias directly, no second
+        // pass is needed; otherwise add into a second target and swap.
+        if (att_qkv_bias_ && !folded) {
+                bias_add_f(dst.tex, att_qkv_bias_, qkv_biased_,
+                           dst_override ? qkv.rows : 3 * att_dim_,
                            qkv_fmt(), qkv_fmt());
-                std::swap(qkv_target_, qkv_biased_);
+                std::swap(dst, qkv_biased_);
         }
 }
 
@@ -412,16 +415,13 @@ void GPU::alloc_qkv_batch(){
 }
 
 void GPU::att_qkv_batch(const Mat& qkv, GLuint x, int row){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         alloc_qkv_batch();
         // The batch plane is the pair layout whatever the decode path does:
         // its readers take the row from gl_FragCoord.y and there is one draw a
         // position, so a third lane there would be a second mechanism.
-        att_qkv_draw_to(qkv, x, qkv_batch_, row, false);
-        if (att_qkv_bias_) {
-                // The same rounding chain as att_qkv_draw: projection into the
-                // plane row, then this bias pass into the second plane row.  It
-                // is two draws an input, as before -- what the batch changes is
-                // who reads the result (the score and KV passes, by row).
+        const bool folded = att_qkv_draw_to(qkv, x, qkv_batch_, row, false, att_qkv_bias_);
+        if (att_qkv_bias_ && !folded) {
                 bias_add_f_row(qkv_batch_.tex, att_qkv_bias_, qkv_bias_batch_,
                                3 * att_dim_, qkv_fmt(), qkv_fmt(), row);
                 enc_qkv_src_ = qkv_bias_batch_.tex;
@@ -439,6 +439,7 @@ bool GPU::enc_front_batch_ok() const{
 }
 
 void GPU::kv_write_batch(int layer, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (!enc_front_batch_ok() || n <= 0 || enc_qkv_src_ == 0) return;
         GLuint p = x_kv_batch(n);
         bind_fbo(kv_part(layer, 0).fbo);
@@ -542,8 +543,17 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // same per-row q16 integers the 24-bit writer produced (x_st2q applies
         // the identical round/clamp), so the rope/qk-norm/qrot readers see the
         // same values.
-        att_qkv_draw(qkv, x);
-        if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x); });
+        const bool use_cross_q = !stage_kv && qkv.rows == att_dim_ &&
+                                 att_rope_none_ && !att_qk_norm_ && !env_flag("QROT_COPY");
+        Target* q_dst = nullptr;
+        if (use_cross_q) {
+            const int cw = att_qkv_pair_ ? (att_dim_ + 1) / 2 : att_dim_;
+            if (cross_q_target_.tex == 0 || cross_q_target_.w != cw || cross_q_target_.h != 1)
+                cross_q_target_ = make_target(cw, 1);
+            q_dst = &cross_q_target_;
+        }
+        att_qkv_draw(qkv, x, q_dst);
+        if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, q_dst); });
         att_finish();
         lap("qkv");
         // QKV_DUMP: exact per-row q16 values of the matvec output, layout-agnostic
@@ -568,7 +578,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         if (stage_kv && attn_dup("rope"))
             dup_price("rope", [&]{ kv_rope_write(layer, pos); });
         lap("rope");
-        att_scores(layer, pos, kv);
+        att_scores(layer, pos, kv, q_dst);
         lap("scores");
         att_stats(pos);
         if (attn_dup("stats")) dup_price("stats", [&]{ att_stats(pos); });
@@ -613,7 +623,7 @@ void GPU::kv_vscale(int layer, int pos){
         att_finish();
 }
 
-void GPU::att_scores(int layer, int pos, GLuint kv){
+void GPU::att_scores(int layer, int pos, GLuint kv, const Target* q_override){
         // The q16 score-pair layout requires the hoisted q path; ATTN_HOIST=0
         // was removed with the kernel it selected (see att_score).
         const bool sprof = env_set("LAYER_PROFILE");
@@ -711,11 +721,11 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
             // [k*seg, (k+1)*seg); the shader's own SEGK/SEG put the causal test
             // and the fetch on the global index, so the union of the draws is
             // the same work the single draw did.
+            const Target& qsrc = q_override ? *q_override : qkv_target_;
             for (int k = 0; k < att_nseg_; ++k) {
                 // Only the self-attention's projection is wider than dim/2;
-                // the cross one can reuse the shipped score text.
-                const bool q_plane = q_direct && (
-                                                  qkv_target_.w != att_dim_ / 2);
+                // the cross one uses cross_q_target_ (dim/2) and reuses the shipped score text.
+                const bool q_plane = q_direct && (qsrc.w != att_dim_ / 2);
                 GLuint p;
                 { AttnKeyScope ks(this); p = x_score(k, q_plane); }
                 // The last slice can be shorter than `seg` when the window does
@@ -726,7 +736,7 @@ void GPU::att_scores(int layer, int pos, GLuint kv){
                 bind_fbo(score_parts_[k].fbo);
                 viewport(0, 0, (rows + 1) / 2, att_heads_);
                 use_program(p);
-                bind_tex(0, q_direct ? qkv_target_.tex : qrot_target_.tex);
+                bind_tex(0, q_direct ? qsrc.tex : qrot_target_.tex);
                 set_sampler(p, "Q", 0);
                 bind_tex(1, (kv && k == 0) ? kv : kv_part(layer, k).tex);
                 set_sampler(p, "KV", 1);
@@ -1167,6 +1177,7 @@ void GPU::alloc_enc_h_batch(){
 }
 
 void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
+        CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (n <= 0 || m.rows <= 0 || xb == 0) return;
         const bool wrow = wf(m.type).wrow && wf_can(m.type, WStage::Batch) && m.has_row_scale();
         const GLuint p = x_q8_batch(m.rows, m.cols, wrow);
@@ -1183,12 +1194,9 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
         uniform1f(uloc(p, "xw"), (float)x_texels(m.cols, act_fmt_));
         uniform1f(uloc(p, "ws"), m.scale);
         setup_attrib(p);
-        // VC4's 1024-fragment draw cap: a batch of n rows shrinks the strip so
-        // width*n stays inside it (the RWKV chunked path's rule).  On a
-        // finish-per-draw backend the draws are serial anyway, so the cap is
-        // the board's correctness bound, not a performance choice.
-        int strip = std::min(kDrawCap, m.rows);
-        if (needs_finish()) strip = std::max(1, std::min(strip, kDrawCap / n));
+        // VC4's 1024-fragment draw cap is width-only (probes/prefill2d_probe),
+        // so rows up to kDrawCap fit in a single height-n draw.
+        const int strip = std::min(kDrawCap, m.rows);
         for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
                 const int w = std::min(std::max(1, strip), m.rows - x0);
                 viewport(x0, 0, w, n);
@@ -1198,6 +1206,7 @@ void GPU::cross_matvec_batch(const Mat& m, GLuint xb, int n, Target& out){
 }
 
 void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuint bias){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (layer < 0 || (size_t)layer >= cross_kv_.size() || cross_kv_[layer].tex == 0 ||
             proj == 0 || n <= 0) return;
         const int half = kv_.texels / 2;
@@ -1224,6 +1233,7 @@ void GPU::cross_kv_store_batch(int layer, GLuint proj, int n, bool v_half, GLuin
 // K at x=0, V at x=kv_dim/2 -- so one draw is one half of one position's row, and
 // the kernel is the attention's own KV encoder (same grid, so nothing can drift).
 void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (layer < 0 || (size_t)layer >= cross_kv_.size() || cross_kv_[layer].tex == 0) return;
         const int half = kv_.texels / 2;
         GLuint p = x_prog(string("xkv_") + (v_half ? "v" : "k") + "_" +
@@ -1242,6 +1252,7 @@ void GPU::cross_kv_store(int layer, GLuint x, int b, bool v_half, GLuint bias){
 }
 
 void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (scores_batch_.tex == 0 || scores_batch_.w != att_seq_ / 2 ||
             scores_batch_.h != att_heads_ * n)
             scores_batch_ = make_target(att_seq_ / 2, att_heads_ * n);
@@ -1264,6 +1275,7 @@ void GPU::att_scores_batch(int layer, int pos0, int n, GLuint q_tex){
 }
 
 void GPU::att_stats_row(int pos, int b, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         GLuint p = x_stats_row(n);
         bind_fbo(att_stats_.fbo);
         viewport(0, 0, att_heads_, 1);
@@ -1289,6 +1301,7 @@ void GPU::alloc_stats_batch(){
 }
 
 void GPU::att_stats_batch(int pos, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (n <= 0) return;
         alloc_stats_batch();
         GLuint p = x_stats_batch(n);
@@ -1310,6 +1323,7 @@ void GPU::alloc_enc_ctx(){
 }
 
 void GPU::att_v_batch(int layer, int pos, int n){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (n <= 0) return;
         alloc_enc_ctx();
         GLuint p = x_v_batch(n);
@@ -1333,6 +1347,7 @@ void GPU::att_v_batch(int layer, int pos, int n){
 }
 
 void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         GLuint p = x_v_row(n, stats_batched);
         bind_fbo(att_out_.fbo);
         viewport(0, 0, att_out_.w, 1);

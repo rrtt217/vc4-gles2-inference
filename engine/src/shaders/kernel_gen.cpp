@@ -304,6 +304,7 @@ struct Emit {
         if (!s.lean || s.act != XFormat::I16_2 || !s.inline_decode) return false;
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias:
             case KFamily::Q8TripleLogits:
             case KFamily::Q8PairFused:
                 return true;
@@ -364,6 +365,7 @@ struct Emit {
         out += "float g=0.0;";
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias:
             case KFamily::Q8PairSwiglu:
                 out += "float wt0=" + row_coord("r0") + ",wt1=" + row_coord("r1") + ";";
                 break;
@@ -402,6 +404,7 @@ struct Emit {
     const char* const* accs() const {
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias:
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate:
             case KFamily::Q4FfnMulgate:
@@ -441,6 +444,7 @@ struct Emit {
     int nacc() const {
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias:
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate:
             case KFamily::Q4FfnMulgate:
@@ -1171,7 +1175,8 @@ struct Emit {
 
     string body(int k) const {
         switch (s.family) {
-            case KFamily::Q8PairLogits: return body_pair_logits(k);
+            case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias: return body_pair_logits(k);
             case KFamily::Q8TripleLogits: return body_triple_logits(k);
             case KFamily::Q8FfnMulgate: return body_q8_ffn_mulgate(k);
             case KFamily::I16FfnMulgate: return body_i16_mulgate(k);
@@ -1358,8 +1363,15 @@ struct Emit {
             case KFamily::Q8PairLogits:
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
+                if (s.bias)
+                    return "precision highp float;uniform sampler2D W,X,B;uniform float ws;" + WD +
+                           batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
                 return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
                        batched_y_prelude() + kDec16A + kDec16B + kEnc16Mul;
+            case KFamily::Q8PairSwishBias:
+                return "precision highp float;" + poly_src() +
+                       "uniform sampler2D W,X,B;uniform float ws;" + WD +
+                       batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
             case KFamily::Q8TripleLogits:
                 // The third lane needs the fragment-depth extension, and the
                 // directive has to precede every other token, so it is the
@@ -1520,10 +1532,23 @@ struct Emit {
 
     string prologue() const {
         switch (s.family) {
-            case KFamily::Q8PairLogits:
+            case KFamily::Q8PairLogits: {
+                const string rw = to_string((s.rows + 1) / 2);
                 return string("void main(){") + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
-                       (s.wrow ? "vec2 s=wsr2(r0);" : "");
+                       (s.wrow ? "vec2 s=wsr2(r0);" : "") +
+                       (s.bias ? "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw +
+                                 "),0.5));float b0=dA(bt),b1=dB(bt);" : "");
+            }
+            case KFamily::Q8PairSwishBias: {
+                const string rw = to_string((s.rows + 1) / 2);
+                return string("void main(){") + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;"
+                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
+                       (s.wrow ? "vec2 s=wsr2(r0);" : "") +
+                       "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw +
+                       "),0.5));float b0=dA(bt),b1=dB(bt);";
+            }
             case KFamily::Q8TripleLogits:
                 // Three whole rows per fragment; the pass draws ceil(rows/3)
                 // fragments, so a tile whose row count does not divide by 3 has
@@ -1647,11 +1672,29 @@ struct Emit {
                 const string SC1 = s.wrow ? "s.y" : "ws";
                 if (s.act != XFormat::I16_2)
                     return "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
+                if (s.bias) {
+                    const string A0 = lean_body() ? "(s0-128.0*xsum)*" + SC0 : "s0*" + SC0;
+                    const string A1 = lean_body() ? "(s1-128.0*xsum)*" + SC1 : "s1*" + SC1;
+                    return "vec2 p1=enc16(" + A0 + "+b0),p2=enc16(" + A1 + "+b1);"
+                           "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
+                }
                 if (lean_body())
                     return "vec2 p1=enc16(s0-128.0*xsum," + SC0 + "),"
                            "p2=enc16(s1-128.0*xsum," + SC1 + ");"
                            "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 return "vec2 p1=enc16(s0," + SC0 + "),p2=enc16(s1," + SC1 + ");"
+                       "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
+            }
+            case KFamily::Q8PairSwishBias: {
+                const string SC0 = s.wrow ? "s.x" : "ws";
+                const string SC1 = s.wrow ? "s.y" : "ws";
+                const string A0 = lean_body() ? "(s0-128.0*xsum)*" + SC0 : "s0*" + SC0;
+                const string A1 = lean_body() ? "(s1-128.0*xsum)*" + SC1 : "s1*" + SC1;
+                return "float v0=(" + A0 + "+b0)*0.00390625;"
+                       "float v1=(" + A1 + "+b1)*0.00390625;"
+                       "float y0=v0/(1.0+" + EXP("-v0") + ");"
+                       "float y1=(r0+1<" + ROWS + ")?v1/(1.0+" + EXP("-v1") + "):0.0;"
+                       "vec2 p1=enc16(y0*256.0),p2=enc16(y1*256.0);"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
             }
             case KFamily::Q8TripleLogits: {
@@ -2012,6 +2055,7 @@ bool kg_supported_impl(const KMatvec& s) {
         if (s.act != XFormat::I16_2 || !s.inline_decode) return false;
         switch (s.family) {
             case KFamily::Q8PairLogits:
+            case KFamily::Q8PairSwishBias:
             case KFamily::Q8SingleRow:
             case KFamily::Q8PairFused:
             case KFamily::Q4Row4:
@@ -2086,7 +2130,14 @@ bool kg_supported_impl(const KMatvec& s) {
             // vocabulary tile is odd (void1 259, opus/minecraft 489).
             return s.weight == KWeightCodec::Q8 &&
                    s.cols % 4 == 0 && s.rows >= 2 &&
-                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.bias &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
+                   (!s.bias || (s.act == XFormat::I16_2 && s.inline_decode)) &&
+                   s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q8PairSwishBias:
+            return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
+                   s.out == XFormat::I16_2 && s.inline_decode &&
+                   s.cols % 4 == 0 && s.rows >= 2 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8TripleLogits:
             // Three rows a fragment, the pair store unchanged and the third row
@@ -2277,12 +2328,25 @@ bool kg_supported_impl(const KMatvec& s) {
 // either text asks here, so the choice and the emitter cannot disagree.
 bool kg_supported(const KMatvec& s) { return kg_supported_impl(s); }
 
-KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow) {
+KMatvec kg_q8_pair_logits(int rows, int cols, bool wrow, bool bias) {
     KMatvec s;
     s.family = KFamily::Q8PairLogits;
     s.rows = rows;
     s.cols = cols;
     s.wrow = wrow;
+    s.bias = bias;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q8_pair_swish_bias(int rows, int cols, bool wrow) {
+    KMatvec s;
+    s.family = KFamily::Q8PairSwishBias;
+    s.rows = rows;
+    s.cols = cols;
+    s.wrow = wrow;
+    s.bias = true;
     s.rows_per_frag = 2;
     s.pack = KOutPack::Q16Pair;
     return s;

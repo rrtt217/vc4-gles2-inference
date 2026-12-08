@@ -581,7 +581,7 @@ void GPU::layer_finish(const char* skip_env){
             static const bool safe_finish = getenv("LAYER_SAFE_FINISH") != nullptr;
             if (!safe_finish) {
                 string s(skip_env);
-                if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT") skip = true;
+                if (s == "NF_RMS" || s == "NF_MAT" || s == "NF_ATT" || s == "NF_LN") skip = true;
             }
         }
         if (skip) return;

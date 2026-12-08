@@ -2610,82 +2610,86 @@ vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_l
         return lg;
 }
 
-vector<float> Session::step(int token, int pos, bool want_logits){
-        // PROFILE_CPU: one line a step with the split this measurement exists
-        // for -- how much of the wall went into issuing the draws (inside
-        // glDrawArrays) and how much into the family scopes around them.  The
-        // destructor runs on every return path, so no path is missed.
-        struct StepProf {
-                GPU& g; Clock::time_point t0; long d0; unsigned long long n0, f0; int pos;
-                unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS], cf0[GPU::CPU_CATS],
-                                   cg0[GPU::CPU_CATS];
-                long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS], cfc0[GPU::CPU_CATS];
-                unsigned long long g0[GPU::CPU_CATS][GPU::GL_CALLS];
-                StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
-                        n0(gg.cpu_draw_ns_), f0(gg.cpu_finish_ns_), pos(p) {
-                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
-                                s0[c] = gg.cpu_cat_scope_ns_[c];
-                                cd0[c] = gg.cpu_cat_draw_ns_[c];
-                                cc0[c] = gg.cpu_cat_draws_[c];
-                                cl0[c] = gg.cpu_cat_calls_[c];
-                                cf0[c] = gg.cpu_cat_finish_ns_[c];
-                                cfc0[c] = gg.cpu_cat_finish_calls_[c];
-                                cg0[c] = gg.cpu_cat_gl_ns_[c];
-                                for (int k = 0; k < GPU::GL_CALLS; ++k) g0[c][k] = gg.gl_calls_[c][k];
-                        }
+namespace {
+// PROFILE_CPU: one line a step with the split this measurement exists
+// for -- how much of the wall went into issuing the draws (inside
+// glDrawArrays) and how much into the family scopes around them.  The
+// destructor runs on every return path, so no path is missed.
+struct StepProf {
+        GPU& g; Clock::time_point t0; long d0; unsigned long long n0, f0; int pos;
+        unsigned long long s0[GPU::CPU_CATS], cd0[GPU::CPU_CATS], cf0[GPU::CPU_CATS],
+                           cg0[GPU::CPU_CATS];
+        long cc0[GPU::CPU_CATS], cl0[GPU::CPU_CATS], cfc0[GPU::CPU_CATS];
+        unsigned long long g0[GPU::CPU_CATS][GPU::GL_CALLS];
+        StepProf(GPU& gg, int p) : g(gg), t0(Clock::now()), d0(gg.draws()),
+                n0(gg.cpu_draw_ns_), f0(gg.cpu_finish_ns_), pos(p) {
+                for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                        s0[c] = gg.cpu_cat_scope_ns_[c];
+                        cd0[c] = gg.cpu_cat_draw_ns_[c];
+                        cc0[c] = gg.cpu_cat_draws_[c];
+                        cl0[c] = gg.cpu_cat_calls_[c];
+                        cf0[c] = gg.cpu_cat_finish_ns_[c];
+                        cfc0[c] = gg.cpu_cat_finish_calls_[c];
+                        cg0[c] = gg.cpu_cat_gl_ns_[c];
+                        for (int k = 0; k < GPU::GL_CALLS; ++k) g0[c][k] = gg.gl_calls_[c][k];
                 }
-                ~StepProf() {
-                        if (!g.cpu_prof()) return;
-                        const auto now = Clock::now();
-                        const double wall = elapsed_ms(t0, now);
-                        const long d = (long)g.draws() - d0;
-                        const unsigned long long n = g.cpu_draw_ns_ - n0;
-                        unsigned long long s = 0;
-                        for (int c = 0; c < GPU::CPU_CATS; ++c) s += g.cpu_cat_scope_ns_[c] - s0[c];
-                        const unsigned long long f = g.cpu_finish_ns_ - f0;
-                        if (!g.cpu_prof_warm_ && g.cpu_prof_steps_ < 2) {
-                                // The first steps pay the lazy shader compiles;
-                                // their own lines, never averaged in.
-                                cerr << "PROFILE_CPU_COLD pos=" << pos
-                                     << " wall=" << wall << "ms submit=" << (double)s / 1e6
-                                     << "ms draw=" << (double)n / 1e6
-                                     << "ms finish=" << (double)f / 1e6 << "ms\n";
-                                ++g.cpu_prof_steps_;
-                                return;
-                        }
-                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
-                                g.cpu_step_scope_ns_[c] += g.cpu_cat_scope_ns_[c] - s0[c];
-                                g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
-                                g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
-                                g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
-                                for (int k = 0; k < GPU::GL_CALLS; ++k)
-                                        g.cpu_step_gl_calls_[c][k] += g.gl_calls_[c][k] - g0[c][k];
-                        }
+        }
+        ~StepProf() {
+                if (!g.cpu_prof()) return;
+                const auto now = Clock::now();
+                const double wall = elapsed_ms(t0, now);
+                const long d = (long)g.draws() - d0;
+                const unsigned long long n = g.cpu_draw_ns_ - n0;
+                unsigned long long s = 0;
+                for (int c = 0; c < GPU::CPU_CATS; ++c) s += g.cpu_cat_scope_ns_[c] - s0[c];
+                const unsigned long long f = g.cpu_finish_ns_ - f0;
+                if (!g.cpu_prof_warm_ && g.cpu_prof_steps_ < 2) {
+                        // The first steps pay the lazy shader compiles;
+                        // their own lines, never averaged in.
+                        cerr << "PROFILE_CPU_COLD pos=" << pos
+                             << " wall=" << wall << "ms submit=" << (double)s / 1e6
+                             << "ms draw=" << (double)n / 1e6
+                             << "ms finish=" << (double)f / 1e6 << "ms\n";
                         ++g.cpu_prof_steps_;
-                        g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);
-                        g.cpu_step_draw_ns_ += n;
-                        g.cpu_step_draws_ += d;
-                        g.cpu_step_finish_ns_ += f;
-                        for (int c = 0; c < GPU::CPU_CATS; ++c) {
-                                g.cpu_step_cat_finish_ns_[c] += g.cpu_cat_finish_ns_[c] - cf0[c];
-                                g.cpu_step_cat_gl_ns_[c] += g.cpu_cat_gl_ns_[c] - cg0[c];
-                                g.cpu_step_cat_finish_calls_[c] += g.cpu_cat_finish_calls_[c] - cfc0[c];
-                        }
-                        // The per-step counters are for the report; the calls
-                        // accumulator is per category over the whole run, so
-                        // the step table reads it from the cumulative one.
-                        const double submit = (double)s / 1e6;
-                        cerr << "PROFILE_CPU pos=" << pos
-                             << " wall=" << wall << "ms"
-                             << " draw=" << (double)n / 1e6 << "ms"
-                             << " submit=" << submit << "ms"
-                             << " outside=" << (wall - submit) << "ms"
-                             << " (" << (wall > 0 ? 100.0 * (wall - submit) / wall : 0) << "%)"
-                             << " draws=" << d
-                             << " per_draw=" << (d ? (double)n / (double)d / 1e3 : 0.0) << "us"
-                             << "\n";
+                        return;
                 }
-        } sp(gpu_, pos);
+                for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                        g.cpu_step_scope_ns_[c] += g.cpu_cat_scope_ns_[c] - s0[c];
+                        g.cpu_step_scope_calls_[c] += g.cpu_cat_calls_[c] - cl0[c];
+                        g.cpu_step_cat_draw_ns_[c] += g.cpu_cat_draw_ns_[c] - cd0[c];
+                        g.cpu_step_cat_draws_[c] += g.cpu_cat_draws_[c] - cc0[c];
+                        for (int k = 0; k < GPU::GL_CALLS; ++k)
+                                g.cpu_step_gl_calls_[c][k] += g.gl_calls_[c][k] - g0[c][k];
+                }
+                ++g.cpu_prof_steps_;
+                g.cpu_step_wall_ns_ += (unsigned long long)(wall * 1e6);
+                g.cpu_step_draw_ns_ += n;
+                g.cpu_step_draws_ += d;
+                g.cpu_step_finish_ns_ += f;
+                for (int c = 0; c < GPU::CPU_CATS; ++c) {
+                        g.cpu_step_cat_finish_ns_[c] += g.cpu_cat_finish_ns_[c] - cf0[c];
+                        g.cpu_step_cat_gl_ns_[c] += g.cpu_cat_gl_ns_[c] - cg0[c];
+                        g.cpu_step_cat_finish_calls_[c] += g.cpu_cat_finish_calls_[c] - cfc0[c];
+                }
+                // The per-step counters are for the report; the calls
+                // accumulator is per category over the whole run, so
+                // the step table reads it from the cumulative one.
+                const double submit = (double)s / 1e6;
+                cerr << "PROFILE_CPU pos=" << pos
+                     << " wall=" << wall << "ms"
+                     << " draw=" << (double)n / 1e6 << "ms"
+                     << " submit=" << submit << "ms"
+                     << " outside=" << (wall - submit) << "ms"
+                     << " (" << (wall > 0 ? 100.0 * (wall - submit) / wall : 0) << "%)"
+                     << " draws=" << d
+                     << " per_draw=" << (d ? (double)n / (double)d / 1e3 : 0.0) << "us"
+                     << "\n";
+        }
+};
+}
+
+vector<float> Session::step(int token, int pos, bool want_logits){
+        StepProf sp(gpu_, pos);
         // RWKV-7 runs its own loop.  There is no attention block to fuse and no
         // KV row to write per position, so the position only matters to the
         // caller's context limit; the block's history is the per-head state.
@@ -3061,22 +3065,35 @@ struct EncLap {
         GPU& g;
         bool prof;
         bool counters;
+        bool armed = false;
+        bool want_tmu = false;
         Clock::time_point pt = Clock::now();
         long draws = 0;
         EncLap(GPU& gg, bool p, bool c) : g(gg), prof(p), counters(c) {
                 if (!prof) return;
+                want_tmu = getenv("PC_TMU") != nullptr;
                 draws = (long)g.draws();
-                if (counters) g.pc_stage_begin();
+                if (counters) { g.pc_stage_begin(); armed = true; }
         }
-        void mark(const char* name, int l) {
+        ~EncLap() {
+                if (counters && armed) {
+                        unsigned long long i, f, e, q, t;
+                        g.pc_stage_end(i, f, e, q, t);
+                        armed = false;
+                }
+        }
+        void mark(const char* name, int l, bool rearm = true) {
                 if (!prof) return;
                 g.sync();
                 auto now = Clock::now();
                 const long d = (long)g.draws();
                 const double ms = elapsed_ms(pt, now);
-                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0;
+                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
                 bool have = false;
-                if (counters) have = g.pc_stage_end(idle, frag, exec, quads);
+                if (counters && armed) {
+                        have = g.pc_stage_end(idle, frag, exec, quads, tmu);
+                        armed = false;
+                }
                 cerr << "PROF l=" << l << " " << name << " " << ms
                      << " draws=" << (d - draws);
                 if (have) {
@@ -3089,9 +3106,10 @@ struct EncLap {
                              << " exec=" << ((double)exec * to_ms)
                              << " idle=" << ((double)idle * to_ms)
                              << " quads=" << quads;
+                        if (want_tmu) cerr << " tmu=" << ((double)tmu * to_ms);
                 }
                 cerr << "\n";
-                if (counters) g.pc_stage_begin();
+                if (counters && rearm) { g.pc_stage_begin(); armed = true; }
                 draws = d;
                 pt = now;
         }
@@ -3121,6 +3139,8 @@ void Session::encdec_encode(const vector<int>& src) {
         // `h[b]` is the live Target texture handle for position b as layers
         // ping-pong through `v5_h(b, n)` / `ln_*` rather than a bare texture
         // without an FBO (so every post-norm pass can sample the previous residual).
+        EncLap lap(gpu_, env_set("LAYER_PROFILE"),
+                   env_set("LAYER_PROFILE") && gpu_.pc_available());
         vector<GLuint> h(n);
         for (int b = 0; b < n; ++b) {
                 // exact_f32: `embedding()` otherwise rounds the row onto the q16
@@ -3134,6 +3154,7 @@ void Session::encdec_encode(const vector<int>& src) {
                 for (int i = 0; i < D; ++i) x[i] = x[i] * s + p[i];
                 h[b] = gpu_.upload_into_fmt(gpu_.v5_h(b, n), x, gpu_.act_fmt_);
         }
+        lap.mark("encEmbed", -1);
         gpu_.set_causal(false);            // the encoder sees every position
         // POST-norm, which is the order `normalize_before: false` states and the
         // one the numpy reference's correct translations came from:
@@ -3147,8 +3168,6 @@ void Session::encdec_encode(const vector<int>& src) {
         // output).  It looks like a small ordering choice and it is not: with
         // nothing normalising the stream, the residual compounds every layer,
         // which is the 110.8 against the reference's 1.68.
-        EncLap lap(gpu_, env_set("LAYER_PROFILE"),
-                   env_set("LAYER_PROFILE") && gpu_.pc_available());
         const bool enc_ffn_fused = !env_flag("ENC_FFN_SPLIT");
         const bool wo_fused = !env_flag("ENC_WO_SPLIT");
         // XPROJ_BATCH: the final LayerNorm writes every position into one
@@ -3176,7 +3195,6 @@ void Session::encdec_encode(const vector<int>& src) {
         // staging disappears (NOROPE: qval() is the identity).
         const bool front_batch = !env_flag("ATTB_SERIAL") && gpu_.enc_front_batch_ok();
         for (int l = 0; l < E; ++l) {
-                lap.mark("encLN1", l);
                 gpu_.set_qkv_bias(gpu_.enc_rows_.enc_qkv_b[l]);
                 if (front_batch) {
                         for (int b = 0; b < n; ++b)
@@ -3194,13 +3212,12 @@ void Session::encdec_encode(const vector<int>& src) {
                 lap.mark("encQKV", l);
                 gpu_.att_scores_batch(l, n - 1, n,
                                       front_batch ? gpu_.enc_qkv_src_ : 0);
-                lap.mark("encScoresBatch", l);
                 lap.mark("encScores", l);
                 if (stats_batch) {
                         // Every query's (max,sum) in one draw; the V pass reads
                         // row b of it instead of a per-position target.
                         gpu_.att_stats_batch(n - 1, n);
-                        lap.mark("encStatsBatch", l);
+                        lap.mark("encStats", l);
                 }
                 if (vb) gpu_.att_v_batch(l, n - 1, n);
                 if (lnb) {
@@ -3222,6 +3239,7 @@ void Session::encdec_encode(const vector<int>& src) {
                                                             gpu_.act_fmt_, gpu_.act_fmt_, b);
                                 }
                         }
+                        lap.mark("encVWo", l);
                         const GLuint r1tex = wo_fused ? gpu_.ln_r1_.tex : gpu_.ln_r2_.tex;
                         gpu_.ln_stats_batch(r1tex, n);
                         if (env_flag("ENCDEC_DUMP") && l == 0) {
@@ -3238,7 +3256,7 @@ void Session::encdec_encode(const vector<int>& src) {
                                         cerr << " " << x_unpack(pp.data(), i, XFormat::F32);
                                 cerr << "\n";
                         }
-                        lap.mark("encLN1", l);
+                        lap.mark("encLN1Stats", l);
                         for (int b = 0; b < n; ++b) {
                                 GLuint x1 = gpu_.ln_apply_row(r1tex, b,
                                                               gpu_.enc_rows_.enc_ln1[l],
@@ -3250,11 +3268,9 @@ void Session::encdec_encode(const vector<int>& src) {
                                         for (uint8_t v : q) hh = (hh ^ v) * 1099511628211ull;
                                         cerr << "ENCDEC ln1_b n" << q.size() << " h" << hex << hh << dec << "\n";
                                 }
-                                gpu_.matvec_to(m.u_enc_w1[l], x1, gpu_.cd_d());
-                                GLuint hf = gpu_.act_swish_biased(gpu_.cd_d().tex,
-                                                                  gpu_.enc_rows_.enc_fc1_b[l],
-                                                                  gpu_.cd_b(), F,
-                                                                  gpu_.proj_fmt_, gpu_.act_fmt_);
+                                GLuint hf = gpu_.matvec_swish_bias(m.u_enc_w1[l], x1,
+                                                                   gpu_.enc_rows_.enc_fc1_b[l],
+                                                                   gpu_.cd_b());
                                 if (env_flag("ENCDEC_DUMP") && l == 0 && b == 0) {
                                         const vector<uint8_t> qs = gpu_.read_row(gpu_.cd_b(), 0);
                                         unsigned long long hh = 1469598103934665603ull;
@@ -3280,6 +3296,7 @@ void Session::encdec_encode(const vector<int>& src) {
                                                             gpu_.ln_r2_, m.dim,
                                                             gpu_.act_fmt_, gpu_.act_fmt_, b);
                         }
+                        lap.mark("encFFN", l);
                         if (env_flag("ENCDEC_DUMP") && l == 0) {
                                 const vector<uint8_t> q = gpu_.read_row(gpu_.ln_r2_, 0);
                                 cerr << "ENCDEC r2fc_b";
@@ -3293,7 +3310,7 @@ void Session::encdec_encode(const vector<int>& src) {
                                 cerr << "ENCDEC ln2stat_b " << x_unpack(st.data(), 0, XFormat::F32)
                                      << " " << x_unpack(st.data(), 1, XFormat::F32) << "\n";
                         }
-                        lap.mark("encFC2b", l);
+                        lap.mark("encLN2Stats", l);
                         for (int b = 0; b < n; ++b) {
                                 const bool to_batch = xproj_batch && l == E - 1;
                                 h[b] = gpu_.ln_apply_row(r2tex, b,
@@ -3303,7 +3320,8 @@ void Session::encdec_encode(const vector<int>& src) {
                                                                   : gpu_.v5_h(b, n),
                                                          m.rms_eps, to_batch ? b : 0);
                         }
-                } else
+                        lap.mark("encLN2Apply", l);
+                } else {
                 for (int b = 0; b < n; ++b) {
                         lap.mark("encPhase3", l);
                         // `pos` is the last *valid* key under NOCAUSAL (the
@@ -3448,6 +3466,7 @@ void Session::encdec_encode(const vector<int>& src) {
                         }
                 }
                 lap.mark("encFFN", l);
+                }
         }
         // The encoder output and each decoder layer's cross K/V, read back once.
         cd_enc_.assign((size_t)n * D, 0.0f);
@@ -3492,7 +3511,7 @@ void Session::encdec_encode(const vector<int>& src) {
         // read-back -- the host kept two vectors a layer and paid `n * layers`
         // round trips to fill them, and the decoder then paid two more per token.
         gpu_.alloc_cross_kv(n);
-        lap.mark("encAllocKV", 0);
+        lap.mark("encAllocKV", -1);
         // XKV_BATCH: the projections for every position go into one
         // att_seq_-tall plane (a matvec_to_row a position, which is the same
         // draw into another row), and then the two stores cover all rows in two
@@ -3502,7 +3521,6 @@ void Session::encdec_encode(const vector<int>& src) {
         // per-position sequence is the original.
         const bool xkv_batch = !env_flag("XKV_SERIAL");
         for (int l = 0; l < m.layers; ++l) {
-                lap.mark("encCrossKV", l);
                 if (xproj_batch) {
                         // The final LayerNorm already put every position's
                         // output in enc_h_batch_; one q8 batch draw a layer and
@@ -3517,9 +3535,7 @@ void Session::encdec_encode(const vector<int>& src) {
                                                 gpu_.cross_proj_);
                         gpu_.cross_kv_store_batch(l, gpu_.cross_proj_.tex, n,
                                                   /*v_half=*/true, gpu_.enc_rows_.cv_b[l]);
-                        continue;
-                }
-                if (xkv_batch) {
+                } else if (xkv_batch) {
                         gpu_.alloc_cross_proj();
                         for (int b = 0; b < n; ++b)
                                 gpu_.matvec_to_row(m.u_cross_k[l], gpu_.v5_h(b, n).tex,
@@ -3531,36 +3547,40 @@ void Session::encdec_encode(const vector<int>& src) {
                                                    gpu_.cross_proj_, b);
                         gpu_.cross_kv_store_batch(l, gpu_.cross_proj_.tex, n,
                                                   /*v_half=*/true, gpu_.enc_rows_.cv_b[l]);
-                        continue;
+                } else {
+                        for (int b = 0; b < n; ++b) {
+                                // The bias rides the store: `att_cross_kv` reads the
+                                // projection's I24 row and its bias row with the same
+                                // reader, so the separate bias-add pass is gone; one
+                                // position is four draws (K projection, K store, V
+                                // projection, V store).
+                                gpu_.matvec_to(m.u_cross_k[l], gpu_.v5_h(b, n).tex, gpu_.cd_b());
+                                gpu_.cross_kv_store(l, gpu_.cd_b().tex, b, /*v_half=*/false,
+                                                    gpu_.enc_rows_.ck_b[l]);
+                                gpu_.matvec_to(m.u_cross_v[l], gpu_.v5_h(b, n).tex, gpu_.cd_b());
+                                gpu_.cross_kv_store(l, gpu_.cd_b().tex, b, /*v_half=*/true,
+                                                    gpu_.enc_rows_.cv_b[l]);
+                        }
                 }
-                for (int b = 0; b < n; ++b) {
-                        // The bias rides the store: `att_cross_kv` reads the
-                        // projection's I24 row and its bias row with the same
-                        // reader, so the separate bias-add pass is gone; one
-                        // position is four draws (K projection, K store, V
-                        // projection, V store).
-                        gpu_.matvec_to(m.u_cross_k[l], gpu_.v5_h(b, n).tex, gpu_.cd_b());
-                        gpu_.cross_kv_store(l, gpu_.cd_b().tex, b, /*v_half=*/false,
-                                            gpu_.enc_rows_.ck_b[l]);
-                        gpu_.matvec_to(m.u_cross_v[l], gpu_.v5_h(b, n).tex, gpu_.cd_b());
-                        gpu_.cross_kv_store(l, gpu_.cd_b().tex, b, /*v_half=*/true,
-                                            gpu_.enc_rows_.cv_b[l]);
-                }
+                lap.mark("encCrossKV", l, /*rearm=*/l + 1 < m.layers);
         }
-        lap.mark("encCrossKVEnd", 0);
         gpu_.set_causal(true);
 }
 
 vector<float> Session::encdec_step(int token, int pos) {
         // `encdec_encode` refuses a source that does not fit and zeroes this.
         if (cd_n_ <= 0) return vector<float>();
+        StepProf sp(gpu_, pos);
+        EncLap lap(gpu_, env_set("LAYER_PROFILE"),
+                   env_set("LAYER_PROFILE") && gpu_.pc_available());
         const Model& m = m_;
-        const int D = m.dim, F = m.enc_ffn;
+        const int D = m.dim;
         const float s = m.enc_scale_embed ? sqrtf((float)D) : 1.0f;
         vector<float> y = embedding(token, /*exact_f32=*/true);
         const float* p = m.pos_table.data() + (size_t)pos * D;
         for (int i = 0; i < D; ++i) y[i] = y[i] * s + p[i];
         GLuint h = gpu_.upload_hidden_fmt(y, gpu_.act_fmt_);
+        lap.mark("decEmbed", -1);
         const int n = cd_n_;
         // DEC_BIAS_FUSED: the three decoder biases ride their matvec-add's
         // store (one rounding, one draw fewer); the LayerNorm then reads that
@@ -3573,6 +3593,7 @@ vector<float> Session::encdec_step(int token, int pos) {
                 gpu_.set_qkv_bias(gpu_.enc_rows_.qkv_b[l]);
                 GLuint at = gpu_.attention_block(m.qkv[l], h, l, pos);
                 gpu_.set_qkv_bias(0);
+                lap.mark("decSelfAttn", l);
                 if (dec_fused)
                         gpu_.matvec_add_bias_rf(m.wo[l], at, h, gpu_.enc_rows_.o_b_rf[l],
                                                 gpu_.cd_b(), gpu_.act_fmt_, gpu_.act_fmt_);
@@ -3581,10 +3602,12 @@ vector<float> Session::encdec_step(int token, int pos) {
                                            gpu_.act_fmt_, gpu_.act_fmt_);
                         gpu_.bias_add(gpu_.cd_b().tex, gpu_.enc_rows_.o_b[l], gpu_.cd_c());
                 }
+                lap.mark("decWo", l);
                 GLuint y1 = gpu_.ln_q16(dec_fused ? gpu_.cd_b().tex : gpu_.cd_c().tex,
                                         gpu_.enc_rows_.ln1[l],
                                         gpu_.enc_rows_.ln1b[l], gpu_.cd_a(), m.rms_eps,
                                         "dec", l, 1, pos);
+                lap.mark("decLN1", l);
                 // cross-attention: q from y1, k/v from the encoder (read-back
                 // planes; the cross kernel is the remaining host step)
                 // The cross-attention runs where the self-attention runs: the
@@ -3607,6 +3630,7 @@ vector<float> Session::encdec_step(int token, int pos) {
                                                       gpu_.cross_kv_tex(l),
                                                       /*stage_kv=*/false);
                 gpu_.set_qkv_bias(0);
+                lap.mark("decCrossAttn", l);
                 if (dec_fused)
                         gpu_.matvec_add_bias_rf(m.u_cross_o[l], ctx_tex, y1,
                                                 gpu_.enc_rows_.co_b_rf[l], gpu_.cd_b(),
@@ -3616,14 +3640,15 @@ vector<float> Session::encdec_step(int token, int pos) {
                                            gpu_.act_fmt_, gpu_.act_fmt_);
                         gpu_.bias_add(gpu_.cd_b().tex, gpu_.enc_rows_.co_b[l], gpu_.cd_c());
                 }
+                lap.mark("decCrossO", l);
                 GLuint y2 = gpu_.ln_q16(dec_fused ? gpu_.cd_b().tex : gpu_.cd_c().tex,
                                         gpu_.enc_rows_.ln2[l],
                                         gpu_.enc_rows_.ln2b[l], gpu_.cd_a(), m.rms_eps,
                                         "dec", l, 2, pos);
-                gpu_.matvec_to(m.w1[l], y2, gpu_.cd_d());
-                GLuint hid = gpu_.act_swish_biased(gpu_.cd_d().tex, gpu_.enc_rows_.fc1_b[l],
-                                                   gpu_.cd_b(), F, gpu_.proj_fmt_,
-                                                   gpu_.act_fmt_);
+                lap.mark("decLN2", l);
+                GLuint hid = gpu_.matvec_swish_bias(m.w1[l], y2,
+                                                    gpu_.enc_rows_.fc1_b[l], gpu_.cd_b());
+                lap.mark("decW1SwishB", l);
                 if (dec_fused)
                         gpu_.matvec_add_bias_rf(m.w2[l], hid, y2, gpu_.enc_rows_.fc2_b_rf[l],
                                                 gpu_.cd_d(), gpu_.act_fmt_, gpu_.act_fmt_);
@@ -3632,12 +3657,17 @@ vector<float> Session::encdec_step(int token, int pos) {
                                            gpu_.act_fmt_, gpu_.act_fmt_);
                         gpu_.bias_add(gpu_.cd_d().tex, gpu_.enc_rows_.fc2_b[l], gpu_.cd_c());
                 }
+                lap.mark("decW2", l);
                 h = gpu_.ln_q16(dec_fused ? gpu_.cd_d().tex : gpu_.cd_c().tex,
                                 gpu_.enc_rows_.ln3[l],
-                                gpu_.enc_rows_.ln3b[l], gpu_.cd_d(), m.rms_eps,
+                                gpu_.enc_rows_.ln3b[l],
+                                dec_fused ? gpu_.cd_c() : gpu_.cd_d(), m.rms_eps,
                                 "dec", l, 3, pos);
+                const bool disarm_for_logits = (l + 1 == m.layers) && env_set("LOGITS_PERFCNT");
+                lap.mark("decLN3", l, /*rearm=*/!disarm_for_logits);
         }
         vector<float> lg = gpu_.logits_from(m.logits_tiles, h);
+        lap.mark("decLogits", -1, /*rearm=*/false);
         // The container's head bias: a Marian head is `final_logits_bias` plus
         // the tied embedding, and the bias is per vocabulary row.  It has to
         // go in before anything reads the argmax: the bias is per row, so it

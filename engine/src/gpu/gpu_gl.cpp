@@ -248,6 +248,8 @@ void GPU::init_egl(){
         gpu_dmabuf_init(dpy_);
         // GL_AUDIT=1: see GPU::audit_draw().  Latching, default off.
         if (const char* a = getenv("GL_AUDIT"); a && a[0] && strcmp(a, "0") != 0) audit_begin();
+        // PROFILE_CPU=1: latched here so encdec/rwkv (which skip init_persistent) also see it.
+        cpu_prof_on_ = env_flag("PROFILE_CPU");
         const char* r = (const char*)glGetString(GL_RENDERER);
         renderer_ = r ? r : "";
         needs_finish_cache_ = -1;   // the renderer string just became known
