@@ -625,6 +625,21 @@ std::string ln_stats_split(int dim, XFormat rf) {
         "gl_FragColor=x_f32enc(s);}";
 }
 
+// 16-lane split scan for fused LayerNorm: 32 fragments (0..15 sum(x),
+// 16..31 sum(x^2)), consumed directly by ln_apply_q16_fused without a reduce pass.
+std::string ln_stats_split16(int dim, XFormat rf) {
+    need_dim("ln_stats_split16", dim);
+    const string D = to_string(dim), RW = to_string(x_texels(dim, rf));
+    const string PER = to_string((dim + 15) / 16);
+    return head(kLnPairFmt) + x_residual_glsl(rf) + x_codec_glsl(XFormat::F32) +
+        "uniform sampler2D X;"
+        "void main(){int j=int(gl_FragCoord.x);int lane=j-(j/16)*16;bool sq=(j>=16);"
+        "int i0=lane*" + PER + ";float s=0.0;"
+        "for(int k=0;k<" + PER + ";k++){int i=i0+k;if(i<" + D + "){"
+        "float v=Y1(X,i," + RW + ".0);s+=sq?v*v:v;}}"
+        "gl_FragColor=x_f32enc(s);}";
+}
+
 // The split scan for one row of a batch residual plane: the same lanes, the
 // same sum, the row from gl_FragCoord.y.  Written as a separate text so the
 // shipped one-row kernel keeps its bytes (gate/shader_hashes.sh); the X decode
@@ -770,6 +785,37 @@ std::string ln_apply_q16(int dim, XFormat rf, XFormat out) {
                 "gl_FragColor=XST1(" + term("i0") + ");}";
     return head(out) + x_residual_glsl(rf) + x_codec_glsl(XFormat::F32) +
         "uniform sampler2D X,S,W,B;" + body;
+}
+
+// Fused LayerNorm apply: folds the 16-lane (sum_x, sum_xx) reduction directly
+// into the apply fragment so ln_q16 takes 2 draws instead of 3.  X, W, and B
+// are fetched in the prologue before the S loop to keep VC4 TMU ordering safe.
+std::string ln_apply_q16_fused(int dim, XFormat rf, XFormat out) {
+    need_dim("ln_apply_q16_fused", dim);
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, rf));
+    const string WW = to_string(x_texels(dim, kLnPairFmt));
+    string xfetch;
+    if (rf == XFormat::I16_2)
+        xfetch = "vec4 xc=texture2D(X,vec2((float(t)+0.5)/float(" + RW + "),0.5));"
+                 "float x0=x_i16(xc.rg),x1=x_i16(xc.ba);";
+    else
+        xfetch = "float x0=Y1(X,2*t," + RW + ".0),x1=Y1(X,2*t+1," + RW + ".0);";
+    const string body =
+        "void main(){int t=int(gl_FragCoord.x);" + xfetch +
+        "vec4 wc=texture2D(W,vec2((float(t)+0.5)/float(" + WW + "),0.5));"
+        "vec4 bc=texture2D(B,vec2((float(t)+0.5)/float(" + WW + "),0.5));"
+        "float w0=x_i16(wc.rg),w1=x_i16(wc.ba);"
+        "float b0=x_i16(bc.rg),b1=x_i16(bc.ba);"
+        "float sx=0.0,sxx=0.0;"
+        "for(int p=0;p<16;p++){"
+        "sx+=x_f32(texture2D(S,vec2((float(p)+0.5)/32.0,0.5)));"
+        "sxx+=x_f32(texture2D(S,vec2((float(p+16)+0.5)/32.0,0.5)));}"
+        "float mu=sx/float(" + D + ");"
+        "float inv=1.0/sqrt(max(sxx/float(" + D + ")-mu*mu,0.0)+eps);"
+        "gl_FragColor=XST2((x0-mu)*inv*w0+b0,(x1-mu)*inv*w1+b1);}";
+    return head(out) + x_residual_glsl(rf) + x_codec_glsl(XFormat::F32) +
+        "uniform sampler2D X,S,W,B;uniform float eps;" + body;
 }
 
 // The bias pass for one row of a batch plane: X is read at the row the draw

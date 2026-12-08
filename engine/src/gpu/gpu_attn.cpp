@@ -146,7 +146,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         // A hybrid model defaults to the packed 16-bit KV: the canonical
         // Pi/Xe setting, and the one LFM2.5's shape was validated on.
         const char* kv = sw_enum("KV");
-        if (!kv) kv = hybrid ? "q16" : "i24";
+        if (!kv) kv = (hybrid || rope_none) ? "q16" : "i24";
         KvLayout L;
         if (!strcmp(kv, "bf16")) { L.codec = KvCodec::Bf16; L.bits = 16; }
         else if (!strcmp(kv, "f32")) { L.codec = KvCodec::F32; L.bits = 0; }

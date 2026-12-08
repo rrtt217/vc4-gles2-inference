@@ -346,8 +346,10 @@ std::string rwkv_wkv_out(int heads, int hs);
 // implementation with its own bit-cast stats codec; these are the ones a
 // post-norm transformer block calls.
 std::string ln_stats_split(int dim, XFormat rf);
+std::string ln_stats_split16(int dim, XFormat rf);
 std::string ln_stats_reduce(int dim);
 std::string ln_apply_q16(int dim, XFormat rf, XFormat out);
+std::string ln_apply_q16_fused(int dim, XFormat rf, XFormat out);
 std::string ln_stats_split_row(int dim, XFormat rf, int bh);
 std::string ln_stats_reduce_row(int dim, int bh);
 std::string ln_apply_q16_row(int dim, XFormat rf, XFormat out, int bh);
