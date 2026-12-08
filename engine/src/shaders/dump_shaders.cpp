@@ -132,17 +132,10 @@ vector<Case> cases() {
             KMatvec s = kg_q8_triple_logits(1536, 768, false); s.strip = 1;
             return kg_matvec(s);
         });
-        // The per-row scale arm: what both large-vocabulary heads need, since
-        // LFM2.5's and BitCPM's tiles are --head-dedup embedding views.  Digested
-        // for the same reason as the two above -- the family is off by default,
-        // so nothing else would notice a byte changing in it.
-        add(v, "matvec_q8_triple_logits_1536x768_i16_2_wr", [] {
-            KMatvec s = kg_q8_triple_logits(1536, 768, true); s.strip = 2; s.lean = true;
-            return kg_matvec(s);
-        });
-        // A tile whose row count does not divide by 3, which the pass pads.
-        add(v, "matvec_q8_triple_logits_1426x768_i16_2_wr", [] {
-            KMatvec s = kg_q8_triple_logits(1426, 768, true); s.strip = 2; s.lean = true;
+        // A tile whose row count does not divide by 3, which the pass pads with
+        // phantom rows (they fetch the last weight texel and are never read).
+        add(v, "matvec_q8_triple_logits_1426x768_i16_2", [] {
+            KMatvec s = kg_q8_triple_logits(1426, 768, false); s.strip = 2; s.lean = true;
             return kg_matvec(s);
         });
     }

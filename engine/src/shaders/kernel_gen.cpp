@@ -1662,28 +1662,13 @@ struct Emit {
                 // the highp divide, against a 24-bit store -- exact for all
                 // 65536 codes, and row for row identical to the pair kernel.
                 //
-                // With a per-row scale plane each row carries its own factor.
-                // wsr2(r0) is NOT usable here, and that is the trap: it returns
-                // the texel for plane row r0/2, which holds matrix rows
-                // 2*(r0/2) and 2*(r0/2)+1 -- rows r0 and r0+1 only when r0 is
-                // even.  A triple fragment has r0 = 3t, so every odd t gets rows
-                // 3t-1 and 3t instead of 3t and 3t+1; the first attempt used
-                // wsr2 and was wrong on half the fragments (20591 logits off,
-                // k=0 and k=1 only, the depth lane exact).  So each row takes
-                // wsr(r) and the fragment makes three fetches on the WS sampler.
-                // probes/triple_wrow_probe measured that exact shape as
-                // byte-exact on VC4 (0 of 1024 bad at 1536 rows, with a
-                // deliberately wrong texel failing 511/1024).
                 const string C0 = lean_body() ? "s0-128.0*xsum" : "s0";
                 const string C1 = lean_body() ? "s1-128.0*xsum" : "s1";
                 const string C2 = lean_body() ? "s2-128.0*xsum" : "s2";
-                const string SC0 = s.wrow ? "wsr(r0)" : "ws";
-                const string SC1 = s.wrow ? "wsr(r1)" : "ws";
-                const string SC2 = s.wrow ? "wsr(r2)" : "ws";
-                return "vec2 p1=enc16(" + C0 + "," + SC0 + "),p2=enc16(" + C1 + "," + SC1 + ");"
+                return "vec2 p1=enc16(" + C0 + ",ws),p2=enc16(" + C1 + ",ws);"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);"
-                       "gl_FragDepthEXT=(clamp(floor((" + C2 + ")*" + SC2 +
-                       "+0.5),-32768.0,32767.0)+32768.0)*256.0/16777215.0;}";
+                       "gl_FragDepthEXT=(clamp(floor((" + C2 +
+                       ")*ws+0.5),-32768.0,32767.0)+32768.0)*256.0/16777215.0;}";
             }
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate: {
@@ -2112,21 +2097,25 @@ bool kg_supported_impl(const KMatvec& s) {
             // read -- the same trick the pair family has always used for an odd
             // tile.
             //
-            // The row-scale plane is emittable since 2026-12-07 too.  It was
-            // refused on the reading that a fragment covering rows 3t, 3t+1,
-            // 3t+2 straddles two texels of a plane packing rows (2t, 2t+1), and
-            // that two fetches from one sampler are undefined on VC4 -- the
-            // shape probes/wrow_probe measured (88 of 896 rows, 40 of 259).
-            // probes/triple_wrow_probe drove that exact geometry at the head's
-            // own size and found it exact: 0 of 1024 bad at 1536 rows and at
-            // wrow_probe's own failing shapes, with a deliberately wrong second
-            // texel failing 511/1024 on both machines.  wrow_probe itself now
-            // passes every arm on the same board.  The epilogue takes wsr2(r0)
-            // for rows r0 and r0+1 and wsr(r2) for the third.
+            // The row-scale plane is refused, and the reason is measured rather
+            // than assumed.  A fragment covering rows 3t, 3t+1, 3t+2 straddles
+            // two texels of a plane packing rows (2t, 2t+1), so the epilogue has
+            // to ask the WS sampler more than once.  probes/triple_wrow_probe
+            // showed that repeated fetch is exact *in isolation* (0 of 1024 bad
+            // at 1536 rows, a wrong texel failing 511/1024), and an arm was
+            // shipped on that reading -- then measured in the kernel it exists
+            // for, where it is wrong: on VC4 the repeated WS fetch inside a
+            // fragment that also loops over W and X returns garbage from the
+            // second tile on (feng q8: `on` reaches the +-128 q16 rail where
+            // `off` stays inside +-9.5; a two-fetch variant keeps lane 0 exact
+            // and loses lane 2, the second WS fetch, on 8 of 11 tiles).  The
+            // probe's arms never combined a multi-fetch WS with the matvec
+            // loop, which is the combination that fails.  wrow_probe's original
+            // finding stands; only its trigger was mislocated.
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.inline_decode && s.cols % 4 == 0 && s.rows >= 3 &&
                    s.rows_per_frag == 3 &&
-                   s.pack == KOutPack::Q16PairDepth && !s.bias &&
+                   s.pack == KOutPack::Q16PairDepth && !s.wrow && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8PairSwiglu:
             if (s.rows_per_frag == 4)

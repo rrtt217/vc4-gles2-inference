@@ -71,16 +71,18 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
 // n-1 = 3t+k with t <= ceil(n/3)-1, and k is 0 or 1 (colour) whenever the tile
 // has a phantom row, so no real row depends on a phantom depth lane.
 //
-// The row-scale plane is the family the two large-vocabulary heads actually
-// need (LFM2.5 and BitCPM are --head-dedup'd, so their tiles are embedding
-// views carrying one scale per row).  It costs the epilogue a second fetch from
-// the WS sampler -- wsr2(r0) for rows r0 and r0+1, wsr(r2) for the third -- and
-// probes/triple_wrow_probe measured that exact geometry as byte-exact on VC4
-// (0 of 1024 bad at 1536 rows, with a wrong texel failing 511/1024), which is
-// what retired the refusal wrow_probe's older shapes had justified.
+// A per-row scale plane still keeps the pair family.  The epilogue would have to
+// ask the WS sampler more than once, and while probes/triple_wrow_probe measured
+// that repeated fetch as exact in isolation, the same fetch inside the kernel's
+// matvec loop is not: LOGITS_R3=1 on a row-scale head returns exact logits for
+// tile 0 and garbage from tile 1 or 2 on (feng q8, 2026-12-08, `on` reaching the
+// +-128 q16 rail where `off` stays inside +-9.5).  That is why both
+// large-vocabulary heads -- LFM2.5 and BitCPM, whose --head-dedup tiles are
+// embedding views with one scale a row -- cannot take the third lane, and the
+// switch stays off for them by construction rather than by default.
 bool GPU::logits_r3_tile(const Mat& m) const{
         return logits_r3_on() && act_fmt_ == XFormat::I16_2 && m.cols % 4 == 0 &&
-               m.rows >= 3;
+               m.rows >= 3 && !m.has_row_scale();
 }
 
 bool GPU::logits_r3_any(const vector<Mat>& tiles) const{

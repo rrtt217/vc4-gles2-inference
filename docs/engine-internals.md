@@ -624,19 +624,35 @@ One fragment on VC4 writes 24 bits of `gl_FragDepthEXT` in addition to RGBA8 col
 ### What the third lane is worth, and which heads can have it
 
 **Eligibility is the first question, and the answer is narrower than the switch
-suggests.** A tile needs `I16_2` activations, `cols % 4`, `rows % 3 == 0` and
-**no per-row scale plane**. A head with a row-scale plane is a `--head-dedup`
-head (tied embedding rows carry one scale each) or a container packed with
-per-row scales, and both large-vocabulary models the project runs are of that
-kind: LFM2.5 and BitCPM emit **zero** `xq8t3` specs under
-`KG_TRACE=1 LOGITS_R3=1` (verified 2026-12-07 on three binaries, including the
-one that introduced the switch). The tell without running anything is
+suggests.** A tile needs `I16_2` activations, `cols % 4` and **no per-row
+scale plane**; a row count that does not divide by 3 is padded instead of
+refused (2026-12-07). A head with a row-scale plane is a `--head-dedup` head
+(tied embedding rows carry one scale each) or a container packed with per-row
+scales, and both large-vocabulary models the project runs are of that kind:
+LFM2.5 and BitCPM emit **zero** `xq8t3` specs under
+`KG_TRACE=1 LOGITS_R3=1`. The tell without running anything is
 `mmcf_dump.py --tensors`: no `logits_tile.*` tensor means the head is a view
 into the embedding and therefore carries a scale per row; a `q8 rows ... per-row
-scale plane(s)` line in the summary means the same for a packed one. A
-`--head-dedup` head would need a `wrow` arm of `Q8TripleLogits`, which does not
-exist: the row-scale plane packs two rows a texel, so row `3t+2` needs a third
-fetch the pair family never spells.
+scale plane(s)` line in the summary means the same for a packed one.
+
+**Why the row-scale plane is refused, and what it cost to learn.** The plane
+packs two rows a texel (`.rg` = row 2t, `.ba` = row 2t+1), so a fragment
+covering rows 3t, 3t+1, 3t+2 straddles two texels and the epilogue must ask the
+WS sampler more than once. `probes/wrow_probe` measured a repeated fetch from
+one sampler as undefined on VC4 once the texture is tall (88 of 896 rows, 40 of
+259), which is why the plane is paired in the first place;
+`probes/triple_wrow_probe` drove the triple geometry at the head's own size and
+found the repeated fetch **exact in isolation** — 0 of 1024 bad at 1536 rows,
+with a deliberately wrong texel failing 511/1024 on both machines. A `wrow` arm
+was shipped on that reading (4758bf3) and then measured in the kernel it exists
+for, where it is wrong on VC4: feng q8 returns logits that are exact on tile 0
+and garbage from tile 1 or 2 on, `on` reaching the ±128 q16 rail where `off`
+stays inside ±9.5, and a two-fetch variant keeping lane 0 exact while lane 2 —
+the second WS fetch — is wrong on 8 of 11 tiles. The arm was reverted. **The
+probe's arms never combined a multi-fetch WS with the matvec loop, and that
+combination is the trigger**; `wrow_probe`'s finding stands, only its scope was
+misread. So the refusal is measured, and the switch stays off for both
+large-vocabulary heads by construction rather than by default.
 
 **The kernel does pay, at the strip the engine ships (`MV_LOOP_STRIP=2`, lean)**
 -- the cell the probe never measured, since `three_lane_probe` hardcodes
@@ -656,24 +672,21 @@ K=2. `stall` falls 31–84% and `idle` rises 0.54–0.89 ms, which is the depth
 attachment's per-draw ZS store. **So the mechanism is sound; the reason it does
 not reach the token is the read-back.**
 
-**The read-back is dearer per byte in depth than in colour**: `three_lane_probe
-readback` prices 512 px of colour at `0.0994` ms and the same 512 px plus depth
-at `0.2206` ms (+121.9%), and the engine pays **+2.88 ms** a token on
-stories42M (3.76 -> 6.64) and **+1.12 ms** on MiniMind3 (1.15 -> 2.27). Net of
-that, the GPU-side win is 1.74 ms and 0.28 ms a token -- under 1%, inside the
-board's run-to-run spread, which is why the 2026-12-04 wall A/B saw nothing.
-
-**The defect is that the plane is 768 wide when 512 is used.**
-`logits_pass` starts `tw` at `kLogitsGridPacked` and only grows it, and
-`read_logits_full` reads the full colour plane *and* a full depth plane, so
-under r3 a third of both reads is waste. Narrowing `tw` to the widest tile
-actually drawn and reading depth over the triple columns only is safe while r3
-is on, because r3 already disables both GPU reductions that divide the
-vocabulary index by `kLogitsGridPacked` (`logits_candidates_from` returns the
-full read-back; `logits_argmax_ok` refuses). Padding the last tile to a
-multiple of 3 would make every tile triple. None of this is implemented: the
-switch stays off, and it stays off for LFM2.5 and BitCPM regardless, because
-their heads are ineligible.
+**The read-back was the reason it never reached the token, and that is fixed.**
+`three_lane_probe readback` prices depth at 2.2x colour per byte (512 px:
+`0.1212` against `0.0994` ms), and the plane used to be 768 wide when only 512
+columns carried a row, with both planes read whole. Since 2026-12-07 the target
+width under r3 is the widest tile actually drawn, the depth read covers the
+triple columns only, and a tile whose row count does not divide by 3 is padded
+so every tile is triple (its phantom rows fetch the last weight texel under
+`GL_CLAMP_TO_EDGE` and are never read). Measured on the board, stories42M: the
+read-back's excess over the pair's fell from **+2.88 ms to +0.78 ms** a token
+(6.64 -> 4.87 against 4.09 with the lane off), with head `exec` still 19.504
+against the pair's 23.209. Narrowing is safe while r3 is on because r3 already
+routes both GPU reductions that divide the vocabulary index by
+`kLogitsGridPacked` to the full read-back. `LOGITS_R3` stays **off by default**:
+the remaining win is under 2% of a token, and it is unavailable on the two
+large-vocabulary heads anyway.
 
 ## Open unattributed measurements
 
