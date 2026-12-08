@@ -149,41 +149,57 @@ GLuint GPU::x_q8(int rows, int cols, bool wrow){
     }
 
 GLuint GPU::x_t3(const Mat& m, bool wrow){
-        // The tile shape is part of the program key: a 4096-row body folds into
-        // two tiles of 2048 and the same (rows, cols) drawn as one tile is a
-        // different shader.
-        // A Mat that has not been through the uploader has no tile shape yet;
-        // one tile is the fallback and is what every fitting body uses.
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
         const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
         if (getenv("T3_GEOM"))
                 fprintf(stderr, "T3GEOM mv rows=%d cols=%d tile_h=%d th=%d tiles=%d\n",
                         m.rows, m.cols, m.t3_tile_h, th, tiles);
-        KMatvec s = kg_t3_row(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles);
-        s.strip = mv_strip_k();
-        std::string key = "xt3_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                          x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
-                          to_string(th) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_t3(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles)));
+        const int strip = mv_strip_k();
+        uint64_t k = key64(0x52000001ull, (uint64_t)(uint32_t)m.rows);
+        k = key64(k, (uint64_t)(uint32_t)m.cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)(uint32_t)proj_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)th);
+        k = key64(k, (uint64_t)(uint32_t)tiles);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        auto make_key = [&]{
+                return "xt3_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                       x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
+                       to_string(th) + (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_t3_row(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles);
+                s.strip = strip;
+                std::string key = make_key();
+                return mv_gen(s, key, matvec_t3(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles));
+        });
     }
 
 GLuint GPU::x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
         const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
-        // `xf` is the format of the X texture, which is NOT always act_fmt_: a
-        // w2 add reads the FFN hidden stream (FFN_HID), and the two axes differ
-        // as soon as ACT=i8 leaves the hidden on q16.  The q8 selectors have
-        // always taken xf for this reason; the t3 ones hardcoded act_fmt_ and
-        // only worked while the two formats coincided (found 2026-11-21 with
-        // ACT=i8 on the t3 body: layer 0's FFN was decoded as I8_4).
-        KMatvec s = kg_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
-        s.strip = mv_strip_k();
-        std::string key = "xt3a_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen(s, key,
-                                  matvec_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles)));
+        const int strip = mv_strip_k();
+        uint64_t k = key64(0x52000002ull, (uint64_t)(uint32_t)m.rows);
+        k = key64(k, (uint64_t)(uint32_t)m.cols);
+        k = key64(k, (uint64_t)(uint32_t)xf);
+        k = key64(k, (uint64_t)(uint32_t)rf);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)th);
+        k = key64(k, (uint64_t)(uint32_t)tiles);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        auto make_key = [&]{
+                return "xt3a_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                       x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                       x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
+                s.strip = strip;
+                std::string key = make_key();
+                return mv_gen(s, key, matvec_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles));
+        });
     }
 
 GLuint GPU::x_q6(int rows, int cols, bool wrow){
@@ -205,15 +221,30 @@ GLuint GPU::x_q8_pair_swiglu(int rows, int cols, bool wrow, int hs){
         // interleaved on one binary.
         const char* v = getenv("FFN_SW_INLINE");
         const bool inl = !(v && strcmp(v, "0") == 0);
-        KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
-        s.act = act_fmt_;
-        s.inline_decode = inl;
-        s.strip = mv_strip_k();
-        s.lean = mv_lean();
-        std::string key = "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
-                          (hs ? "_h" + to_string(hs) : "") + (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = mv_strip_k();
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x52000003ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)hs);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_) + (inl ? "" : "_gen") + (wrow ? "_wr" : "") +
+                       (hs ? "_h" + to_string(hs) : "") + (lean ? "_lean" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_pair_swiglu(rows, cols, wrow, hs);
+                s.act = act_fmt_;
+                s.inline_decode = inl;
+                s.strip = strip;
+                s.lean = lean;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_q8_ffn_mulgate(int rows, int cols, bool wrow, bool batched_y){
@@ -247,56 +278,107 @@ GLuint GPU::x_q4_ffn_mulgate(int rows, int cols, bool fmt4, bool batched_y){
     }
 
 GLuint GPU::x_q8_pair_fused(int rows, int cols, bool wrow){
-        KMatvec s = kg_q8_pair_fused(rows, cols, wrow);
-        s.act = act_fmt_;
-        s.strip = mv_strip_k();
-        s.lean = mv_lean();
-        std::string key = "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                          (s.lean ? "_lean" : "");
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = mv_strip_k();
+        const bool lean = mv_lean();
+        uint64_t k = key64(0x52000004ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)lean);
+        auto make_key = [&]{
+                return "xq8pf_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
+                       (lean ? "_lean" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                KMatvec s = kg_q8_pair_fused(rows, cols, wrow);
+                s.act = act_fmt_;
+                s.strip = strip;
+                s.lean = lean;
+                std::string key = make_key();
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_i4_pair(int rows, int cols){
-        // The packed-nibble pair gate (Q4_FMT=0), the generator's since
-        // 2026-12-03: K=1 is the retired builder's text byte for byte.
-        const string key = "xi4p_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                           x_format_name(act_fmt_);
-        return x_prog(key, mv_q4_gen(kg_q4_pair(rows, cols, act_fmt_, gpu_q4_shift()), key));
+        const bool shift = gpu_q4_shift();
+        uint64_t k = key64(0x52000005ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return "xi4p_" + to_string(rows) + "_" + to_string(cols) + "_" +
+                       x_format_name(act_fmt_);
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                return mv_q4_gen(kg_q4_pair(rows, cols, act_fmt_, shift), key);
+        });
     }
 
 GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
         const bool inl = q4_inline("gate");
-        const string tail = string(inl ? "" : "_gen") + (hs ? "_h" + to_string(hs) : "");
-        if (fmt4) {
-                const string key = "xi4ps4_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                                   x_format_name(act_fmt_) + tail;
-                KMatvec s = kg_q4_pair_swiglu4(rows, cols, act_fmt_, inl, hs);
-                return x_prog(key, mv_q4_gen(s, key));
-        }
-        std::string key = "xi4ps_" + to_string(rows) + "_" + to_string(cols) + "_" +
-                          x_format_name(act_fmt_) + tail;
-        return x_prog(key, mv_q4_gen(kg_q4_pair_swiglu(rows, cols, act_fmt_, inl, hs,
-                                                       gpu_q4_shift()), key));
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        uint64_t k = key64(0x52000006ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)hs);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                const string tail = string(inl ? "" : "_gen") + (hs ? "_h" + to_string(hs) : "");
+                return string(fmt4 ? "xi4ps4_" : "xi4ps_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(act_fmt_) + tail;
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                KMatvec s = fmt4 ? kg_q4_pair_swiglu4(rows, cols, act_fmt_, inl, hs)
+                                 : kg_q4_pair_swiglu(rows, cols, act_fmt_, inl, hs, shift);
+                return mv_q4_gen(s, key);
+        });
     }
 
 GLuint GPU::x_t3_pair(const Mat& m, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
-        std::string key = "xt3p_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                          x_format_name(act_fmt_) + "_" + to_string(th) +
-                          (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_k1(kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles), key));
+        uint64_t k = key64(0x52000007ull, (uint64_t)(uint32_t)m.rows);
+        k = key64(k, (uint64_t)(uint32_t)m.cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)th);
+        k = key64(k, (uint64_t)(uint32_t)tiles);
+        auto make_key = [&]{
+                return "xt3p_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                       x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                return mv_gen_k1(kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles), key);
+        });
     }
 
 GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
-        std::string key = "xt3ap_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                          x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_k1(kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow,
-                                                    th, tiles), key));
+        uint64_t k = key64(0x52000008ull, (uint64_t)(uint32_t)m.rows);
+        k = key64(k, (uint64_t)(uint32_t)m.cols);
+        k = key64(k, (uint64_t)(uint32_t)xf);
+        k = key64(k, (uint64_t)(uint32_t)rf);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)th);
+        k = key64(k, (uint64_t)(uint32_t)tiles);
+        auto make_key = [&]{
+                return "xt3ap_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
+                       x_format_name(xf) + "_" + x_format_name(rf) + "_" +
+                       x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                return mv_gen_k1(kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles), key);
+        });
     }
 
 GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
@@ -382,16 +464,27 @@ GLuint GPU::x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow,
 
 GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
         const bool inl = q4_inline("w2");
-        // The base's and the store's formats are both part of the key: this
-        // kernel writes two rows into one texel, so a bf16 residual and a q16
-        // one are different texts.
-        const string key = string(fmt4 ? "xi4ap4_" : "xi4ap_") + to_string(rows) + "_" +
-                           to_string(cols) + "_" + x_format_name(xf) + "_" +
-                           x_format_name(rf) + "_" + x_format_name(res_fmt_) +
-                           (inl ? "" : "_gen");
-        KMatvec s = fmt4 ? kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl)
-                         : kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, gpu_q4_shift());
-        return x_prog(key, mv_q4_gen(s, key));
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        uint64_t k = key64(0x52000009ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)xf);
+        k = key64(k, (uint64_t)(uint32_t)rf);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return string(fmt4 ? "xi4ap4_" : "xi4ap_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(xf) + "_" +
+                       x_format_name(rf) + "_" + x_format_name(res_fmt_) +
+                       (inl ? "" : "_gen");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                KMatvec s = fmt4 ? kg_q4_add_pair4(rows, cols, xf, rf, res_fmt_, inl)
+                                 : kg_q4_add_pair(rows, cols, xf, rf, res_fmt_, inl, shift);
+                return mv_q4_gen(s, key);
+        });
     }
 
 GLuint GPU::x_i16(int rows, int cols){
@@ -413,27 +506,56 @@ GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
 
 GLuint GPU::x_i4(int rows, int cols, bool fmt4){
         const bool inl = q4_inline("qkv");
-        std::string key = string(fmt4 ? "xi44_" : "xi4_") + to_string(rows) + "_" +
-                           to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
-                           x_format_name(proj_fmt_) + (inl ? "" : "_gen");
-        if (fmt4) {
-                KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
-                return x_prog(key, mv_q4_gen(s, key));
-        }
-        KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, gpu_q4_shift());
-        s.strip = mv_strip_k();
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = fmt4 ? 0 : mv_strip_k();
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        uint64_t k = key64(0x5200000aull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)(uint32_t)proj_fmt_);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return string(fmt4 ? "xi44_" : "xi4_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                       x_format_name(proj_fmt_) + (inl ? "" : "_gen");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                if (fmt4) {
+                        KMatvec s = kg_q4_row4(rows, cols, act_fmt_, proj_fmt_, inl);
+                        return mv_q4_gen(s, key);
+                }
+                KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, shift);
+                s.strip = strip;
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
-        std::string key = string(fmt4 ? "xi4a4_" : "xi4a_") + to_string(rows) + "_" +
-                           to_string(cols) + "_" + x_format_name(xf) + "_" +
-                           x_format_name(rf) + "_" + x_format_name(res_fmt_);
-        if (fmt4)
-                return x_prog(key, matvec_i4_add_4x4(rows, cols, xf, rf, res_fmt_));
-        KMatvec s = kg_q4_add(rows, cols, xf, rf, res_fmt_, gpu_q4_shift());
-        s.strip = mv_strip_k();
-        return x_prog(key, mv_gen_hard(s, key));
+        const int strip = fmt4 ? 0 : mv_strip_k();
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        uint64_t k = key64(0x5200000bull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)xf);
+        k = key64(k, (uint64_t)(uint32_t)rf);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return string(fmt4 ? "xi4a4_" : "xi4a_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(xf) + "_" +
+                       x_format_name(rf) + "_" + x_format_name(res_fmt_);
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                if (fmt4) return matvec_i4_add_4x4(rows, cols, xf, rf, res_fmt_);
+                KMatvec s = kg_q4_add(rows, cols, xf, rf, res_fmt_, shift);
+                s.strip = strip;
+                return mv_gen_hard(s, key);
+        });
     }
 
 GLuint GPU::x_swiglu_pair(int hidden, int hs){
@@ -455,18 +577,31 @@ GLuint GPU::x_swiglu(int hidden, bool fused, int hs){
     }
 
 GLuint GPU::x_rms_split(){
-        return x_prog("xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_),
-                      rms_stats_split(att_dim_, res_fmt_));
+        uint64_t k = key64(0x5200000cull, (uint64_t)(uint32_t)att_dim_);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        return x_prog_cached(k,
+            [&]{ return "xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_); },
+            [&]{ return rms_stats_split(att_dim_, res_fmt_); });
     }
 
-GLuint GPU::x_rms_reduce(){ return x_prog("xrmsr", rms_stats_reduce()); }
+GLuint GPU::x_rms_reduce(){
+        return x_prog_cached(0x5200000dull,
+            []{ return std::string("xrmsr"); },
+            []{ return rms_stats_reduce(); });
+}
 
 GLuint GPU::x_rms_norm(bool use_eps_uniform){
         const bool fused = rms_fused() && act_fmt_ != XFormat::I8_4;
-        return x_prog("xrmsn_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
-                          x_format_name(act_fmt_) + (fused ? "_f" : "") +
-                          (use_eps_uniform ? "_e" : ""),
-                      rms_norm(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform));
+        uint64_t k = key64(0x5200000eull, (uint64_t)(uint32_t)att_dim_);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)fused);
+        k = key64(k, (uint64_t)use_eps_uniform);
+        return x_prog_cached(k,
+            [&]{ return "xrmsn_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
+                        x_format_name(act_fmt_) + (fused ? "_f" : "") +
+                        (use_eps_uniform ? "_e" : ""); },
+            [&]{ return rms_norm(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform); });
     }
 
 // Long context: one program a segment.  The key carries `segk` because the
