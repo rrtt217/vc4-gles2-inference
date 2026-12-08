@@ -3141,60 +3141,85 @@ void Session::encdec_encode(const vector<int>& src) {
         // without an FBO (so every post-norm pass can sample the previous residual).
         EncLap lap(gpu_, env_set("LAYER_PROFILE"),
                    env_set("LAYER_PROFILE") && gpu_.pc_available());
-        vector<GLuint> h(n);
-        for (int b = 0; b < n; ++b) {
-                // exact_f32: `embedding()` otherwise rounds the row onto the q16
-                // activation grid *before* the sqrt(d) scale.  A Marian
-                // embedding is ~0.03 and that grid's step is 1/256, so the row
-                // would arrive 13% off and the block would normalise the error
-                // in.  The scale belongs on the real values; the upload that
-                // follows quantises once, at the right magnitude.
-                vector<float> x = embedding(src[b], /*exact_f32=*/true);
-                const float* p = m.pos_table.data() + (size_t)b * D;
-                for (int i = 0; i < D; ++i) x[i] = x[i] * s + p[i];
-                h[b] = gpu_.upload_into_fmt(gpu_.v5_h(b, n), x, gpu_.act_fmt_);
+        const bool enc_ffn_fused = !env_flag("ENC_FFN_SPLIT");
+        const bool wo_fused = !env_flag("ENC_WO_SPLIT");
+        const bool xproj_batch = !env_flag("XPROJ_SERIAL");
+        if (xproj_batch) gpu_.alloc_enc_h_batch();
+        const bool stats_batch = !env_flag("STATS_SERIAL");
+        const bool vb = stats_batch && env_flag("VB_BATCH");
+        const bool lnb = !env_flag("LN_SERIAL") && !vb;
+        if (lnb) gpu_.alloc_ln_batch();
+        const bool front_batch = !env_flag("ATTB_SERIAL") && gpu_.enc_front_batch_ok();
+        const bool enc_2d = front_batch && stats_batch && lnb && wo_fused && enc_ffn_fused &&
+                            xproj_batch &&
+                            gpu_.act_fmt_ == XFormat::I16_2 && gpu_.res_fmt_ == XFormat::I16_2 &&
+                            !m.u_enc_qkv.empty() && m.u_enc_qkv[0].type == WeightType::INT8 &&
+                            m.heads * n <= 2048;
+        vector<GLuint> h;
+        if (enc_2d) {
+                vector<vector<float>> embs(n);
+                for (int b = 0; b < n; ++b) {
+                        embs[b] = embedding(src[b], /*exact_f32=*/true);
+                        const float* p = m.pos_table.data() + (size_t)b * D;
+                        for (int i = 0; i < D; ++i) embs[b][i] = embs[b][i] * s + p[i];
+                }
+                gpu_.upload_into_fmt_2d(gpu_.enc_h_batch_, embs, gpu_.enc_h_batch_.h,
+                                        gpu_.act_fmt_);
+        } else {
+                h.resize(n);
+                for (int b = 0; b < n; ++b) {
+                        vector<float> x = embedding(src[b], /*exact_f32=*/true);
+                        const float* p = m.pos_table.data() + (size_t)b * D;
+                        for (int i = 0; i < D; ++i) x[i] = x[i] * s + p[i];
+                        h[b] = gpu_.upload_into_fmt(gpu_.v5_h(b, n), x, gpu_.act_fmt_);
+                }
         }
         lap.mark("encEmbed", -1);
         gpu_.set_causal(false);            // the encoder sees every position
-        // POST-norm, which is the order `normalize_before: false` states and the
-        // one the numpy reference's correct translations came from:
-        //
-        //     r1 = x + attn(x)        attention reads the *raw* residual
-        //     x1 = LN1(r1)            the normalisation follows the add
-        //     r2 = x1 + fc2(swish(fc1(x1)))
-        //     x  = LN2(r2)
-        //
-        // Both loops were written pre-norm (LN before attention, no LN on the
-        // output).  It looks like a small ordering choice and it is not: with
-        // nothing normalising the stream, the residual compounds every layer,
-        // which is the 110.8 against the reference's 1.68.
-        const bool enc_ffn_fused = !env_flag("ENC_FFN_SPLIT");
-        const bool wo_fused = !env_flag("ENC_WO_SPLIT");
-        // XPROJ_BATCH: the final LayerNorm writes every position into one
-        // batch plane, and the cross-KV projection is one matvec_q8_batch a
-        // layer and half.  Opt-in until the Pi logits A/B accepts it.
-        const bool xproj_batch = !env_flag("XPROJ_SERIAL");
-        if (xproj_batch) gpu_.alloc_enc_h_batch();
-        // STATS_SERIAL: the pre-batch stats shape (one draw a query).  The
-        // batched form is one draw a layer whose fragments only move the row
-        // they read and write.
-        const bool stats_batch = !env_flag("STATS_SERIAL");
-        // VB_SERIAL: the per-position V pass and wo reading its own target.
-        // The batch writes one context plane and the wo add reads row b of it.
-        const bool vb = stats_batch && env_flag("VB_BATCH");
-        // LN_BATCH: the residual and its two LayerNorms go through batch
-        // planes.  Phase A writes every position's R2 (wo + bias), one split
-        // and one reduce cover the whole plane, phase C runs the FFN per
-        // position into the R2 rows, and phase E applies LN2.  Opt-in until
-        // the Pi A/B; the serial chain below is the shipped path.
-        const bool lnb = !env_flag("LN_SERIAL") && !vb;
-        if (lnb) gpu_.alloc_ln_batch();
-        // ATTB_SERIAL: the per-position front (qkv, KV write and qrot staging
-        // a position).  The batch front writes each projection into a row of
-        // one plane, the score and KV passes read that row, and the qrot
-        // staging disappears (NOROPE: qval() is the identity).
-        const bool front_batch = !env_flag("ATTB_SERIAL") && gpu_.enc_front_batch_ok();
-        for (int l = 0; l < E; ++l) {
+        if (enc_2d) {
+                const int H = gpu_.enc_h_batch_.h;
+                constexpr int kChunk = 8;
+                for (int l = 0; l < E; ++l) {
+                        gpu_.set_qkv_bias(gpu_.enc_rows_.enc_qkv_b[l]);
+                        for (int y0 = 0; y0 < n; y0 += kChunk)
+                                gpu_.att_qkv_batch_2d(m.u_enc_qkv[l], gpu_.enc_h_batch_.tex, H,
+                                                      std::min(kChunk, n - y0), y0);
+                        gpu_.set_qkv_bias(0);
+                        gpu_.kv_write_batch(l, n);
+                        lap.mark("encQKV", l);
+                        gpu_.att_scores_batch(l, n - 1, n, gpu_.enc_qkv_src_);
+                        lap.mark("encScores", l);
+                        gpu_.att_stats_batch(n - 1, n);
+                        lap.mark("encStats", l);
+                        gpu_.att_v_batch(l, n - 1, n);
+                        for (int y0 = 0; y0 < n; y0 += kChunk)
+                                gpu_.matvec_add_2d(m.u_enc_wo[l], gpu_.enc_ctx_.tex,
+                                                   gpu_.enc_h_batch_.tex, gpu_.ln_r1_,
+                                                   gpu_.act_fmt_, H, std::min(kChunk, n - y0),
+                                                   y0, gpu_.enc_rows_.enc_o_b_rf[l]);
+                        lap.mark("encVWo", l);
+                        gpu_.ln_stats_batch(gpu_.ln_r1_.tex, n);
+                        lap.mark("encLN1Stats", l);
+                        gpu_.ln_apply_2d(gpu_.ln_r1_.tex, gpu_.enc_rows_.enc_ln1[l],
+                                         gpu_.enc_rows_.enc_ln1b[l], gpu_.ln_r2_, n);
+                        for (int y0 = 0; y0 < n; y0 += kChunk) {
+                                const int ch = std::min(kChunk, n - y0);
+                                gpu_.matvec_swish_bias_2d(m.u_enc_w1[l], gpu_.ln_r2_.tex,
+                                                          gpu_.enc_rows_.enc_fc1_b[l],
+                                                          gpu_.enc_ffn_batch_, H, ch, y0);
+                                gpu_.matvec_add_2d(m.u_enc_w2[l], gpu_.enc_ffn_batch_.tex,
+                                                   gpu_.ln_r2_.tex, gpu_.ln_r1_,
+                                                   gpu_.act_fmt_, H, ch, y0,
+                                                   gpu_.enc_rows_.enc_fc2_b_rf[l]);
+                        }
+                        lap.mark("encFFN", l);
+                        gpu_.ln_stats_batch(gpu_.ln_r1_.tex, n);
+                        lap.mark("encLN2Stats", l);
+                        gpu_.ln_apply_2d(gpu_.ln_r1_.tex, gpu_.enc_rows_.enc_ln2[l],
+                                         gpu_.enc_rows_.enc_ln2b[l], gpu_.enc_h_batch_, n);
+                        lap.mark("encLN2Apply", l);
+                }
+        } else for (int l = 0; l < E; ++l) {
                 gpu_.set_qkv_bias(gpu_.enc_rows_.enc_qkv_b[l]);
                 if (front_batch) {
                         for (int b = 0; b < n; ++b)

@@ -233,6 +233,26 @@ GLuint GPU::ln_apply_row(GLuint xbatch, int row, GLuint w, GLuint b, Target& out
         return out.tex;
 }
 
+GLuint GPU::ln_apply_2d(GLuint xbatch, GLuint w, GLuint b, Target& out, int n){
+        CpuScope cs(this, CPU_RMS);   // PROFILE_CPU
+        const int ow = x_texels(att_dim_, act_fmt_);
+        if (out.tex == 0 || out.w != ow || out.h != att_seq_)
+                out = make_target(ow, att_seq_);
+        GLuint p = x_prog("lna2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
+                              "_" + x_format_name(act_fmt_) + "_" + to_string(att_seq_),
+                          ln_apply_q16_2d(att_dim_, res_fmt_, act_fmt_, att_seq_));
+        bind_fbo(out.fbo);
+        viewport(0, 0, ow, n);
+        use_program(p);
+        bind_tex(0, xbatch); set_sampler(p, "X", 0);
+        bind_tex(1, ln_stat_b_.tex); set_sampler(p, "S", 1);
+        bind_tex(2, w); set_sampler(p, "W", 2);
+        bind_tex(3, b); set_sampler(p, "B", 3);
+        setup_attrib(p);
+        draw_tri();
+        return out.tex;
+}
+
 GLuint GPU::bias_add_f_row(GLuint x, GLuint b, Target& out, int dim, XFormat xf,
                            XFormat f, int row){
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
@@ -297,6 +317,33 @@ GLuint GPU::matvec_swish_bias(const Mat& m, GLuint x, GLuint bias, Target& out){
         }
         matvec_to(m, x, cd_d_);
         return act_swish_biased(cd_d_.tex, bias, out, m.rows, proj_fmt_, act_fmt_);
+}
+
+GLuint GPU::matvec_swish_bias_2d(const Mat& m, GLuint x, GLuint bias, Target& out,
+                                 int H, int n, int row0){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
+        const int pairs = (m.rows + 1) / 2;
+        if (out.tex == 0 || out.w != pairs || out.h != H)
+                out = make_target(pairs, H);
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        GLuint p = x_q8_pair_swish_bias(m.rows, m.cols, wr, /*batched_y=*/true);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x); set_sampler(p, "X", 1);
+        bind_tex(2, bias); set_sampler(p, "B", 2);
+        if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        uniform1f(uloc(p, "ws"), m.scale);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, pairs);
+        for (int x0 = 0; x0 < pairs; x0 += strip) {
+                const int w = std::min(strip, pairs - x0);
+                viewport(x0, row0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+        return out.tex;
 }
 
 

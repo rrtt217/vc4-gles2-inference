@@ -728,6 +728,44 @@ std::string ln_apply_q16_row(int dim, XFormat rf, XFormat out, int bh) {
         "uniform sampler2D X,S,W,B;uniform float xr;" + body;
 }
 
+// 2D batched LayerNorm apply: normalises rows 0..n-1 in one draw using
+// gl_FragCoord.y as the row coordinate into X and S.
+std::string ln_apply_q16_2d(int dim, XFormat rf, XFormat out, int bh) {
+    need_dim("ln_apply_q16_2d", dim);
+    const string RW = to_string(x_texels(dim, rf));
+    const string WW = to_string(x_texels(dim, kLnPairFmt));
+    const auto term = [&](const string& k) {
+        return "(XV(" + k + ",xr)-mu)*inv*wv(" + k + ")+bv(" + k + ")";
+    };
+    const string xv = rf == XFormat::I16_2
+        ? "float XV(int i,float xr){vec4 c=texture2D(X,vec2((float(i/2)+0.5)/float(" + RW +
+          "),xr));return ((i/2)*2==i)?x_i16(c.rg):x_i16(c.ba);}"
+        : "float XV(int i,float xr){return x_q24(texture2D(X,vec2((float(i)+0.5)/float(" + RW + "),xr)));}";
+    string body =
+        "float wv(int i){vec4 c=texture2D(W,vec2((float(i/2)+0.5)/float(" + WW + "),0.5));"
+        "return ((i/2)*2==i)?x_i16(c.rg):x_i16(c.ba);}\n"
+        "float bv(int i){vec4 c=texture2D(B,vec2((float(i/2)+0.5)/float(" + WW + "),0.5));"
+        "return ((i/2)*2==i)?x_i16(c.rg):x_i16(c.ba);}\n" + xv +
+        "void main(){float xr=(float(int(gl_FragCoord.y))+0.5)/float(BH);"
+        "float mu=x_f32(texture2D(S,vec2(0.25,xr)));"
+        "float inv=x_f32(texture2D(S,vec2(0.75,xr)));";
+    const int n = x_per_texel(out);
+    if (n == 4)
+        body += "int t=int(gl_FragCoord.x);int i0=4*t;"
+                "gl_FragColor=XST4(" + term("i0") + "," + term("i0+1") + ","
+                + term("i0+2") + "," + term("i0+3") + ");}";
+    else if (n == 2)
+        body += "int t=int(gl_FragCoord.x);int i0=2*t;"
+                "float v0=" + term("i0") + ";float v1=" + term("i0+1") + ";"
+                "gl_FragColor=XST2(v0,v1);}";
+    else
+        body += "int i0=int(gl_FragCoord.x);"
+                "gl_FragColor=XST1(" + term("i0") + ");}";
+    return head(out) + "#define BH " + to_string(bh) + "\n" +
+        x_residual_glsl(rf) + x_codec_glsl(XFormat::F32) +
+        "uniform sampler2D X,S,W,B;" + body;
+}
+
 std::string ln_stats_reduce(int dim) {
     const string D = to_string(dim);
     // Row 0 is the mean, row 1 the inverse standard deviation, both f32.  The

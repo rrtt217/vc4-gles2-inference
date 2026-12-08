@@ -430,6 +430,37 @@ void GPU::att_qkv_batch(const Mat& qkv, GLuint x, int row){
         }
 }
 
+void GPU::att_qkv_batch_2d(const Mat& qkv, GLuint x, int H, int n, int row0){
+        CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
+        alloc_qkv_batch();
+        const bool wr = qkv.has_row_scale();
+        const bool fold_bias = att_qkv_bias_ != 0 && qkv.type == WeightType::INT8 &&
+                               act_fmt_ == XFormat::I16_2 && (qkv.cols % 4) == 0 &&
+                               qkv.rows >= 2;
+        const int ow = (qkv.rows + 1) / 2;
+        GLuint p;
+        {
+                AttnKeyScope ks(this);
+                p = x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr, fold_bias);
+        }
+        bind_fbo(qkv_batch_.fbo);
+        use_program(p);
+        bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x); set_sampler(p, "X", 1);
+        uniform1f(uloc(p, "ws"), qkv.scale);
+        uniform1f(uloc(p, "xh"), (float)H);
+        if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
+        if (fold_bias) { bind_tex(3, att_qkv_bias_); set_sampler(p, "B", 3); }
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                const int w = std::min(strip, ow - x0);
+                viewport(x0, row0, w, n);
+                draw_tri();
+        }
+        enc_qkv_src_ = qkv_batch_.tex;
+}
+
 bool GPU::enc_front_batch_ok() const{
         // NOROPE, no qk-norm, one KV segment and the q16 pair projection: the
         // shape the row substitution was written for.  Anything else keeps the

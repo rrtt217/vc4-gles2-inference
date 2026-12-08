@@ -353,6 +353,7 @@ std::string ln_apply_q16_fused(int dim, XFormat rf, XFormat out);
 std::string ln_stats_split_row(int dim, XFormat rf, int bh);
 std::string ln_stats_reduce_row(int dim, int bh);
 std::string ln_apply_q16_row(int dim, XFormat rf, XFormat out, int bh);
+std::string ln_apply_q16_2d(int dim, XFormat rf, XFormat out, int bh);
 std::string bias_add_q16(int dim, XFormat xf, XFormat f);
 std::string bias_add_q16_batch(int dim, XFormat xf, XFormat f, int rows);
 std::string act_swish(int dim, XFormat f);
