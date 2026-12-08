@@ -680,6 +680,52 @@ texture is tall) is the same fault seen from the other side. The arm was
 reverted; a row-scale plane that needs only **one** fetch per fragment would
 stay single-threaded and is the route if the lane is ever wanted on these heads.
 
+### Where the fault is in Mesa, and what v3d already does
+
+`vc4_qpu_schedule.c` tracks `last_tmu_write` and **no `last_tmu_read`**, and it
+has **no thrsw delay-slot validity guard at all**. Both signals depend on the
+same slot:
+
+```c
+case QPU_SIG_THREAD_SWITCH:
+case QPU_SIG_LAST_THREAD_SWITCH:
+        ...
+        add_write_dep(state, &state->last_tmu_write, n);
+
+case QPU_SIG_LOAD_TMU0:
+case QPU_SIG_LOAD_TMU1:
+        add_write_dep(state, &state->last_tmu_write, n);
+```
+
+so nothing orders a load against a switch and the scheduler may emit
+`mov tmu0_s` → `thrsw` → `load_tmu0` — exactly the sequence measured above.
+`v3d`'s `qpu_schedule.c` has both missing pieces: a `last_tmu_read` dependency,
+and `qpu_inst_after_thrsw_valid_in_delay_slot()`, which rejects an instruction
+that waits on or writes the TMU from a thrsw's delay slots ("*Don't move
+instructions that wait on the TMU before the thread switch happens since that
+would make the current thread stall before the switch, which is exactly what we
+want to avoid with the thrsw instruction*"). vc4 never received them. That is
+the fix, and it needs no per-draw synchronisation.
+
+The threading decision is `vc4_program.c`'s `try_threading =
+vc4->screen->has_threaded_fs` (a DRM parameter, not a Mesa option).
+`vc4_register_allocate.c` restricts a threaded attempt to the register class
+whose members have `addr < 16` — which is what `peak16 == 0` measures — and on
+failure sets `c->failed`, after which `vc4_get_compiled_shader` retries
+single-threaded. **A kernel that needs the upper half of the register file is
+therefore safe by construction**, which is why the pair + wrow kernel (peak 23,
+`peak16` 8) is fine and the triple + wrow one (peak 26, `peak16` 0) is not.
+
+**No app-level drain reaches the same state.** On feng q8, per-draw
+`glFlush()` leaves 51 rows wrong, `glFlush(); glFinish()` 150 (worse — it
+changes the pipeline timing and exposes more of the fault), and adding a 1-pixel
+`glReadPixels` 24. `VC4_DEBUG=always_flush,always_sync` reaches **0** on feng,
+because `always_sync` waits on `vc4_wait_seqno(last_emit_seqno)` in
+`vc4_job.c` — the GPU retiring the job — which `glFinish()` does not do on this
+stack. On LFM2.5 even that leaves **1278** rows wrong, 75 per affected tile
+(25 fragments x 3 lanes) in 18 of 42 tiles: a second, uncharacterised fault,
+distinct from the one above.
+
 **The kernel does pay, at the strip the engine ships (`MV_LOOP_STRIP=2`, lean)**
 -- the cell the probe never measured, since `three_lane_probe` hardcodes
 `strip=1`. Interleaved A/B, one binary, `PERFCNT=1 LOGITS_PERFCNT=1`, greedy,
