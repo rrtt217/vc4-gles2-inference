@@ -1532,15 +1532,23 @@ struct Emit {
 
     string prologue() const {
         switch (s.family) {
-            case KFamily::Q8PairLogits:
+            case KFamily::Q8PairLogits: {
+                const string rw = to_string((s.rows + 1) / 2);
                 return string("void main(){") + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
-                       (s.wrow ? "vec2 s=wsr2(r0);" : "");
-            case KFamily::Q8PairSwishBias:
+                       (s.wrow ? "vec2 s=wsr2(r0);" : "") +
+                       (s.bias ? "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw +
+                                 "),0.5));float b0=dA(bt),b1=dB(bt);" : "");
+            }
+            case KFamily::Q8PairSwishBias: {
+                const string rw = to_string((s.rows + 1) / 2);
                 return string("void main(){") + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
                        "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
-                       (s.wrow ? "vec2 s=wsr2(r0);" : "");
+                       (s.wrow ? "vec2 s=wsr2(r0);" : "") +
+                       "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw +
+                       "),0.5));float b0=dA(bt),b1=dB(bt);";
+            }
             case KFamily::Q8TripleLogits:
                 // Three whole rows per fragment; the pass draws ceil(rows/3)
                 // fragments, so a tile whose row count does not divide by 3 has
@@ -1665,11 +1673,9 @@ struct Emit {
                 if (s.act != XFormat::I16_2)
                     return "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
                 if (s.bias) {
-                    const string rw = to_string((s.rows + 1) / 2);
                     const string A0 = lean_body() ? "(s0-128.0*xsum)*" + SC0 : "s0*" + SC0;
                     const string A1 = lean_body() ? "(s1-128.0*xsum)*" + SC1 : "s1*" + SC1;
-                    return "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw + "),0.5));"
-                           "vec2 p1=enc16(" + A0 + "+dA(bt)),p2=enc16(" + A1 + "+dB(bt));"
+                    return "vec2 p1=enc16(" + A0 + "+b0),p2=enc16(" + A1 + "+b1);"
                            "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);}";
                 }
                 if (lean_body())
@@ -1682,12 +1688,10 @@ struct Emit {
             case KFamily::Q8PairSwishBias: {
                 const string SC0 = s.wrow ? "s.x" : "ws";
                 const string SC1 = s.wrow ? "s.y" : "ws";
-                const string rw = to_string((s.rows + 1) / 2);
                 const string A0 = lean_body() ? "(s0-128.0*xsum)*" + SC0 : "s0*" + SC0;
                 const string A1 = lean_body() ? "(s1-128.0*xsum)*" + SC1 : "s1*" + SC1;
-                return "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw + "),0.5));"
-                       "float v0=(" + A0 + "+dA(bt))*0.00390625;"
-                       "float v1=(" + A1 + "+dB(bt))*0.00390625;"
+                return "float v0=(" + A0 + "+b0)*0.00390625;"
+                       "float v1=(" + A1 + "+b1)*0.00390625;"
                        "float y0=v0/(1.0+" + EXP("-v0") + ");"
                        "float y1=(r0+1<" + ROWS + ")?v1/(1.0+" + EXP("-v1") + "):0.0;"
                        "vec2 p1=enc16(y0*256.0),p2=enc16(y1*256.0);"
