@@ -123,17 +123,21 @@ int main(int argc, char** argv) {
     // Chat mode with no chat template falls back to the built-in [INST] wrapper,
     // which is right for a Llama-2 chat model and nonsense for a completion
     // model.  Say which one is happening instead of letting the output explain.
-    if (opt.chat && app.model.template_kind == 0 && app.model.chat_template.empty() && !g_quiet)
+    if (opt.chat && !app.model.is_encdec() && app.model.template_kind == 0 &&
+        app.model.chat_template.empty() && !g_quiet)
         fprintf(stderr, "chat: this checkpoint has no chat template (kind 0, plain); "
                         "using the built-in [INST] wrapper.  For a completion model drop "
                         "--chat and use --prompt.\n");
     // Capabilities: a checkpoint that says it is not a chat model must not be
-    // driven through the chat template.
-    if (app.model.have_capabilities && opt.chat && !(app.model.capabilities & 1)) {
+    // driven through the chat template (encdec/translate containers use --chat
+    // as a stateless per-turn translation REPL).
+    if (app.model.have_capabilities && opt.chat && !app.model.is_encdec() &&
+        !(app.model.capabilities & 1)) {
         cerr << "this checkpoint does not advertise chat support (capabilities 0x"
              << std::hex << app.model.capabilities << std::dec << "); drop --chat\n";
         return 2;
     }
+    if (app.model.is_encdec() && opt.chat && !opt.gen_set) opt.gen = 128;
     if (app.model.have_capabilities && !opt.chat && (app.model.capabilities & 1) && !opt.gen_set) {
         opt.chat = true;
         opt.gen = 128;
@@ -196,7 +200,7 @@ int main(int argc, char** argv) {
 
     Session session(app.model, app.gpu);
 
-    if (translate_mode) {
+    if (translate_mode && !opt.chat) {
         // tokens -> encoder -> greedy decoder, with the source <eos> appended the
         // way the reference tokenizer does it (without it the decoder repeats one
         // token forever, docs: engine/tools/ref_encdec.py).

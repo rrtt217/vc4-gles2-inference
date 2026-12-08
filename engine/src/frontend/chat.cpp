@@ -87,6 +87,7 @@ Chat::Chat(App& a, Session& s, bool eb, bool dump, bool q)
 
 
 void Chat::load_cli_cache() {
+    if (app.model.is_encdec()) return;
 
     if (app.load_prefix_cache_any(app.opt.prefix_cache_path, cli_cache_tokens, session)) {
         cerr << "PREFIX_CACHE loaded " << cli_cache_tokens.size() << " tokens\n";
@@ -982,7 +983,7 @@ bool Chat::cmd_model(const std::string& path) {
              << "  (engine/tools/mmcf_dump.py explains a file)\n";
         return true;
     }
-    if (app.opt.chat && probe.have_capabilities && !(probe.capabilities & 1)) {
+    if (app.opt.chat && !probe.is_encdec() && probe.have_capabilities && !(probe.capabilities & 1)) {
         cerr << "/model: this checkpoint does not advertise chat support "
                 "(capabilities 0x" << std::hex << probe.capabilities << std::dec
              << "); keeping the current model\n";
@@ -1081,11 +1082,80 @@ void Chat::print_status() const {
     fprintf(stderr, "]\n");
 }
 
+void Chat::run_encdec_turn(const std::string& user) {
+    // Translation turns are stateless: every turn clears previous context and
+    // encodes the new source sentence fresh.
+    kv_tokens.clear();
+    last_turn = TurnReport{};
+    TurnTiming tt;
+    tt.out = &last_turn;
+
+    vector<int> src = app.tokenizer.encode(user, /*bos=*/false, /*dummy_prefix=*/true);
+    src.push_back(app.model.id_eos);
+    if ((int)src.size() > app.model.seq) {
+        fprintf(stderr, "encdec: source (%zu tokens) exceeds SEQ=%d\n", src.size(), app.model.seq);
+        return;
+    }
+
+    tt.begin_prefill((int)src.size());
+    session.encdec_encode(src);
+    tt.end_prefill();
+    kv_tokens = src;
+    if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
+
+    const int max_gen = std::min(app.opt.gen_set ? app.opt.gen : 128, app.model.seq);
+    const bool ignore_eos = env_flag("IGNORE_EOS");
+    const long draw0 = app.gpu.draws();
+    const long sync0 = app.gpu.syncs();
+    tt.begin_decode();
+
+    vector<int> out;
+    size_t emitted = 0;
+    int tok = app.model.decoder_start_id;
+    bool hit_eos = false;
+    for (int i = 0; i < max_gen; ++i) {
+        if (g_stop) { tt.cut = "decode"; app.gpu.sync(); break; }
+        vector<float> lg = session.encdec_step(tok, i);
+        if (lg.empty()) {
+            fprintf(stderr, "encdec: no logits at %d\n", i);
+            break;
+        }
+        const int best = argmax_token(lg);
+        if (best == app.model.id_eos && !ignore_eos) { hit_eos = true; break; }
+        tt.mark_first_token();
+        out.push_back(best);
+        tok = best;
+        tt.generated = (int)out.size();
+
+        const string full = app.tokenizer.decode(out);
+        if (full.size() > emitted) {
+            string tail = full.substr(emitted);
+            const string chunk = utf8_take(tail);
+            if (!chunk.empty()) {
+                cout << chunk; cout.flush();
+                emitted += chunk.size();
+            }
+        }
+    }
+    const string full = app.tokenizer.decode(out);
+    if (full.size() > emitted) {
+        cout << full.substr(emitted); cout.flush();
+    }
+    cout << "\n"; cout.flush();
+    if (!g_stop && !hit_eos && (int)out.size() >= max_gen && !quiet) {
+        tt.cut = "gen";
+        fprintf(stderr, "[stopped at the --gen limit: %zu tokens; raise --gen]\n", out.size());
+    }
+    last_turn.draws_decode = app.gpu.draws() - draw0;
+    last_turn.syncs_decode = app.gpu.syncs() - sync0;
+}
+
 int Chat::repl() {
 
     if (!app.opt.prompt_set) app.opt.prompt.clear();
     if (!app.opt.prompt.empty()) {
-        if (app.opt.tools_json.empty()) run_turn(app.opt.prompt, true, 0);
+        if (app.model.is_encdec()) run_encdec_turn(app.opt.prompt);
+        else if (app.opt.tools_json.empty()) run_turn(app.opt.prompt, true, 0);
         else run_tool_turn(app.opt.prompt, true);
         print_launch_counts(last_turn);
     } else {
@@ -1094,7 +1164,8 @@ int Chat::repl() {
         vector<ChatMsg> history;
         while (!g_stop) {
             string line;
-            if (!line_edit_read("User: ", line)) break;
+            const char* prompt_label = app.model.is_encdec() ? "Source: " : "User: ";
+            if (!line_edit_read(prompt_label, line)) break;
             if (line.empty()) {
                 // Ctrl-C cancels the line; a second one in a row leaves,
                 // which is what people expect from a prompt.
@@ -1113,9 +1184,15 @@ int Chat::repl() {
                 if (quit_after_line) break;
                 continue;
             }
-            if (app.opt.tools_json.empty()) run_turn(line, first, 0, app.chat_tmpl ? &history : nullptr);
-            else run_tool_turn(line, first, app.chat_tmpl ? &history : nullptr);
-            first = false;
+            if (app.model.is_encdec()) {
+                run_encdec_turn(line);
+                history.clear();
+                first = true;
+            } else {
+                if (app.opt.tools_json.empty()) run_turn(line, first, 0, app.chat_tmpl ? &history : nullptr);
+                else run_tool_turn(line, first, app.chat_tmpl ? &history : nullptr);
+                first = false;
+            }
             print_status();
             print_launch_counts(last_turn);
             if (g_stop) {
