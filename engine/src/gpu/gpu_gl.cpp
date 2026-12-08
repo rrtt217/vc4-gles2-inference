@@ -332,7 +332,8 @@ vector<uint32_t> GPU::read_depth(Target& t, int w, int h){
 }
 
 vector<float> GPU::read_proj(Target& t, int w, int h){
-        if (proj_fmt_ == XFormat::F32) {
+        switch (proj_fmt_) {
+            case XFormat::F32: {
                 bind_fbo(t.fbo);
                 viewport(0, 0, t.w, t.h);
                 vector<uint8_t> b((size_t)w * h * 4);
@@ -347,6 +348,16 @@ vector<float> GPU::read_proj(Target& t, int w, int h){
                         memcpy(&out[(size_t)i], &u, 4);
                 }
                 return out;
+            }
+            case XFormat::I24_1:
+                break;
+            case XFormat::I16_2:
+            case XFormat::I16_1:
+            case XFormat::BF16:
+            case XFormat::S24_1:
+            case XFormat::I8_4:
+                fprintf(stderr, "read_proj: unsupported projection format %s\n", x_format_name(proj_fmt_));
+                abort();
         }
         vector<int32_t> raw = read_i32(t, w, h);
         vector<float> out((size_t)w * h);

@@ -194,9 +194,22 @@ string att_cross_kv_batch(const AttnConfig& c, bool v_half, XFormat xf, bool bia
     (void)v_half;
     // PROJ is I24_1 or F32, both one value a texel; `XROW` is the only new
     // thing (X1 in x_glsl hardcodes row 0.5).
-    const string xrow = xf == XFormat::F32
-        ? "float xrow(sampler2D T,int j,int b){return x_f32(texture2D(T,vec2((float(j)+0.5)/float(" + TW + "),(float(b)+0.5)/NB)));}\n"
-        : "float xrow(sampler2D T,int j,int b){return x_q24(texture2D(T,vec2((float(j)+0.5)/float(" + TW + "),(float(b)+0.5)/NB)));}\n";
+    string xrow;
+    switch (xf) {
+        case XFormat::F32:
+            xrow = "float xrow(sampler2D T,int j,int b){return x_f32(texture2D(T,vec2((float(j)+0.5)/float(" + TW + "),(float(b)+0.5)/NB)));}\n";
+            break;
+        case XFormat::I24_1:
+            xrow = "float xrow(sampler2D T,int j,int b){return x_q24(texture2D(T,vec2((float(j)+0.5)/float(" + TW + "),(float(b)+0.5)/NB)));}\n";
+            break;
+        case XFormat::I16_2:
+        case XFormat::I16_1:
+        case XFormat::BF16:
+        case XFormat::S24_1:
+        case XFormat::I8_4:
+            fprintf(stderr, "att_cross_kv_batch: unsupported projection format %s\n", x_format_name(xf));
+            abort();
+    }
     // The uniforms must precede `xrow`, which reads NB.
     string fs = "precision highp float;\n" + att_defs(c) + att_helpers(c) + x_glsl(xf) +
         "uniform sampler2D XS" + (bias ? ",BS" : "") + ";uniform float XOFF,NB;" + xrow +
@@ -737,7 +750,18 @@ string att_v(const AttnConfig& c, XFormat out) {
     // Two (or four) output channels per fragment share one probability decode and
     // one pass over the KV rows.  HEADDIM is even, so a fragment never straddles a
     // head boundary and a single head index is enough.
-    const int N = (out == XFormat::I8_4) ? 4 : (out == XFormat::F32 ? 1 : 2);
+    int N = 0;
+    switch (out) {
+        case XFormat::I8_4:  N = 4; break;
+        case XFormat::F32:   N = 1; break;
+        case XFormat::I16_2:
+        case XFormat::BF16:  N = 2; break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "att_v: unsupported output format %s\n", x_format_name(out));
+            abort();
+    }
     // The V index depends only on the head/dim, not on t, so it is computed once
     // outside the loop.  The loop is unrolled by two: one score texel already
     // holds the pair (t, t+1), so two positions cost one score fetch.
@@ -824,7 +848,18 @@ string att_v_fold_shader(const AttnConfig& c, XFormat out, int nseg, bool accumu
     // produced the slices -- which a hand-written C++ decode did (I24_1 puts
     // its value in .gba with a zero top byte; reading .rgba as a 24-bit number
     // is a different format).
-    const int N = (out == XFormat::I8_4) ? 4 : (out == XFormat::F32 ? 1 : 2);
+    int N = 0;
+    switch (out) {
+        case XFormat::I8_4:  N = 4; break;
+        case XFormat::F32:   N = 1; break;
+        case XFormat::I16_2:
+        case XFormat::BF16:  N = 2; break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "att_v_fold_shader: unsupported output format %s\n", x_format_name(out));
+            abort();
+    }
     // p2d: the partials are a plane, one row a query (PREFILL_2D on a segmented
     // session), so every read is X1R at this fragment's row instead of X1 at row
     // 0.  The row count is the batch's target height (HB), a uniform because the

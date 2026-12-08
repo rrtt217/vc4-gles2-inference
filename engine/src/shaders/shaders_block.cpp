@@ -69,27 +69,33 @@ string swiglu_pair(int hidden, XFormat out, int hs) {
         "vec2 g=X2(A,2*i," + H + ".0);"
         "return (g.x/(1.0+" + EXP("-g.x") + "))*g.y;}";
     string body;
-    if (out == XFormat::F32) {
-        body = "void main(){int i=int(gl_FragCoord.x);"
-               "gl_FragColor=x_f32enc(actv(i)" + HM + ");}";
-        // head(I16_2), not head(F32): the pair buffer A holds two q16 values a
-        // texel and actv() reads it with X2.  Only the *store* is f32.
-        return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) + x_codec_glsl(XFormat::BF16) + HD +
-           "uniform sampler2D A;" + act + body;
-    }
-    if (out == XFormat::BF16) {
-        // Two values a texel, same pair index as the q16 form; the store is bf16.
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_bf16enc2(actv(i0)" + HM + ",actv(i0+1)" + HM + ");}";
-        return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
+    switch (out) {
+        case XFormat::F32:
+            body = "void main(){int i=int(gl_FragCoord.x);"
+                   "gl_FragColor=x_f32enc(actv(i)" + HM + ");}";
+            // head(I16_2), not head(F32): the pair buffer A holds two q16 values a
+            // texel and actv() reads it with X2.  Only the *store* is f32.
+            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) + x_codec_glsl(XFormat::BF16) + HD +
                "uniform sampler2D A;" + act + body;
-    }
-    if (out == XFormat::I8_4) {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
-               "gl_FragColor=x_i8enc4(actv(i0)" + HM + ",actv(i0+1)" + HM + ",actv(i0+2)" + HM + ",actv(i0+3)" + HM + ");}";
-    } else {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_st2(actv(i0)" + HM + ",actv(i0+1)" + HM + ");}";
+        case XFormat::BF16:
+            // Two values a texel, same pair index as the q16 form; the store is bf16.
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_bf16enc2(actv(i0)" + HM + ",actv(i0+1)" + HM + ");}";
+            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
+                   "uniform sampler2D A;" + act + body;
+        case XFormat::I8_4:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
+                   "gl_FragColor=x_i8enc4(actv(i0)" + HM + ",actv(i0+1)" + HM + ",actv(i0+2)" + HM + ",actv(i0+3)" + HM + ");}";
+            break;
+        case XFormat::I16_2:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_st2(actv(i0)" + HM + ",actv(i0+1)" + HM + ");}";
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "swiglu_pair: unsupported output format %s\n", x_format_name(out));
+            abort();
     }
     return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
            "uniform sampler2D A;" + act + body;
@@ -106,29 +112,35 @@ string swiglu_2row(int hidden, XFormat out, int hs) {
         "float a=x_q24(ca),b=x_q24(cb);"
         "return (a/(1.0+" + EXP("-a") + "))*b;}";
     string body;
-    if (out == XFormat::F32) {
-        // One value a texel: the fragment index *is* the hidden index, so
-        // there is no i0 offset and no pair to pack.  This is the only output
-        // format that can hold a hidden state beyond the q16 rail (-128), and
-        // pocket's peaks at 1005 (probe_residuals.py).
-        body = "void main(){int i=int(gl_FragCoord.x);"
-               "gl_FragColor=x_f32enc(yat(i)" + HM + ");}";
-        return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) + x_codec_glsl(XFormat::BF16) +
-               HD +
-               "uniform sampler2D A;" + read + body;
-    }
-    if (out == XFormat::BF16) {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
-        return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
-               "uniform sampler2D A;" + read + body;
-    }
-    if (out == XFormat::I8_4) {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
-               "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM + ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}";
-    } else {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_st2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+    switch (out) {
+        case XFormat::F32:
+            // One value a texel: the fragment index *is* the hidden index, so
+            // there is no i0 offset and no pair to pack.  This is the only output
+            // format that can hold a hidden state beyond the q16 rail (-128), and
+            // pocket's peaks at 1005 (probe_residuals.py).
+            body = "void main(){int i=int(gl_FragCoord.x);"
+                   "gl_FragColor=x_f32enc(yat(i)" + HM + ");}";
+            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) + x_codec_glsl(XFormat::BF16) +
+                   HD +
+                   "uniform sampler2D A;" + read + body;
+        case XFormat::BF16:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
+                   "uniform sampler2D A;" + read + body;
+        case XFormat::I8_4:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
+                   "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM + ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}";
+            break;
+        case XFormat::I16_2:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_st2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "swiglu_2row: unsupported output format %s\n", x_format_name(out));
+            abort();
     }
     return head(XFormat::I16_2) + HD + "uniform sampler2D A;" + read + body;
 }
@@ -209,22 +221,28 @@ string swiglu(int hidden, bool fused, XFormat out, int hs) {
                "return (a/(1.0+" + EXP("-a") + "))*b;}";
     }
     string body;
-    if (out == XFormat::F32) {
-        body = "void main(){int i=int(gl_FragCoord.x);"
-               "gl_FragColor=x_f32enc(yat(i)" + HM + ");}";
-        return head(XFormat::I16_2) + x_codec_glsl(XFormat::F32) + HD + read + body;
-    }
-    if (out == XFormat::BF16) {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
-        return head(XFormat::I16_2) + x_codec_glsl(XFormat::BF16) + HD + read + body;
-    }
-    if (out == XFormat::I8_4) {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
-               "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM + ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}";
-    } else {
-        body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
-               "gl_FragColor=x_st2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+    switch (out) {
+        case XFormat::F32:
+            body = "void main(){int i=int(gl_FragCoord.x);"
+                   "gl_FragColor=x_f32enc(yat(i)" + HM + ");}";
+            return head(XFormat::I16_2) + x_codec_glsl(XFormat::F32) + HD + read + body;
+        case XFormat::BF16:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+            return head(XFormat::I16_2) + x_codec_glsl(XFormat::BF16) + HD + read + body;
+        case XFormat::I8_4:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
+                   "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM + ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}";
+            break;
+        case XFormat::I16_2:
+            body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                   "gl_FragColor=x_st2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "swiglu: unsupported output format %s\n", x_format_name(out));
+            abort();
     }
     return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD + read + body;
 }
@@ -483,40 +501,50 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
         "vec4 wc=texture2D(W,vec2((float(t)+0.5)/float(" + DW + "),0.5));"
         "float w0=x_i16(wc.rg);float w1=x_i16(wc.ba);";
     string body;
-    if (out == XFormat::I8_4) {
-        body =
-            "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
-            + ss_read +
-            "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
-            "vec4 wa=texture2D(W,vec2((float(2*t)+0.5)/float(" + DW + "),0.5));"
-            "vec4 wb=texture2D(W,vec2((float(2*t+1)+0.5)/float(" + DW + "),0.5));"
-            "float v0=Y1(X,i0," + RW + ".0)*inv*x_i16(wa.rg);"
-            "float v1=Y1(X,i0+1," + RW + ".0)*inv*x_i16(wa.ba);"
-            "float v2=Y1(X,i0+2," + RW + ".0)*inv*x_i16(wb.rg);"
-            "float v3=Y1(X,i0+3," + RW + ".0)*inv*x_i16(wb.ba);"
-            "gl_FragColor=x_i8enc4(v0,v1,v2,v3);}";
-    } else if (out == XFormat::F32) {
-        // One value a texel: the q16 pair store below would write two values into
-        // one texel and the f32 consumer would read them as raw bits.  The norm
-        // weight plane stays two q16 a texel, so the index is halved here.
-        body =
-            "vec4 rms_f32enc(float v){return x_f32enc(v);}\n"
-            "void main(){int t=int(gl_FragCoord.x);"
-            + ss_read +
-            "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
-            "int tw=t/2;int lo2=t-tw*2;"
-            "vec4 wc=texture2D(W,vec2((float(tw)+0.5)/float(" + DW + "),0.5));"
-            "float w=(lo2==0)?x_i16(wc.rg):x_i16(wc.ba);"
-            "gl_FragColor=rms_f32enc(Y1(X,t," + RW + ".0)*inv*w);}";
-    } else {
-        body =
-            "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
-            + ss_read +
-            "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
-            "float v0=Y1(X,i0," + RW + ".0)*inv*w0;"
-            "float v1=0.0;if(i1<" + D + ")v1=Y1(X,i1," + RW + ".0)*inv*w1;" +
-            (out == XFormat::BF16 ? string("gl_FragColor=x_bf16enc2(v0,v1);}")
-                                  : string("gl_FragColor=x_st2(v0,v1);}"));
+    switch (out) {
+        case XFormat::I8_4:
+            body =
+                "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "vec4 wa=texture2D(W,vec2((float(2*t)+0.5)/float(" + DW + "),0.5));"
+                "vec4 wb=texture2D(W,vec2((float(2*t+1)+0.5)/float(" + DW + "),0.5));"
+                "float v0=Y1(X,i0," + RW + ".0)*inv*x_i16(wa.rg);"
+                "float v1=Y1(X,i0+1," + RW + ".0)*inv*x_i16(wa.ba);"
+                "float v2=Y1(X,i0+2," + RW + ".0)*inv*x_i16(wb.rg);"
+                "float v3=Y1(X,i0+3," + RW + ".0)*inv*x_i16(wb.ba);"
+                "gl_FragColor=x_i8enc4(v0,v1,v2,v3);}";
+            break;
+        case XFormat::F32:
+            // One value a texel: the q16 pair store below would write two values into
+            // one texel and the f32 consumer would read them as raw bits.  The norm
+            // weight plane stays two q16 a texel, so the index is halved here.
+            body =
+                "vec4 rms_f32enc(float v){return x_f32enc(v);}\n"
+                "void main(){int t=int(gl_FragCoord.x);"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");"
+                "int tw=t/2;int lo2=t-tw*2;"
+                "vec4 wc=texture2D(W,vec2((float(tw)+0.5)/float(" + DW + "),0.5));"
+                "float w=(lo2==0)?x_i16(wc.rg):x_i16(wc.ba);"
+                "gl_FragColor=rms_f32enc(Y1(X,t," + RW + ".0)*inv*w);}";
+            break;
+        case XFormat::BF16:
+        case XFormat::I16_2:
+            body =
+                "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
+                + ss_read +
+                "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
+                "float v0=Y1(X,i0," + RW + ".0)*inv*w0;"
+                "float v1=0.0;if(i1<" + D + ")v1=Y1(X,i1," + RW + ".0)*inv*w1;" +
+                (out == XFormat::BF16 ? string("gl_FragColor=x_bf16enc2(v0,v1);}")
+                                      : string("gl_FragColor=x_st2(v0,v1);}"));
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "rms_norm: unsupported output format %s\n", x_format_name(out));
+            abort();
     }
     // x_residual_glsl(BF16) now carries the bf16 helpers itself, so the
     // conditional below is redundant for that one format -- but it is what
@@ -654,16 +682,27 @@ std::string ln_stats_split_row(int dim, XFormat rf, int bh) {
     // standard deviation did not).  Same text shape, row substituted.
     const string ROWV = "(float(gl_FragCoord.y)/float(BH))";
     string xv;
-    if (rf == XFormat::I16_2)
-        xv = "#define XV(I) ((((I)/2)*2)==(I) ? x_i16(texture2D(X,vec2((float((I)/2)+0.5)/float(" + RW +
-             ")," + ROWV + ")).rg) : x_i16(texture2D(X,vec2((float((I)/2)+0.5)/float(" + RW +
-             ")," + ROWV + ")).ba))\n";
-    else if (rf == XFormat::I16_1)
-        xv = "#define XV(I) x_i16(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")).rg)\n";
-    else if (rf == XFormat::I24_1)
-        xv = "#define XV(I) x_q24(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")))\n";
-    else
-        xv = "#define XV(I) x_f32(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")))\n";
+    switch (rf) {
+        case XFormat::I16_2:
+            xv = "#define XV(I) ((((I)/2)*2)==(I) ? x_i16(texture2D(X,vec2((float((I)/2)+0.5)/float(" + RW +
+                 ")," + ROWV + ")).rg) : x_i16(texture2D(X,vec2((float((I)/2)+0.5)/float(" + RW +
+                 ")," + ROWV + ")).ba))\n";
+            break;
+        case XFormat::I16_1:
+            xv = "#define XV(I) x_i16(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")).rg)\n";
+            break;
+        case XFormat::I24_1:
+            xv = "#define XV(I) x_q24(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")))\n";
+            break;
+        case XFormat::F32:
+            xv = "#define XV(I) x_f32(texture2D(X,vec2((float(I)+0.5)/float(" + RW + ")," + ROWV + ")))\n";
+            break;
+        case XFormat::BF16:
+        case XFormat::S24_1:
+        case XFormat::I8_4:
+            fprintf(stderr, "ln_stats_split_row: unsupported residual format %s\n", x_format_name(rf));
+            abort();
+    }
     return head(kLnPairFmt) + "#define BH " + to_string(bh) + "\n" +
         x_residual_glsl(rf) + x_codec_glsl(XFormat::F32) +
         "uniform sampler2D X;\n" + xv +
@@ -868,16 +907,27 @@ std::string bias_add_q16_batch(int dim, XFormat xf, XFormat f, int rows) {
     // The two X layouts the qkv plane can have (PROJ is I24_1 or F32; the qkv
     // store is the p16 pair).  XV(I) returns X's value at index I for row y.
     string xv;
-    if (xf == XFormat::I24_1)
-        xv = "float XV(int i){return x_q24(texture2D(X,vec2((float(i)+0.5)/float(" + AS +
-             "),(float(gl_FragCoord.y)+0.5)/float(BROWS))));}";
-    else if (xf == XFormat::F32)
-        xv = "float XV(int i){return x_f32(texture2D(X,vec2((float(i)+0.5)/float(" + AS +
-             "),(float(gl_FragCoord.y)+0.5)/float(BROWS))));}";
-    else
-        xv = "float XV(int i){vec4 c=texture2D(X,vec2((float(i/2)+0.5)/float(" + AS +
-             "),float(gl_FragCoord.y)/float(BROWS)));"
-             "return ((i/2)*2==i)?x_i16(c.rg):x_i16(c.ba);}";
+    switch (xf) {
+        case XFormat::I24_1:
+            xv = "float XV(int i){return x_q24(texture2D(X,vec2((float(i)+0.5)/float(" + AS +
+                 "),(float(gl_FragCoord.y)+0.5)/float(BROWS))));}";
+            break;
+        case XFormat::F32:
+            xv = "float XV(int i){return x_f32(texture2D(X,vec2((float(i)+0.5)/float(" + AS +
+                 "),(float(gl_FragCoord.y)+0.5)/float(BROWS))));}";
+            break;
+        case XFormat::I16_2:
+            xv = "float XV(int i){vec4 c=texture2D(X,vec2((float(i/2)+0.5)/float(" + AS +
+                 "),float(gl_FragCoord.y)/float(BROWS)));"
+                 "return ((i/2)*2==i)?x_i16(c.rg):x_i16(c.ba);}";
+            break;
+        case XFormat::I16_1:
+        case XFormat::BF16:
+        case XFormat::S24_1:
+        case XFormat::I8_4:
+            fprintf(stderr, "bias_add_q16_batch: unsupported format %s\n", x_format_name(xf));
+            abort();
+    }
     const auto val = [&](const string& k) {
         return "XV(" + k + ")+X1(B," + k + "," + BS + ".0)";
     };

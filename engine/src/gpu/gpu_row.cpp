@@ -372,6 +372,7 @@ GLuint GPU::act_swish(GLuint x, Target& out, int dim, XFormat f){
 // stream.  `half` selects which `dim`-wide slice of the 2*dim matvec output is
 // read, so the two halves are two draws of one program.
 GLuint GPU::bicross_act(GLuint q, GLuint x, int dim, int act, int half, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         // The target is 2*dim wide: the shader stores half `hsel` at i and the
         // other at i+dim, so one texture holds concat(a,c) and the gate matvec
         // reads it as one 2*dim row.  Sizing it `dim` here wrote the second half
@@ -399,6 +400,7 @@ GLuint GPU::bicross_act(GLuint q, GLuint x, int dim, int act, int half, Target& 
 }
 
 GLuint GPU::bicross_act_2d(GLuint q, GLuint x, int dim, int act, int H, int n_rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int ow = x_texels(2 * dim, act_fmt_);
         if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
         GLuint p = x_prog("bicross2d_" + to_string(dim) + "_" + to_string(act) + "_" +
@@ -424,6 +426,7 @@ GLuint GPU::bicross_act_2d(GLuint q, GLuint x, int dim, int act, int H, int n_ro
 // swiglu family reads both operands from one texture, and the tree's two A*B
 // kernels are the LFM2 conv block's and RWKV's.
 GLuint GPU::mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         // The result is the *FFN hidden* stream, so it is the FFN_HID axis's
         // format, not the activation stream's.  It was `act_fmt_`, which is the
         // same value on the default plan and the wrong one the moment either
@@ -446,6 +449,7 @@ GLuint GPU::mul2(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, Target& ou
 }
 
 GLuint GPU::mul2_2d(GLuint a, XFormat af, GLuint b, XFormat bf, int dim, int H, int n_rows, Target& out){
+        CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
         const int ow = x_texels(dim, ffn_fmt_);
         if (out.tex == 0 || out.w != ow || out.h != H) out = make_target(ow, H);
         GLuint p = x_prog("mul2_2d_" + to_string(dim) + "_" + to_string((int)af) + "_" +

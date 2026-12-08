@@ -1953,9 +1953,22 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                             case FfnPath::ChunkedPair:
                                 gpu_.ffn_chunked_pair(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
                                 break;
-                            default:
+                            case FfnPath::ChunkedSerial:
                                 gpu_.ffn_chunked_serial(*f.w1a, *f.w3a, *f.w1b, *f.w3b, in_tex, op.n1, op.n2, ha, hb, op.hs);
                                 break;
+                            case FfnPath::None:
+                            case FfnPath::Merged:
+                            case FfnPath::BicrossCpu:
+                            case FfnPath::BicrossFused:
+                            case FfnPath::BicrossSplit:
+                            case FfnPath::SplitFusedGateInt8:
+                            case FfnPath::SplitFusedGateInt4:
+                            case FfnPath::SplitPair:
+                            case FfnPath::SplitSerial:
+                            case FfnPath::FusedW13Pair:
+                            case FfnPath::FusedW13Serial:
+                                fprintf(stderr, "FfnChunked: unexpected ffn_path %d\n", (int)op.ffn_path);
+                                abort();
                         }
                     };
                     run_chunked();
@@ -2001,9 +2014,21 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         case FfnPath::FusedW13Pair:
                             gpu_.ffn_fused_pair(*f.w13, in_tex, op.width, op.hs);
                             break;
-                        default:
+                        case FfnPath::FusedW13Serial:
                             gpu_.ffn_fused_serial(*f.w13, in_tex, op.width, op.hs);
                             break;
+                        case FfnPath::None:
+                        case FfnPath::Merged:
+                        case FfnPath::ChunkedT3Pair:
+                        case FfnPath::ChunkedFusedGateInt8:
+                        case FfnPath::ChunkedFusedGateInt4:
+                        case FfnPath::ChunkedPair:
+                        case FfnPath::ChunkedSerial:
+                        case FfnPath::BicrossCpu:
+                        case FfnPath::BicrossFused:
+                        case FfnPath::BicrossSplit:
+                            fprintf(stderr, "FfnDense: unexpected ffn_path %d\n", (int)op.ffn_path);
+                            abort();
                     }
                     if (op.mark_after) mark("ffn", op.layer);
                     break;
@@ -2525,8 +2550,20 @@ void Session::precompile_programs(bool need_decode) {
                                                     case FfnPath::ChunkedPair:
                                                         gpu_.precompile_ffn_pair(*w1, *w3, n, op.hs);
                                                         break;
-                                                    default:
+                                                    case FfnPath::ChunkedSerial:
                                                         gpu_.precompile_ffn_serial(*w1, *w3, n, op.hs);
+                                                        break;
+                                                    case FfnPath::None:
+                                                    case FfnPath::Merged:
+                                                    case FfnPath::BicrossCpu:
+                                                    case FfnPath::BicrossFused:
+                                                    case FfnPath::BicrossSplit:
+                                                    case FfnPath::SplitFusedGateInt8:
+                                                    case FfnPath::SplitFusedGateInt4:
+                                                    case FfnPath::SplitPair:
+                                                    case FfnPath::SplitSerial:
+                                                    case FfnPath::FusedW13Pair:
+                                                    case FfnPath::FusedW13Serial:
                                                         break;
                                                 }
                                         };
@@ -2554,9 +2591,20 @@ void Session::precompile_programs(bool need_decode) {
                                                 if (f.w13)
                                                         gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, true);
                                                 break;
-                                            default:
+                                            case FfnPath::FusedW13Serial:
                                                 if (f.w13)
                                                         gpu_.precompile_ffn_fused_w13(*f.w13, op.width, op.hs, false);
+                                                break;
+                                            case FfnPath::None:
+                                            case FfnPath::Merged:
+                                            case FfnPath::ChunkedT3Pair:
+                                            case FfnPath::ChunkedFusedGateInt8:
+                                            case FfnPath::ChunkedFusedGateInt4:
+                                            case FfnPath::ChunkedPair:
+                                            case FfnPath::ChunkedSerial:
+                                            case FfnPath::BicrossCpu:
+                                            case FfnPath::BicrossFused:
+                                            case FfnPath::BicrossSplit:
                                                 break;
                                         }
                                 });
