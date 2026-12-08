@@ -988,14 +988,32 @@ void triple_logits() {
         CHECK(kg_matvec(s).empty());
         s = kg_q8_triple_logits(1, 768, false);
         CHECK(kg_matvec(s).empty());
-        // The row-scale plane is refused, and this is a hardware limit rather
-        // than a design choice: rows 3t, 3t+1, 3t+2 straddle two texels of a
-        // plane that packs rows (2t, 2t+1), so the fragment would need two
-        // fetches from one sampler -- the shape probes/wrow_probe measured as
-        // undefined on VC4.  Both large-vocabulary heads (LFM2.5, BitCPM) carry
-        // one, which is why they cannot take the third lane at all.
+        // The row-scale plane is emittable since 2026-12-07.  It was refused on
+        // the reading that rows 3t, 3t+1, 3t+2 straddle two texels of a plane
+        // packing rows (2t, 2t+1), so the fragment would need two fetches from
+        // one sampler -- the shape probes/wrow_probe measured as undefined on
+        // VC4.  probes/triple_wrow_probe drove that geometry at the head's own
+        // size and found it exact (0 of 1024 bad, a wrong texel failing
+        // 511/1024), which is what both large-vocabulary heads (LFM2.5, BitCPM)
+        // need: their tiles are --head-dedup embedding views with one scale a
+        // row.
         s = kg_q8_triple_logits(1536, 768, true);
-        CHECK(kg_matvec(s).empty());
+        CHECK(!kg_matvec(s).empty());
+        CHECK(kg_supported(s));
+        {
+            // Each row takes its own wsr(r).  wsr2(r0) is NOT usable: it returns
+            // the texel for plane row r0/2, which holds matrix rows 2*(r0/2) and
+            // 2*(r0/2)+1 -- rows r0 and r0+1 only when r0 is even, and a triple
+            // fragment has r0 = 3t, so every odd t would read rows 3t-1 and 3t.
+            // The first attempt used wsr2 and was wrong on half the fragments.
+            const string t = kg_matvec(s);
+            CHECK(t.find("enc16(s0,wsr(r0)),p2=enc16(s1,wsr(r1))") != string::npos);
+            CHECK(t.find(")*wsr(r2)+0.5") != string::npos);
+            // wrow_scale()'s prelude still *defines* wsr2, so its presence is
+            // not the question; what must not be there is a CALL to it.
+            CHECK(t.find("wsr2(r0)") == string::npos);
+            CHECK_LL(count_sub(t, "uniform sampler2D WS;"), 1);
+        }
         s = kg_q8_triple_logits(1536, 768, false);
         s.act = XFormat::I8_4;
         CHECK(kg_matvec(s).empty());

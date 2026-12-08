@@ -57,24 +57,30 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
     }
 
 // Three rows a fragment, or the shipped two: the one rule, evaluated by the
-// draw and by the read-back so they cannot disagree.  A tile with a per-row
-// scale plane and any activation that is not I16_2 keep the pair family -- the
-// third lane's reader assumes the triple layout and only those shapes have it.
+// draw and by the read-back so they cannot disagree.  Any activation that is
+// not I16_2 keeps the pair family -- the third lane's reader assumes the triple
+// layout and only that shape has it.
 //
-// A row count that does not divide by 3 is *not* a reason to fall back any
-// more.  The pass draws ceil(rows/3) fragments, so the last one covers up to
-// two rows past the end; those phantom rows fetch the last texel of the weight
-// plane (GL_CLAMP_TO_EDGE, GL_NEAREST -- gpu_state.cpp's make_texture) and
-// write a finite value nobody reads, which is exactly how the pair family has
-// always handled an odd tile.  The reader stops at `rows`, and the last real
-// row maps to a column the draw wrote: n-1 = 3t+k with t <= ceil(n/3)-1, and
-// k is 0 or 1 (colour) whenever the tile has a phantom row, so no real row
-// depends on a phantom depth lane.  Padding the last tile is what lets the
-// plane be 512 wide instead of the pair fallback's wider half (LFM2.5's
-// 1426-row last tile: 476 fragments against the pair's 713).
+// Neither a row count that does not divide by 3 nor a per-row scale plane is a
+// reason to fall back any more (2026-12-07).  The pass draws ceil(rows/3)
+// fragments, so the last one covers up to two rows past the end; those phantom
+// rows fetch the last texel of the weight plane (GL_CLAMP_TO_EDGE, GL_NEAREST
+// -- gpu_state.cpp's make_texture) and write a finite value nobody reads, which
+// is exactly how the pair family has always handled an odd tile.  The reader
+// stops at `rows`, and the last real row maps to a column the draw wrote:
+// n-1 = 3t+k with t <= ceil(n/3)-1, and k is 0 or 1 (colour) whenever the tile
+// has a phantom row, so no real row depends on a phantom depth lane.
+//
+// The row-scale plane is the family the two large-vocabulary heads actually
+// need (LFM2.5 and BitCPM are --head-dedup'd, so their tiles are embedding
+// views carrying one scale per row).  It costs the epilogue a second fetch from
+// the WS sampler -- wsr2(r0) for rows r0 and r0+1, wsr(r2) for the third -- and
+// probes/triple_wrow_probe measured that exact geometry as byte-exact on VC4
+// (0 of 1024 bad at 1536 rows, with a wrong texel failing 511/1024), which is
+// what retired the refusal wrow_probe's older shapes had justified.
 bool GPU::logits_r3_tile(const Mat& m) const{
         return logits_r3_on() && act_fmt_ == XFormat::I16_2 && m.cols % 4 == 0 &&
-               m.rows >= 3 && !m.has_row_scale();
+               m.rows >= 3;
 }
 
 bool GPU::logits_r3_any(const vector<Mat>& tiles) const{

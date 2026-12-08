@@ -1525,10 +1525,15 @@ struct Emit {
                        "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
                        (s.wrow ? "vec2 s=wsr2(r0);" : "");
             case KFamily::Q8TripleLogits:
-                // Three whole rows per fragment: the family is only emitted for
-                // a tile whose row count divides by 3, so no row is clamped.
-                return "void main(){int t=int(gl_FragCoord.x);int r0=3*t;int r1=r0+1;"
-                       "int r2=r0+2;";
+                // Three whole rows per fragment; the pass draws ceil(rows/3)
+                // fragments, so a tile whose row count does not divide by 3 has
+                // phantom rows past the end (they fetch the last weight texel and
+                // are never read, exactly as the pair family's odd tile does).
+                // The row-scale plane is fetched in the epilogue, one wsr(r) a
+                // row: wsr2(r0) would pair rows r0 and r0+1 only when r0 is even,
+                // and r0 = 3t is odd half the time.
+                return "void main(){int t=int(gl_FragCoord.x);int r0=3*t;"
+                       "int r1=r0+1;int r2=r0+2;";
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate:
             case KFamily::Q4FfnMulgate:
@@ -1656,13 +1661,29 @@ struct Emit {
                 // encoding: 0.0020 LSB of store quantisation plus 0.0039 from
                 // the highp divide, against a 24-bit store -- exact for all
                 // 65536 codes, and row for row identical to the pair kernel.
+                //
+                // With a per-row scale plane each row carries its own factor.
+                // wsr2(r0) is NOT usable here, and that is the trap: it returns
+                // the texel for plane row r0/2, which holds matrix rows
+                // 2*(r0/2) and 2*(r0/2)+1 -- rows r0 and r0+1 only when r0 is
+                // even.  A triple fragment has r0 = 3t, so every odd t gets rows
+                // 3t-1 and 3t instead of 3t and 3t+1; the first attempt used
+                // wsr2 and was wrong on half the fragments (20591 logits off,
+                // k=0 and k=1 only, the depth lane exact).  So each row takes
+                // wsr(r) and the fragment makes three fetches on the WS sampler.
+                // probes/triple_wrow_probe measured that exact shape as
+                // byte-exact on VC4 (0 of 1024 bad at 1536 rows, with a
+                // deliberately wrong texel failing 511/1024).
                 const string C0 = lean_body() ? "s0-128.0*xsum" : "s0";
                 const string C1 = lean_body() ? "s1-128.0*xsum" : "s1";
                 const string C2 = lean_body() ? "s2-128.0*xsum" : "s2";
-                return "vec2 p1=enc16(" + C0 + ",ws),p2=enc16(" + C1 + ",ws);"
+                const string SC0 = s.wrow ? "wsr(r0)" : "ws";
+                const string SC1 = s.wrow ? "wsr(r1)" : "ws";
+                const string SC2 = s.wrow ? "wsr(r2)" : "ws";
+                return "vec2 p1=enc16(" + C0 + "," + SC0 + "),p2=enc16(" + C1 + "," + SC1 + ");"
                        "gl_FragColor=vec4(p1.x,p1.y,p2.x,p2.y);"
-                       "gl_FragDepthEXT=(clamp(floor((" + C2 +
-                       ")*ws+0.5),-32768.0,32767.0)+32768.0)*256.0/16777215.0;}";
+                       "gl_FragDepthEXT=(clamp(floor((" + C2 + ")*" + SC2 +
+                       "+0.5),-32768.0,32767.0)+32768.0)*256.0/16777215.0;}";
             }
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate: {
@@ -2089,17 +2110,23 @@ bool kg_supported_impl(const KMatvec& s) {
             // and the reader stops at `rows`, so the last fragment's phantom
             // rows fetch the last weight texel (CLAMP_TO_EDGE) and are never
             // read -- the same trick the pair family has always used for an odd
-            // tile.  The row-scale plane is still refused: a fragment covers
-            // rows 3t, 3t+1, 3t+2, which straddle two texels of a plane that
-            // packs rows (2t, 2t+1), so it would need two fetches from one
-            // sampler -- the shape probes/wrow_probe measured as undefined on
-            // VC4 (88 of 896 rows, 40 of 259).  That is a hardware limit, not a
-            // design choice, and it is what keeps both large-vocabulary heads
-            // (LFM2.5, BitCPM) on the two-row family.
+            // tile.
+            //
+            // The row-scale plane is emittable since 2026-12-07 too.  It was
+            // refused on the reading that a fragment covering rows 3t, 3t+1,
+            // 3t+2 straddles two texels of a plane packing rows (2t, 2t+1), and
+            // that two fetches from one sampler are undefined on VC4 -- the
+            // shape probes/wrow_probe measured (88 of 896 rows, 40 of 259).
+            // probes/triple_wrow_probe drove that exact geometry at the head's
+            // own size and found it exact: 0 of 1024 bad at 1536 rows and at
+            // wrow_probe's own failing shapes, with a deliberately wrong second
+            // texel failing 511/1024 on both machines.  wrow_probe itself now
+            // passes every arm on the same board.  The epilogue takes wsr2(r0)
+            // for rows r0 and r0+1 and wsr(r2) for the third.
             return s.weight == KWeightCodec::Q8 && s.act == XFormat::I16_2 &&
                    s.inline_decode && s.cols % 4 == 0 && s.rows >= 3 &&
                    s.rows_per_frag == 3 &&
-                   s.pack == KOutPack::Q16PairDepth && !s.wrow && !s.bias &&
+                   s.pack == KOutPack::Q16PairDepth && !s.bias &&
                    s.hs == 0 && s.xrow == "0.5";
         case KFamily::Q8PairSwiglu:
             if (s.rows_per_frag == 4)
