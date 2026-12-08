@@ -635,24 +635,50 @@ LFM2.5 and BitCPM emit **zero** `xq8t3` specs under
 into the embedding and therefore carries a scale per row; a `q8 rows ... per-row
 scale plane(s)` line in the summary means the same for a packed one.
 
-**Why the row-scale plane is refused, and what it cost to learn.** The plane
-packs two rows a texel (`.rg` = row 2t, `.ba` = row 2t+1), so a fragment
-covering rows 3t, 3t+1, 3t+2 straddles two texels and the epilogue must ask the
-WS sampler more than once. `probes/wrow_probe` measured a repeated fetch from
-one sampler as undefined on VC4 once the texture is tall (88 of 896 rows, 40 of
-259), which is why the plane is paired in the first place;
-`probes/triple_wrow_probe` drove the triple geometry at the head's own size and
-found the repeated fetch **exact in isolation** — 0 of 1024 bad at 1536 rows,
-with a deliberately wrong texel failing 511/1024 on both machines. A `wrow` arm
-was shipped on that reading (4758bf3) and then measured in the kernel it exists
-for, where it is wrong on VC4: feng q8 returns logits that are exact on tile 0
-and garbage from tile 1 or 2 on, `on` reaching the ±128 q16 rail where `off`
-stays inside ±9.5, and a two-fetch variant keeping lane 0 exact while lane 2 —
-the second WS fetch — is wrong on 8 of 11 tiles. The arm was reverted. **The
-probe's arms never combined a multi-fetch WS with the matvec loop, and that
-combination is the trigger**; `wrow_probe`'s finding stands, only its scope was
-misread. So the refusal is measured, and the switch stays off for both
-large-vocabulary heads by construction rather than by default.
+**Why the row-scale plane is refused: the mechanism.** The plane packs two rows
+a texel (`.rg` = row 2t, `.ba` = row 2t+1), so a fragment covering rows 3t, 3t+1,
+3t+2 straddles two texels and the epilogue must ask the WS sampler more than
+once. `probes/triple_wrow_probe` drove that geometry at the head's own size and
+found the repeated fetch **exact in isolation** (0 of 1024 bad at 1536 rows, a
+wrong texel failing 511/1024), so a `wrow` arm was shipped (4758bf3) and then
+measured in the kernel it exists for, where it is wrong on VC4. The QPU listing
+says why, and it is a submission-level fault, not "a hardware limit":
+
+1. **The arm is the only logits kernel Mesa compiles two-threaded.**
+   `VC4_DEBUG=qpu` puts a `sig_thread_switch` in `xq8t3_1536_448_x16_2_wr_lean_k2`
+   and in none of the working kernels — `xq8pl_..._wr_lean_k2` (pair + wrow) and
+   `xq8t3_1536_512_x16_2_lean_k2` (triple, no plane) are single-threaded. The
+   allocator's criterion is measurable: across 26 programs in four listings,
+   **every** threaded program has `peak16 == 0` (no live register in r16–r31, so
+   it fits one thread's window) and **no** program with `peak16 > 0` is threaded.
+   The arm peaks at 26 slots with `peak16 == 0`; the pair sits at 23 with
+   `peak16 == 8` and the plain triple at 25 with `peak16 == 9`.
+2. **Only the first draw of the pass is correct.** Forward order: tile 0 exact,
+   tiles 1–10 wrong. **Reversing the draw order moves the exact tile to whichever
+   tile is drawn first** (tile 10 becomes the only correct one), so the fault
+   follows the draw, not the tile's data.
+3. **Draining between draws removes it.** `glFlush(); glFinish();` after each
+   draw takes feng from **12167 wrong rows to 75**. The logits pass is the one
+   place that submits 11–42 draws of one program back-to-back into one FBO with
+   no drain.
+4. **What is submitted is correct.** Reading the GL state back at every draw
+   (`GL_TEXTURE_BINDING_2D` on units 0 and 2, `glGetUniformfv` on `ws`) gives
+   exactly the texture ids and scale each tile wants. The corruption is inside
+   the driver's execution of a two-threaded program across consecutive draws.
+5. The corrupted rows are the ones fed by the row-scale fetch whose `load_tmu0`
+   is scheduled after the switch (K=2: fetch @309, switch @338, load @341; K=1:
+   @234 / @265 / @268). A two-fetch variant isolates it: lane 0, whose load
+   precedes the switch, is exact on 6 of 11 tiles; lane 2, whose load follows
+   it, is wrong on 8. Reordering the source so the third fetch is issued earlier
+   does not help — Mesa still schedules its load after the switch.
+
+So the constraint is real and it is specific: **a two-threaded vc4 program is
+only correct for the first draw of a job on this driver, and a per-row scale
+plane is what pushes this kernel over the threading threshold.** `wrow_probe`'s
+original finding (a repeated fetch from one sampler is undefined once the
+texture is tall) is the same fault seen from the other side. The arm was
+reverted; a row-scale plane that needs only **one** fetch per fragment would
+stay single-threaded and is the route if the lane is ever wanted on these heads.
 
 **The kernel does pay, at the strip the engine ships (`MV_LOOP_STRIP=2`, lean)**
 -- the cell the probe never measured, since `three_lane_probe` hardcodes
