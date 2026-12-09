@@ -96,7 +96,11 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   to: `SEQ=32768` runs, bounded only by memory.
 * A prompt prefills through the batched path by default: `RWKV_PREFILL=1` applies
   the matvecs to a block of `RWKV_PREFILL_N` tokens and keeps the recurrence per
-  position.  `RWKV_PREFILL=0` restores the serial per-token prefill.
+  position.  `RWKV_PREFILL=0` restores the serial per-token prefill.  The batching
+  is **exact** against the CPU loop -- `RWKV_GPU=0` with and without it gives
+  bit-identical `--gen 1` logits (measured 2026-12-09, `max|d|=0.0000` over 65536
+  rows) -- because both run the elementwise chain and the recurrence in host f32.
+  It is not exact against the fused loop; see known gap 2 for why.
 
 ### The 0.4B has three tiers, and they are not interchangeable
 
