@@ -66,6 +66,34 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
     long cnt = 0;
     int windows = 0;
     const long n = (long)tokens.size();
+    // RWKV-7 keeps an O(1) recurrent state with no fixed context window:
+    // PPL_STREAM=1 scores the whole file in a single continuous pass instead of
+    // resetting the state at every SEQ boundary.
+    if (model.is_rwkv() && env_flag("PPL_STREAM")) {
+        Session win(model, gpu);
+        g_progress.begin("ppl", (uint64_t)(n - 1));
+        for (long j = 0; j + 1 < n; ++j) {
+            if (g_stop) break;
+            const long t = j + 1;
+            vector<float> lg = win.step(tokens[j], (int)j, true);
+            if ((int)lg.size() <= tokens[t]) break;
+            double mx = -1e30;
+            for (float v : lg) mx = max((double)v, mx);
+            double se = 0.0;
+            for (float v : lg) se += exp((double)v - mx);
+            double logp = ((double)lg[tokens[t]] - mx) - log(se);
+            nll += -logp;
+            if (FILE* pf = ppl_dump) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
+            ++cnt;
+            g_progress.set((size_t)cnt);
+        }
+        g_progress.end();
+        if (ppl_dump) fclose(ppl_dump);
+        if (!cnt) { cerr << "no tokens scored\n"; return 1; }
+        printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=1  stream=1\n",
+               exp(nll / cnt), nll / cnt, cnt);
+        return 0;
+    }
     long next = 1;                                  // first token still to score
     // One line over the whole run: on the board this is minutes.  Its size is
     // not stated -- the window count comes from this loop's own warm-up

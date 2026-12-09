@@ -511,6 +511,7 @@ public:
     // (max rows x groups*N); both grow monotonically, like rwkv_mvrows_.
     Target rwkv_batch_in_;
     Target rwkv_batch_out_;
+    vector<uint8_t> rwkv_batch_in_buf_;
     GLuint rwkv_upload_slot(const vector<float>& x, int slot);
     // RWKV_PROFILE (docs/test-hooks.md): where a serial-path token's time goes.
     // Wall time around the three GL steps of a matvec, filled only when the
@@ -518,11 +519,23 @@ public:
     // own step, so the read-back is what carries the GPU work.
     struct RwkvProf { double upload_ms = 0, draw_ms = 0, read_ms = 0; };
     RwkvProf rwkv_prof;
+    struct RwkvBatchProf {
+        double pack_ms = 0, upload_ms = 0, draw_ms = 0, read_ms = 0, unpack_ms = 0;
+        long calls = 0, draws = 0;
+        void reset() { pack_ms = upload_ms = draw_ms = read_ms = unpack_ms = 0; calls = draws = 0; }
+    };
+    RwkvBatchProf rwkv_batch_prof;
     bool rwkv_prof_on() const;   // RWKV_PROFILE, read once
     // The fused loop's per-stage totals, printed once per token (RWKV_PROFILE).
     void rwkv_prof_fused_summary();
     void rwkv_flip() { rwkv_cur_ ^= 1; }
     void clear_rwkv_state();
+    // Bidirectional host <-> GPU state sync for RWKV-7 (used by RWKV_PREFILL=1
+    // with RWKV_GPU=1 so batched prefill and fused GPU decode share one state
+    // across single- and multi-turn chats).  `wkv` may be null in hybrid
+    // RWKV_WKV_CPU=1 mode, where the recurrence stays on the host.
+    void upload_rwkv_state(const float* wkv, const float* shift_att, const float* shift_ffn);
+    void download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn);
     // Read the final q16 residual row back as floats (once per token).
     std::vector<float> rwkv_read_residual(GLuint tex);
 
@@ -597,6 +610,7 @@ public:
                                XFormat in_fmt, bool gate_wrow = false, bool add_wrow = false);
     void precompile_perm_row_2d(int tw, int H);
     void precompile_logits(const vector<Mat>& tiles);
+    void precompile_rwkv(const class Model& m, bool need_decode, bool need_batch, bool wkv_cpu);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
     void set_rms_eps(float e, bool stated) { rms_eps_ = e > 0.0f ? e : 1e-5f; rms_eps_stated_ = stated; }
@@ -701,6 +715,8 @@ private:
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
+    GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
+    GLuint x_rwkv_q8_batch_h2(int rows, int cols, bool wrow = false);
     // LOGITS_R3: the same head with a third row a fragment, carried in
     // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
     // for a spec the emitter refuses -- every shape outside kg_supported's
@@ -737,6 +753,7 @@ private:
     // switch, and what makes the top-k and argmax paths fall back to the full
     // read-back: they sample the colour plane as a two-rows-a-texel texture).
     bool logits_r3_ = false;
+    bool logits_h2_ = false;
     // The width the read-back reads the depth plane over: the target's own
     // width when every tile is triple, the pair fallback's half-width when one
     // is not, and 0 with the lane off.  A width, not a Target, so
@@ -1078,9 +1095,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     // Scratch targets indexed by RwkvTmp; per-layer WKV state / scale ping-pong
     // and token-shift rows; the uploaded constant vectors.  All released by
     // release_scene()/reset_targets() like the conv scene.
-    enum RwkvTmp { RT_XN, RT_XN2, RT_XR, RT_XW, RT_XK, RT_XV, RT_XA, RT_XG,
+    enum RwkvTmp { RT_XN, RT_XN2, RT_XR, RT_XW, RT_XK, RT_XV, RT_XA, RT_XG, RT_X6,
         RT_R, RT_K, RT_KD, RT_V, RT_V2, RT_TW, RT_TW2, RT_TA, RT_TV, RT_TG, RT_TG2, RT_U,
         RT_DECAY, RT_A, RT_G, RT_KK, RT_Y, RT_Y2, RT_CMH, RT_CMH2, RT_CMH3, RT_CMH4,
+        RT_U_H2, RT_U2_H2, RT_U3_H2, RT_G_H2, RT_TW_H2, RT_TA_H2, RT_TV_H2, RT_TG_H2,
+        RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
         RT_RES, RT_RES2, RT_COUNT };
     std::vector<Target> rwkv_tmp_;
@@ -1107,10 +1126,16 @@ private:  // matvec input (qkv/wo/gate/logits)
     Target& rwkv_tmp(RwkvTmp i) { return rwkv_tmp_[i]; }
     // Granular passes (gpu_rwkv.cpp); each writes a pre-sized scratch target.
     GLuint rwkv_mv(const Mat& m, GLuint x, Target& out);
+    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy = 0.5f);
+    GLuint rwkv_h2_to_h1(GLuint src, Target& out);
+    GLuint rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out);
     GLuint ln_affine(GLuint x, GLuint wb, Target& out);
     GLuint ln_affine_p(GLuint x, GLuint wb, Target& out);
     GLuint rwkv_first_add(GLuint x0, GLuint delta, Target& out);
+    GLuint rwkv_first_add_h2(GLuint x0, GLuint delta_h2, Target& out);
     GLuint rwkv_res_add(GLuint resid, GLuint delta, Target& out);
+    GLuint rwkv_res_add_h2(GLuint resid, GLuint delta_h2, Target& out);
+    GLuint rwkv_res_add2_h2(GLuint resid, GLuint a_h2, GLuint b_h2, Target& out);
     GLuint rwkv_upload_x0(const std::vector<float>& x0);
     GLuint rwkv_gn(GLuint y, GLuint wb, Target& out);
     GLuint rwkv_lerp(GLuint xn, GLuint sh, GLuint lp, int which, int nrows, Target& out);
@@ -1118,8 +1143,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out);
     GLuint rwkv_tanh(GLuint x, Target& out);
     GLuint rwkv_sigmoid(GLuint x, GLuint bias, Target& out, int oscale);
+    GLuint rwkv_sigmoid_h2(GLuint x_h2, GLuint bias, Target& out, int oscale);
     GLuint rwkv_decay(GLuint u, GLuint w0, Target& out);
+    GLuint rwkv_decay_h2(GLuint u_h2, GLuint w0, Target& out);
     GLuint rwkv_vres(GLuint v, GLuint vf, GLuint u, GLuint v0, Target& out);
+    GLuint rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out);
     GLuint act_sqrelu(GLuint x, Target& out);
     // The v5 row passes.  `wb` is one texture holding the LayerNorm weight at
     // row 0 and its bias at row 1 (dim-wide each, q16 pairs), which is the same
@@ -1164,7 +1192,7 @@ private:  // matvec input (qkv/wo/gate/logits)
                 logits_b = pos = 0;
         }    } enc_rows_;
     GLuint rwkv_mul(GLuint a, GLuint b, Target& out, int adiv);
-    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out);
+    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0, bool gate_h2 = false);
     GLuint rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
                     GLuint decay, Target& out);
     void rwkv_copy(GLuint src, Target& dst);
@@ -1330,4 +1358,56 @@ private:  // matvec input (qkv/wo/gate/logits)
     vector<float> read_proj(Target& t, int w, int h);
     // One row of it, starting at `y` (the group bisect's per-row arm).
     vector<int32_t> read_i32_rows(Target& t, int w, int y, int h);
+};
+
+// Shared stage profiler for LAYER_PROFILE=1 (+ PERFCNT=1 / PC_TMU=1).
+// Used by encdec, RWKV fused decode, and RWKV batched prefill so all
+// architectures emit the same PROF line format.
+struct ProfLap {
+    GPU& g;
+    bool prof;
+    bool counters;
+    bool armed = false;
+    bool want_tmu = false;
+    Clock::time_point pt = Clock::now();
+    long draws = 0;
+    ProfLap(GPU& gg, bool p, bool c) : g(gg), prof(p), counters(c) {
+        if (!prof) return;
+        want_tmu = std::getenv("PC_TMU") != nullptr;
+        draws = (long)g.draws();
+        if (counters) { g.pc_stage_begin(); armed = true; }
+    }
+    ~ProfLap() {
+        if (counters && armed) {
+            unsigned long long i, f, e, q, t;
+            g.pc_stage_end(i, f, e, q, t);
+            armed = false;
+        }
+    }
+    void mark(const char* name, int l, bool rearm = true) {
+        if (!prof) return;
+        g.sync();
+        auto now = Clock::now();
+        const long d = (long)g.draws();
+        const double ms = elapsed_ms(pt, now);
+        unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
+        bool have = false;
+        if (counters && armed) {
+            have = g.pc_stage_end(idle, frag, exec, quads, tmu);
+            armed = false;
+        }
+        std::fprintf(stderr, "PROF l=%d %s %.4f draws=%ld", l, name, ms, d - draws);
+        if (have) {
+            const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+            const double gpu_ms = (double)frag * to_ms;
+            std::fprintf(stderr, " gpu=%.4f (%d%%) exec=%.4f idle=%.4f quads=%llu",
+                         gpu_ms, ms > 0 ? (int)(100.0 * gpu_ms / ms) : 0,
+                         (double)exec * to_ms, (double)idle * to_ms, quads);
+            if (want_tmu) std::fprintf(stderr, " tmu=%.4f", (double)tmu * to_ms);
+        }
+        std::fprintf(stderr, "\n");
+        if (counters && rearm) { g.pc_stage_begin(); armed = true; }
+        draws = d;
+        pt = now;
+    }
 };

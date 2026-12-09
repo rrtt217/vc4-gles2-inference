@@ -475,6 +475,11 @@ vector<Case> cases() {
     add(v, "rwkv_wkv_sa_12_64", [] { return rwkv_wkv_sa(12, 64); });
     add(v, "rwkv_wkv_update_12_64", [] { return rwkv_wkv_update(12, 64); });
     add(v, "rwkv_wkv_out_12_64", [] { return rwkv_wkv_out(12, 64); });
+    // RWKV_PREFILL_H2's batched kernel, the shape the 0.1B container asks for
+    // (768 rows, 768 cols).  No wrow entry for the reason matvec_q8_batch has
+    // none: the per-row scale plane is wrow_scale()'s own text, shared verbatim.
+    add(v, "rwkv_q8_batch_h2_768x768", [] { return rwkv_q8_batch_h2(768, 768, false); });
+    add(v, "rwkv_q8_batch_h2_768x3072", [] { return rwkv_q8_batch_h2(768, 3072, false); });
 
     return v;
 }

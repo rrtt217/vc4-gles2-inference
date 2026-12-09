@@ -36,8 +36,8 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mmcf_grid import LOGITS_GRID
 from mmcf_hf import (ACTIVATION_RAIL, RESIDUAL_RAIL, RESIDUAL_WARN, RMS_LANE_RAIL,
-                     is_llama2c,
-                     load_llama2c, tensors_from_hf, tok_entry_count)
+                     is_llama2c, is_rwkv7_pth,
+                     load_llama2c, load_rwkv7_pth, tensors_from_hf, tok_entry_count)
 
 # tensor table record: id, dtype, flags, group, pad, rows, cols, offset, bytes,
 # crc32, scale, aux -> exactly 64 bytes in v3, no implicit padding with "<".
@@ -676,16 +676,29 @@ def main():
     # call it an unknown magic.
     _pt = False
     if os.path.isfile(args.src) and args.src.endswith((".pt", ".pth")):
-        import mmcf_bicross
-        print("source: %s (a wrapped state dict; the block comes from its cfg)"
-              % args.src)
-        _m = mmcf_bicross.load_pt(args.src, seq=args.seq or None)
-        if args.seq:
-            _m['seq'] = args.seq
-        if args.rms_eps is None and _m.get('rms_eps'):
-            # The block's own eps, stated rather than left to the compiled 1e-5.
-            args.rms_eps = float(_m['rms_eps'])
-            print("rms eps: %g from the checkpoint's cfg (metadata key 11)" % args.rms_eps)
+        if args.q8_row_scale and args.quant != "q8":
+            raise SystemExit("--q8-row-scale only applies to --quant q8")
+        if args.quant == "t3" and args.head_q6:
+            raise SystemExit("--head-q6 with --quant t3 is not supported; the "
+                             "embedding is q8 in a t3 container")
+        if args.tok_unigram and args.tok_greedy:
+            raise SystemExit("--tok-unigram and --tok-greedy are two segmentation "
+                             "algorithms; pick one")
+        if is_rwkv7_pth(args.src):
+            print("source: %s (RWKV-7 .pth, quant %s, seq %d)"
+                  % (args.src, args.quant, args.seq))
+            _m = load_rwkv7_pth(args.src, seq=args.seq, tok_path=args.tok)
+        else:
+            import mmcf_bicross
+            print("source: %s (a wrapped state dict; the block comes from its cfg)"
+                  % args.src)
+            _m = mmcf_bicross.load_pt(args.src, seq=args.seq or None)
+            if args.seq:
+                _m['seq'] = args.seq
+            if args.rms_eps is None and _m.get('rms_eps'):
+                # The block's own eps, stated rather than left to the compiled 1e-5.
+                args.rms_eps = float(_m['rms_eps'])
+                print("rms eps: %g from the checkpoint's cfg (metadata key 11)" % args.rms_eps)
         _ntok = tok_entry_count(args.tok) if args.tok else 0
         meta, tensors = tensors_from_hf("", args.quant, _m['seq'], m=_m,
                                         rail_check=not args.no_rail_check,
@@ -695,6 +708,10 @@ def main():
                                         head_q6=args.head_q6,
                                         enc_seq=args.enc_seq,
                                         tok=args.tok)
+        if args.tok_unigram:
+            meta['tok_unigram'] = True
+        if args.tok_greedy:
+            meta['tok_greedy'] = True
         _pt = True
 
     if _pt:

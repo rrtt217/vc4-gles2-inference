@@ -67,6 +67,19 @@ void GPU::init_rwkv(const Model& m){
         mk(RT_TW, rwm); mk(RT_TW2, rwm); mk(RT_TA, ram); mk(RT_TV, rvm);
         mk(RT_TG, rgm); mk(RT_TG2, rgm);
         mk(RT_CMH, cmwA); mk(RT_CMH2, cmwA); mk(RT_CMH3, cmwB); mk(RT_CMH4, cmwB);
+        mk(RT_X6, dim, 6);
+        if ((dim & 1) == 0) {
+            mk(RT_U_H2, dim / 2, 2);
+            mk(RT_U2_H2, dim / 2, 2);
+            mk(RT_U3_H2, dim / 2, 2);
+            mk(RT_G_H2, dim / 2, 2);
+        }
+        if (rwm > 0 && (rwm & 1) == 0) mk(RT_TW_H2, rwm / 2, 2);
+        if (ram > 0 && (ram & 1) == 0) mk(RT_TA_H2, ram / 2, 2);
+        if (rvm > 0 && (rvm & 1) == 0) mk(RT_TV_H2, rvm / 2, 2);
+        if (rgm > 0 && (rgm & 1) == 0) mk(RT_TG_H2, rgm / 2, 2);
+        if (cmwA > 0 && (cmwA & 1) == 0) mk(RT_CMH_H2, cmwA / 2, 2);
+        if (cmwB > 0 && (cmwB & 1) == 0) mk(RT_CMH3_H2, cmwB / 2, 2);
         mk(RT_LNSTAT, 2); mk(RT_GNSTAT, H, 2);
         mk(RT_L2STAT, H); mk(RT_RK, H); mk(RT_SA, H * hs);
 
@@ -159,13 +172,26 @@ double g_stage_tot[RS_COUNT];
 Clock::time_point g_lap_t;
 bool g_lap_on = false;
 
-// RWKV_SHIFT_PP=1 (docs/test-hooks.md): the two token-shift copies a layer
-// become a ping-pong on the token parity, so the norm writes the shift
-// directly.  Byte-identical to the copy form; it exists because the copies are
-// two of the layer's draws and a known draw count is what prices a draw.
+// RWKV_SHIFT_PP (default on; RWKV_SHIFT_PP=0 restores the copy form): the two
+// token-shift copies a layer become a ping-pong on the token parity, so the
+// norm writes the shift directly.  Byte-identical to the copy form (verified
+// bit-identical PPL 9.1958 on Xe) and removes 24 draws/token on 0.1B.
 bool rwkv_shift_pp(){
-        static const bool on = env_flag("RWKV_SHIFT_PP");
+        static const bool on = !env_zero("RWKV_SHIFT_PP");
         return on;
+}
+
+// RWKV_H2 (default on; RWKV_H2=0 restores H=1 single-row matvecs): render
+// even-row INT8 matvecs into (rows/2) x 2 targets so VC4 2x2 quads run at
+// 100% lane occupancy, fuse sqrelu into cm_key, and combine cm_val_a/b add.
+bool rwkv_h2_on(){
+        static const bool on = !env_zero("RWKV_H2");
+        return on;
+}
+
+bool rwkv_h2_ok(const Mat& m){
+        return m.type == WeightType::INT8 && m.rows > 0 && m.cols > 0 &&
+               (m.rows & 1) == 0 && (m.cols & 3) == 0;
 }
 
 void lap(int stage){
@@ -248,7 +274,7 @@ GLuint GPU::rwkv_upload_slot(const vector<float>& x, int slot){
                 rwkv_prof.upload_ms += elapsed_ms(tp0, Clock::now());
                 return t;
         }
-        bind_tex(0, t);
+        bind_upload_tex(t);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texels, 1, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
         if (needs_finish()) { glFlush(); glFinish(); }
         rwkv_prof.upload_ms += elapsed_ms(tp0, Clock::now());
@@ -318,6 +344,87 @@ void GPU::clear_rwkv_state(){
         gl_state_forget_bindings();
 }
 
+void GPU::upload_rwkv_state(const float* wkv, const float* shift_att, const float* shift_ffn){
+        const int L = rwkv_layers_, dim = rwkv_dim_, H = rwkv_heads_, hs = rwkv_hs_;
+        const int cur = rwkv_cur_;
+        const int ppar = rwkv_shift_pp() ? (cur ^ 1) : 0;
+        const size_t wkv_elems = (size_t)H * (size_t)hs * (size_t)hs;
+        vector<uint8_t> wkv_px;
+        if (wkv) wkv_px.resize(wkv_elems * 4);
+        vector<float> scaled((size_t)dim);
+        bind_fbo(0);
+        for (int l = 0; l < L; ++l) {
+            if (wkv) {
+                const float* src = wkv + (size_t)l * wkv_elems;
+                for (size_t i = 0; i < wkv_elems; ++i) {
+                    uint32_t u = 0;
+                    memcpy(&u, &src[i], 4);
+                    const size_t o = i * 4;
+                    wkv_px[o]     = (uint8_t)(u & 0xFFu);
+                    wkv_px[o + 1] = (uint8_t)((u >> 8) & 0xFFu);
+                    wkv_px[o + 2] = (uint8_t)((u >> 16) & 0xFFu);
+                    wkv_px[o + 3] = (uint8_t)((u >> 24) & 0xFFu);
+                }
+                Target& st = rwkv_state_[(size_t)l * 2 + (size_t)cur];
+                bind_upload_tex(st.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hs, H * hs, GL_RGBA, GL_UNSIGNED_BYTE, wkv_px.data());
+            }
+            if (shift_att) {
+                const float* sa = shift_att + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i) scaled[(size_t)i] = sa[i] * 256.0f;
+                vector<uint8_t> px = x_pack(scaled, XFormat::I24_1);
+                Target& t = rwkv_shift_[(size_t)l * 4 + (size_t)ppar];
+                bind_upload_tex(t.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            }
+            if (shift_ffn) {
+                const float* sf = shift_ffn + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i) scaled[(size_t)i] = sf[i] * 256.0f;
+                vector<uint8_t> px = x_pack(scaled, XFormat::I24_1);
+                Target& t = rwkv_shift_[(size_t)l * 4 + 2 + (size_t)ppar];
+                bind_upload_tex(t.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            }
+        }
+        gl_state_forget_bindings();
+}
+
+void GPU::download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn){
+        const int L = rwkv_layers_, dim = rwkv_dim_, H = rwkv_heads_, hs = rwkv_hs_;
+        const int cur = rwkv_cur_;
+        const int ppar = rwkv_shift_pp() ? (cur ^ 1) : 0;
+        const size_t wkv_elems = (size_t)H * (size_t)hs * (size_t)hs;
+        sync();
+        for (int l = 0; l < L; ++l) {
+            if (wkv) {
+                Target& st = rwkv_state_[(size_t)l * 2 + (size_t)cur];
+                vector<uint8_t> b = read_bytes(st, hs, H * hs);
+                float* dst = wkv + (size_t)l * wkv_elems;
+                for (size_t i = 0; i < wkv_elems; ++i) {
+                    const size_t o = i * 4;
+                    const uint32_t u = (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                                       ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
+                    memcpy(&dst[i], &u, 4);
+                }
+            }
+            if (shift_att) {
+                Target& t = rwkv_shift_[(size_t)l * 4 + (size_t)ppar];
+                vector<uint8_t> b = read_bytes(t, dim, 1);
+                float* dst = shift_att + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i)
+                    dst[i] = x_unpack(b.data(), i, XFormat::I24_1) * (1.0f / 256.0f);
+            }
+            if (shift_ffn) {
+                Target& t = rwkv_shift_[(size_t)l * 4 + 2 + (size_t)ppar];
+                vector<uint8_t> b = read_bytes(t, dim, 1);
+                float* dst = shift_ffn + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i)
+                    dst[i] = x_unpack(b.data(), i, XFormat::I24_1) * (1.0f / 256.0f);
+            }
+        }
+        gl_state_forget_bindings();
+}
+
 std::vector<float> GPU::rwkv_read_residual(GLuint tex){
         Target* t = nullptr;
         if (tex == rwkv_tmp(RT_RES).tex) t = &rwkv_tmp(RT_RES);
@@ -342,6 +449,51 @@ std::vector<float> GPU::rwkv_read_residual(GLuint tex){
 GLuint GPU::rwkv_mv(const Mat& m, GLuint x, Target& out){
         if (out.tex == 0) out = make_target(m.rows, 1);
         draw(m, x, out, 0);
+        return out.tex;
+}
+
+GLuint GPU::rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy){
+        const bool wr = wf(m.type).wrow && m.has_row_scale();
+        const int ow = m.rows / 2;
+        if (out.tex == 0 || out.w < ow || out.h < 2) out = make_target(ow, 2);
+        const string key = "rwkv_q8_h2_" + to_string(m.rows) + "_" + to_string(m.cols) +
+                           (wr ? "_r" : "") + (x_h2 ? "_x2" : "") +
+                           (act ? ("_a" + to_string(act)) : "");
+        GLuint p = x_prog(key, ::rwkv_q8_h2(m.rows, m.cols, wr, x_h2, act));
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+        bind_tex(1, x);     set_sampler(p, "X", 1);
+        uniform1f(uloc(p, "ws"), m.scale);
+        if (!x_h2) uniform1f(uloc(p, "xy"), xy);
+        if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, ow);
+        for (int x0 = 0; x0 < ow; x0 += strip) {
+                viewport(x0, 0, std::min(strip, ow - x0), 2);
+                draw_tri();
+        }
+        return out.tex;
+}
+
+GLuint GPU::rwkv_h2_to_h1(GLuint src, Target& out){
+        const int tw = out.w;
+        GLuint p = x_prog("rwkv_h2_to_h1_" + to_string(tw), ::rwkv_h2_to_h1(tw));
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, src); set_sampler(p, "A", 0);
+        draw_row(p, tw);
+        return out.tex;
+}
+
+GLuint GPU::rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out){
+        const int dim = rwkv_dim_;
+        GLuint p = x_prog("rwkv_lerp6_" + to_string(dim), ::rwkv_lerp6(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, xn); set_sampler(p, "XN", 0);
+        bind_tex(1, sh); set_sampler(p, "SH", 1);
+        bind_tex(2, lp); set_sampler(p, "L", 2);
+        draw_row(p, dim, 6);
         return out.tex;
 }
 
@@ -379,7 +531,7 @@ GLuint GPU::rwkv_upload_x0(const vector<float>& x0){
         vector<float> s(x0.size());
         for (size_t i = 0; i < x0.size(); ++i) s[i] = x0[i] * 256.0f;
         vector<uint8_t> data = x_pack(s, XFormat::I24_1);
-        bind_tex(0, rwkv_x0_.tex);
+        bind_upload_tex(rwkv_x0_.tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
         return rwkv_x0_.tex;
 }
@@ -412,12 +564,45 @@ GLuint GPU::rwkv_res_add(GLuint resid, GLuint delta, Target& out){
         return out.tex;
 }
 
+GLuint GPU::rwkv_res_add_h2(GLuint resid, GLuint delta_h2, Target& out){
+        const int dim = rwkv_dim_;
+        if (out.tex == 0) out = make_target(dim, 1);
+        GLuint p = x_prog("rwkv_res_add_h2_" + to_string(dim), ::rwkv_res_add_h2(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, resid);    set_sampler(p, "R", 0);
+        bind_tex(1, delta_h2); set_sampler(p, "D", 1);
+        draw_row(p, dim);
+        return out.tex;
+}
+
+GLuint GPU::rwkv_res_add2_h2(GLuint resid, GLuint a_h2, GLuint b_h2, Target& out){
+        const int dim = rwkv_dim_;
+        if (out.tex == 0) out = make_target(dim, 1);
+        GLuint p = x_prog("rwkv_res_add2_h2_" + to_string(dim), ::rwkv_res_add2_h2(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, resid); set_sampler(p, "R", 0);
+        bind_tex(1, a_h2);  set_sampler(p, "A", 1);
+        bind_tex(2, b_h2);  set_sampler(p, "B", 2);
+        draw_row(p, dim);
+        return out.tex;
+}
+
 GLuint GPU::rwkv_first_add(GLuint x0, GLuint delta, Target& out){
         const int dim = rwkv_dim_;
         GLuint p = x_prog("rwkv_fadd_" + to_string(dim), ::rwkv_first_add(dim));
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, x0); set_sampler(p, "P", 0);
         bind_tex(1, delta); set_sampler(p, "D", 1);
+        draw_row(p, dim);
+        return out.tex;
+}
+
+GLuint GPU::rwkv_first_add_h2(GLuint x0, GLuint delta_h2, Target& out){
+        const int dim = rwkv_dim_;
+        GLuint p = x_prog("rwkv_fadd_h2_" + to_string(dim), ::rwkv_first_add_h2(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, x0);       set_sampler(p, "P", 0);
+        bind_tex(1, delta_h2); set_sampler(p, "D", 1);
         draw_row(p, dim);
         return out.tex;
 }
@@ -498,12 +683,33 @@ GLuint GPU::rwkv_sigmoid(GLuint x, GLuint bias, Target& out, int oscale){
         return out.tex;
 }
 
+GLuint GPU::rwkv_sigmoid_h2(GLuint x_h2, GLuint bias, Target& out, int oscale){
+        const int w = out.w;
+        const bool hb = bias != 0;
+        GLuint p = x_prog("rwkv_sig_h2_" + to_string(w) + (hb ? "_b" : "") + "_" + to_string(oscale), ::rwkv_sigmoid_h2(w, hb, oscale));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, x_h2); set_sampler(p, "X", 0);
+        if (hb) { bind_tex(1, bias); set_sampler(p, "B", 1); }
+        draw_row(p, w);
+        return out.tex;
+}
+
 GLuint GPU::rwkv_decay(GLuint u, GLuint w0, Target& out){
         const int dim = rwkv_dim_;
         GLuint p = x_prog("rwkv_decay_" + to_string(dim), ::rwkv_decay(dim));
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, u); set_sampler(p, "X", 0);
         bind_tex(1, w0); set_sampler(p, "B", 1);
+        draw_row(p, dim);
+        return out.tex;
+}
+
+GLuint GPU::rwkv_decay_h2(GLuint u_h2, GLuint w0, Target& out){
+        const int dim = rwkv_dim_;
+        GLuint p = x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, u_h2); set_sampler(p, "X", 0);
+        bind_tex(1, w0);   set_sampler(p, "B", 1);
         draw_row(p, dim);
         return out.tex;
 }
@@ -520,6 +726,18 @@ GLuint GPU::rwkv_vres(GLuint v, GLuint vf, GLuint u, GLuint v0, Target& out){
         return out.tex;
 }
 
+GLuint GPU::rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out){
+        const int dim = rwkv_dim_;
+        GLuint p = x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, v);    set_sampler(p, "V", 0);
+        bind_tex(1, vf);   set_sampler(p, "VF", 1);
+        bind_tex(2, u_h2); set_sampler(p, "U", 2);
+        bind_tex(3, v0);   set_sampler(p, "B", 3);
+        draw_row(p, dim);
+        return out.tex;
+}
+
 
 GLuint GPU::rwkv_mul(GLuint a, GLuint b, Target& out, int adiv){
         const int dim = rwkv_dim_;
@@ -531,7 +749,7 @@ GLuint GPU::rwkv_mul(GLuint a, GLuint b, Target& out, int adiv){
         return out.tex;
 }
 
-GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out){
+GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate, bool gate_h2){
         const int dim = rwkv_dim_, hs = rwkv_hs_, H = rwkv_heads_;
         Target& rk = rwkv_tmp(RT_RK);
         GLuint pr = x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
@@ -540,6 +758,18 @@ GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& o
         bind_tex(1, r); set_sampler(pr, "R", 1);
         bind_tex(2, sc); set_sampler(pr, "SC", 2);
         draw_row(pr, H);
+        if (gate) {
+            GLuint pa = gate_h2
+                ? x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate_h2(dim, hs))
+                : x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
+            bind_fbo(out.fbo); use_program(pa);
+            bind_tex(0, y); set_sampler(pa, "Y", 0);
+            bind_tex(1, v); set_sampler(pa, "V", 1);
+            bind_tex(2, rk.tex); set_sampler(pa, "RK", 2);
+            bind_tex(3, gate); set_sampler(pa, "G", 3);
+            draw_row(pa, dim);
+            return out.tex;
+        }
         GLuint pa = x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
         bind_fbo(out.fbo); use_program(pa);
         bind_tex(0, y); set_sampler(pa, "Y", 0);
@@ -574,13 +804,10 @@ GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint k
         bind_tex(5, kk); set_sampler(pu, "KK", 5);
         bind_tex(6, a); set_sampler(pu, "A", 6);
         setup_attrib(pu);
-        // RWKV_WKV_ONE=1 (default off): drive the update pass as ONE draw on a
-        // driver that would split it at kDrawCap.  It exists to settle what
-        // kDrawCap limits -- fragments per draw (then VC4 silently drops this
-        // draw and the state comes back as the clear colour: the reply collapses,
-        // which is itself the answer) or width (then the board saves 47 of its 48
-        // update draws a layer).  Wants the board; Xe is unaffected either way.
-        static const bool wkv_one = env_flag("RWKV_WKV_ONE");
+        // RWKV_WKV_ONE (default on; RWKV_WKV_ONE=0 restores the kDrawCap-split
+        // 48-strip form on VC4): verified coherent on Pi Zero VC4 (same output,
+        // -564 draws/token, -74ms/token) because kDrawCap is a width cap (64 <= 1024).
+        static const bool wkv_one = !env_zero("RWKV_WKV_ONE");
         if (needs_finish() && !wkv_one) {
             // VC4 drops a draw wider than kDrawCap *fragments*, and the state is
             // one fragment per f32 element (H*hs*hs = 49152 here), so the update
@@ -619,6 +846,8 @@ void GPU::rwkv_prof_fused_summary(){
         fprintf(stderr, "\n");
 }
 GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state){
+        static const bool layer_prof = env_set("LAYER_PROFILE");
+        ProfLap plap(*this, layer_prof, layer_prof && pc_available());
         if (rwkv_prof_on()) {
                 g_lap_on = true;
                 g_lap_t = Clock::now();
@@ -666,47 +895,105 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         GLuint xn = (l == 0) ? ln_affine_p(resid, rwkv_const(l, RC_ATTNorm), xnT)
                              : ln_affine(resid, rwkv_const(l, RC_ATTNorm), xnT);
         lap(RS_LN);
-        GLuint xr = rwkv_lerp(xn, shA.tex, lp, 0, 6, rwkv_tmp(RT_XR));
-        GLuint xw = rwkv_lerp(xn, shA.tex, lp, 1, 6, rwkv_tmp(RT_XW));
-        GLuint xk = rwkv_lerp(xn, shA.tex, lp, 2, 6, rwkv_tmp(RT_XK));
-        GLuint xv = rwkv_lerp(xn, shA.tex, lp, 3, 6, rwkv_tmp(RT_XV));
-        GLuint xa = rwkv_lerp(xn, shA.tex, lp, 4, 6, rwkv_tmp(RT_XA));
-        GLuint xg = rwkv_lerp(xn, shA.tex, lp, 5, 6, rwkv_tmp(RT_XG));
+        plap.mark("rwkv_ln", l);
+        const bool h2 = rwkv_h2_on() && (rwkv_dim_ & 1) == 0;
+        const bool h2_rkv = h2 && rwkv_h2_ok(m.rwkv_r[l]) && rwkv_h2_ok(m.rwkv_k[l]) && rwkv_h2_ok(m.rwkv_v[l]);
+        const bool h2_w = h2 && rwkv_h2_ok(m.rwkv_w1[l]) && rwkv_h2_ok(m.rwkv_w2[l]);
+        const bool have_v = (l > 0) && rwkv_have_vfirst_ && l < (int)m.rwkv_v1.size() && m.rwkv_v1[l].rows > 0;
+        const bool h2_v = !have_v || (h2 && rwkv_h2_ok(m.rwkv_v1[l]) && rwkv_h2_ok(m.rwkv_v2[l]));
+        const bool h2_a = h2 && rwkv_h2_ok(m.rwkv_a1[l]) && rwkv_h2_ok(m.rwkv_a2[l]);
+        const bool h2_g = !have_gate || (h2 && rwkv_h2_ok(m.rwkv_g1[l]) && rwkv_h2_ok(m.rwkv_g2[l]));
+        const bool use_lerp6 = h2_rkv && h2_w && h2_v && h2_a && h2_g;
+        GLuint xr, xw, xk, xv, xa, xg;
+        float xy_r = 0.5f, xy_w = 0.5f, xy_k = 0.5f, xy_v = 0.5f, xy_a = 0.5f, xy_g = 0.5f;
+        if (use_lerp6) {
+                GLuint x6 = rwkv_lerp6(xn, shA.tex, lp, rwkv_tmp(RT_X6));
+                xr = xw = xk = xv = xa = xg = x6;
+                xy_r = 0.5f / 6.0f; xy_w = 1.5f / 6.0f; xy_k = 2.5f / 6.0f;
+                xy_v = 3.5f / 6.0f; xy_a = 4.5f / 6.0f; xy_g = 5.5f / 6.0f;
+        } else {
+                xr = rwkv_lerp(xn, shA.tex, lp, 0, 6, rwkv_tmp(RT_XR));
+                xw = rwkv_lerp(xn, shA.tex, lp, 1, 6, rwkv_tmp(RT_XW));
+                xk = rwkv_lerp(xn, shA.tex, lp, 2, 6, rwkv_tmp(RT_XK));
+                xv = rwkv_lerp(xn, shA.tex, lp, 3, 6, rwkv_tmp(RT_XV));
+                xa = rwkv_lerp(xn, shA.tex, lp, 4, 6, rwkv_tmp(RT_XA));
+                xg = rwkv_lerp(xn, shA.tex, lp, 5, 6, rwkv_tmp(RT_XG));
+        }
         if (!pp) rwkv_copy(xn, shA);
         lap(RS_LERP);
+        plap.mark("rwkv_lerp", l);
         // O4-O6: the three projections.
-        GLuint r = rwkv_mv(m.rwkv_r[l], xr, rwkv_tmp(RT_R));
-        GLuint k = rwkv_mv(m.rwkv_k[l], xk, rwkv_tmp(RT_K));
-        GLuint v = rwkv_mv(m.rwkv_v[l], xv, rwkv_tmp(RT_V));
+        GLuint r, k, v;
+        if (h2_rkv) {
+                GLuint r2 = rwkv_mv_h2(m.rwkv_r[l], xr, rwkv_tmp(RT_U_H2), false, 0, xy_r);
+                GLuint k2 = rwkv_mv_h2(m.rwkv_k[l], xk, rwkv_tmp(RT_U2_H2), false, 0, xy_k);
+                GLuint v2 = rwkv_mv_h2(m.rwkv_v[l], xv, rwkv_tmp(RT_U3_H2), false, 0, xy_v);
+                r = rwkv_h2_to_h1(r2, rwkv_tmp(RT_R));
+                k = rwkv_h2_to_h1(k2, rwkv_tmp(RT_K));
+                v = rwkv_h2_to_h1(v2, rwkv_tmp(RT_V));
+        } else {
+                r = rwkv_mv(m.rwkv_r[l], xr, rwkv_tmp(RT_R));
+                k = rwkv_mv(m.rwkv_k[l], xk, rwkv_tmp(RT_K));
+                v = rwkv_mv(m.rwkv_v[l], xv, rwkv_tmp(RT_V));
+        }
         lap(RS_MV);
+        plap.mark("rwkv_rkv", l);
         RwkvTmp vidx = RT_V;
         // O7: decay branch (tanh on the down projection, then exp/sigmoid).
-        GLuint t = rwkv_mv(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW));
-        t = rwkv_tanh(t, rwkv_tmp(RT_TW2));
-        GLuint u = rwkv_mv(m.rwkv_w2[l], t, rwkv_tmp(RT_U));
-        GLuint decay = rwkv_decay(u, rwkv_const(l, RC_W0), rwkv_tmp(RT_DECAY));
+        GLuint decay;
+        if (h2_w) {
+                GLuint t = rwkv_mv_h2(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW_H2), false, 2, xy_w);
+                GLuint u = rwkv_mv_h2(m.rwkv_w2[l], t, rwkv_tmp(RT_U_H2), true, 0);
+                decay = rwkv_decay_h2(u, rwkv_const(l, RC_W0), rwkv_tmp(RT_DECAY));
+        } else {
+                GLuint t = rwkv_mv(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW));
+                t = rwkv_tanh(t, rwkv_tmp(RT_TW2));
+                GLuint u = rwkv_mv(m.rwkv_w2[l], t, rwkv_tmp(RT_U));
+                decay = rwkv_decay(u, rwkv_const(l, RC_W0), rwkv_tmp(RT_DECAY));
+        }
         // O8: value residual (layer 0 records v_first).
         if (l == 0) {
             rwkv_copy(v, rwkv_vfirst_);
             rwkv_have_vfirst_ = true;
-        } else if (rwkv_have_vfirst_ && l < (int)m.rwkv_v1.size() && m.rwkv_v1[l].rows > 0) {
-            t = rwkv_mv(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV));
-            u = rwkv_mv(m.rwkv_v2[l], t, rwkv_tmp(RT_U));
-            v = rwkv_vres(v, rwkv_vfirst_.tex, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
+        } else if (have_v) {
+            if (h2_v) {
+                GLuint t = rwkv_mv_h2(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV_H2), false, 0, xy_v);
+                GLuint u = rwkv_mv_h2(m.rwkv_v2[l], t, rwkv_tmp(RT_U_H2), true, 0);
+                v = rwkv_vres_h2(v, rwkv_vfirst_.tex, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
+            } else {
+                GLuint t = rwkv_mv(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV));
+                GLuint u = rwkv_mv(m.rwkv_v2[l], t, rwkv_tmp(RT_U));
+                v = rwkv_vres(v, rwkv_vfirst_.tex, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
+            }
             vidx = RT_V2;
         }
         // O9: ICLR gate a = sigmoid(a2(a1(xa)) + a0).
-        t = rwkv_mv(m.rwkv_a1[l], xa, rwkv_tmp(RT_TA));
-        u = rwkv_mv(m.rwkv_a2[l], t, rwkv_tmp(RT_U));
-        GLuint a = rwkv_sigmoid(u, rwkv_const(l, RC_A0), rwkv_tmp(RT_A), 16);
+        GLuint a;
+        if (h2_a) {
+            GLuint t = rwkv_mv_h2(m.rwkv_a1[l], xa, rwkv_tmp(RT_TA_H2), false, 0, xy_a);
+            GLuint u = rwkv_mv_h2(m.rwkv_a2[l], t, rwkv_tmp(RT_U_H2), true, 0);
+            a = rwkv_sigmoid_h2(u, rwkv_const(l, RC_A0), rwkv_tmp(RT_A), 16);
+        } else {
+            GLuint t = rwkv_mv(m.rwkv_a1[l], xa, rwkv_tmp(RT_TA));
+            GLuint u = rwkv_mv(m.rwkv_a2[l], t, rwkv_tmp(RT_U));
+            a = rwkv_sigmoid(u, rwkv_const(l, RC_A0), rwkv_tmp(RT_A), 16);
+        }
         // O10: optional time-mix gate g = g2(sigmoid(g1(xg))).
         GLuint g = 0;
+        bool g_h2 = false;
         if (have_gate) {
-            t = rwkv_mv(m.rwkv_g1[l], xg, rwkv_tmp(RT_TG));
-            t = rwkv_sigmoid(t, 0, rwkv_tmp(RT_TG2), 1);
-            g = rwkv_mv(m.rwkv_g2[l], t, rwkv_tmp(RT_G));
+            if (h2_g) {
+                GLuint t = rwkv_mv_h2(m.rwkv_g1[l], xg, rwkv_tmp(RT_TG_H2), false, 3, xy_g);
+                g = rwkv_mv_h2(m.rwkv_g2[l], t, rwkv_tmp(RT_G_H2), true, 0);
+                g_h2 = true;
+            } else {
+                GLuint t = rwkv_mv(m.rwkv_g1[l], xg, rwkv_tmp(RT_TG));
+                t = rwkv_sigmoid(t, 0, rwkv_tmp(RT_TG2), 1);
+                g = rwkv_mv(m.rwkv_g2[l], t, rwkv_tmp(RT_G));
+            }
         }
         lap(RS_LOWRANK);
+        plap.mark("rwkv_lowrank", l);
         // O11/O12: kk = l2norm(k*k_k) (*16 store), k' = k + (a-1)*k*k_a.
         GLuint kk = rwkv_l2(k, sc, rwkv_tmp(RT_KK));
         GLuint kd = rwkv_keydelta(k, a, sc, rwkv_tmp(RT_KD));
@@ -765,31 +1052,40 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             }
             for (float& z : yv) z *= 16.0f;             // match the *16 wkv_out store
             vector<uint8_t> px = x_pack(yv, XFormat::I24_1);
-            bind_tex(0, rwkv_tmp(RT_Y).tex);
+            bind_upload_tex(rwkv_tmp(RT_Y).tex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
             y = rwkv_tmp(RT_Y).tex;
         } else {
             y = rwkv_wkv(l, r, kd, v, a, kk, decay, rwkv_tmp(RT_Y));
         }
         lap(RS_WKV);
+        plap.mark("rwkv_wkv", l);
         // O15: per-head group norm + ln_x affine.
         y = rwkv_gn(y, rwkv_const(l, RC_LNX), rwkv_tmp(RT_Y2));
         lap(RS_GN);
-        // O16: r_k bonus (uses the delta key).
-        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y));
+        plap.mark("rwkv_gn", l);
+        // O16+O17: r_k bonus (uses the delta key) fused with optional gate g.
+        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y), have_gate ? g : 0, g_h2);
         lap(RS_RK);
-        // O17: gate.
-        if (have_gate) y = rwkv_mul(y, g, rwkv_tmp(RT_Y2), 256);
         lap(RS_GATE);
+        plap.mark("rwkv_rk_gate", l);
         // O18/O19: W_o + residual.  Two-step (matvec to I24, then q16 add) like
         // the CPU's read-back + add_q16; the fused matvec_add drops its dot on
         // VC4's I24_1 chain, and the split keeps the add's input fetch ordered.
         if (l == 0) {
-            GLuint wo_t = rwkv_mv(m.wo[l], y, rwkv_tmp(RT_U));
-            resid = rwkv_first_add(rwkv_x0_.tex, wo_t, rwkv_tmp(RT_RES));
+            if (h2 && rwkv_h2_ok(m.wo[l])) {
+                GLuint wo_t = rwkv_mv_h2(m.wo[l], y, rwkv_tmp(RT_U_H2), false, 0);
+                resid = rwkv_first_add_h2(rwkv_x0_.tex, wo_t, rwkv_tmp(RT_RES));
+            } else {
+                GLuint wo_t = rwkv_mv(m.wo[l], y, rwkv_tmp(RT_U));
+                resid = rwkv_first_add(rwkv_x0_.tex, wo_t, rwkv_tmp(RT_RES));
+            }
         } else {
             Target& wo_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
-            if (needs_finish()) {
+            if (h2 && rwkv_h2_ok(m.wo[l])) {
+                GLuint wo_t = rwkv_mv_h2(m.wo[l], y, rwkv_tmp(RT_U_H2), false, 0);
+                resid = rwkv_res_add_h2(resid, wo_t, wo_out);
+            } else if (needs_finish()) {
                 // VC4: the fused matvec_add drops its dot on the I24_1 chain;
                 // split into matvec + q16 add (the CPU's two-rounding order).
                 GLuint wo_t = rwkv_mv(m.wo[l], y, rwkv_tmp(RT_U));
@@ -800,6 +1096,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             }
         }
         lap(RS_MV);
+        plap.mark("rwkv_wo", l);
         // O20-O22: ffn norm, its token shift and the channel-mix lerp.
         Target& shF = sh(1, ppar);              // previous token's xn2 (the lerp's SH)
         Target& xn2T = pp ? sh(1, par) : rwkv_tmp(RT_XN2);
@@ -807,56 +1104,235 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         GLuint xk2 = rwkv_lerp(xn2, shF.tex, rwkv_const(l, RC_CMLERP), 0, 1, rwkv_tmp(RT_XR));
         if (!pp) rwkv_copy(xn2, shF);
         cm_lap(CMP_PRE);
+        plap.mark("rwkv_cm_pre", l);
         // O23-O25: key matvec -> relu^2 -> value matvec + residual.  The key is
         // chunked on VC4 (split_rwkv); the two halves recombine at the value add.
         // The cm_lap calls below are the RWKV_PROFILE sub-laps (the file's lap
         // helper); with the switch off they are one boolean test each.
         if (m.ffn_chunked) {
-            GLuint ha = rwkv_mv(m.w1a[l], xk2, rwkv_tmp(RT_CMH));
-            cm_lap(CMP_KEY_A);
-            ha = act_sqrelu(ha, rwkv_tmp(RT_CMH2));
-            cm_lap(CMP_SQ_A);
-            GLuint hb = rwkv_mv(m.w1b[l], xk2, rwkv_tmp(RT_CMH3));
-            cm_lap(CMP_KEY_B);
-            hb = act_sqrelu(hb, rwkv_tmp(RT_CMH4));
-            cm_lap(CMP_SQ_B);
-            // mid != resid; the final add reuses resid's (now dead) buffer.
             Target& mid = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
             Target& fin = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES) : rwkv_tmp(RT_RES2);
+            if (h2 && rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
+                rwkv_h2_ok(m.w2a[l]) && rwkv_h2_ok(m.w2b[l]) &&
+                m.w1a[l].rows == rwkv_tmp(RT_CMH_H2).w * 2 &&
+                m.w1b[l].rows == rwkv_tmp(RT_CMH3_H2).w * 2) {
+                GLuint ha = rwkv_mv_h2(m.w1a[l], xk2, rwkv_tmp(RT_CMH_H2), false, 1);
+                cm_lap(CMP_KEY_A);
+                plap.mark("rwkv_cm_key_a", l);
+                GLuint hb = rwkv_mv_h2(m.w1b[l], xk2, rwkv_tmp(RT_CMH3_H2), false, 1);
+                cm_lap(CMP_KEY_B);
+                plap.mark("rwkv_cm_key_b", l);
+                GLuint ca = rwkv_mv_h2(m.w2a[l], ha, rwkv_tmp(RT_U_H2), true, 0);
+                cm_lap(CMP_VAL_A);
+                plap.mark("rwkv_cm_val_a", l);
+                GLuint cb = rwkv_mv_h2(m.w2b[l], hb, rwkv_tmp(RT_U2_H2), true, 0);
+                cm_lap(CMP_VAL_B);
+                plap.mark("rwkv_cm_val_b", l);
+                GLuint cm_fin = rwkv_res_add2_h2(resid, ca, cb, mid);
+                cm_lap(CMP_ADD_B);
+                plap.mark("rwkv_cm_add", l, false);
+                return finish(cm_fin);
+            }
+            GLuint ha = rwkv_mv(m.w1a[l], xk2, rwkv_tmp(RT_CMH));
+            cm_lap(CMP_KEY_A);
+            plap.mark("rwkv_cm_key_a", l);
+            ha = act_sqrelu(ha, rwkv_tmp(RT_CMH2));
+            cm_lap(CMP_SQ_A);
+            plap.mark("rwkv_cm_sq_a", l);
+            GLuint hb = rwkv_mv(m.w1b[l], xk2, rwkv_tmp(RT_CMH3));
+            cm_lap(CMP_KEY_B);
+            plap.mark("rwkv_cm_key_b", l);
+            hb = act_sqrelu(hb, rwkv_tmp(RT_CMH4));
+            cm_lap(CMP_SQ_B);
+            plap.mark("rwkv_cm_sq_b", l);
+            // mid != resid; the final add reuses resid's (now dead) buffer.
             if (needs_finish()) {
                 GLuint ca = rwkv_mv(m.w2a[l], ha, rwkv_tmp(RT_U));
                 cm_lap(CMP_VAL_A);
+                plap.mark("rwkv_cm_val_a", l);
                 GLuint mid_r = rwkv_res_add(resid, ca, mid);
                 cm_lap(CMP_ADD_A);
+                plap.mark("rwkv_cm_add_a", l);
                 GLuint cb = rwkv_mv(m.w2b[l], hb, rwkv_tmp(RT_U));
                 cm_lap(CMP_VAL_B);
+                plap.mark("rwkv_cm_val_b", l);
                 GLuint cm_fin = rwkv_res_add(mid_r, cb, fin);
                 cm_lap(CMP_ADD_B);
+                plap.mark("rwkv_cm_add_b", l, false);
                 return finish(cm_fin);
             }
             // Fused path (Xe): the add is inside the matvec, so add_a/add_b are
             // 0 and val_a/val_b carry the add.
             matvec_add(m.w2a[l], ha, resid, mid, act_fmt_);
             cm_lap(CMP_VAL_A);
+            plap.mark("rwkv_cm_val_a", l);
             matvec_add(m.w2b[l], hb, mid.tex, fin, act_fmt_);
             cm_lap(CMP_VAL_B);
+            plap.mark("rwkv_cm_val_b", l, false);
             return finish(fin.tex);
+        }
+        Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
+        if (h2 && rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]) &&
+            m.w1[l].rows == rwkv_tmp(RT_CMH_H2).w * 2) {
+            GLuint h = rwkv_mv_h2(m.w1[l], xk2, rwkv_tmp(RT_CMH_H2), false, 1);
+            cm_lap(CMP_KEY);
+            plap.mark("rwkv_cm_key", l);
+            GLuint cm_t = rwkv_mv_h2(m.w2[l], h, rwkv_tmp(RT_U_H2), true, 0);
+            cm_lap(CMP_VAL);
+            plap.mark("rwkv_cm_val", l);
+            GLuint cm_fin = rwkv_res_add_h2(resid, cm_t, cm_out);
+            cm_lap(CMP_ADD);
+            plap.mark("rwkv_cm_add", l, false);
+            return finish(cm_fin);
         }
         GLuint h = rwkv_mv(m.w1[l], xk2, rwkv_tmp(RT_CMH));
         cm_lap(CMP_KEY);
+        plap.mark("rwkv_cm_key", l);
         h = act_sqrelu(h, rwkv_tmp(RT_CMH2));
         cm_lap(CMP_SQ);
-        Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
+        plap.mark("rwkv_cm_sq", l);
         if (needs_finish()) {
             GLuint cm_t = rwkv_mv(m.w2[l], h, rwkv_tmp(RT_U));
             cm_lap(CMP_VAL);
+            plap.mark("rwkv_cm_val", l);
             GLuint cm_fin = rwkv_res_add(resid, cm_t, cm_out);
             cm_lap(CMP_ADD);
+            plap.mark("rwkv_cm_add", l, false);
             return finish(cm_fin);
         }
         matvec_add(m.w2[l], h, resid, cm_out, act_fmt_);
         cm_lap(CMP_VAL);
+        plap.mark("rwkv_cm_val", l, false);
         return finish(cm_out.tex);
+}
+
+void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, bool wkv_cpu){
+        const int dim = rwkv_dim_ > 0 ? rwkv_dim_ : m.dim;
+        const int H = rwkv_heads_ > 0 ? rwkv_heads_ : m.heads;
+        const int hs = rwkv_hs_ > 0 ? rwkv_hs_ : m.rwkv.head_size;
+        const bool pp = rwkv_shift_pp();
+        const bool h2 = rwkv_h2_on() && (dim & 1) == 0;
+        auto pre_h2 = [&](const Mat& mat, bool x_h2, int act) {
+                if (mat.rows <= 0) return;
+                if (need_decode) {
+                        if (h2 && rwkv_h2_ok(mat)) {
+                                const bool wr = wf(mat.type).wrow && mat.has_row_scale();
+                                const string key = "rwkv_q8_h2_" + to_string(mat.rows) + "_" +
+                                                   to_string(mat.cols) + (wr ? "_r" : "") +
+                                                   (x_h2 ? "_x2" : "") +
+                                                   (act ? ("_a" + to_string(act)) : "");
+                                x_prog(key, ::rwkv_q8_h2(mat.rows, mat.cols, wr, x_h2, act));
+                        } else {
+                                precompile_matvec_to(mat, false);
+                        }
+                }
+                if (need_batch && wf_can(mat.type, WStage::Batch)) {
+                        const bool wrow = wf(mat.type).wrow && mat.has_row_scale();
+                        if (!env_zero("RWKV_PREFILL_H2")) x_rwkv_q8_batch_h2(mat.rows, mat.cols, wrow);
+                        else x_q8_batch(mat.rows, mat.cols, wrow);
+                }
+        };
+        if (need_decode) {
+                x_prog("lnsp_" + to_string(dim), ::rwkv_ln_stats_p(dim));
+                x_prog("lnp_" + to_string(dim), ::rwkv_ln_norm_p(dim));
+                x_prog("lns_" + to_string(dim), rwkv_ln_stats(dim, res_fmt_));
+                x_prog("lnn_" + to_string(dim), rwkv_ln_norm(dim, res_fmt_));
+                if (h2) {
+                        x_prog("rwkv_lerp6_" + to_string(dim), ::rwkv_lerp6(dim));
+                } else {
+                        for (int w = 0; w < 6; ++w)
+                                x_prog("rwkv_lerp_" + to_string(dim) + "_" + to_string(w) + "_6",
+                                       ::rwkv_lerp(dim, w, 6));
+                }
+                x_prog("rwkv_lerp_" + to_string(dim) + "_0_1", ::rwkv_lerp(dim, 0, 1));
+                x_prog("rwkv_copy_" + to_string(dim), copy_act(dim, XFormat::I24_1));
+                (void)pp;
+                if (h2) {
+                        x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
+                        x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
+                        x_prog("rwkv_sig_h2_" + to_string(dim) + "_b_16", ::rwkv_sigmoid_h2(dim, true, 16));
+                } else {
+                        x_prog("rwkv_decay_" + to_string(dim), ::rwkv_decay(dim));
+                        x_prog("rwkv_vres_" + to_string(dim), ::rwkv_vres(dim));
+                        x_prog("rwkv_sig_" + to_string(dim) + "_b_16", ::rwkv_sigmoid(dim, true, 16));
+                }
+                x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_stats(dim, hs));
+                x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_norm(dim, hs));
+                x_prog("rwkv_kd_" + to_string(dim), ::rwkv_keydelta(dim));
+                if (!wkv_cpu && H > 0 && hs > 0) {
+                        const string shape = to_string(H) + "_" + to_string(hs);
+                        x_prog("rwkv_wkv_sa_" + shape, ::rwkv_wkv_sa(H, hs));
+                        x_prog("rwkv_wkv_up_" + shape, ::rwkv_wkv_update(H, hs));
+                        x_prog("rwkv_wkv_out_" + shape, ::rwkv_wkv_out(H, hs));
+                }
+                x_prog("rwkv_gns_" + to_string(dim) + "_" + to_string(hs), rwkv_gn_stats(dim, hs));
+                x_prog("rwkv_gnn_" + to_string(dim) + "_" + to_string(hs), rwkv_gn_norm(dim, hs));
+                x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
+                if (m.rwkv.gate) {
+                        if (h2)
+                                x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate_h2(dim, hs));
+                        else
+                                x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
+                } else {
+                        x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
+                }
+                if (h2) {
+                        x_prog("rwkv_h2_to_h1_" + to_string(dim), ::rwkv_h2_to_h1(dim));
+                        x_prog("rwkv_fadd_h2_" + to_string(dim), ::rwkv_first_add_h2(dim));
+                        x_prog("rwkv_res_add_h2_" + to_string(dim), ::rwkv_res_add_h2(dim));
+                        if (m.ffn_chunked)
+                                x_prog("rwkv_res_add2_h2_" + to_string(dim), ::rwkv_res_add2_h2(dim));
+                } else {
+                        x_prog("rwkv_fadd_" + to_string(dim), ::rwkv_first_add(dim));
+                        if (needs_finish())
+                                x_prog("rwkv_res_add_" + to_string(dim), ::rwkv_res_add(dim));
+                }
+                if (!h2) {
+                        if (m.rwkv.r_w > 0)
+                                x_prog("rwkv_tanh_" + to_string(m.rwkv.r_w), ::rwkv_tanh(m.rwkv.r_w));
+                        if (m.rwkv.gate && m.rwkv.r_g > 0)
+                                x_prog("rwkv_sig_" + to_string(m.rwkv.r_g) + "_1", ::rwkv_sigmoid(m.rwkv.r_g, false, 1));
+                        if (m.ffn_chunked) {
+                                if (rwkv_tmp(RT_CMH2).w > 0)
+                                        x_prog("act_sqrelu_" + to_string(rwkv_tmp(RT_CMH2).w), ::act_sqrelu(rwkv_tmp(RT_CMH2).w));
+                                if (rwkv_tmp(RT_CMH4).w > 0)
+                                        x_prog("act_sqrelu_" + to_string(rwkv_tmp(RT_CMH4).w), ::act_sqrelu(rwkv_tmp(RT_CMH4).w));
+                        } else if (rwkv_tmp(RT_CMH2).w > 0) {
+                                x_prog("act_sqrelu_" + to_string(rwkv_tmp(RT_CMH2).w), ::act_sqrelu(rwkv_tmp(RT_CMH2).w));
+                        }
+                }
+        }
+        for (int l = 0; l < m.layers; ++l) {
+                pre_h2(m.rwkv_r[l], false, 0);
+                pre_h2(m.rwkv_k[l], false, 0);
+                pre_h2(m.rwkv_v[l], false, 0);
+                pre_h2(m.rwkv_w1[l], false, 2);
+                pre_h2(m.rwkv_w2[l], true, 0);
+                if (l < (int)m.rwkv_v1.size()) pre_h2(m.rwkv_v1[l], false, 0);
+                if (l < (int)m.rwkv_v2.size()) pre_h2(m.rwkv_v2[l], true, 0);
+                pre_h2(m.rwkv_a1[l], false, 0);
+                pre_h2(m.rwkv_a2[l], true, 0);
+                if (l < (int)m.rwkv_g1.size()) pre_h2(m.rwkv_g1[l], false, 3);
+                if (l < (int)m.rwkv_g2.size()) pre_h2(m.rwkv_g2[l], true, 0);
+                pre_h2(m.wo[l], false, 0);
+                if (need_decode && !h2 && !needs_finish() && l > 0)
+                        precompile_matvec_add(m.wo[l], act_fmt_, false);
+                if (m.ffn_chunked) {
+                        pre_h2(m.w1a[l], false, 1);
+                        pre_h2(m.w1b[l], false, 1);
+                        pre_h2(m.w2a[l], true, 0);
+                        pre_h2(m.w2b[l], true, 0);
+                        if (need_decode && !h2 && !needs_finish()) {
+                                precompile_matvec_add(m.w2a[l], act_fmt_, false);
+                                precompile_matvec_add(m.w2b[l], act_fmt_, false);
+                        }
+                } else {
+                        pre_h2(m.w1[l], false, 1);
+                        pre_h2(m.w2[l], true, 0);
+                        if (need_decode && !h2 && !needs_finish())
+                                precompile_matvec_add(m.w2[l], act_fmt_, false);
+                }
+        }
 }
 
 

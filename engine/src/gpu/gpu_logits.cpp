@@ -117,6 +117,33 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 r3 = r3 || t3;
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
+            const bool h2 = !r3 && act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2");
+            logits_h2_ = h2;
+            if (h2) {
+                int tw2 = 0;
+                for (int i = 0; i < rows; ++i)
+                    tw2 = std::max(tw2, (tiles[i].rows + 3) / 4);
+                logits_r3_w_ = 0;
+                logits_r3_ = false;
+                if (logits_target_.tex == 0 || logits_target_.h != rows * 2 || logits_target_.w != tw2)
+                    logits_target_ = make_target(tw2, rows * 2);
+                logits_packed_ = true;
+                for (int i = 0; i < rows; ++i) {
+                    const Mat& m = tiles[i];
+                    const bool wr = m.has_row_scale();
+                    GLuint p = x_rwkv_q8_pair_h2(m.rows, m.cols, wr);
+                    bind_fbo(logits_target_.fbo);
+                    use_program(p);
+                    bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                    bind_tex(1, x); set_sampler(p, "X", 1);
+                    uniform1f(uloc(p, "ws"), m.scale);
+                    if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
+                    setup_attrib(p);
+                    viewport(0, i * 2, (m.rows + 3) / 4, 2);
+                    draw_tri();
+                }
+                return;
+            }
             if (!r3) tw = kLogitsGridPacked;
             // The read-back reads the depth plane only over the triple columns
             // (read_logits_full), which is this target's width when every tile
@@ -190,7 +217,7 @@ CandidateResult GPU::logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
         // full read-back, which knows the plane's layout.  Greedy and --ppl
         // already take the full read-back, so only top-k sampling pays this, and
         // only with the switch on.
-        if (logits_r3_) {
+        if (logits_r3_ || logits_h2_) {
             CandidateResult res;
             res.full = read_logits_full(tiles);
             return res;
@@ -364,6 +391,7 @@ bool GPU::logits_argmax_ok(const vector<Mat>& tiles) const{
         // with any three-row tile in it has no GPU argmax; the caller falls back
         // to read_logits_full + max_element, which is what greedy already does.
         if (logits_r3_any(tiles)) return false;
+        if (act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2")) return false;
         return logits_pair_ok(tiles);
     }
 
@@ -538,6 +566,25 @@ vector<float> GPU::read_logits_full(const vector<Mat>& tiles){
         const int rows = (int)tiles.size();
         vector<float> out;
         out.reserve((size_t)rows * kLogitsGrid);
+        if (logits_packed_ && logits_h2_) {
+            const int w = logits_target_.w;
+            bind_fbo(logits_target_.fbo);
+            vector<uint8_t> b((size_t)w * (size_t)(rows * 2) * 4);
+            note_sync();
+            glReadPixels(0, 0, w, rows * 2, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+            for (int i = 0; i < rows; ++i) {
+                const int n = tiles[i].rows;
+                for (int j = 0; j < n; ++j) {
+                    const int p = j / 2, half = j - p * 2;
+                    const int px = p / 2, fy = p - px * 2;
+                    const size_t o = ((size_t)(i * 2 + fy) * (size_t)w + (size_t)px) * 4 + (half ? 2 : 0);
+                    int v = (int)b[o] * 256 + b[o + 1];
+                    if (v >= 32768) v -= 65536;
+                    out.push_back((float)v / ACT_SCALE);
+                }
+            }
+            return out;
+        }
         if (logits_packed_) {
             const int w = logits_target_.w;
             bind_fbo(logits_target_.fbo);

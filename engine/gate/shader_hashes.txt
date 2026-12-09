@@ -193,6 +193,8 @@ bd2fce8f185e2c2d    3494 rwkv_lerp_768_3
 caee1bad0659504d    3494 rwkv_lerp_768_cm
 7f78dabe4ab62b60    3339 rwkv_mul_768
 50ba33df4f0be681    3350 rwkv_mul_768_s256
+3602f0694c3a2b19    3935 rwkv_q8_batch_h2_768x3072
+6ed172c0213a2904    3935 rwkv_q8_batch_h2_768x768
 a78753de28cd17c9    3581 rwkv_res_add_768
 798602076f04e5e8    3455 rwkv_rk_add_768_64
 48b949725bff5d4a    3491 rwkv_rk_reduce_768_64

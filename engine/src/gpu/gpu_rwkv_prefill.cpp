@@ -80,7 +80,29 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // One block of N rows per matrix, in the same order in the input texture
         // and in the read-back target, so a fragment's y is its input's row
         // without a second uniform: matrix i's input b sits at row i*N + b.
+        //
+        // RWKV_PREFILL_H2: two output rows a fragment (the logits kernel's pair
+        // form).  The output plane is then ceil(rows_max/4) wide and 2*bh tall,
+        // and the staging plane is unchanged -- the fragment's own y/2 is the
+        // batch row and its low bit the row parity.  On by default: the board
+        // measures 1.88x on draw and 3.09x on the read-back, Xe 2.35x on draw,
+        // and both machines' logits are bit-identical to the H=1 body.
+        //
+        // The pair body reads its input row through x_q24raw, like every other
+        // rwkv_* builder, so it speaks I24_1 and nothing else -- while the
+        // staging below packs act_fmt_, the format the serial path reads.  Under
+        // the fused loop GPU::init_rwkv() has already made those the same
+        // format; on the CPU loop (RWKV_GPU=0) it has not run and act_fmt_ is
+        // the container's own, so the pair body must not be selected there: it
+        // would read a staging it cannot decode (measured: every output row
+        // saturated at the q16 rail).  The H=1 body is generated for act_fmt_
+        // and stays correct, which is why this is a capability of the pair form
+        // and not a fallback.
+        static const bool h2_wanted = !env_zero("RWKV_PREFILL_H2");
+        const bool h2 = h2_wanted && act_fmt_ == XFormat::I24_1;
         const int bh = (int)G * (int)N;
+        const int pw = h2 ? (rows_max + 3) / 4 : rows_max;
+        const int th = h2 ? 2 * bh : bh;
         // Both textures grow monotonically and are never shrunk: a per-call
         // make_target would put a texture in the scene ledger per matrix per
         // batch (392 of them for a 445-token prompt at n=16) and free none until
@@ -90,16 +112,21 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         if (tin.tex == 0 || tin.w < in_w || tin.h < bh)
                 tin = make_target(std::max(in_w, tin.w), std::max(bh, tin.h));
         Target& tout = rwkv_batch_out_;
-        if (tout.tex == 0 || tout.w < rows_max || tout.h < bh)
-                tout = make_target(std::max(rows_max, tout.w), std::max(bh, tout.h));
+        if (tout.tex == 0 || tout.w < pw || tout.h < th)
+                tout = make_target(std::max(pw, tout.w), std::max(th, tout.h));
+        const bool bprof = rwkv_prof_on();
+        const auto tp0 = bprof ? Clock::now() : Clock::time_point{};
         const int tstride = tin.w;
         const size_t stride = (size_t)tstride * 4;
-        vector<uint8_t> in((size_t)tstride * (size_t)bh * 4, 0);
+        const size_t in_bytes = stride * (size_t)bh;
+        if (rwkv_batch_in_buf_.size() < in_bytes) rwkv_batch_in_buf_.resize(in_bytes);
+        uint8_t* in_ptr = rwkv_batch_in_buf_.data();
         // Per matrix: the order its rows are packed in (sorted by k, so equal k
         // runs are contiguous and one viewport covers each group), and the k of
         // each texture row.
         vector<vector<int>> order(G);
         vector<int> krow((size_t)bh, 0);
+        vector<float> scaled;
         for (size_t i = 0; i < G; ++i) {
                 const vector<const vector<float>*>& xs = *groups[i].xs;
                 order[i].resize(xs.size());
@@ -115,38 +142,66 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         const int k = ks[src];
                         krow[i * (size_t)N + b] = k;
                         const vector<float>& x = *xs[src];
-                        vector<float> scaled(x.size());
                         const float inv = k > 0 ? std::ldexp(1.0f, -k) : 1.0f;
-                        for (size_t j = 0; j < x.size(); ++j) scaled[j] = x[j] * inv;
-                        vector<uint8_t> bytes = x_pack(scaled, act_fmt_);
                         const size_t row = i * N + b;
-                        std::memcpy(in.data() + row * stride, bytes.data(),
-                                    std::min(stride, bytes.size()));
+                        uint8_t* dst = in_ptr + row * stride;
+                        if (act_fmt_ == XFormat::I24_1) {
+                                const size_t n = std::min(x.size(), (size_t)tstride);
+                                const float scale = inv * 256.0f;
+                                const float* xp = x.data();
+                                for (size_t j = 0; j < n; ++j) {
+                                        long q = std::lrintf(xp[j] * scale);
+                                        if (q < -8388608L) q = -8388608L;
+                                        else if (q > 8388607L) q = 8388607L;
+                                        q += 8388608L;
+                                        dst[4 * j + 0] = 0;
+                                        dst[4 * j + 1] = (uint8_t)((q >> 16) & 0xFF);
+                                        dst[4 * j + 2] = (uint8_t)((q >> 8) & 0xFF);
+                                        dst[4 * j + 3] = (uint8_t)(q & 0xFF);
+                                }
+                                if (n * 4 < stride)
+                                        std::memset(dst + n * 4, 0, stride - n * 4);
+                        } else {
+                                scaled.resize(x.size());
+                                for (size_t j = 0; j < x.size(); ++j) scaled[j] = x[j] * inv;
+                                vector<uint8_t> bytes = x_pack(scaled, act_fmt_);
+                                const size_t cp = std::min(stride, bytes.size());
+                                std::memcpy(dst, bytes.data(), cp);
+                                if (cp < stride) std::memset(dst + cp, 0, stride - cp);
+                        }
                 }
         }
+        if (bprof) rwkv_batch_prof.pack_ms += elapsed_ms(tp0, Clock::now());
 
         // The staging upload must not run with the texture attached to the bound
         // FBO: make_target() leaves its own framebuffer bound, so name the
         // output's before writing the input's.
+        const auto tu0 = bprof ? Clock::now() : Clock::time_point{};
         bind_fbo(tout.fbo);
-        bind_tex(0, tin.tex);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in.data());
+        bind_upload_tex(tin.tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in_ptr);
         if (needs_finish()) { glFlush(); glFinish(); }
+        if (bprof) rwkv_batch_prof.upload_ms += elapsed_ms(tu0, Clock::now());
 
-        // VC4's draw cap: a single draw may cover at most kDrawCap *fragments*
-        // (gpu_internal.h), so a batch of B rows shrinks the strip width to keep
-        // width*B inside it.  That keeps the board's draw count per token the
-        // serial path's -- which is the safe reading of the cap while "width or
-        // fragments?" is open on the board -- and RWKV_PREFILL_STRIP overrides
-        // it for the experiment.
+        const auto td0 = bprof ? Clock::now() : Clock::time_point{};
+        const long d0 = bprof ? (long)draws() : 0;
+
+        // VC4's draw cap: on VC4 (needs_finish()), strip_cap is a per-draw
+        // fragment budget (width * batch_rows <= strip_cap).  Benchmarked on
+        // Pi Zero: 24,576 frags/draw (1536x16 at strip_cap=32768) hits the VC4
+        // DRM hangcheck, while kDrawCap * 12 (12,288 frags/draw) keeps 768x16
+        // in 1 draw and splits 1536x16 into 2 safe draws.  RWKV_PREFILL_STRIP
+        // overrides the cap for tuning.
         static const char* strip_env = getenv("RWKV_PREFILL_STRIP");
-        const int strip_cap = (strip_env && atoi(strip_env) > 0) ? atoi(strip_env) : kDrawCap;
+        const int default_cap = needs_finish() ? kDrawCap * 12 : kDrawCap;
+        const int strip_cap = (strip_env && atoi(strip_env) > 0) ? atoi(strip_env) : default_cap;
         for (size_t i = 0; i < G; ++i) {
                 const Mat& m = *groups[i].m;
                 const vector<const vector<float>*>& xs = *groups[i].xs;
                 if (xs.empty()) continue;
                 const bool wrow = wf(m.type).wrow && wf_can(m.type, WStage::Batch) && m.has_row_scale();
-                const GLuint p = x_q8_batch(m.rows, m.cols, wrow);
+                const GLuint p = h2 ? x_rwkv_q8_batch_h2(m.rows, m.cols, wrow)
+                                    : x_q8_batch(m.rows, m.cols, wrow);
                 bind_fbo(tout.fbo);
                 use_program(p);
                 bind_tex(0, m.tex);
@@ -177,25 +232,58 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         // two, so the multiply the kernel does is exact.
                         uniform1f(uloc(p, "ws"), k > 0 ? std::ldexp(m.scale, k) : m.scale);
                         const int yn = (int)i * (int)N + b;
-                        int strip = std::min(strip_cap, m.rows);
+                        const int cols_px = h2 ? (m.rows + 3) / 4 : m.rows;
+                        const int rows_px = h2 ? 2 * (b1 - b) : (b1 - b);
+                        int strip = std::min(strip_cap, cols_px);
                         if (needs_finish())
-                                strip = std::max(1, std::min(strip, strip_cap / (b1 - b)));
-                        for (int x0 = 0; x0 < m.rows; x0 += std::max(1, strip)) {
-                                const int w = std::min(std::max(1, strip), m.rows - x0);
-                                viewport(x0, yn, w, b1 - b);
+                                strip = std::max(1, std::min(strip, strip_cap / rows_px));
+                        for (int x0 = 0; x0 < cols_px; x0 += std::max(1, strip)) {
+                                const int w = std::min(std::max(1, strip), cols_px - x0);
+                                viewport(x0, h2 ? 2 * yn : yn, w, rows_px);
                                 draw_tri();
                         }
                         b = b1;
                 }
         }
         if (needs_finish()) { glFlush(); glFinish(); }
-        const vector<int32_t> raw = read_i32(tout, rows_max, bh);
+        if (bprof) {
+                rwkv_batch_prof.draw_ms += elapsed_ms(td0, Clock::now());
+                rwkv_batch_prof.draws += (long)draws() - d0;
+                ++rwkv_batch_prof.calls;
+        }
+        const auto tr0 = bprof ? Clock::now() : Clock::time_point{};
+        const vector<int32_t> raw1 = h2 ? vector<int32_t>() : read_i32(tout, rows_max, bh);
+        const vector<uint8_t> raw2 = h2 ? read_bytes(tout, pw, th) : vector<uint8_t>();
+        if (bprof) rwkv_batch_prof.read_ms += elapsed_ms(tr0, Clock::now());
+        // One q24 integer for texture row T, matrix row j, under either layout.
+        // The H=2 plane carries two rows a texel (RG = r0, BA = r1) with the
+        // pair index split over x and the row parity, exactly the read-back
+        // read_logits_full does for the paired head.  That permutation does not
+        // depend on T, so it is one table a call and the unpack loop keeps the
+        // indexed read the H=1 plane gets.
+        vector<size_t> rowoff;
+        if (h2) {
+                rowoff.resize((size_t)rows_max);
+                for (int j = 0; j < rows_max; ++j) {
+                        const int p = j / 2, half = j - 2 * p;
+                        const int px = p / 2, fy = p - 2 * px;
+                        rowoff[(size_t)j] = ((size_t)fy * (size_t)pw + (size_t)px) * 4 + (half ? 2 : 0);
+                }
+        }
+        auto q24 = [&](int T, int j) -> int {
+                if (!h2) return raw1[(size_t)T * (size_t)rows_max + (size_t)j];
+                const size_t o = (size_t)T * 2 * (size_t)pw * 4 + rowoff[(size_t)j];
+                int v = (int)raw2[o] * 256 + raw2[o + 1];
+                if (v >= 32768) v -= 65536;
+                return v;
+        };
         // RWKV_PREFILL_CHECK: the batched block against the single-input path,
         // in the same process and the same run (the shape of the RWKV_GROUP_CHECK
         // bisect that found the grouped read-back's VC4 quirk).  A difference
         // here is a kernel/plumbing defect, not a model drift, so it names the
         // member, the row and the magnitude instead of leaving a PPL move.
         const bool self_check = env_flag("RWKV_PREFILL_CHECK");
+        const auto tq0 = bprof ? Clock::now() : Clock::time_point{};
         for (size_t i = 0; i < G; ++i) {
                 const int rows = groups[i].m->rows;
                 const vector<const vector<float>*>& xs = *groups[i].xs;
@@ -203,18 +291,31 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         const int dst = order[i][b];        // texture row -> input
                         vector<float>& o = out[i][dst];
                         o.resize((size_t)rows);
-                        const size_t base = ((size_t)i * N + b) * (size_t)rows_max;
-                        for (int j = 0; j < rows; ++j) {
-                                int v = raw[base + (size_t)j];
-                                if (v >= 32768) v -= 65536;
-                                // No 2^k correction: the draw's ws uniform already
-                                // carries this row's 2^k (the serial path folds it
-                                // into the Mat view the same way), so the kernel's
-                                // integer *is* the final q24 value.
-                                o[(size_t)j] = (float)v / ACT_SCALE;
+                        const int T = (int)i * (int)N + (int)b;
+                        // No 2^k correction: the draw's ws uniform already
+                        // carries this row's 2^k (the serial path folds it
+                        // into the Mat view the same way), so the kernel's
+                        // integer *is* the final q24 value.
+                        if (!h2) {
+                                const int32_t* src = raw1.data() + (size_t)T * (size_t)rows_max;
+                                for (int j = 0; j < rows; ++j) {
+                                        int v = src[j];
+                                        if (v >= 32768) v -= 65536;
+                                        o[(size_t)j] = (float)v / ACT_SCALE;
+                                }
+                        } else {
+                                const uint8_t* src = raw2.data() + (size_t)T * 2 * (size_t)pw * 4;
+                                const size_t* off = rowoff.data();
+                                for (int j = 0; j < rows; ++j) {
+                                        const uint8_t* p = src + off[j];
+                                        int v = (int)p[0] * 256 + p[1];
+                                        if (v >= 32768) v -= 65536;
+                                        o[(size_t)j] = (float)v / ACT_SCALE;
+                                }
                         }
                 }
         }
+        if (bprof) rwkv_batch_prof.unpack_ms += elapsed_ms(tq0, Clock::now());
         if (self_check) {
                 static int nprinted = 0;
                 for (size_t i = 0; i < G; ++i) {
@@ -244,7 +345,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                                         std::fprintf(stderr, "  values texx=%u k=%d x0=%g x1=%g | batch:",
                                                      groups[i].m->tex, k, (double)(*xs[b])[0],
                                                      (double)(*xs[b])[1]);
-                                        for (int j = 0; j < 6; ++j) std::fprintf(stderr, " %d", raw[(size_t)i * N * rows_max + (size_t)b * rows_max + j]);
+                                        for (int j = 0; j < 6; ++j) std::fprintf(stderr, " %d", q24((int)i * (int)N + (int)b, j));
                                         std::fprintf(stderr, " | single:");
                                         // The single path's own q24 integers, so an offset in the
                                         // read-back is visible as a shift, not only as a diff.

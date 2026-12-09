@@ -1581,12 +1581,40 @@ void GPU::precompile_perm_row_2d(int tw, int H){
         x_perm_row_2d(tw, H);
 }
 
+GLuint GPU::x_rwkv_q8_pair_h2(int rows, int cols, bool wrow){
+        uint64_t k = key64(0x51000010ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)wrow);
+        auto make_key = [&]{
+                return "rwkv_q8ph2_" + to_string(rows) + "_" + to_string(cols) +
+                       (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                return rwkv_q8_pair_h2(rows, cols, wrow);
+        });
+}
+
+GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
+        uint64_t k = key64(0x51000011ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)wrow);
+        auto make_key = [&]{
+                return "rwkv_q8bh2_" + to_string(rows) + "_" + to_string(cols) +
+                       (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                return rwkv_q8_batch_h2(rows, cols, wrow);
+        });
+}
+
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
+                const bool h2 = act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2") && !logits_r3_any(tiles);
                 for (const Mat& m : tiles) {
                         const bool wr = m.has_row_scale();
-                        if (logits_r3_tile(m)) x_q8_triple_logits(m.rows, m.cols, wr);
+                        if (h2) x_rwkv_q8_pair_h2(m.rows, m.cols, wr);
+                        else if (logits_r3_tile(m)) x_q8_triple_logits(m.rows, m.cols, wr);
                         else x_q8_pair_logits(m.rows, m.cols, wr);
                 }
         } else {

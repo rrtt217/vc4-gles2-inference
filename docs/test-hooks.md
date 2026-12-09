@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-189 switches: 34 permanent, 127 probe, 28 retired; 16 legacy spellings are translated.
+192 switches: 34 permanent, 130 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -223,17 +223,20 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
+| `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs) |
 | `RWKV_CM_SPLIT` | n | the RWKV channel-mix cut point (moves the numbers: the add is per chunk) |
-| `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference |
+| `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6), default on; RWKV_GPU=0 restores the CPU serial loop (the numeric reference) |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |
 | `RWKV_GROUP_CHECK` | `=1` | with the grouping on, recompute every grouped matvec and compare |
-| `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens |
+| `RWKV_H2` | `=1` | with RWKV_GPU: H=2 interleaved INT8 matvecs with fused sqrelu and combined cm add (default on); RWKV_H2=0 restores H=1 matvecs |
+| `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens, default on; RWKV_PREFILL=0 restores the serial per-token prefill (which shares the GPU decode loop's GLSL elementwise chain) |
 | `RWKV_PREFILL_CHECK` | `=1` | compare every batched matvec row against the serial kernel, in the run |
+| `RWKV_PREFILL_H2` | `=1` | RWKV chunked prefill with two output rows a fragment (default on, bit-exact; halves the batched draw's fragments and shares the X fetch); RWKV_PREFILL_H2=0 restores the one-row batch kernel.  The pair body speaks I24_1 only, so it is used only where act_fmt_ is I24_1 -- under RWKV_GPU=0 the one-row body (generated for act_fmt_) runs instead |
 | `RWKV_PREFILL_N` | n | batch size for RWKV_PREFILL |
 | `RWKV_PREFILL_STRIP` | value | fragment budget of one batched prefill draw (default kDrawCap) |
-| `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (removes 24 draws a token) |
+| `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form |
 | `RWKV_WKV_CPU` | `=1` | with RWKV_GPU: the elementwise chain on the GPU, the WKV state on the host |
-| `RWKV_WKV_ONE` | `=1` | with RWKV_GPU: force the WKV update into one draw |
+| `RWKV_WKV_ONE` | `=1` | with RWKV_GPU: run the WKV update in one draw (default on, removes 564 draws/token on 0.1B); RWKV_WKV_ONE=0 restores kDrawCap-split strips |
 
 ### Prefill batching
 

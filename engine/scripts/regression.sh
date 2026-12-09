@@ -56,11 +56,13 @@
 #                      set.  The ACT8=2/ACT8=1 runs are a diagnostic A/B, not
 #                      part of the gate: they only run with ACT_PPL_DIAG=1.
 #
-#   RWKV_GPU selects a different layer loop and so changes the answers.  This
-#   script holds no RWKV pins: RWKV_EXPECT / RWKV_PPL_EXPECT come from the
-#   environment, so whoever exports them decides which loop they describe.  The
-#   run does not refuse RWKV_GPU; it records the loop it used in the manifest so
-#   a result is not misread as covering the other one.
+#   RWKV_GPU selects a different layer loop and so changes the answers; it has
+#   defaulted to on since 2026-12-09.  This script holds no RWKV pins: the run
+#   follows the engine default unless RWKV_GPU=0, and compares against that
+#   loop's own pair -- RWKV_GPU_EXPECT / RWKV_GPU_PPL_EXPECT for the GPU loop,
+#   RWKV_EXPECT / RWKV_PPL_EXPECT for the CPU one.  It records the loop and the
+#   pair it used in the manifest, so a result is not misread as covering the
+#   other one.
 #
 # The pins are per machine and live in AGENTS.local.md, never here: a value
 # copied into a tracked file is a value two machines will disagree about.
@@ -115,16 +117,17 @@ ALLOW_UNPINNED="${ALLOW_UNPINNED:-0}"
 BIN="${1:-${BIN:-./engine_mm3}}"
 TOK="${TOKENIZER:-}"   # optional: the container embeds its tokenizer
 if [ -n "$TOK" ]; then export TOKENIZER="$TOK"; fi
-# RWKV_GPU picks a different layer loop, so it changes the answers RWKV_EXPECT /
-# RWKV_PPL_EXPECT are compared with.  Those pins are not in this script (it only
-# reads the environment); whoever sets them owns which path they describe.  So do
-# not refuse the run -- record which loop it was, and let the pins decide.  A
-# mismatch under RWKV_GPU is a pin problem, not evidence about the GPU path.
-RWKV_LOOP="cpu"
-if [ "${RWKV_GPU:-0}" != 0 ] && [ "${RWKV_GPU:-0}" != "" ]; then
-    RWKV_LOOP="gpu"
-    echo "note: RWKV_GPU is set; the rwkv checks below compare against the pins" >&2
-    echo "      you exported, which must be the GPU loop's own values." >&2
+# RWKV_GPU picks a different layer loop, so it changes the answers the rwkv pins
+# are compared with.  It has defaulted to on since 2026-12-09, so this run follows
+# the engine unless the caller pins RWKV_GPU=0, and it compares against that
+# loop's own pin pair: RWKV_GPU_EXPECT / RWKV_GPU_PPL_EXPECT for the GPU loop,
+# RWKV_EXPECT / RWKV_PPL_EXPECT for the CPU one.  The two are not comparable --
+# the elementwise chain is host f32 in the batched prefill and GLSL in the fused
+# decode loop, which is worth 1.8 nats on the logits.  None of the pins live
+# here; they come from the environment.
+RWKV_LOOP="gpu"
+if [ "${RWKV_GPU:-1}" = 0 ]; then
+    RWKV_LOOP="cpu"
 fi
 # The coverage manifest is printed at the end; record every skip as it happens
 # so a green ACCEPT cannot be read as "every supported path was compared".
@@ -157,13 +160,30 @@ MOE_PPL_EXPECT="${MOE_PPL_EXPECT:-}"
 RWKV="${RWKV-../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf}"
 RWKV_EXPECT="${RWKV_EXPECT:-}"
 RWKV_PPL_EXPECT="${RWKV_PPL_EXPECT:-}"
+RWKV_GPU_EXPECT="${RWKV_GPU_EXPECT:-}"
+RWKV_GPU_PPL_EXPECT="${RWKV_GPU_PPL_EXPECT:-}"
 RWKV_PPL_SEQ="${RWKV_PPL_SEQ:-512}"
+# The pin pair this run compares against, by loop.  An empty GPU pin falls back
+# to the CPU one so a machine that only ever ran the CPU loop still gets a
+# comparison -- and prints which pair it used, so a green ACCEPT is not read as
+# covering a loop it did not pin.
+if [ "$RWKV_LOOP" = gpu ] && [ -n "$RWKV_GPU_EXPECT" ]; then
+    RWKV_TEXT_PIN="$RWKV_GPU_EXPECT"; RWKV_TEXT_PIN_NAME=RWKV_GPU_EXPECT
+else
+    RWKV_TEXT_PIN="$RWKV_EXPECT"; RWKV_TEXT_PIN_NAME=RWKV_EXPECT
+fi
+if [ "$RWKV_LOOP" = gpu ] && [ -n "$RWKV_GPU_PPL_EXPECT" ]; then
+    RWKV_PPL_PIN="$RWKV_GPU_PPL_EXPECT"; RWKV_PPL_PIN_NAME=RWKV_GPU_PPL_EXPECT
+else
+    RWKV_PPL_PIN="$RWKV_PPL_EXPECT"; RWKV_PPL_PIN_NAME=RWKV_PPL_EXPECT
+fi
 # --rebaseline replaces these pins, so it must not be measured against them:
 # before this, a deliberate numeric change made `--rebaseline` exit at the first
 # comparison and never print the values it exists to produce.
 if [ "$REBASE" = 1 ]; then
     Q8_EXPECT=""; Q4_EXPECT=""; PPL_EXPECT=""; Q4_PPL_EXPECT=""
     MOE_EXPECT=""; MOE_PPL_EXPECT=""; RWKV_EXPECT=""; RWKV_PPL_EXPECT=""
+    RWKV_GPU_EXPECT=""; RWKV_GPU_PPL_EXPECT=""; RWKV_TEXT_PIN=""; RWKV_PPL_PIN=""
 fi
 PROMPT="用一句话介绍你自己。"
 PROMPT2="写一首关于春天的短诗。"
@@ -458,7 +478,7 @@ if [ -n "$RWKV" ] && [ -f "$RWKV" ]; then
         exit 1
     }
     echo "rwkv default system prompt OK"
-    check_prefix rwkv "$RWKV_EXPECT" "$r1" RWKV_EXPECT
+    check_prefix rwkv "$RWKV_TEXT_PIN" "$r1" "$RWKV_TEXT_PIN_NAME"
     python3 - "$r1" <<'PY'
 import sys
 s = sys.argv[1]
@@ -544,7 +564,7 @@ if [ "${NO_PPL:-0}" != 1 ]; then
         # with SEQ and the two models' numbers are not comparable anyway.
         rwkvp=$(ppl "$RWKV" "$RWKV_PPL_SEQ")
         echo "PPL rwkv:     $rwkvp"
-        check_ppl "PPL rwkv" "$RWKV_PPL_EXPECT" "$rwkvp" RWKV_PPL_EXPECT
+        check_ppl "PPL rwkv" "$RWKV_PPL_PIN" "$rwkvp" "$RWKV_PPL_PIN_NAME"
         covered "ppl-rwkv-$RWKV_LOOP"
     fi
 else
@@ -569,8 +589,13 @@ Q4_EXPECT='$q4'
 PPL_EXPECT='${p0:-}'
 Q4_PPL_EXPECT='${q4p:-}'
 MOE_EXPECT='${m1:-}'
+if [ "$RWKV_LOOP" = gpu ]; then
+RWKV_GPU_EXPECT='${r1:-}'
+RWKV_GPU_PPL_EXPECT='${rwkvp:-}'
+else
 RWKV_EXPECT='${r1:-}'
 RWKV_PPL_EXPECT='${rwkvp:-}'
+fi
 EOF
 fi
 
@@ -584,6 +609,6 @@ else
     echo "skipped: -"
 fi
 # Fixed-scope statements: these are not gated here, whatever the flags say.
-echo "rwkv loop:  $RWKV_LOOP (the RWKV pins are whoever exported them)"
+echo "rwkv loop:  $RWKV_LOOP (pins compared: $RWKV_TEXT_PIN_NAME / $RWKV_PPL_PIN_NAME)"
 echo "not covered: ACT8 arms (diagnostic only)"
 echo "ACCEPT"

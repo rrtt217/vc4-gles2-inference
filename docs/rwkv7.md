@@ -83,10 +83,10 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   --system "You are a helpful assistant." --prompt "用一句话介绍你自己。" --gen 32 --greedy
 ```
 
-* `RWKV_GPU=1` selects the fused loop (the `rwkv_*` builders in
-  `shaders_rwkv.cpp`).  Without it the serial loop runs the same mathematics
-  on the CPU with GPU matvecs, which is the reference path.  **Cross-path acceptance is PPL, never the greedy string**: the
-  two loops differ by temp-0 chaos on a 0.1B, and `AGENTS.md` says so.
+* The fused loop (the `rwkv_*` builders in `shaders_rwkv.cpp`) is the default;
+  `RWKV_GPU=0` runs the same mathematics on the CPU with GPU matvecs, which is
+  the reference path.  **Cross-path acceptance is PPL, never the greedy string**:
+  the two loops differ by temp-0 chaos on a 0.1B, and `AGENTS.md` says so.
 * The WKV state travels as **bit-cast f32 in RGBA8 ping-pong textures**
   (`floatBitsToUint` / `uintBitsToFloat`), which needs an ES3 context; without one
   the state stays on the CPU (`RWKV_WKV_CPU=1` forces that path).  This is the
@@ -94,9 +94,26 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   1/256 integer state costs **+0.1543 nats/token** (NLL +65%) on this model.
 * `SEQ` is not clamped for this architecture and there is no KV texture to clamp
   to: `SEQ=32768` runs, bounded only by memory.
-* A prompt always prefills through the serial loop (or `RWKV_PREFILL=1`);
-  batched prefill applies the matvecs to a block and keeps the recurrence per
-  position.
+* A prompt prefills through the batched path by default: `RWKV_PREFILL=1` applies
+  the matvecs to a block of `RWKV_PREFILL_N` tokens and keeps the recurrence per
+  position.  `RWKV_PREFILL=0` restores the serial per-token prefill.  The batching
+  is **loop-independent but not bit-exact**: it runs the elementwise chain and the
+  WKV recurrence in host f32 whichever loop is on, so the batched prefill reaches
+  the same state under `RWKV_GPU=1` and `RWKV_GPU=0` (measured 2026-12-09,
+  `--gen 1` logits over 65536 rows: max|d| 0.0039, mean 0.0000), while the fused
+  *serial* prefill is the outlier at max|d| 3.6836 / mean 0.7097 from it.  The CPU
+  loop's own serial prefill is much closer (max|d| 0.3086 / mean 0.0587) — that
+  residual is the matvec path (`rwkv_mv` against `matvec_batch_group`), not the
+  elementwise chain.  See known gap 2.
+* The batched path needs the container's matrices to advertise `WStage::Batch`,
+  and its one-time probe compares the batched kernel with the serial matvec on
+  the first projection before any token is committed: past max|d| 1.0 it falls
+  back to the serial prefill for the whole session.  `RWKV_PREFILL_H2` (two
+  output rows a fragment) is selected only where the activation format is I24_1,
+  because the pair body reads its staging row through `x_q24raw` like every other
+  `rwkv_*` builder; `GPU::init_rwkv()` makes that true under the fused loop, and
+  on the CPU loop the H=1 body — which is generated for `act_fmt_` — is used
+  instead.
 
 ### The 0.4B has three tiers, and they are not interchangeable
 
@@ -121,19 +138,26 @@ different `SEQ`):
 
 | container | path | PPL | nll |
 |---|---|---:|---:|
-| 0.1B q8r | GPU fused (`RWKV_GPU=1`) | **9.1482** | 2.2136 |
-| 0.1B q8r | CPU loop | **9.2605** | 2.2258 |
-| 0.1B q8r | GPU, CPU f32 state (`RWKV_WKV_CPU=1`) | 9.1781 | — |
+| 0.1B q8r | GPU fused (the default; `RWKV_GPU=0` for the CPU loop) | **9.1966** | 2.2188 |
+| 0.1B q8r | CPU loop (`RWKV_GPU=0`) | **9.2605** | 2.2258 |
+| 0.1B q8r | GPU, CPU f32 state (`RWKV_WKV_CPU=1`) | 9.1805 | 2.2171 |
 | 0.1B f32 oracle (numpy, same ids) | — | 8.1014 | 2.09 |
 | 0.4B q8r | GPU fused | **6.3432** | 1.8474 |
 | 0.4B q8 | GPU fused | 7.0384 | 1.9514 |
 | 0.4B q4 | GPU fused | 7.7273 | 2.0448 |
 | 0.4B f32 oracle | — | 5.7405 | 1.7476 |
 
-Re-measured on Iris Xe at 6e26239 on 2026-12-03: the CPU loop reads 9.2605 and
-the fused loop 9.1482 (421 tokens, SEQ=512).  The older pins 9.2919 / 9.1850 no
-longer reproduce at this HEAD on this machine -- a pristine 6e26239 build reads
-the same 9.2605 / 9.1482 -- so the drift predates that measurement.
+Re-measured on Iris Xe on 2026-12-09 at `rwkv7-opt` `5686c8b` (421 tokens,
+`SEQ=512`).  Main `89641dc` on the same machine reads 9.2605 for the CPU loop —
+byte-identical to this branch, string included — and 9.1482 for the fused loop
+(9.1592 with `RWKV_WKV_CPU=1`), so **only the fused loop moved**, +0.53%, and it
+moved because the branch reassociates its decode: H=2 paired-row matvecs,
+pipelined TMU fetches, fused `lerp6`/`sqrelu`.  The GPU-state path still costs
+0.0161 PPL over `RWKV_WKV_CPU=1` here, against 0.0110 on main.
+
+The older pins 9.2919 / 9.1850 no longer reproduce at any of these HEADs — a
+pristine `6e26239` build read 9.2605 / 9.1482 too — so that drift predates all
+of this work.
 
 So the engine sits 0.13 nats/token above a f32 forward of the same weights at
 0.1B (0.10 at 0.4B through the row scale), and the GPU loop is *slightly* better
@@ -164,11 +188,11 @@ of texture, so it is Iris Xe only.
 | # | what | status |
 |---|---|---|
 | 1 | **the board's speed is the q8 texture kernel's floor**, not a leftover inefficiency: both loops sit at 0.97–1.04 s/token (~127–145 MMAC/s against the dense path's 283), and the sync/draw reductions (167→73 syncs, 1879→1855 draws, a different cm split, token-shift ping-pong) each moved the board by <2% | accepted; optimisation stopped 2026-11-17 |
-| 2 | **prefill is the wall, not decode**: 512 tokens cost 36.0 s on the board (93.6 s without the batched prefill) and 6.8 s on Xe (62.3 s) — the recurrence is per position, so the batching only covers the matvecs.  The board's logits are not bit-identical under it (max\|d\| 0.367, top-1 unchanged) | batched prefill is default-off |
+| 2 | **prefill is the wall, not decode**: 512 tokens cost 36.0 s on the board (93.6 s without the batched prefill) and 6.8 s on Xe (62.3 s) — the recurrence is per position, so the batching only covers the matvecs.  The logits are not bit-identical under it, and the gap is **the fused loop's GLSL elementwise chain, not the batching**: the batched prefill runs layernorm, the six lerps, `tanh`, `sigmoid`, the decay `exp` and the WKV recurrence in host f32 whichever loop is on, so it reaches the same state under both.  Measured 2026-12-09 on Xe, `--gen 1` logits over 65536 rows: batched prefill, CPU loop vs fused loop max\|d\| 0.0039 / mean 0.0000; fused loop, batched vs serial prefill max\|d\| 3.6836 / mean 0.7097; CPU loop, batched vs serial prefill max\|d\| 0.3086 / mean 0.0587; the two serial loops against each other max\|d\| 3.6758 / mean 0.6872.  Forcing the recurrence alone onto the host (`RWKV_WKV_CPU=1`) moves the fused loop by only max\|d\| 0.0508 / mean 0.0107, so it is the chain and not the recurrence.  Top-1 and the next three tokens are unchanged under the batched prefill on the fused loop; rank 5 moves | batched prefill is default-on |
 | 3 | **the chat markers are a weak point of the checkpoint**: the 0.4B invents `<translation_output>`, `<answer>` wrappers and, worst, echoes the user turn as `<user>…</user>`; the 0.1B q8 body answers `\n<user_input>\n…`.  Rendering and token ids were checked and are identical to the oracle, so this is the model, not the template | documented, not fixable here |
 | 4 | **`--thinking` is not a switch this family honours the way the dense models do**: the 0.1B g1d was trained to open `<think>` itself, so the no-think template does not suppress it, and two translation prompts spent all 80 tokens inside the block | use `--thinking` deliberately and give it budget |
 | 5 | **two-position dense prefill is not applicable**, because the WKV recurrence is per position; use `RWKV_PREFILL=1` instead | by design |
-| 6 | **the prefix cache refuses an RWKV model** — it would need a state snapshot (version 5), not a KV copy | not implemented |
+| 6 | **the prefix cache is a state snapshot, not a KV copy**: MMKV version 6 holds the WKV f32 state plus both token-shift vectors, a fixed ~2.4 MB at 0.1B whatever the prompt length.  Because the prefill loops do not agree (gap 2), the file records `state_flavour` — bit 0 the fused GPU loop, bit 1 the batched prefill — and a load under a different loop is refused with a line naming both; the same configuration round-trips to the identical reply in all four combinations.  `--build-prefix-cache` runs the same prefill loop a chat turn would | implemented 2026-12-09 |
 | 7 | **0.4B is desktop-only**: 453 MB of texture against a ~170 MB board budget | by size |
 
 ## Measuring it
@@ -197,9 +221,10 @@ parameterised `-softplus(...)-0.5`, which is not `exp(-sigma(z)/sqrt(e))` of the
 published weights.  The vocab file matters too — the pip package ships it CRLF
 (1,159,262 B) and HF ships it LF (1,093,733 B), so the packer tolerates both.
 
-The regression pins (`RWKV_EXPECT` for the greedy prefix, `RWKV_PPL_EXPECT` and
-`RWKV_PPL_SEQ` for perplexity) live in the machine's local override, and there is
-**one set for both loops**: `RWKV_GPU=1` changes the answers, so the gate records
-which loop it ran and a mismatch under `RWKV_GPU` is a pin problem, not evidence
-about the GPU path: the GPU greedy prefix is a different string from the CPU one
-by design, and PPL is what decides between them.
+The regression pins live in the machine's local override and there is **one pair
+per loop**: `RWKV_GPU_EXPECT` / `RWKV_GPU_PPL_EXPECT` for the fused loop (the
+default) and `RWKV_EXPECT` / `RWKV_PPL_EXPECT` for the CPU one, with
+`RWKV_PPL_SEQ` shared.  The gate follows the engine default unless `RWKV_GPU=0`,
+compares against that loop's own pair, and records which loop and which pair it
+used.  The two are not comparable: the greedy prefix is a different string by
+design and PPL is what decides between them.

@@ -159,6 +159,11 @@ int Chat::cache_prefix_len(const std::vector<int>& tokens) {
     size_t n = 0;
     while (n < cli_cache_tokens.size() && n < tokens.size() &&
            cli_cache_tokens[n] == tokens[n]) ++n;
+    // RWKV's recurrent state is an O(1) summary of the exact cached prefix:
+    // it cannot be sliced to a shorter length, and at least one token must
+    // remain to produce the next-token logits.
+    if (app.model.is_rwkv())
+        return (n == cli_cache_tokens.size() && n < tokens.size()) ? (int)n : 0;
     // The cache carries KV rows, not the logits of the last cached token,
     // so a prompt that is fully covered must still run its last token at
     // its own position: generation would otherwise start from an empty
@@ -253,12 +258,14 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     auto tokens = parts.empty() ? app.tokenizer.encode(text, enc_bos, enc_bos)
                                 : app.tokenizer.encode_parts(parts, enc_bos, enc_bos);
     int skip = (first && !cli_cache_tokens.empty()) ? cache_prefix_len(tokens) : 0;
-    // A hybrid model that only reuses part of the cache must not keep the
-    // loaded conv history: the history is a running state, and the tokens
-    // that produced it are not the ones about to be prefilled.
-    if (first && !cli_cache_tokens.empty() && skip < (int)cli_cache_tokens.size())
+    // A hybrid or RWKV model that only reuses part of the cache must not keep
+    // the loaded recurrent history: the history is a running state, and the
+    // tokens that produced it are not the ones about to be prefilled.
+    if (first && !cli_cache_tokens.empty() && skip < (int)cli_cache_tokens.size()) {
         session.zero_conv_state();
-    if (hist) {
+        session.zero_rwkv_state();
+    }
+    if (hist && !kv_tokens.empty()) {
         size_t n = 0;
         while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
         // the KV holds rows, not the last token's logits, so the final
@@ -1212,9 +1219,9 @@ int Chat::repl() {
 
 int Chat::complete() {
 auto tokens = app.tokenizer.encode(app.opt.prompt, true, true);
-// The single-shot path never reuses a loaded prefix, so a hybrid model must
-// not keep the conv history that came with the cache file.
-if (!cli_cache_tokens.empty()) session.zero_conv_state();
+// The single-shot path never reuses a loaded prefix, so a hybrid/RWKV model
+// must not keep the running state that came with the cache file.
+if (!cli_cache_tokens.empty()) { session.zero_conv_state(); session.zero_rwkv_state(); }
 cout << "tokens:";
 for (int t : tokens) cout << " " << t;
 cout << "\n";
@@ -1302,6 +1309,7 @@ if (getenv("PREFILL_REPEAT")) {
         // token stream, and leaving the first run's behind makes the second one
         // a different computation (same draws, different numbers).
         session.zero_conv_state();
+        session.zero_rwkv_state();
         auto t = Clock::now();
         logits = prefill_once();
         double w = chrono::duration<double>(Clock::now() - t).count();

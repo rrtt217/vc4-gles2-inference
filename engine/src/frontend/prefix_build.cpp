@@ -79,6 +79,20 @@ int build_prefix_cache(Model& model, Tokenizer& tokenizer,
             session.step_group(span, (int)i, false);
             pref.set(i + n);
             i += n - 1;
+        } else if (session.prefill_batch_ok()) {
+            // RWKV-7: the same chunked prefill a chat turn runs.  The fused loop
+            // and the batched prefill reach different states for the same tokens
+            // (docs/rwkv7.md known gap 2), so a snapshot built by one and resumed
+            // by the other answers from a state nobody computed.  The file
+            // records which loop made it; building it with the chat's own loop is
+            // what makes the default configuration usable at all.
+            size_t n = (size_t)session.prefill_batch_size();
+            n = std::min(n, tokens.size() - i);
+            n = std::min(n, (size_t)(model.seq - (int)i));
+            vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
+            session.prefill_batch(span, false);
+            pref.set(i + n);
+            i += n - 1;
         } else {
             session.step(tokens[i], (int)i, false);
             pref.set(i + 1);

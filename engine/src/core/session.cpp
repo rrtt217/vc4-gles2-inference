@@ -149,9 +149,9 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 // again through reset() (the REPL's /model reconstructs the
                 // session, which is what drops a previous model's state).
                 zero_rwkv_state();
-                // P6: RWKV_GPU=1 selects the fused GPU layer loop.  The CPU
-                // serial path stays the default (and the numeric reference).
-                rwkv_gpu_ = env_flag("RWKV_GPU");
+                // P6: the fused GPU layer loop is the default; RWKV_GPU=0
+                // restores the CPU serial loop (the numeric reference).
+                rwkv_gpu_ = rwkv_gpu_wanted();
                 // The bit-cast f32 WKV state needs ESSL 3.00; without it (or with
                 // RWKV_WKV_CPU=1) the recurrence falls back to the host f32 state.
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();
@@ -476,6 +476,10 @@ void Session::zero_rwkv_state(){
         rwkv_state_.shift_ffn.assign((size_t)m_.layers * m_.dim, 0.0f);
         rwkv_state_.v_first.assign(m_.dim, 0.0f);
         rwkv_state_.have_v_first = false;
+        rwkv_gpu_dirty_ = false;
+        rwkv_cpu_dirty_ = false;
+        rwkv_loaded_flavour_ = -1;
+        if (rwkv_gpu_) gpu_.clear_rwkv_state();
 }
 
 void Session::zero_conv_state(){
@@ -1287,7 +1291,11 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
         // One vector for the batch would mix in another token (and after the
         // batch the last token's value is what a decode continues from).
         vector<vector<float>> vfirst(N);
-        vector<float> sa((size_t)hs);
+        static const bool lprof = env_set("LAYER_PROFILE");
+        const bool bprof = gpu_.rwkv_prof_on();
+        if (bprof) gpu_.rwkv_batch_prof.reset();
+        const auto t_batch0 = bprof ? Clock::now() : Clock::time_point{};
+        ProfLap plap(gpu_, lprof, lprof && gpu_.pc_available());
         for (int l = 0; l < L; ++l) {
             if (g_stop) break;
             const float* w0 = m_.rwkv_bias.data() + (size_t)l * 3 * dim;
@@ -1319,6 +1327,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 pxr[t] = &xr[t]; pxw[t] = &xw[t]; pxk[t] = &xk[t];
                 pxv[t] = &xv[t]; pxa[t] = &xa[t]; pxg[t] = &xg[t];
             }
+            plap.mark("rwkv_pf_pre", l);
             // O4-O6: r/k/v, one draw per projection for the whole batch.
             const GPU::MvBatch rkv[3] = {{&m_.rwkv_r[l], &pxr},
                                          {&m_.rwkv_k[l], &pxk},
@@ -1327,6 +1336,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 gpu_.matvec_batch_group(vector<GPU::MvBatch>(rkv, rkv + 3));
             vector<vector<float>> r = std::move(rkv_out[0]), k = std::move(rkv_out[1]);
             vector<vector<float>> v = std::move(rkv_out[2]);
+            plap.mark("rwkv_pf_rkv", l);
             // O7-O10: the four low-rank down projections, one read-back.
             vector<GPU::MvBatch> dg;
             vector<const vector<float>*> ptw, ptv, pta, ptg;
@@ -1353,6 +1363,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 if (have_vres) ptv[t] = &tv[t];
                 if (have_gate) ptg[t] = &tg[t];
             }
+            plap.mark("rwkv_pf_lr_down", l);
             // O7-O10 up projections, one read-back.
             vector<GPU::MvBatch> ug;
             ug.push_back({&m_.rwkv_w2[l], &ptw});
@@ -1367,103 +1378,104 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
             vector<vector<float>> ua = std::move(up[ui++]);            // ICLR logits
             vector<vector<float>> gg;
             if (have_gate) gg = std::move(up[ui++]);
+            plap.mark("rwkv_pf_lr_up", l);
             // O7-O19, per token: the decay, the value residual, the ICLR gate,
             // the key norm and delta, the recurrence, the group norm, the r_k
             // bonus, the gate and W_o's input row.
             vector<vector<float>> y(N);
             vector<const vector<float>*> py(N);
+            vector<float> w((size_t)dim), a((size_t)dim), kk((size_t)dim), kka((size_t)hs);
+            const float* sk = m_.rwkv_scale.data() + (size_t)l * 3 * dim;
+            const float* kk_s = sk;
+            const float* ka_s = sk + dim;
+            const float* rk_s = sk + 2 * dim;
+            const float* lnw = m_.rwkv_ln_x.data() + (size_t)l * 2 * dim;
+            const float* lnb = lnw + dim;
+            float* S_layer = rwkv_state_.wkv.data() + (size_t)l * H * hdim;
             float hmax = 0.0f, smax = 0.0f, xmax = 0.0f, wmax = 0.0f, amax = 0.0f, gmax = 0.0f;
             static const bool rwkv_diag = env_set("RWKV_DUMP");
             for (int t = 0; t < N; ++t) {
-                vector<float> w((size_t)dim);
                 for (int i = 0; i < dim; ++i)
                     w[i] = expf(-rwkv_sigmoid(uu[t][i] + w0[i]) * kRwkvDecayC);
                 if (l == 0) {
                     vfirst[t] = v[t];
                 } else if (have_vres) {
                     const float* vf = vfirst[t].data();
+                    float* vt = v[t].data();
+                    const float* uvt = uv[t].data();
                     for (int i = 0; i < dim; ++i)
-                        v[t][i] += (vf[i] - v[t][i]) * rwkv_sigmoid(uv[t][i] + v0[i]);
+                        vt[i] += (vf[i] - vt[i]) * rwkv_sigmoid(uvt[i] + v0[i]);
                 }
-                vector<float> a((size_t)dim);
-                for (int i = 0; i < dim; ++i) a[i] = rwkv_sigmoid(ua[t][i] + a0[i]);
-                const float* sk = m_.rwkv_scale.data() + (size_t)l * 3 * dim;
-                const float* kk_s = sk;
-                const float* ka_s = sk + dim;
-                const float* rk_s = sk + 2 * dim;
-                vector<float> kk((size_t)dim);
-                for (int i = 0; i < dim; ++i) kk[i] = k[t][i] * kk_s[i];
-                for (int i = 0; i < dim; ++i) k[t][i] += (a[i] - 1.0f) * k[t][i] * ka_s[i];
+                const float* uat = ua[t].data();
+                float* kt = k[t].data();
+                for (int i = 0; i < dim; ++i) {
+                    const float ai = rwkv_sigmoid(uat[i] + a0[i]);
+                    a[i] = ai;
+                    kk[i] = kt[i] * kk_s[i];
+                    kt[i] += (ai - 1.0f) * kt[i] * ka_s[i];
+                }
                 for (int h = 0; h < H; ++h) {
                     float* z = kk.data() + (size_t)h * hs;
-                    double ss = 0.0;
-                    for (int i = 0; i < hs; ++i) ss += (double)z[i] * (double)z[i];
-                    const float nrm = (float)sqrt(ss);
+                    float ss = 0.0f;
+                    for (int i = 0; i < hs; ++i) ss += z[i] * z[i];
+                    const float nrm = sqrtf(ss);
                     const float inv = 1.0f / (nrm > 1e-12f ? nrm : 1e-12f);
                     for (int i = 0; i < hs; ++i) z[i] *= inv;
                 }
-                vector<float> yt((size_t)dim);
-                {
-                    float* S = rwkv_state_.wkv.data() + (size_t)l * H * hdim;
-                    for (int h = 0; h < H; ++h) {
-                        float* Sh = S + (size_t)h * hdim;
-                        const float* kkh = kk.data() + (size_t)h * hs;
-                        const float* ah = a.data() + (size_t)h * hs;
-                        const float* kh = k[t].data() + (size_t)h * hs;
-                        const float* vh = v[t].data() + (size_t)h * hs;
-                        const float* wh = w.data() + (size_t)h * hs;
-                        const float* rh = r[t].data() + (size_t)h * hs;
-                        for (int i = 0; i < hs; ++i) {
-                            double acc = 0.0;
-                            const float* Si = Sh + (size_t)i * hs;
-                            for (int j = 0; j < hs; ++j) acc -= (double)Si[j] * (double)kkh[j];
-                            sa[i] = (float)acc;
+                y[t].resize((size_t)dim);
+                float* yt = y[t].data();
+                const float* vt = v[t].data();
+                const float* rt = r[t].data();
+                // Fused per-row WKV7 update: keeps each 256-byte row Si hot in
+                // Pi Zero's 16 KB L1D cache across sa, S update, and y dot,
+                // precomputes kka=kk*a once per head, and uses float on VFPv2.
+                for (int h = 0; h < H; ++h) {
+                    float* Sh = S_layer + (size_t)h * hdim;
+                    const float* kkh = kk.data() + (size_t)h * hs;
+                    const float* ah = a.data() + (size_t)h * hs;
+                    const float* kh = kt + (size_t)h * hs;
+                    const float* vh = vt + (size_t)h * hs;
+                    const float* wh = w.data() + (size_t)h * hs;
+                    const float* rh = rt + (size_t)h * hs;
+                    float* yh = yt + (size_t)h * hs;
+                    for (int j = 0; j < hs; ++j) kka[j] = kkh[j] * ah[j];
+                    for (int i = 0; i < hs; ++i) {
+                        float* Si = Sh + (size_t)i * hs;
+                        float s = 0.0f;
+                        for (int j = 0; j < hs; ++j) s -= Si[j] * kkh[j];
+                        const float vi = vh[i];
+                        float acc = 0.0f;
+                        for (int j = 0; j < hs; ++j) {
+                            const float v_new = Si[j] * wh[j] + vi * kh[j] + s * kka[j];
+                            Si[j] = v_new;
+                            acc += v_new * rh[j];
                         }
-                        for (int i = 0; i < hs; ++i) {
-                            float* Si = Sh + (size_t)i * hs;
-                            const float vi = vh[i], s = sa[i];
-                            for (int j = 0; j < hs; ++j)
-                                Si[j] = Si[j] * wh[j] + vi * kh[j] + s * (kkh[j] * ah[j]);
-                        }
-                        float* yh = yt.data() + (size_t)h * hs;
-                        for (int i = 0; i < hs; ++i) {
-                            const float* Si = Sh + (size_t)i * hs;
-                            double acc = 0.0;
-                            for (int j = 0; j < hs; ++j) acc += (double)Si[j] * (double)rh[j];
-                            yh[i] = (float)acc;
-                        }
-                    }
-                }
-                {
-                    const float* lnw = m_.rwkv_ln_x.data() + (size_t)l * 2 * dim;
-                    const float* lnb = lnw + dim;
-                    for (int h = 0; h < H; ++h) {
-                        float* z = yt.data() + (size_t)h * hs;
-                        double sum = 0.0;
-                        for (int i = 0; i < hs; ++i) sum += z[i];
-                        const float mu = (float)(sum / hs);
-                        double vs = 0.0;
-                        for (int i = 0; i < hs; ++i) { const double d = (double)z[i] - (double)mu; vs += d * d; }
-                        const float inv = 1.0f / sqrtf((float)(vs / hs) + kRwkvGroupEps);
-                        for (int i = 0; i < hs; ++i)
-                            z[i] = (z[i] - mu) * inv * lnw[(size_t)h * hs + i] + lnb[(size_t)h * hs + i];
+                        yh[i] = acc;
                     }
                 }
                 for (int h = 0; h < H; ++h) {
-                    double acc = 0.0;
+                    const size_t base = (size_t)h * hs;
+                    float* z = yt + base;
+                    float sum = 0.0f;
+                    for (int i = 0; i < hs; ++i) sum += z[i];
+                    const float mu = sum / (float)hs;
+                    float vs = 0.0f;
+                    for (int i = 0; i < hs; ++i) { const float d = z[i] - mu; vs += d * d; }
+                    const float inv = 1.0f / sqrtf(vs / (float)hs + kRwkvGroupEps);
+                    float rk = 0.0f;
                     for (int i = 0; i < hs; ++i) {
-                        const size_t o = (size_t)h * hs + i;
-                        acc += (double)k[t][o] * (double)r[t][o] * (double)rk_s[o];
+                        const size_t o = base + (size_t)i;
+                        rk += kt[o] * rt[o] * rk_s[o];
                     }
-                    const float rk = (float)acc;
                     for (int i = 0; i < hs; ++i) {
-                        const size_t o = (size_t)h * hs + i;
-                        yt[o] += v[t][o] * rk;
+                        const size_t o = base + (size_t)i;
+                        z[i] = (z[i] - mu) * inv * lnw[o] + lnb[o] + vt[o] * rk;
                     }
                 }
-                if (have_gate)
-                    for (int i = 0; i < dim; ++i) yt[i] *= gg[t][i];
-                y[t] = std::move(yt);
+                if (have_gate) {
+                    const float* ggt = gg[t].data();
+                    for (int i = 0; i < dim; ++i) yt[i] *= ggt[i];
+                }
                 py[t] = &y[t];
                 if (rwkv_diag) {
                     const float* S = rwkv_state_.wkv.data() + (size_t)l * H * hdim;
@@ -1474,11 +1486,13 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     if (have_gate) for (float z : gg[t]) gmax = std::max(gmax, fabsf(z));
                 }
             }
+            plap.mark("rwkv_pf_wkv", l);
             // O18-O19: W_o for the whole batch, then the residual on the q16 grid.
             const GPU::MvBatch wo[1] = {{&m_.wo[l], &py}};
             vector<vector<vector<float>>> wo_out =
                 gpu_.matvec_batch_group(vector<GPU::MvBatch>(wo, wo + 1));
             for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], wo_out[0][t]);
+            plap.mark("rwkv_pf_wo", l);
             // O20-O25: the channel mix, per-token norm and lerp, batched key.
             vector<vector<float>> xk2(N);
             vector<const vector<float>*> pxk2(N);
@@ -1494,6 +1508,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 memcpy(sh2, xn2.data(), sizeof(float) * dim);
                 pxk2[t] = &xk2[t];
             }
+            plap.mark("rwkv_pf_cm_pre", l);
             vector<vector<float>> cm_out(N);
             if (m_.ffn_chunked) {
                 // VC4: the key is split so each weight texture is <= 2048 rows;
@@ -1510,6 +1525,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     pha[t] = &ha[0][t];
                     phb[t] = &hb[0][t];
                 }
+                plap.mark("rwkv_pf_cm_key", l);
                 const GPU::MvBatch va[1] = {{&m_.w2a[l], &pha}};
                 const GPU::MvBatch vb[1] = {{&m_.w2b[l], &phb}};
                 vector<vector<vector<float>>> ca = gpu_.matvec_batch_group(vector<GPU::MvBatch>(va, va + 1));
@@ -1523,10 +1539,12 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     for (float& z : h[0][t]) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
                     ph[t] = &h[0][t];
                 }
+                plap.mark("rwkv_pf_cm_key", l);
                 const GPU::MvBatch w2g[1] = {{&m_.w2[l], &ph}};
                 cm_out = gpu_.matvec_batch_group(vector<GPU::MvBatch>(w2g, w2g + 1))[0];
             }
             for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], cm_out[t]);
+            plap.mark("rwkv_pf_cm_val", l, l + 1 < L);
             rwkv_state_.have_v_first = l == 0 ? true : rwkv_state_.have_v_first;
             if (rwkv_diag)
                 cerr << "RWKV l=" << l << " n=" << N << " state_max=" << smax
@@ -1535,18 +1553,29 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
             if (rwkv_diag && have_gate) cerr << " g_max=" << gmax;
             if (rwkv_diag) cerr << "\n";
         }
+        if (bprof) {
+            const auto& bp = gpu_.rwkv_batch_prof;
+            const double wall = elapsed_ms(t_batch0, Clock::now());
+            const double gl_tot = bp.pack_ms + bp.upload_ms + bp.draw_ms + bp.read_ms + bp.unpack_ms;
+            fprintf(stderr, "RWKV_PROFILE prefill_batch n=%d total=%.2f cpu_rec=%.2f "
+                            "pack=%.2f upload=%.2f draw=%.2f read=%.2f unpack=%.2f calls=%ld draws=%ld\n",
+                    N, wall, wall - gl_tot, bp.pack_ms, bp.upload_ms, bp.draw_ms,
+                    bp.read_ms, bp.unpack_ms, bp.calls, bp.draws);
+        }
         // The state the next decode continues from is the last token's.
         if (!vfirst.empty() && rwkv_state_.have_v_first) rwkv_state_.v_first = vfirst.back();
         return x;
     }
 
 bool Session::prefill_batch_ok() const {
-        static const bool on = env_flag("RWKV_PREFILL");
+        static const bool on = !env_zero("RWKV_PREFILL");
         if (!on || !m_.is_rwkv()) return false;
         // The batched kernel is the q8 one (matvec_q8_batch): a container whose
         // matrices do not advertise WStage::Batch keeps the serial prefill
         // rather than answering from a kernel that cannot decode its weights.
-        if (rwkv_gpu_) return false;   // the fused loop is one draw per op; no batch kernel
+        // With RWKV_GPU=1, batched prefill runs on the host/matvec_batch path
+        // and hands the resulting WKV + shift state over to the fused GPU loop
+        // lazily on the first decode token (and back before a later turn).
         const auto batch_ok = [](const vector<Mat>& v) {
             for (const Mat& m : v) if (m.rows > 0 && !wf_can(m.type, WStage::Batch)) return false;
             return true;
@@ -1554,9 +1583,22 @@ bool Session::prefill_batch_ok() const {
         if (!batch_ok(m_.rwkv_r) || !batch_ok(m_.rwkv_k) || !batch_ok(m_.rwkv_v) || !batch_ok(m_.wo)) return false;
         if (!batch_ok(m_.rwkv_w1) || !batch_ok(m_.rwkv_w2) || !batch_ok(m_.rwkv_a1) || !batch_ok(m_.rwkv_a2)) return false;
         if (!batch_ok(m_.rwkv_v1) || !batch_ok(m_.rwkv_v2) || !batch_ok(m_.rwkv_g1) || !batch_ok(m_.rwkv_g2)) return false;
-        if (m_.ffn_chunked && (!batch_ok(m_.w1a) || !batch_ok(m_.w1b) || !batch_ok(m_.w2a) || !batch_ok(m_.w2b))) return false;
+        if (m_.ffn_chunked) {
+            if (!batch_ok(m_.w1a) || !batch_ok(m_.w1b) || !batch_ok(m_.w2a) || !batch_ok(m_.w2b)) return false;
+        } else {
+            if (!batch_ok(m_.w1) || !batch_ok(m_.w2)) return false;
+        }
         return true;
     }
+
+// Which prefill loop produced the state this session holds.  A snapshot is only
+// valid for the loop that made it, so this is what the prefix cache writes into
+// the file; a load under a different loop has to be refused rather than
+// answered from a state the loop would never have reached.
+int Session::rwkv_state_flavour() const {
+        if (rwkv_loaded_flavour_ >= 0) return rwkv_loaded_flavour_;
+        return (rwkv_gpu_ ? 1 : 0) | ((prefill_batch_ok() && rwkv_batch_state_ >= 0) ? 2 : 0);
+}
 
 int Session::prefill_batch_size() const {
         static const int n = env_int("RWKV_PREFILL_N", 16);
@@ -1573,6 +1615,7 @@ int Session::prefill_batch_size() const {
 // false), so the caller's loop and the LOGITS_OUT dump are unchanged.
 vector<float> Session::prefill_batch(const vector<int>& toks, bool want_logits){
         if (toks.empty()) return {};
+        rwkv_loaded_flavour_ = -1;
         // The serial fallback has to finish the job, not just move the state: the
         // caller asked for the last token's logits and would otherwise answer
         // from an empty vector.
@@ -1631,7 +1674,14 @@ vector<float> Session::prefill_batch(const vector<int>& toks, bool want_logits){
                              << "\n";
         }
         if (rwkv_batch_state_ < 0) return serial();
+        if (rwkv_gpu_ && rwkv_gpu_dirty_) {
+                gpu_.download_rwkv_state(rwkv_wkv_cpu_ ? nullptr : rwkv_state_.wkv.data(),
+                                         rwkv_state_.shift_att.data(),
+                                         rwkv_state_.shift_ffn.data());
+                rwkv_gpu_dirty_ = false;
+        }
         vector<vector<float>> x = forward_rwkv_batch(toks);
+        if (rwkv_gpu_) rwkv_cpu_dirty_ = true;
         if (g_stop || !want_logits || x.empty()) return {};
         return gpu_.logits(m_.logits_tiles, rwkv_head_input(x.back()));
     }
@@ -1665,6 +1715,12 @@ vector<float> Session::rwkv_head_input(const vector<float>& x){
 // the row is O(1), so the q16 residual store is the grid the CPU uses too.  The
 // whole layer loop then runs on textures; only the final residual crosses back.
 vector<float> Session::forward_gpu_rwkv(int token){
+        if (rwkv_cpu_dirty_) {
+            gpu_.upload_rwkv_state(rwkv_wkv_cpu_ ? nullptr : rwkv_state_.wkv.data(),
+                                   rwkv_state_.shift_att.data(),
+                                   rwkv_state_.shift_ffn.data());
+            rwkv_cpu_dirty_ = false;
+        }
         vector<float> x = embedding(token, true);
         if (!m_.rwkv_tok_norm.empty())
             x = rwkv_layernorm(x, m_.rwkv_tok_norm.data(), m_.rwkv.norm_eps);
@@ -1677,17 +1733,22 @@ vector<float> Session::forward_gpu_rwkv(int token){
             resid = gpu_.rwkv_block(l, m_, resid, cs);
         }
         gpu_.rwkv_flip();
+        rwkv_gpu_dirty_ = true;
         gpu_.rwkv_prof_fused_summary();
         return gpu_.rwkv_read_residual(resid);
     }
 
 vector<float> Session::step_rwkv(int token, bool want_logits){
+        rwkv_loaded_flavour_ = -1;
         vector<float> x = rwkv_gpu_ ? forward_gpu_rwkv(token) : forward_rwkv(token);
         if (g_stop || !want_logits) return {};
         // RWKV_PROFILE: the head is its own pass (43 tiles x draw + one read-back).
         static const bool prof = env_set("RWKV_PROFILE");
+        static const bool lprof = env_set("LAYER_PROFILE");
+        ProfLap hlap(gpu_, lprof, lprof && gpu_.pc_available());
         const auto th0 = Clock::now();
         vector<float> out = gpu_.logits(m_.logits_tiles, rwkv_head_input(x));
+        hlap.mark("rwkv_head", -1, false);
         if (prof)
                 fprintf(stderr, "RWKV_PROFILE head total=%.2f (logits draw+readback)\n",
                         elapsed_ms(th0, Clock::now()));
@@ -2403,7 +2464,25 @@ bool Session::precompile_wanted() const {
 }
 
 void Session::precompile_programs(bool need_decode) {
-        if (!gpu_layer_ || m_.is_rwkv() || m_.is_encdec() || !precompile_wanted()) return;
+        if (m_.is_rwkv()) {
+                if (!precompile_wanted()) return;
+                const bool want_dec = need_decode && rwkv_gpu_;
+                const bool want_bat = prefill_batch_ok();
+                if (!want_dec && !want_bat) return;
+                const auto t0 = Clock::now();
+                const size_t n0 = gpu_.program_count();
+                ProgressScope prog("shaders", "prg");
+                gpu_.precompile_rwkv(m_, want_dec, want_bat, rwkv_wkv_cpu_);
+                gpu_.precompile_logits(m_.logits_tiles);
+                const size_t compiled = gpu_.program_count() - n0;
+                const double ms = elapsed_ms(t0, Clock::now());
+                if (getenv("TIMING") || getenv("SHADER_TIME"))
+                        cerr << "PRECOMPILE rwkv programs=" << compiled
+                             << " (total=" << gpu_.program_count() << ")"
+                             << " ms=" << ms << "\n";
+                return;
+        }
+        if (!gpu_layer_ || m_.is_encdec() || !precompile_wanted()) return;
         const auto t0 = Clock::now();
         const size_t n0 = gpu_.program_count();
         ProgressScope prog("shaders", "prg");
@@ -2764,7 +2843,7 @@ vector<float> Session::step(int token, int pos, bool want_logits){
     }
 
 bool Session::greedy_fast_ok() const {
-        return gpu_layer_ && gpu_.logits_argmax_ok(m_.logits_tiles);
+        return gpu_layer_ && !m_.is_rwkv() && !m_.is_encdec() && gpu_.logits_argmax_ok(m_.logits_tiles);
     }
 
 int Session::step_greedy(int token, int pos){
@@ -3109,59 +3188,7 @@ vector<float> Session::bicross_ffn(const vector<float>& x, int l){
 // zero is not slow, it is expensive to launch -- which on this board is most of
 // them, and is the thing a "move it to the GPU" plan has to know.
 namespace {
-struct EncLap {
-        GPU& g;
-        bool prof;
-        bool counters;
-        bool armed = false;
-        bool want_tmu = false;
-        Clock::time_point pt = Clock::now();
-        long draws = 0;
-        EncLap(GPU& gg, bool p, bool c) : g(gg), prof(p), counters(c) {
-                if (!prof) return;
-                want_tmu = getenv("PC_TMU") != nullptr;
-                draws = (long)g.draws();
-                if (counters) { g.pc_stage_begin(); armed = true; }
-        }
-        ~EncLap() {
-                if (counters && armed) {
-                        unsigned long long i, f, e, q, t;
-                        g.pc_stage_end(i, f, e, q, t);
-                        armed = false;
-                }
-        }
-        void mark(const char* name, int l, bool rearm = true) {
-                if (!prof) return;
-                g.sync();
-                auto now = Clock::now();
-                const long d = (long)g.draws();
-                const double ms = elapsed_ms(pt, now);
-                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
-                bool have = false;
-                if (counters && armed) {
-                        have = g.pc_stage_end(idle, frag, exec, quads, tmu);
-                        armed = false;
-                }
-                cerr << "PROF l=" << l << " " << name << " " << ms
-                     << " draws=" << (d - draws);
-                if (have) {
-                        // cycles / (qpus * MHz) = ms, with the divisor measured
-                        // on the board rather than assumed.
-                        const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
-                        const double gpu_ms = (double)frag * to_ms;
-                        cerr << " gpu=" << gpu_ms
-                             << " (" << (ms > 0 ? (int)(100.0 * gpu_ms / ms) : 0) << "%)"
-                             << " exec=" << ((double)exec * to_ms)
-                             << " idle=" << ((double)idle * to_ms)
-                             << " quads=" << quads;
-                        if (want_tmu) cerr << " tmu=" << ((double)tmu * to_ms);
-                }
-                cerr << "\n";
-                if (counters && rearm) { g.pc_stage_begin(); armed = true; }
-                draws = d;
-                pt = now;
-        }
-};
+using EncLap = ProfLap;
 }
 
 void Session::encdec_encode(const vector<int>& src) {
