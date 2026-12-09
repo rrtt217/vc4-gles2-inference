@@ -138,10 +138,21 @@ static std::string mv_q4_gen(const KMatvec& s0, const std::string& key) {
 using std::string;
 using std::to_string;
 
+// VC4 (needs_finish()) silently miscompiles K>=2 loop stripping on
+// 1-value-per-texel activations (e.g. I24_1 used by RWKV_GPU=1, where X4Q
+// expands to 4 texture2D fetches and 12 int() casts per step -> 10 fetches per
+// K=2 iteration, corrupting matvec output while passing the zero-texel
+// selftest).  Clamp to K=1 on VC4 when x_per_texel(act) == 1 unless
+// MV_LOOP_STRIP is explicitly set.
+static int mv_strip_k_for(bool vc4, XFormat act) {
+        if (vc4 && x_per_texel(act) == 1 && !getenv("MV_LOOP_STRIP")) return 1;
+        return mv_strip_k();
+}
+
 GLuint GPU::x_q8(int rows, int cols, bool wrow){
         KMatvec s = kg_q8_single_row(rows, cols, proj_fmt_, wrow);
         s.act = act_fmt_;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         std::string key = "xq8_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
                           (wrow ? "_wr" : "");
@@ -154,7 +165,7 @@ GLuint GPU::x_t3(const Mat& m, bool wrow){
         if (getenv("T3_GEOM"))
                 fprintf(stderr, "T3GEOM mv rows=%d cols=%d tile_h=%d th=%d tiles=%d\n",
                         m.rows, m.cols, m.t3_tile_h, th, tiles);
-        const int strip = mv_strip_k();
+        const int strip = mv_strip_k_for(needs_finish(), act_fmt_);
         uint64_t k = key64(0x52000001ull, (uint64_t)(uint32_t)m.rows);
         k = key64(k, (uint64_t)(uint32_t)m.cols);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
@@ -179,7 +190,7 @@ GLuint GPU::x_t3(const Mat& m, bool wrow){
 GLuint GPU::x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
         const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
-        const int strip = mv_strip_k();
+        const int strip = mv_strip_k_for(needs_finish(), xf);
         uint64_t k = key64(0x52000002ull, (uint64_t)(uint32_t)m.rows);
         k = key64(k, (uint64_t)(uint32_t)m.cols);
         k = key64(k, (uint64_t)(uint32_t)xf);
@@ -387,7 +398,7 @@ GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         s.act = xf;
         s.res = rf;
         s.out = res_fmt_;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), xf);
         std::string key = "xq8a_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
                           x_format_name(res_fmt_) + (wrow ? "_wr" : "");
@@ -399,7 +410,7 @@ GLuint GPU::x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow){
         s.act = xf;
         s.res = res_fmt_;
         s.out = res_fmt_;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), xf);
         std::string key = "xq8ax_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(res_fmt_) +
                           (wrow ? "_wr" : "");
@@ -489,7 +500,7 @@ GLuint GPU::x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4)
 
 GLuint GPU::x_i16(int rows, int cols){
         KMatvec s = kg_i16_row(rows, cols, act_fmt_, proj_fmt_);
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         std::string key = "xi16_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_);
         return x_prog(key, mv_gen_hard(s, key));
@@ -497,7 +508,7 @@ GLuint GPU::x_i16(int rows, int cols){
 
 GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
         KMatvec s = kg_i16_add(rows, cols, xf, rf, res_fmt_);
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), xf);
         std::string key = "xi16a_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
                           x_format_name(res_fmt_);
@@ -506,7 +517,7 @@ GLuint GPU::x_i16_add(int rows, int cols, XFormat xf, XFormat rf){
 
 GLuint GPU::x_i4(int rows, int cols, bool fmt4){
         const bool inl = q4_inline("qkv");
-        const int strip = fmt4 ? 0 : mv_strip_k();
+        const int strip = fmt4 ? 0 : mv_strip_k_for(needs_finish(), act_fmt_);
         const bool shift = fmt4 ? false : gpu_q4_shift();
         uint64_t k = key64(0x5200000aull, (uint64_t)(uint32_t)rows);
         k = key64(k, (uint64_t)(uint32_t)cols);
@@ -534,7 +545,7 @@ GLuint GPU::x_i4(int rows, int cols, bool fmt4){
     }
 
 GLuint GPU::x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
-        const int strip = fmt4 ? 0 : mv_strip_k();
+        const int strip = fmt4 ? 0 : mv_strip_k_for(needs_finish(), xf);
         const bool shift = fmt4 ? false : gpu_q4_shift();
         uint64_t k = key64(0x5200000bull, (uint64_t)(uint32_t)rows);
         k = key64(k, (uint64_t)(uint32_t)cols);
@@ -987,7 +998,7 @@ static bool q8_ap_inline() {
 GLuint GPU::x_q8_2d(int rows, int cols, bool wrow){
         KMatvec s = kg_q8_single_row(rows, cols, proj_fmt_, wrow);
         s.act = act_fmt_;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         s.batched_y = true;
         std::string key = "xq8_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) +
@@ -1000,7 +1011,7 @@ GLuint GPU::x_q8_2d(int rows, int cols, bool wrow){
 // new axis and not a second kernel.
 GLuint GPU::x_i16_2d(int rows, int cols, XFormat proj){
         KMatvec s = kg_i16_row(rows, cols, act_fmt_, proj);
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         s.batched_y = true;
         std::string key = "xi16_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj);
@@ -1026,7 +1037,7 @@ GLuint GPU::x_i4_2d(int rows, int cols, bool fmt4){
         // moved the q4 logits.
         KMatvec s = kg_q4_row(rows, cols, act_fmt_, proj_fmt_, inl, gpu_q4_shift());
         s.batched_y = true;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         std::string k = key;
         return x_prog(k, mv_gen_hard(s, k));
 }
@@ -1114,7 +1125,7 @@ GLuint GPU::x_q8_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
         s.res = rf;
         s.out = res_fmt_;
         s.inline_decode = inl;
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), xf);
         s.batched_y = true;
         std::string key = "xq8a_2d_" + to_string(rows) + "_" + to_string(cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
@@ -1139,7 +1150,7 @@ GLuint GPU::x_t3_2d(const Mat& m, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
         const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
         KMatvec s = kg_t3_row(m.rows, m.cols, act_fmt_, proj_fmt_, wrow, th, tiles);
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), act_fmt_);
         s.batched_y = true;
         std::string key = "xt3_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
                           x_format_name(act_fmt_) + "_" + x_format_name(proj_fmt_) + "_" +
@@ -1151,7 +1162,7 @@ GLuint GPU::x_t3_add_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : m.rows;
         const int tiles = m.t3_tile_h > 0 ? m.t3_tiles() : 1;
         KMatvec s = kg_t3_add(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
-        s.strip = mv_strip_k();
+        s.strip = mv_strip_k_for(needs_finish(), xf);
         s.batched_y = true;
         std::string key = "xt3a_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
