@@ -64,7 +64,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | void1 q4 | **554.8** | 1024 | 2026-11-13 | 259-entry byte tokenizer, `TOK_NO_PREFIX=1` |
 | LFM2.5-QAD q4 | **551.0** | 512 | **2026-12-07** | hybrid (conv + attention), `IGNORE_EOS`, `--gen 16`; median of five (536.4 / 551.0 / 560.8 / 831.1 / 547.0), the 831 a board outlier; the 2026-11-16 reading was 566.3 |
 | SmolLM2-135M | **630.7** | 512 | 2026-11-18 | `RMS_STORE=f32` is required; 164 MB in a 320 MB CMA |
-| RWKV-7 0.1B q8r | **1138** GPU / **969** CPU | 512 | 2026-11-17 | the GPU loop is draw-bound on VC4 and slightly slower than the CPU one; the 3.3x GPU win is Xe-only |
+| RWKV-7 0.1B q8r | **1138** GPU / **969** CPU | 512 | 2026-11-17 | the GPU loop is draw-bound on VC4 and slightly slower than the CPU one; the 3.3x GPU win is Xe-only.  **Not re-measured cleanly since** — see the note below the table |
 | pocket 0.3B | **1168** | — | 2026-11-18 | `RMS_STORE=f32`; the default i24 rms store answers `杭州是中国中国中国…` |
 | BitCPM-CANN-0.5B t3 | **1283.5** | 512 | **2026-12-07** | 2-bit matvec, 167.5 MB file; median of six (1270.9-1335.0), `RMS_STORE=f32`; signbit weight decode (`6fee221`), was 1288 on 2026-11-20 |
 
@@ -80,6 +80,16 @@ Not measured on the board since the engine moved on: TinyBrainBot q4, picolm85
 q4q24 and void1 q8r (load checks only), and MiniMind3-MoE q8 (203.5 MB:
 `FBO incomplete`).  Ask for a fresh row rather than quoting another machine's
 number for these.
+
+**RWKV-7's board row is stale and its replacement is not trustworthy yet.**  Three
+`--gen 48` runs on `rwkv7-opt` `658c80c` (2026-12-09) read 929.5 / 905.2 / 1012.4
+ms/token with `pswpin` deltas of 7914 / 7139 / 5008 pages: the board was swapping,
+so that spread is memory and not the kernel.  The last clean reading was **773.1**
+ms/token median on `a4d90c4` after a reboot, against this table's 1138 from
+2026-11-17.  A row worth quoting needs a reboot, `sync; echo 3 >
+/proc/sys/vm/drop_caches` before every run, and a `pswpin` delta of zero across
+each run.  The board's *accuracy* pins are unaffected — swapping moves time, not
+numbers (fused loop 9.4464, CPU loop 9.6250 at `SEQ=512`).
 
 ## Iris Xe decode
 
