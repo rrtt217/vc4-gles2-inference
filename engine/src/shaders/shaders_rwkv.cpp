@@ -360,3 +360,98 @@ std::string rwkv_wkv_out(int heads, int hs) {
         "acc+=S*" + rd24es("R", "h*" + HS + "+j", D + ".0") + ";}"
         "gl_FragColor=x_q24enc(acc*16.0);}";
 }
+
+// H=2 interleaved INT8 matvec for RWKV-7 decode: renders an even-row matrix
+// into a (rows/2) x 2 target with r = int(gl_FragCoord.x)*2 + int(gl_FragCoord.y).
+// Every VC4 2x2 pixel quad computes 4 consecutive rows (2x, 2x+1, 2x+2, 2x+3),
+// filling 100% of quad lanes instead of 50% on H=1 targets and cutting quad
+// count in half.  x_h2 reads an H=2 I24_1 input; sqrelu fuses max(v,0)^2 with
+// exact q16-clamped rounding matching Q8SingleRow + act_sqrelu.
+std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, bool sqrelu) {
+    need_shape("rwkv_q8_h2", rows, cols, 4);
+    if (rows % 2 != 0) {
+        fprintf(stderr, "shader rwkv_q8_h2: rows=%d must be even\n", rows);
+        exit(2);
+    }
+    const string ROWS = to_string(rows), COLS = to_string(cols);
+    const string COLS4 = to_string(cols / 4), COLS2 = to_string(cols / 2);
+    const string SC = wrow ? "wsr(r)" : "ws";
+    string s = head(XFormat::I24_1) + x_proj_glsl(XFormat::I24_1) +
+        "uniform sampler2D W,X;uniform float ws;" +
+        (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string()) +
+        "void main(){int r=int(gl_FragCoord.x)*2+int(gl_FragCoord.y);"
+        "float vr=(float(r)+0.5)/float(" + ROWS + ");"
+        "float s=0.0;"
+        "for(int q=0;q<" + COLS4 + ";q++){"
+        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),vr));"
+        "vec4 w=c*255.0-128.0;";
+    if (x_h2) {
+        s += "float u0=(float(2*q)+0.5)/float(" + COLS2 + ");"
+             "float u1=(float(2*q+1)+0.5)/float(" + COLS2 + ");"
+             "float x0=x_q24raw(texture2D(X,vec2(u0,0.25)));"
+             "float x1=x_q24raw(texture2D(X,vec2(u0,0.75)));"
+             "float x2=x_q24raw(texture2D(X,vec2(u1,0.25)));"
+             "float x3=x_q24raw(texture2D(X,vec2(u1,0.75)));"
+             "s+=w.x*x0+w.y*x1+w.z*x2+w.w*x3;}";
+    } else {
+        s += "vec4 x=X4Q(X,q*4," + COLS + ".0);"
+             "s+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}";
+    }
+    if (sqrelu) {
+        s += "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0)*0.00390625;"
+             "float rv=max(v,0.0);gl_FragColor=x_q24enc(rv*rv);}";
+    } else {
+        s += "gl_FragColor=x_projenc(s*" + SC + ");}";
+    }
+    return s;
+}
+
+std::string rwkv_h2_to_h1(int dim) {
+    need_dim("rwkv_h2_to_h1", dim);
+    const string D2 = to_string(dim / 2);
+    return "precision highp float;uniform sampler2D A;"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;"
+        "float y=(i-x*2==0)?0.25:0.75;"
+        "gl_FragColor=texture2D(A,vec2((float(x)+0.5)/float(" + D2 + "),y));}";
+}
+
+std::string rwkv_first_add_h2(int dim) {
+    need_dim("rwkv_first_add_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2);
+    return rwkv_head() + poly_src() +
+        "uniform sampler2D P,D;"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;"
+        "float y=(i-x*2==0)?0.25:0.75;"
+        "float p=" + rd24("P", "i", D + ".0") + "*0.00390625;"
+        "float d=x_q24(texture2D(D,vec2((float(x)+0.5)/float(" + D2 + "),y)));"
+        "gl_FragColor=x_st1(p+d);}";
+}
+
+std::string rwkv_res_add_h2(int dim) {
+    need_dim("rwkv_res_add_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2);
+    return head(XFormat::I24_1) + x_residual_glsl(XFormat::I16_1) +
+        "uniform sampler2D R,D;"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;"
+        "float y=(i-x*2==0)?0.25:0.75;"
+        "float r=Y1(R,i," + D + ".0);"
+        "float d=x_q24(texture2D(D,vec2((float(x)+0.5)/float(" + D2 + "),y)));"
+        "gl_FragColor=x_st1(r+d);}";
+}
+
+// Combined two-chunk channel-mix residual add from H=2 value projections:
+// matches rwkv_res_add(rwkv_res_add(R, A), B) with exact two-step q16 rounding.
+std::string rwkv_res_add2_h2(int dim) {
+    need_dim("rwkv_res_add2_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2);
+    return head(XFormat::I24_1) + x_residual_glsl(XFormat::I16_1) +
+        "uniform sampler2D R,A,B;"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;"
+        "float y=(i-x*2==0)?0.25:0.75;"
+        "vec2 uv=vec2((float(x)+0.5)/float(" + D2 + "),y);"
+        "float r=Y1(R,i," + D + ".0);"
+        "float a=x_q24(texture2D(A,uv));"
+        "float b=x_q24(texture2D(B,uv));"
+        "float m=clamp(floor((r+a)*256.0+0.5),-32768.0,32767.0)*0.00390625;"
+        "gl_FragColor=x_st1(m+b);}";
+}

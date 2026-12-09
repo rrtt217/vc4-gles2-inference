@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-190 switches: 34 permanent, 128 probe, 28 retired; 16 legacy spellings are translated.
+191 switches: 34 permanent, 129 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -228,13 +228,14 @@ same table with what *this* environment resolved to).
 | `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |
 | `RWKV_GROUP_CHECK` | `=1` | with the grouping on, recompute every grouped matvec and compare |
+| `RWKV_H2` | `=1` | with RWKV_GPU: H=2 interleaved INT8 matvecs with fused sqrelu and combined cm add (default on); RWKV_H2=0 restores H=1 matvecs |
 | `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens |
 | `RWKV_PREFILL_CHECK` | `=1` | compare every batched matvec row against the serial kernel, in the run |
 | `RWKV_PREFILL_N` | n | batch size for RWKV_PREFILL |
 | `RWKV_PREFILL_STRIP` | value | fragment budget of one batched prefill draw (default kDrawCap) |
 | `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form |
 | `RWKV_WKV_CPU` | `=1` | with RWKV_GPU: the elementwise chain on the GPU, the WKV state on the host |
-| `RWKV_WKV_ONE` | `=1` | with RWKV_GPU: force the WKV update into one draw |
+| `RWKV_WKV_ONE` | `=1` | with RWKV_GPU: run the WKV update in one draw (default on, removes 564 draws/token on 0.1B); RWKV_WKV_ONE=0 restores kDrawCap-split strips |
 
 ### Prefill batching
 

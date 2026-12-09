@@ -1094,6 +1094,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     enum RwkvTmp { RT_XN, RT_XN2, RT_XR, RT_XW, RT_XK, RT_XV, RT_XA, RT_XG,
         RT_R, RT_K, RT_KD, RT_V, RT_V2, RT_TW, RT_TW2, RT_TA, RT_TV, RT_TG, RT_TG2, RT_U,
         RT_DECAY, RT_A, RT_G, RT_KK, RT_Y, RT_Y2, RT_CMH, RT_CMH2, RT_CMH3, RT_CMH4,
+        RT_U_H2, RT_U2_H2, RT_U3_H2, RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
         RT_RES, RT_RES2, RT_COUNT };
     std::vector<Target> rwkv_tmp_;
@@ -1120,10 +1121,15 @@ private:  // matvec input (qkv/wo/gate/logits)
     Target& rwkv_tmp(RwkvTmp i) { return rwkv_tmp_[i]; }
     // Granular passes (gpu_rwkv.cpp); each writes a pre-sized scratch target.
     GLuint rwkv_mv(const Mat& m, GLuint x, Target& out);
+    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, bool sqrelu);
+    GLuint rwkv_h2_to_h1(GLuint src, Target& out);
     GLuint ln_affine(GLuint x, GLuint wb, Target& out);
     GLuint ln_affine_p(GLuint x, GLuint wb, Target& out);
     GLuint rwkv_first_add(GLuint x0, GLuint delta, Target& out);
+    GLuint rwkv_first_add_h2(GLuint x0, GLuint delta_h2, Target& out);
     GLuint rwkv_res_add(GLuint resid, GLuint delta, Target& out);
+    GLuint rwkv_res_add_h2(GLuint resid, GLuint delta_h2, Target& out);
+    GLuint rwkv_res_add2_h2(GLuint resid, GLuint a_h2, GLuint b_h2, Target& out);
     GLuint rwkv_upload_x0(const std::vector<float>& x0);
     GLuint rwkv_gn(GLuint y, GLuint wb, Target& out);
     GLuint rwkv_lerp(GLuint xn, GLuint sh, GLuint lp, int which, int nrows, Target& out);
