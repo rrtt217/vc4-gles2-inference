@@ -270,7 +270,7 @@ static const SwitchDef kSwitches[] = {
     {"RWKV_WKV_ONE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "with RWKV_GPU: force the WKV update into one draw"},
     {"RWKV_SHIFT_PP", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
-     "with RWKV_GPU: ping-pong the two token-shift copies (removes 24 draws a token)"},
+     "with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form"},
     {"RWKV_GROUP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Rwkv,
      "the serial RWKV path's matvec grouping (P7)"},
     {"RWKV_GROUP_CHECK", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,

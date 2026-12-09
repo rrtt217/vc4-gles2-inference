@@ -159,12 +159,12 @@ double g_stage_tot[RS_COUNT];
 Clock::time_point g_lap_t;
 bool g_lap_on = false;
 
-// RWKV_SHIFT_PP=1 (docs/test-hooks.md): the two token-shift copies a layer
-// become a ping-pong on the token parity, so the norm writes the shift
-// directly.  Byte-identical to the copy form; it exists because the copies are
-// two of the layer's draws and a known draw count is what prices a draw.
+// RWKV_SHIFT_PP (default on; RWKV_SHIFT_PP=0 restores the copy form): the two
+// token-shift copies a layer become a ping-pong on the token parity, so the
+// norm writes the shift directly.  Byte-identical to the copy form (verified
+// bit-identical PPL 9.1958 on Xe) and removes 24 draws/token on 0.1B.
 bool rwkv_shift_pp(){
-        static const bool on = env_flag("RWKV_SHIFT_PP");
+        static const bool on = !env_zero("RWKV_SHIFT_PP");
         return on;
 }
 

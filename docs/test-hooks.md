@@ -231,7 +231,7 @@ same table with what *this* environment resolved to).
 | `RWKV_PREFILL_CHECK` | `=1` | compare every batched matvec row against the serial kernel, in the run |
 | `RWKV_PREFILL_N` | n | batch size for RWKV_PREFILL |
 | `RWKV_PREFILL_STRIP` | value | fragment budget of one batched prefill draw (default kDrawCap) |
-| `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (removes 24 draws a token) |
+| `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form |
 | `RWKV_WKV_CPU` | `=1` | with RWKV_GPU: the elementwise chain on the GPU, the WKV state on the host |
 | `RWKV_WKV_ONE` | `=1` | with RWKV_GPU: force the WKV update into one draw |
 
