@@ -2426,7 +2426,25 @@ bool Session::precompile_wanted() const {
 }
 
 void Session::precompile_programs(bool need_decode) {
-        if (!gpu_layer_ || m_.is_rwkv() || m_.is_encdec() || !precompile_wanted()) return;
+        if (m_.is_rwkv()) {
+                if (!precompile_wanted()) return;
+                const bool want_dec = need_decode && rwkv_gpu_;
+                const bool want_bat = prefill_batch_ok();
+                if (!want_dec && !want_bat) return;
+                const auto t0 = Clock::now();
+                const size_t n0 = gpu_.program_count();
+                ProgressScope prog("shaders", "prg");
+                gpu_.precompile_rwkv(m_, want_dec, want_bat, rwkv_wkv_cpu_);
+                gpu_.precompile_logits(m_.logits_tiles);
+                const size_t compiled = gpu_.program_count() - n0;
+                const double ms = elapsed_ms(t0, Clock::now());
+                if (getenv("TIMING") || getenv("SHADER_TIME"))
+                        cerr << "PRECOMPILE rwkv programs=" << compiled
+                             << " (total=" << gpu_.program_count() << ")"
+                             << " ms=" << ms << "\n";
+                return;
+        }
+        if (!gpu_layer_ || m_.is_encdec() || !precompile_wanted()) return;
         const auto t0 = Clock::now();
         const size_t n0 = gpu_.program_count();
         ProgressScope prog("shaders", "prg");
@@ -2787,7 +2805,7 @@ vector<float> Session::step(int token, int pos, bool want_logits){
     }
 
 bool Session::greedy_fast_ok() const {
-        return gpu_layer_ && gpu_.logits_argmax_ok(m_.logits_tiles);
+        return gpu_layer_ && !m_.is_rwkv() && !m_.is_encdec() && gpu_.logits_argmax_ok(m_.logits_tiles);
     }
 
 int Session::step_greedy(int token, int pos){

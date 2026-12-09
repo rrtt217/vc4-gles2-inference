@@ -129,7 +129,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // FBO: make_target() leaves its own framebuffer bound, so name the
         // output's before writing the input's.
         bind_fbo(tout.fbo);
-        bind_tex(0, tin.tex);
+        bind_upload_tex(tin.tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in.data());
         if (needs_finish()) { glFlush(); glFinish(); }
 
