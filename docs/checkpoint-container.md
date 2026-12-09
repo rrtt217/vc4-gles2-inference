@@ -800,7 +800,9 @@ prompt would have to go before the store clips.
   keys/tensors; a v4 file may carry embedded SentencePiece/RWKV vocabulary and
   template metadata, and otherwise falls back as usual.
 - Both the host-state CPU loop and the `RWKV_GPU=1` bit-cast GPU loop run v4
-  containers; the prefix cache refuses v4 (`docs/rwkv7.md`).
+  containers; the prefix cache writes an O(1) state snapshot for them (MMKV
+  version 6) instead of a KV copy, and refuses a snapshot taken by a different
+  prefill loop (`docs/rwkv7.md`).
 
 ### How the mapping was verified
 

@@ -93,6 +93,7 @@ has it.  Current rows, each with the conditions that produced it:
 | BitCPM-CANN-0.5B q8 | `bitcpm-0.5b.q8.mmcf` | **52.5** ms/token | `RMS_STORE=f32`, `--gen 64`, three runs (46.3 / 53.8 / 52.5) |
 | BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **37.8** ms/token | `RMS_STORE=f32`, 2-bit matvec, prefill 0.75 s |
 | OPUS-MT en-zh q8 | `opus.q8.mmcf` | **18.5** ms/token | `SEQ=512`, `IGNORE_EOS`, `--gen 16`, 29-token encode `0.081 s` (`526014b`), `translate.jsonl` `en->zh` (`n=15`) `chrF=0.4002` |
+| RWKV-7 0.1B q8r | `rwkv7-g1d-0.1b.q8r.chat.mmcf` | **34.0** ms/token (fused GPU loop, the default) / **68.5** (CPU loop, `RWKV_GPU=0`) | `--gen 48`, medians of 6 interleaved runs on `5686c8b`; main `89641dc` `RWKV_GPU=1` reads 32.5, so Xe decode is a wash against main and 2.0x against the CPU loop.  Prefill of the 34-token prompt is where the branch lands: **1.021 s -> 0.387 s** (2.64x), ttft 1048 -> 401 ms; two of the six runs read 63-64 ms/token, so quote the median |
 
 Draw counts explain much of the difference between the two machines: SmolLM2
 is 515 draws/token on Xe against 454 on the board, and VC4 is draw-bound at
@@ -1268,7 +1269,7 @@ regression baseline.  Each points at the document that owns the explanation.
 | SmolLM2-135M | `RMS_STORE=f32`; `--res q24` at pack time | **7.7157** Xe / **14.2941** Pi (SEQ=512) | `docs/smollm2-135m.md` |
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |
-| RWKV-7 0.1B q8r | CPU loop / `RWKV_GPU=1` are separate pins | **9.2605** CPU / **9.1482** GPU (SEQ=512, 2026-12-03; the older 9.2919 / 9.1850 no longer reproduce at 6e26239) | `docs/rwkv7.md` |
+| RWKV-7 0.1B q8r | two layer loops, two pins; the fused GPU loop is the default since `af09bc7` and `RWKV_GPU=0` restores the CPU one | **9.2605** CPU / **9.1966** GPU (`SEQ=512`, 2026-12-09 on `rwkv7-opt` `5686c8b`; main `89641dc` reads 9.2605 / 9.1482, so only the fused loop moved — +0.53% from the decode reassociation) | `docs/rwkv7.md` |
 | LFM2.5-230M q4 | serial warm path | 29.1588 (28.6196 with `Q16_DECODE=exact`) | `docs/lfm2.5-230m.md` |
 | MoE (v3) | top-1, host routing | see the container's own rows | `AGENTS.md` |
 
