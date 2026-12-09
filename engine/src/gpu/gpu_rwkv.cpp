@@ -612,7 +612,7 @@ GLuint GPU::rwkv_mul(GLuint a, GLuint b, Target& out, int adiv){
         return out.tex;
 }
 
-GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out){
+GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate){
         const int dim = rwkv_dim_, hs = rwkv_hs_, H = rwkv_heads_;
         Target& rk = rwkv_tmp(RT_RK);
         GLuint pr = x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
@@ -621,6 +621,16 @@ GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& o
         bind_tex(1, r); set_sampler(pr, "R", 1);
         bind_tex(2, sc); set_sampler(pr, "SC", 2);
         draw_row(pr, H);
+        if (gate) {
+            GLuint pa = x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
+            bind_fbo(out.fbo); use_program(pa);
+            bind_tex(0, y); set_sampler(pa, "Y", 0);
+            bind_tex(1, v); set_sampler(pa, "V", 1);
+            bind_tex(2, rk.tex); set_sampler(pa, "RK", 2);
+            bind_tex(3, gate); set_sampler(pa, "G", 3);
+            draw_row(pa, dim);
+            return out.tex;
+        }
         GLuint pa = x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
         bind_fbo(out.fbo); use_program(pa);
         bind_tex(0, y); set_sampler(pa, "Y", 0);
@@ -856,11 +866,9 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         // O15: per-head group norm + ln_x affine.
         y = rwkv_gn(y, rwkv_const(l, RC_LNX), rwkv_tmp(RT_Y2));
         lap(RS_GN);
-        // O16: r_k bonus (uses the delta key).
-        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y));
+        // O16+O17: r_k bonus (uses the delta key) fused with optional gate g.
+        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y), have_gate ? g : 0);
         lap(RS_RK);
-        // O17: gate.
-        if (have_gate) y = rwkv_mul(y, g, rwkv_tmp(RT_Y2), 256);
         lap(RS_GATE);
         // O18/O19: W_o + residual.  Two-step (matvec to I24, then q16 add) like
         // the CPU's read-back + add_q16; the fused matvec_add drops its dot on

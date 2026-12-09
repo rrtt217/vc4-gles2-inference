@@ -332,6 +332,7 @@ std::string rwkv_vres(int dim);
 std::string rwkv_mul(int dim, int adiv);
 std::string rwkv_rk_reduce(int dim, int hs);
 std::string rwkv_rk_add(int dim, int hs);
+std::string rwkv_rk_add_gate(int dim, int hs);
 // WKV7 recurrence: three native-ESSL-3.00 passes over a per-head 64x64 state
 // held as bit-cast f32 in RGBA8 ping-pong textures (exact recurrence; f32 carries
 // its own exponent, so no per-head scale).  sa dots old state with kk; update

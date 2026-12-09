@@ -288,6 +288,21 @@ std::string rwkv_rk_add(int dim, int hs) {
         "gl_FragColor=x_q24enc((y+v*rk)*256.0);}";
 }
 
+// Fused O16+O17: (gn(y) + v * rk) * g in one draw, eliminating the separate
+// rwkv_mul pass (12 draws/token on 0.1B) and one I24_1 round-trip.
+std::string rwkv_rk_add_gate(int dim, int hs) {
+    need_dim("rwkv_rk_add_gate", dim);
+    const string D = to_string(dim), HS = to_string(hs), H = to_string(dim / hs);
+    return rwkv_head() + poly_src() +
+        "uniform sampler2D Y,V,RK,G;"
+        "void main(){int i=int(gl_FragCoord.x);int h=i/" + HS + ";"
+        "float y=" + rd24("Y", "i", D + ".0") + "*0.00390625;"
+        "float v=" + rd24("V", "i", D + ".0") + ";"
+        "float rk=x_q24(texture2D(RK,vec2((float(h)+0.5)/" + H + ".0,0.5)));"
+        "float g=" + rd24("G", "i", D + ".0") + ";"
+        "gl_FragColor=x_q24enc((y+v*rk)*g);}";
+}
+
 // WKV7 state layout: one RGBA8 texture per layer buffer, hs texels wide (the
 // column j) and heads*hs rows tall (row = h*hs + i).  Each texel holds the four
 // bytes of an IEEE-754 f32 S[h][i][j] (bit-cast, NOT a fixed-point encode), so
