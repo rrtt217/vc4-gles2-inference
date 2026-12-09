@@ -1228,7 +1228,8 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 }
                 if (need_batch && wf_can(mat.type, WStage::Batch)) {
                         const bool wrow = wf(mat.type).wrow && mat.has_row_scale();
-                        x_q8_batch(mat.rows, mat.cols, wrow);
+                        if (env_flag("RWKV_PREFILL_H2")) x_rwkv_q8_batch_h2(mat.rows, mat.cols, wrow);
+                        else x_q8_batch(mat.rows, mat.cols, wrow);
                 }
         };
         if (need_decode) {

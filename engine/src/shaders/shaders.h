@@ -323,6 +323,7 @@ std::string rwkv_res_add(int dim);
 // (act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid) and companion H=2 elementwise ops.
 std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act);
 std::string rwkv_q8_pair_h2(int rows, int cols, bool wrow);
+std::string rwkv_q8_batch_h2(int rows, int cols, bool wrow);
 std::string rwkv_h2_to_h1(int dim);
 std::string rwkv_lerp6(int dim);
 std::string rwkv_decay_h2(int dim);

@@ -1594,6 +1594,19 @@ GLuint GPU::x_rwkv_q8_pair_h2(int rows, int cols, bool wrow){
         });
 }
 
+GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
+        uint64_t k = key64(0x51000011ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)wrow);
+        auto make_key = [&]{
+                return "rwkv_q8bh2_" + to_string(rows) + "_" + to_string(cols) +
+                       (wrow ? "_wr" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                return rwkv_q8_batch_h2(rows, cols, wrow);
+        });
+}
+
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {

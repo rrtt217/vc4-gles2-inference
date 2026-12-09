@@ -580,3 +580,48 @@ std::string rwkv_q8_pair_h2(int rows, int cols, bool wrow) {
         "s1+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
         "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
 }
+
+// H=2 paired-row batch matvec for RWKV-7 prefill: x_q8_batch with two output
+// rows a fragment, so the four X fetches of a step serve both rows (3 TMU
+// fetches a row instead of 5) and the fragment count halves.  The batch row is
+// gl_FragCoord.y / 2 and the row parity its low bit, so the target is the same
+// ceil(rows/4) x 2 strip rwkv_q8_pair_h2 renders into and a VC4 2x2 quad
+// computes 8 rows at full lane occupancy.  `xh`/`xw` stay the staging texture's
+// own dimensions, as in the H=1 batch kernel.
+//
+// Bit-exact against x_q8_batch, not merely close: x_projenc stores
+// clamp(floor(q+0.5),-32768,32767) in a 24-bit container and x_st2q stores the
+// same integer in 16 bits, so both read back as the same q16 value over 256.
+std::string rwkv_q8_batch_h2(int rows, int cols, bool wrow) {
+    need_shape("rwkv_q8_batch_h2", rows, cols, 4);
+    if (rows % 2 != 0) {
+        fprintf(stderr, "shader rwkv_q8_batch_h2: rows=%d must be even\n", rows);
+        exit(2);
+    }
+    const string ROWS = to_string(rows), COLS = to_string(cols);
+    const string COLS4 = to_string(cols / 4);
+    const string SC0 = wrow ? "sc.x" : "ws";
+    const string SC1 = wrow ? "sc.y" : "ws";
+    return head(XFormat::I24_1) +
+        "uniform sampler2D W,X;uniform float ws;uniform float xh;uniform float xw;" +
+        (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string()) +
+        "void main(){"
+        "int y=int(gl_FragCoord.y);int b=y/2;int fy=y-2*b;"
+        "int t=int(gl_FragCoord.x)*2+fy;"
+        "int r0=2*t;int r1=r0+1;"
+        "float ay=(float(b)+0.5)/xh;" +
+        (wrow ? "vec2 sc=wsr2(r0);" : string()) +
+        "float s0=0.0,s1=0.0;"
+        "for(int q=0;q<" + COLS4 + ";q++){"
+        "vec4 x=vec4(x_q24raw(texture2D(X,vec2((float(q*4)+0.5)/xw,ay))),"
+        "x_q24raw(texture2D(X,vec2((float(q*4+1)+0.5)/xw,ay))),"
+        "x_q24raw(texture2D(X,vec2((float(q*4+2)+0.5)/xw,ay))),"
+        "x_q24raw(texture2D(X,vec2((float(q*4+3)+0.5)/xw,ay))));"
+        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r0)+0.5)/float(" + ROWS + ")));"
+        "vec4 w=c*255.0-128.0;"
+        "s0+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;"
+        "c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r1)+0.5)/float(" + ROWS + ")));"
+        "w=c*255.0-128.0;"
+        "s1+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
+        "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
+}

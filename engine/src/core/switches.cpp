@@ -289,6 +289,8 @@ static const SwitchDef kSwitches[] = {
      "fragment budget of one batched prefill draw (default kDrawCap)"},
     {"RWKV_PREFILL_CHECK", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "compare every batched matvec row against the serial kernel, in the run"},
+    {"RWKV_PREFILL_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
+     "RWKV chunked prefill with two output rows a fragment (bit-exact; halves the batched draw's fragments and shares the X fetch)"},
 
     // ---- Prefill ----------------------------------------------------------
     {"PREFILL_REPEAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,

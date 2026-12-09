@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-191 switches: 34 permanent, 129 probe, 28 retired; 16 legacy spellings are translated.
+192 switches: 34 permanent, 130 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -231,6 +231,7 @@ same table with what *this* environment resolved to).
 | `RWKV_H2` | `=1` | with RWKV_GPU: H=2 interleaved INT8 matvecs with fused sqrelu and combined cm add (default on); RWKV_H2=0 restores H=1 matvecs |
 | `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens |
 | `RWKV_PREFILL_CHECK` | `=1` | compare every batched matvec row against the serial kernel, in the run |
+| `RWKV_PREFILL_H2` | `=1` | RWKV chunked prefill with two output rows a fragment (bit-exact; halves the batched draw's fragments and shares the X fetch) |
 | `RWKV_PREFILL_N` | n | batch size for RWKV_PREFILL |
 | `RWKV_PREFILL_STRIP` | value | fragment budget of one batched prefill draw (default kDrawCap) |
 | `RWKV_SHIFT_PP` | `=1` | with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form |

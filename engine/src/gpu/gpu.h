@@ -716,6 +716,7 @@ private:
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
     GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
+    GLuint x_rwkv_q8_batch_h2(int rows, int cols, bool wrow = false);
     // LOGITS_R3: the same head with a third row a fragment, carried in
     // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
     // for a spec the emitter refuses -- every shape outside kg_supported's
