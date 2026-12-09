@@ -478,6 +478,7 @@ void Session::zero_rwkv_state(){
         rwkv_state_.have_v_first = false;
         rwkv_gpu_dirty_ = false;
         rwkv_cpu_dirty_ = false;
+        rwkv_loaded_flavour_ = -1;
         if (rwkv_gpu_) gpu_.clear_rwkv_state();
 }
 
@@ -1590,6 +1591,15 @@ bool Session::prefill_batch_ok() const {
         return true;
     }
 
+// Which prefill loop produced the state this session holds.  A snapshot is only
+// valid for the loop that made it, so this is what the prefix cache writes into
+// the file; a load under a different loop has to be refused rather than
+// answered from a state the loop would never have reached.
+int Session::rwkv_state_flavour() const {
+        if (rwkv_loaded_flavour_ >= 0) return rwkv_loaded_flavour_;
+        return (rwkv_gpu_ ? 1 : 0) | ((prefill_batch_ok() && rwkv_batch_state_ >= 0) ? 2 : 0);
+}
+
 int Session::prefill_batch_size() const {
         static const int n = env_int("RWKV_PREFILL_N", 16);
         // Clamped so the staging block (groups * n texture rows, groups <= 4)
@@ -1605,6 +1615,7 @@ int Session::prefill_batch_size() const {
 // false), so the caller's loop and the LOGITS_OUT dump are unchanged.
 vector<float> Session::prefill_batch(const vector<int>& toks, bool want_logits){
         if (toks.empty()) return {};
+        rwkv_loaded_flavour_ = -1;
         // The serial fallback has to finish the job, not just move the state: the
         // caller asked for the last token's logits and would otherwise answer
         // from an empty vector.
@@ -1728,6 +1739,7 @@ vector<float> Session::forward_gpu_rwkv(int token){
     }
 
 vector<float> Session::step_rwkv(int token, bool want_logits){
+        rwkv_loaded_flavour_ = -1;
         vector<float> x = rwkv_gpu_ ? forward_gpu_rwkv(token) : forward_rwkv(token);
         if (g_stop || !want_logits) return {};
         // RWKV_PROFILE: the head is its own pass (43 tiles x draw + one read-back).

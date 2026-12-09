@@ -85,12 +85,25 @@ public:
     bool prefill_batch_ok() const;
     vector<float> prefill_batch(const vector<int>& toks, bool want_logits);
     int prefill_batch_size() const;
+    // The prefill loop that produced the recurrent state this session holds:
+    // bit 0 = the fused GPU loop (clear = the CPU loop), bit 1 = the batched
+    // prefill.  The loops do not agree bit for bit -- the fused loop runs the
+    // elementwise chain as GLSL and the batched prefill in host f32
+    // (docs/rwkv7.md known gap 2), and even on the CPU loop the two use
+    // different matvec kernels -- so a state snapshot is only valid for the
+    // loop that made it.  The prefix cache writes this into the file and
+    // refuses a load that does not match the loop the next prompt will run.
+    int rwkv_state_flavour() const;
     // 0 = the batched kernel has not been checked on this machine yet, 1 = it
     // reproduces the serial matvec bit for bit, -1 = it does not, so every later
     // prompt takes the serial path.  One real matvec, once per session: a driver
     // whose batched draws or 2^k fold this path got wrong must not answer, and
     // "default off" is not a guard for someone who turns it on.
     int rwkv_batch_state_ = 0;
+    // The flavour read out of a loaded snapshot, until the next prefill moves
+    // the state on.  Without it a PREFIX_CACHE_RESAVE straight after a load
+    // would stamp the file with this session's flavour instead of its own.
+    int rwkv_loaded_flavour_ = -1;
 
     // Grouped prefill entry backed by Tier 2 2D height-batched prefill
     // (PREFILL_2D=2|4|8, docs/prefill-batching.md), falling back to serial

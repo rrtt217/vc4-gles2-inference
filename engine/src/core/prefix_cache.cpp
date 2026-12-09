@@ -24,7 +24,7 @@
 
 bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
                                uint64_t system_fnv, uint64_t tools_fnv){
-        // Version 5: RWKV-7 O(1) recurrent state snapshot (WKV f32 state +
+        // Version 6: RWKV-7 O(1) recurrent state snapshot (WKV f32 state +
         // att/ffn token-shift vectors).  Fixed ~2.4 MB on 0.1B regardless of
         // prompt length; works across both RWKV_GPU=1 and CPU paths.
         if (m_.is_rwkv()) {
@@ -47,11 +47,19 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             f.write(magic, 8);
             auto u32 = [&](uint32_t v) { f.write((char*)&v, 4); };
             auto u64 = [&](uint64_t v) { f.write((char*)&v, 8); };
-            u32(5u);
+            u32(6u);
             u64(m_.source_size); u64(m_.source_mtime);
             u32((uint32_t)m_.dim); u32((uint32_t)m_.hidden); u32((uint32_t)m_.layers);
             u32((uint32_t)m_.heads); u32((uint32_t)m_.rwkv.head_size); u32((uint32_t)m_.vocab);
             u32((uint32_t)toks.size());
+            // The state below was produced by one specific prefill loop and the
+            // loops do not agree: the fused GPU loop runs the elementwise chain
+            // as GLSL while the batched prefill runs it in host f32, so a
+            // snapshot from one is not the state the other would have reached
+            // (docs/rwkv7.md known gap 2).  The file therefore states which loop
+            // made it, and a load under a different loop is refused.
+            const int flavour = rwkv_state_flavour();
+            u32((uint32_t)flavour);
             for (int t : toks) u32((uint32_t)t);
             f.write((const char*)rwkv_state_.wkv.data(), (std::streamsize)(wkv_n * sizeof(float)));
             f.write((const char*)rwkv_state_.shift_att.data(), (std::streamsize)(sh_n * sizeof(float)));
@@ -69,8 +77,9 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv);
             common_json meta = common_json::object();
             meta["format"] = string("mmkv");
-            meta["version"] = 5LL;
+            meta["version"] = 6LL;
             meta["rwkv"] = true;
+            meta["state_flavour"] = (long long)flavour;
             meta["source_size"] = (long long)m_.source_size;
             meta["source_mtime"] = (long long)m_.source_mtime;
             meta["dim"] = m_.dim; meta["hidden"] = m_.hidden;
@@ -212,14 +221,34 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             auto u32 = [&](uint32_t& v) { f.read((char*)&v, 4); };
             auto u64 = [&](uint64_t& v) { f.read((char*)&v, 8); };
             uint32_t version = 0, dim = 0, hidden = 0, layers = 0, heads = 0, hs = 0, vocab = 0, n = 0;
+            uint32_t flavour = 0;
             uint64_t size = 0, mtime = 0;
             u32(version); u64(size); u64(mtime);
             u32(dim); u32(hidden); u32(layers); u32(heads); u32(hs); u32(vocab); u32(n);
-            if (!f || version != 5u || size != m_.source_size || mtime != m_.source_mtime ||
+            if (!f || version != 6u || size != m_.source_size || mtime != m_.source_mtime ||
                 dim != (uint32_t)m_.dim || hidden != (uint32_t)m_.hidden ||
                 layers != (uint32_t)m_.layers || heads != (uint32_t)m_.heads ||
                 hs != (uint32_t)m_.rwkv.head_size || vocab != (uint32_t)m_.vocab || n == 0)
                 return false;
+            u32(flavour);
+            // The snapshot is the state one prefill loop reached; resuming from
+            // it under another loop would answer from a state that loop never
+            // produces (the fused loop and the batched prefill differ by the
+            // elementwise chain, docs/rwkv7.md known gap 2).  Refuse rather than
+            // rebuild the whole prefix: a refused cache costs one prefill, a
+            // wrong one costs a silently wrong answer.
+            const int want = rwkv_state_flavour();
+            if (!f || (int)flavour != want) {
+                const auto loop = [](uint32_t v) {
+                        return string(v & 1u ? "fused GPU" : "CPU") +
+                               (v & 2u ? " + batched prefill" : " + serial prefill");
+                };
+                fprintf(stderr, "prefix cache %s was built by a different prefill loop "
+                                "(file: %s; this run: %s); rebuild it with the same "
+                                "RWKV_GPU/RWKV_PREFILL settings\n",
+                                path.c_str(), loop(flavour).c_str(), loop((uint32_t)want).c_str());
+                return false;
+            }
             vector<int> tmp(n);
             for (uint32_t i = 0; i < n; ++i) { uint32_t v = 0; u32(v); tmp[i] = (int)v; }
             const size_t wkv_n = (size_t)layers * (size_t)heads * (size_t)hs * (size_t)hs;
@@ -235,6 +264,7 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             rwkv_state_.have_v_first = false;
             rwkv_gpu_dirty_ = false;
             rwkv_cpu_dirty_ = rwkv_gpu_;
+            rwkv_loaded_flavour_ = (int)flavour;
             toks = std::move(tmp);
             return true;
         }
