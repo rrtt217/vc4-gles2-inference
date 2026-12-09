@@ -710,6 +710,8 @@ void GPU::rwkv_prof_fused_summary(){
         fprintf(stderr, "\n");
 }
 GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state){
+        static const bool layer_prof = env_set("LAYER_PROFILE");
+        ProfLap plap(*this, layer_prof, layer_prof && pc_available());
         if (rwkv_prof_on()) {
                 g_lap_on = true;
                 g_lap_t = Clock::now();
@@ -757,6 +759,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         GLuint xn = (l == 0) ? ln_affine_p(resid, rwkv_const(l, RC_ATTNorm), xnT)
                              : ln_affine(resid, rwkv_const(l, RC_ATTNorm), xnT);
         lap(RS_LN);
+        plap.mark("rwkv_ln", l);
         GLuint xr = rwkv_lerp(xn, shA.tex, lp, 0, 6, rwkv_tmp(RT_XR));
         GLuint xw = rwkv_lerp(xn, shA.tex, lp, 1, 6, rwkv_tmp(RT_XW));
         GLuint xk = rwkv_lerp(xn, shA.tex, lp, 2, 6, rwkv_tmp(RT_XK));
@@ -765,11 +768,13 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         GLuint xg = rwkv_lerp(xn, shA.tex, lp, 5, 6, rwkv_tmp(RT_XG));
         if (!pp) rwkv_copy(xn, shA);
         lap(RS_LERP);
+        plap.mark("rwkv_lerp", l);
         // O4-O6: the three projections.
         GLuint r = rwkv_mv(m.rwkv_r[l], xr, rwkv_tmp(RT_R));
         GLuint k = rwkv_mv(m.rwkv_k[l], xk, rwkv_tmp(RT_K));
         GLuint v = rwkv_mv(m.rwkv_v[l], xv, rwkv_tmp(RT_V));
         lap(RS_MV);
+        plap.mark("rwkv_rkv", l);
         RwkvTmp vidx = RT_V;
         // O7: decay branch (tanh on the down projection, then exp/sigmoid).
         GLuint t = rwkv_mv(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW));
@@ -798,6 +803,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             g = rwkv_mv(m.rwkv_g2[l], t, rwkv_tmp(RT_G));
         }
         lap(RS_LOWRANK);
+        plap.mark("rwkv_lowrank", l);
         // O11/O12: kk = l2norm(k*k_k) (*16 store), k' = k + (a-1)*k*k_a.
         GLuint kk = rwkv_l2(k, sc, rwkv_tmp(RT_KK));
         GLuint kd = rwkv_keydelta(k, a, sc, rwkv_tmp(RT_KD));
@@ -863,13 +869,16 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             y = rwkv_wkv(l, r, kd, v, a, kk, decay, rwkv_tmp(RT_Y));
         }
         lap(RS_WKV);
+        plap.mark("rwkv_wkv", l);
         // O15: per-head group norm + ln_x affine.
         y = rwkv_gn(y, rwkv_const(l, RC_LNX), rwkv_tmp(RT_Y2));
         lap(RS_GN);
+        plap.mark("rwkv_gn", l);
         // O16+O17: r_k bonus (uses the delta key) fused with optional gate g.
         y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y), have_gate ? g : 0);
         lap(RS_RK);
         lap(RS_GATE);
+        plap.mark("rwkv_rk_gate", l);
         // O18/O19: W_o + residual.  Two-step (matvec to I24, then q16 add) like
         // the CPU's read-back + add_q16; the fused matvec_add drops its dot on
         // VC4's I24_1 chain, and the split keeps the add's input fetch ordered.
@@ -889,6 +898,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             }
         }
         lap(RS_MV);
+        plap.mark("rwkv_wo", l);
         // O20-O22: ffn norm, its token shift and the channel-mix lerp.
         Target& shF = sh(1, ppar);              // previous token's xn2 (the lerp's SH)
         Target& xn2T = pp ? sh(1, par) : rwkv_tmp(RT_XN2);
@@ -896,6 +906,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         GLuint xk2 = rwkv_lerp(xn2, shF.tex, rwkv_const(l, RC_CMLERP), 0, 1, rwkv_tmp(RT_XR));
         if (!pp) rwkv_copy(xn2, shF);
         cm_lap(CMP_PRE);
+        plap.mark("rwkv_cm_pre", l);
         // O23-O25: key matvec -> relu^2 -> value matvec + residual.  The key is
         // chunked on VC4 (split_rwkv); the two halves recombine at the value add.
         // The cm_lap calls below are the RWKV_PROFILE sub-laps (the file's lap
@@ -903,48 +914,63 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         if (m.ffn_chunked) {
             GLuint ha = rwkv_mv(m.w1a[l], xk2, rwkv_tmp(RT_CMH));
             cm_lap(CMP_KEY_A);
+            plap.mark("rwkv_cm_key_a", l);
             ha = act_sqrelu(ha, rwkv_tmp(RT_CMH2));
             cm_lap(CMP_SQ_A);
+            plap.mark("rwkv_cm_sq_a", l);
             GLuint hb = rwkv_mv(m.w1b[l], xk2, rwkv_tmp(RT_CMH3));
             cm_lap(CMP_KEY_B);
+            plap.mark("rwkv_cm_key_b", l);
             hb = act_sqrelu(hb, rwkv_tmp(RT_CMH4));
             cm_lap(CMP_SQ_B);
+            plap.mark("rwkv_cm_sq_b", l);
             // mid != resid; the final add reuses resid's (now dead) buffer.
             Target& mid = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
             Target& fin = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES) : rwkv_tmp(RT_RES2);
             if (needs_finish()) {
                 GLuint ca = rwkv_mv(m.w2a[l], ha, rwkv_tmp(RT_U));
                 cm_lap(CMP_VAL_A);
+                plap.mark("rwkv_cm_val_a", l);
                 GLuint mid_r = rwkv_res_add(resid, ca, mid);
                 cm_lap(CMP_ADD_A);
+                plap.mark("rwkv_cm_add_a", l);
                 GLuint cb = rwkv_mv(m.w2b[l], hb, rwkv_tmp(RT_U));
                 cm_lap(CMP_VAL_B);
+                plap.mark("rwkv_cm_val_b", l);
                 GLuint cm_fin = rwkv_res_add(mid_r, cb, fin);
                 cm_lap(CMP_ADD_B);
+                plap.mark("rwkv_cm_add_b", l, false);
                 return finish(cm_fin);
             }
             // Fused path (Xe): the add is inside the matvec, so add_a/add_b are
             // 0 and val_a/val_b carry the add.
             matvec_add(m.w2a[l], ha, resid, mid, act_fmt_);
             cm_lap(CMP_VAL_A);
+            plap.mark("rwkv_cm_val_a", l);
             matvec_add(m.w2b[l], hb, mid.tex, fin, act_fmt_);
             cm_lap(CMP_VAL_B);
+            plap.mark("rwkv_cm_val_b", l, false);
             return finish(fin.tex);
         }
         GLuint h = rwkv_mv(m.w1[l], xk2, rwkv_tmp(RT_CMH));
         cm_lap(CMP_KEY);
+        plap.mark("rwkv_cm_key", l);
         h = act_sqrelu(h, rwkv_tmp(RT_CMH2));
         cm_lap(CMP_SQ);
+        plap.mark("rwkv_cm_sq", l);
         Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
         if (needs_finish()) {
             GLuint cm_t = rwkv_mv(m.w2[l], h, rwkv_tmp(RT_U));
             cm_lap(CMP_VAL);
+            plap.mark("rwkv_cm_val", l);
             GLuint cm_fin = rwkv_res_add(resid, cm_t, cm_out);
             cm_lap(CMP_ADD);
+            plap.mark("rwkv_cm_add", l, false);
             return finish(cm_fin);
         }
         matvec_add(m.w2[l], h, resid, cm_out, act_fmt_);
         cm_lap(CMP_VAL);
+        plap.mark("rwkv_cm_val", l, false);
         return finish(cm_out.tex);
 }
 

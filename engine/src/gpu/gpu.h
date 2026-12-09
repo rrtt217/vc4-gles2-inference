@@ -518,6 +518,12 @@ public:
     // own step, so the read-back is what carries the GPU work.
     struct RwkvProf { double upload_ms = 0, draw_ms = 0, read_ms = 0; };
     RwkvProf rwkv_prof;
+    struct RwkvBatchProf {
+        double pack_ms = 0, upload_ms = 0, draw_ms = 0, read_ms = 0, unpack_ms = 0;
+        long calls = 0, draws = 0;
+        void reset() { pack_ms = upload_ms = draw_ms = read_ms = unpack_ms = 0; calls = draws = 0; }
+    };
+    RwkvBatchProf rwkv_batch_prof;
     bool rwkv_prof_on() const;   // RWKV_PROFILE, read once
     // The fused loop's per-stage totals, printed once per token (RWKV_PROFILE).
     void rwkv_prof_fused_summary();
@@ -1337,4 +1343,56 @@ private:  // matvec input (qkv/wo/gate/logits)
     vector<float> read_proj(Target& t, int w, int h);
     // One row of it, starting at `y` (the group bisect's per-row arm).
     vector<int32_t> read_i32_rows(Target& t, int w, int y, int h);
+};
+
+// Shared stage profiler for LAYER_PROFILE=1 (+ PERFCNT=1 / PC_TMU=1).
+// Used by encdec, RWKV fused decode, and RWKV batched prefill so all
+// architectures emit the same PROF line format.
+struct ProfLap {
+    GPU& g;
+    bool prof;
+    bool counters;
+    bool armed = false;
+    bool want_tmu = false;
+    Clock::time_point pt = Clock::now();
+    long draws = 0;
+    ProfLap(GPU& gg, bool p, bool c) : g(gg), prof(p), counters(c) {
+        if (!prof) return;
+        want_tmu = std::getenv("PC_TMU") != nullptr;
+        draws = (long)g.draws();
+        if (counters) { g.pc_stage_begin(); armed = true; }
+    }
+    ~ProfLap() {
+        if (counters && armed) {
+            unsigned long long i, f, e, q, t;
+            g.pc_stage_end(i, f, e, q, t);
+            armed = false;
+        }
+    }
+    void mark(const char* name, int l, bool rearm = true) {
+        if (!prof) return;
+        g.sync();
+        auto now = Clock::now();
+        const long d = (long)g.draws();
+        const double ms = elapsed_ms(pt, now);
+        unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
+        bool have = false;
+        if (counters && armed) {
+            have = g.pc_stage_end(idle, frag, exec, quads, tmu);
+            armed = false;
+        }
+        std::fprintf(stderr, "PROF l=%d %s %.4f draws=%ld", l, name, ms, d - draws);
+        if (have) {
+            const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
+            const double gpu_ms = (double)frag * to_ms;
+            std::fprintf(stderr, " gpu=%.4f (%d%%) exec=%.4f idle=%.4f quads=%llu",
+                         gpu_ms, ms > 0 ? (int)(100.0 * gpu_ms / ms) : 0,
+                         (double)exec * to_ms, (double)idle * to_ms, quads);
+            if (want_tmu) std::fprintf(stderr, " tmu=%.4f", (double)tmu * to_ms);
+        }
+        std::fprintf(stderr, "\n");
+        if (counters && rearm) { g.pc_stage_begin(); armed = true; }
+        draws = d;
+        pt = now;
+    }
 };

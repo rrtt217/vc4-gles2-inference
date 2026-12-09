@@ -92,6 +92,8 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         Target& tout = rwkv_batch_out_;
         if (tout.tex == 0 || tout.w < rows_max || tout.h < bh)
                 tout = make_target(std::max(rows_max, tout.w), std::max(bh, tout.h));
+        const bool bprof = rwkv_prof_on();
+        const auto tp0 = bprof ? Clock::now() : Clock::time_point{};
         const int tstride = tin.w;
         const size_t stride = (size_t)tstride * 4;
         vector<uint8_t> in((size_t)tstride * (size_t)bh * 4, 0);
@@ -124,14 +126,20 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                                     std::min(stride, bytes.size()));
                 }
         }
+        if (bprof) rwkv_batch_prof.pack_ms += elapsed_ms(tp0, Clock::now());
 
         // The staging upload must not run with the texture attached to the bound
         // FBO: make_target() leaves its own framebuffer bound, so name the
         // output's before writing the input's.
+        const auto tu0 = bprof ? Clock::now() : Clock::time_point{};
         bind_fbo(tout.fbo);
         bind_upload_tex(tin.tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in.data());
         if (needs_finish()) { glFlush(); glFinish(); }
+        if (bprof) rwkv_batch_prof.upload_ms += elapsed_ms(tu0, Clock::now());
+
+        const auto td0 = bprof ? Clock::now() : Clock::time_point{};
+        const long d0 = bprof ? (long)draws() : 0;
 
         // VC4's draw cap: a single draw may cover at most kDrawCap *fragments*
         // (gpu_internal.h), so a batch of B rows shrinks the strip width to keep
@@ -189,13 +197,21 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                 }
         }
         if (needs_finish()) { glFlush(); glFinish(); }
+        if (bprof) {
+                rwkv_batch_prof.draw_ms += elapsed_ms(td0, Clock::now());
+                rwkv_batch_prof.draws += (long)draws() - d0;
+                ++rwkv_batch_prof.calls;
+        }
+        const auto tr0 = bprof ? Clock::now() : Clock::time_point{};
         const vector<int32_t> raw = read_i32(tout, rows_max, bh);
+        if (bprof) rwkv_batch_prof.read_ms += elapsed_ms(tr0, Clock::now());
         // RWKV_PREFILL_CHECK: the batched block against the single-input path,
         // in the same process and the same run (the shape of the RWKV_GROUP_CHECK
         // bisect that found the grouped read-back's VC4 quirk).  A difference
         // here is a kernel/plumbing defect, not a model drift, so it names the
         // member, the row and the magnitude instead of leaving a PPL move.
         const bool self_check = env_flag("RWKV_PREFILL_CHECK");
+        const auto tq0 = bprof ? Clock::now() : Clock::time_point{};
         for (size_t i = 0; i < G; ++i) {
                 const int rows = groups[i].m->rows;
                 const vector<const vector<float>*>& xs = *groups[i].xs;
@@ -215,6 +231,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         }
                 }
         }
+        if (bprof) rwkv_batch_prof.unpack_ms += elapsed_ms(tq0, Clock::now());
         if (self_check) {
                 static int nprinted = 0;
                 for (size_t i = 0; i < G; ++i) {

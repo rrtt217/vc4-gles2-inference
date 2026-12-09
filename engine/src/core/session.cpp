@@ -1291,6 +1291,11 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
         // batch the last token's value is what a decode continues from).
         vector<vector<float>> vfirst(N);
         vector<float> sa((size_t)hs);
+        static const bool lprof = env_set("LAYER_PROFILE");
+        const bool bprof = gpu_.rwkv_prof_on();
+        if (bprof) gpu_.rwkv_batch_prof.reset();
+        const auto t_batch0 = bprof ? Clock::now() : Clock::time_point{};
+        ProfLap plap(gpu_, lprof, lprof && gpu_.pc_available());
         for (int l = 0; l < L; ++l) {
             if (g_stop) break;
             const float* w0 = m_.rwkv_bias.data() + (size_t)l * 3 * dim;
@@ -1322,6 +1327,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 pxr[t] = &xr[t]; pxw[t] = &xw[t]; pxk[t] = &xk[t];
                 pxv[t] = &xv[t]; pxa[t] = &xa[t]; pxg[t] = &xg[t];
             }
+            plap.mark("rwkv_pf_pre", l);
             // O4-O6: r/k/v, one draw per projection for the whole batch.
             const GPU::MvBatch rkv[3] = {{&m_.rwkv_r[l], &pxr},
                                          {&m_.rwkv_k[l], &pxk},
@@ -1330,6 +1336,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 gpu_.matvec_batch_group(vector<GPU::MvBatch>(rkv, rkv + 3));
             vector<vector<float>> r = std::move(rkv_out[0]), k = std::move(rkv_out[1]);
             vector<vector<float>> v = std::move(rkv_out[2]);
+            plap.mark("rwkv_pf_rkv", l);
             // O7-O10: the four low-rank down projections, one read-back.
             vector<GPU::MvBatch> dg;
             vector<const vector<float>*> ptw, ptv, pta, ptg;
@@ -1356,6 +1363,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 if (have_vres) ptv[t] = &tv[t];
                 if (have_gate) ptg[t] = &tg[t];
             }
+            plap.mark("rwkv_pf_lr_down", l);
             // O7-O10 up projections, one read-back.
             vector<GPU::MvBatch> ug;
             ug.push_back({&m_.rwkv_w2[l], &ptw});
@@ -1370,6 +1378,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
             vector<vector<float>> ua = std::move(up[ui++]);            // ICLR logits
             vector<vector<float>> gg;
             if (have_gate) gg = std::move(up[ui++]);
+            plap.mark("rwkv_pf_lr_up", l);
             // O7-O19, per token: the decay, the value residual, the ICLR gate,
             // the key norm and delta, the recurrence, the group norm, the r_k
             // bonus, the gate and W_o's input row.
@@ -1477,11 +1486,13 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     if (have_gate) for (float z : gg[t]) gmax = std::max(gmax, fabsf(z));
                 }
             }
+            plap.mark("rwkv_pf_wkv", l);
             // O18-O19: W_o for the whole batch, then the residual on the q16 grid.
             const GPU::MvBatch wo[1] = {{&m_.wo[l], &py}};
             vector<vector<vector<float>>> wo_out =
                 gpu_.matvec_batch_group(vector<GPU::MvBatch>(wo, wo + 1));
             for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], wo_out[0][t]);
+            plap.mark("rwkv_pf_wo", l);
             // O20-O25: the channel mix, per-token norm and lerp, batched key.
             vector<vector<float>> xk2(N);
             vector<const vector<float>*> pxk2(N);
@@ -1497,6 +1508,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 memcpy(sh2, xn2.data(), sizeof(float) * dim);
                 pxk2[t] = &xk2[t];
             }
+            plap.mark("rwkv_pf_cm_pre", l);
             vector<vector<float>> cm_out(N);
             if (m_.ffn_chunked) {
                 // VC4: the key is split so each weight texture is <= 2048 rows;
@@ -1513,6 +1525,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     pha[t] = &ha[0][t];
                     phb[t] = &hb[0][t];
                 }
+                plap.mark("rwkv_pf_cm_key", l);
                 const GPU::MvBatch va[1] = {{&m_.w2a[l], &pha}};
                 const GPU::MvBatch vb[1] = {{&m_.w2b[l], &phb}};
                 vector<vector<vector<float>>> ca = gpu_.matvec_batch_group(vector<GPU::MvBatch>(va, va + 1));
@@ -1526,10 +1539,12 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                     for (float& z : h[0][t]) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
                     ph[t] = &h[0][t];
                 }
+                plap.mark("rwkv_pf_cm_key", l);
                 const GPU::MvBatch w2g[1] = {{&m_.w2[l], &ph}};
                 cm_out = gpu_.matvec_batch_group(vector<GPU::MvBatch>(w2g, w2g + 1))[0];
             }
             for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], cm_out[t]);
+            plap.mark("rwkv_pf_cm_val", l, l + 1 < L);
             rwkv_state_.have_v_first = l == 0 ? true : rwkv_state_.have_v_first;
             if (rwkv_diag)
                 cerr << "RWKV l=" << l << " n=" << N << " state_max=" << smax
@@ -1537,6 +1552,15 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                      << " w_max=" << wmax << " a_max=" << amax;
             if (rwkv_diag && have_gate) cerr << " g_max=" << gmax;
             if (rwkv_diag) cerr << "\n";
+        }
+        if (bprof) {
+            const auto& bp = gpu_.rwkv_batch_prof;
+            const double wall = elapsed_ms(t_batch0, Clock::now());
+            const double gl_tot = bp.pack_ms + bp.upload_ms + bp.draw_ms + bp.read_ms + bp.unpack_ms;
+            fprintf(stderr, "RWKV_PROFILE prefill_batch n=%d total=%.2f cpu_rec=%.2f "
+                            "pack=%.2f upload=%.2f draw=%.2f read=%.2f unpack=%.2f calls=%ld draws=%ld\n",
+                    N, wall, wall - gl_tot, bp.pack_ms, bp.upload_ms, bp.draw_ms,
+                    bp.read_ms, bp.unpack_ms, bp.calls, bp.draws);
         }
         // The state the next decode continues from is the last token's.
         if (!vfirst.empty() && rwkv_state_.have_v_first) rwkv_state_.v_first = vfirst.back();
@@ -1709,8 +1733,11 @@ vector<float> Session::step_rwkv(int token, bool want_logits){
         if (g_stop || !want_logits) return {};
         // RWKV_PROFILE: the head is its own pass (43 tiles x draw + one read-back).
         static const bool prof = env_set("RWKV_PROFILE");
+        static const bool lprof = env_set("LAYER_PROFILE");
+        ProfLap hlap(gpu_, lprof, lprof && gpu_.pc_available());
         const auto th0 = Clock::now();
         vector<float> out = gpu_.logits(m_.logits_tiles, rwkv_head_input(x));
+        hlap.mark("rwkv_head", -1, false);
         if (prof)
                 fprintf(stderr, "RWKV_PROFILE head total=%.2f (logits draw+readback)\n",
                         elapsed_ms(th0, Clock::now()));
@@ -3150,59 +3177,7 @@ vector<float> Session::bicross_ffn(const vector<float>& x, int l){
 // zero is not slow, it is expensive to launch -- which on this board is most of
 // them, and is the thing a "move it to the GPU" plan has to know.
 namespace {
-struct EncLap {
-        GPU& g;
-        bool prof;
-        bool counters;
-        bool armed = false;
-        bool want_tmu = false;
-        Clock::time_point pt = Clock::now();
-        long draws = 0;
-        EncLap(GPU& gg, bool p, bool c) : g(gg), prof(p), counters(c) {
-                if (!prof) return;
-                want_tmu = getenv("PC_TMU") != nullptr;
-                draws = (long)g.draws();
-                if (counters) { g.pc_stage_begin(); armed = true; }
-        }
-        ~EncLap() {
-                if (counters && armed) {
-                        unsigned long long i, f, e, q, t;
-                        g.pc_stage_end(i, f, e, q, t);
-                        armed = false;
-                }
-        }
-        void mark(const char* name, int l, bool rearm = true) {
-                if (!prof) return;
-                g.sync();
-                auto now = Clock::now();
-                const long d = (long)g.draws();
-                const double ms = elapsed_ms(pt, now);
-                unsigned long long idle = 0, frag = 0, exec = 0, quads = 0, tmu = 0;
-                bool have = false;
-                if (counters && armed) {
-                        have = g.pc_stage_end(idle, frag, exec, quads, tmu);
-                        armed = false;
-                }
-                cerr << "PROF l=" << l << " " << name << " " << ms
-                     << " draws=" << (d - draws);
-                if (have) {
-                        // cycles / (qpus * MHz) = ms, with the divisor measured
-                        // on the board rather than assumed.
-                        const double to_ms = 1.0 / (GPU::pc_qpus() * (double)GPU::pc_mhz() * 1000.0);
-                        const double gpu_ms = (double)frag * to_ms;
-                        cerr << " gpu=" << gpu_ms
-                             << " (" << (ms > 0 ? (int)(100.0 * gpu_ms / ms) : 0) << "%)"
-                             << " exec=" << ((double)exec * to_ms)
-                             << " idle=" << ((double)idle * to_ms)
-                             << " quads=" << quads;
-                        if (want_tmu) cerr << " tmu=" << ((double)tmu * to_ms);
-                }
-                cerr << "\n";
-                if (counters && rearm) { g.pc_stage_begin(); armed = true; }
-                draws = d;
-                pt = now;
-        }
-};
+using EncLap = ProfLap;
 }
 
 void Session::encdec_encode(const vector<int>& src) {
