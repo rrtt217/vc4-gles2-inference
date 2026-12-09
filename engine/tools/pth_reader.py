@@ -41,6 +41,7 @@ class _Unpickler(pickle.Unpickler):
         super().__init__(f)
         self.zipf = zipf
         self.prefix = prefix
+        self._storages = {}
 
     def find_class(self, mod, name):
         if mod == "torch._utils" and name == "_rebuild_tensor_v2":
@@ -69,9 +70,15 @@ class _Unpickler(pickle.Unpickler):
                 break
         if name is None:                   # torch 2 writes `data/<key>`
             raise SystemExit("pth_reader: the zip has no member for storage %r" % (key,))
+        cache_key = (name, dtype, numel)
+        cached = self._storages.get(cache_key)
+        if cached is not None:
+            return cached
         nd, _ = DTYPES[dtype]
         arr = np.frombuffer(self.zipf.read(name), dtype=nd, count=numel)
-        return ("storage", dtype, arr)
+        val = ("storage", dtype, arr)
+        self._storages[cache_key] = val
+        return val
 
 
 def _unwrap(obj):
@@ -95,6 +102,15 @@ def _unwrap(obj):
     return obj, {}
 
 
+def _is_contiguous(size, stride):
+    exp = 1
+    for s, st in zip(reversed(size), reversed(stride)):
+        if s > 1 and st != exp:
+            return False
+        exp *= s
+    return True
+
+
 def load(path, meta=False):
     """{tensor name: numpy array}, every one widened to float32.
 
@@ -106,25 +122,26 @@ def load(path, meta=False):
         if not pkl:
             raise SystemExit("pth_reader: %s has no data.pkl (not a torch zip)" % path)
         prefix = pkl[0][: -len("data.pkl")]
-        obj = _Unpickler(z.open(pkl[0]), z, prefix).load()
+        u = _Unpickler(z.open(pkl[0]), z, prefix)
+        obj = u.load()
+        u._storages.clear()
 
     obj, rest = _unwrap(obj) if isinstance(obj, dict) else (obj, {})
     out = {}
-    for name, rec in obj.items():
+    for name in list(obj.keys()):
+        rec = obj.pop(name)
         if not isinstance(rec, dict) or "storage" not in rec:
             continue                        # a non-tensor entry (e.g. a str)
         _, dtype, flat = rec["storage"]
         size, stride = tuple(rec["size"]), tuple(rec["stride"])
         n = int(np.prod(size))
         off = int(rec["offset"])
-        if len(size) <= 1 or all(s == 1 for s in stride[1:]):
+        if _is_contiguous(size, stride):
             a = flat[off: off + n]
         else:                               # materialise through the stride
-            idx = np.arange(n)
-            take = np.zeros(n, dtype=np.int64)
-            for d, (s, st) in enumerate(zip(size, stride)):
-                take += ((idx // int(np.prod(size[d + 1:]))) % s) * st
-            a = flat[off + take]
+            byte_strides = tuple(int(st) * flat.itemsize for st in stride)
+            a = np.lib.stride_tricks.as_strided(flat[off:], shape=size,
+                                                strides=byte_strides).copy()
         if dtype == "bfloat16":
             a = (a.astype(np.uint32) << 16).view(np.float32)
         elif dtype != "float32":

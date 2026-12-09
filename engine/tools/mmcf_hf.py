@@ -20,6 +20,7 @@ import json
 import math
 import os
 import struct
+import zipfile
 
 import numpy as np
 
@@ -637,20 +638,61 @@ def encode_rwkv(tok2idx, maxlen, text):
     return ids
 
 
-def rwkv_rail_tokens(model_dir):
-    """The calibration stream (ids), or [] when the source has no vocabulary."""
-    path = model_dir + '/' + RWKV_VOCAB_NAME
-    if not os.path.exists(path):
-        print('note: no %s next to the source; the rail calibration falls back '
-              'to vocabulary runs only' % RWKV_VOCAB_NAME)
+def _rwkv_rail_tokens_from_tok(tok_path):
+    """Build the RWKV rail calibration stream from an embedded/external .tok blob."""
+    raw = open(tok_path, 'rb').read()
+    if len(raw) < 4:
         return []
-    tok2idx, maxlen = load_rwkv_vocab(path)
-    # The template's BOS is an added token: it is not in the file, and the
-    # reference tokenizer maps its text to id 0 (tokenizers_config's
-    # added_tokens_decoder).  Without it the template's BOS becomes 26 byte
-    # tokens and the calibration measures the wrong prompt.
-    head = [0] if maxlen else []
-    return head + encode_rwkv(tok2idx, maxlen, RWKV_RAIL_TEXT)
+    tok2idx = {}
+    maxlen = 0
+    i, idx = 4, 0
+    while i + 8 <= len(raw):
+        _score, ln = struct.unpack_from('<fi', raw, i)
+        i += 8
+        if ln < 0 or i + ln > len(raw):
+            break
+        tok = raw[i:i + ln]
+        i += ln
+        if idx > 0 and tok != ('[PAD%d]' % idx).encode('utf-8'):
+            tok2idx[tok] = idx
+            maxlen = max(maxlen, len(tok))
+        idx += 1
+    if not tok2idx:
+        return []
+    return [0] + encode_rwkv(tok2idx, maxlen, RWKV_RAIL_TEXT)
+
+
+def is_rwkv7_pth(path):
+    """True when `path` is a BlinkDL RWKV-7 torch zip checkpoint."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            pkl = [n for n in z.namelist() if n.endswith('data.pkl')]
+            if not pkl:
+                return False
+            data = z.read(pkl[0])
+            return b'blocks.0.att.receptance.weight' in data
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
+def rwkv_rail_tokens(model_dir, tok_path=None):
+    """The calibration stream (ids), or [] when the source has no vocabulary."""
+    path = os.path.join(model_dir, RWKV_VOCAB_NAME) if model_dir else ''
+    if path and os.path.exists(path):
+        tok2idx, maxlen = load_rwkv_vocab(path)
+        # The template's BOS is an added token: it is not in the file, and the
+        # reference tokenizer maps its text to id 0 (tokenizers_config's
+        # added_tokens_decoder).  Without it the template's BOS becomes 26 byte
+        # tokens and the calibration measures the wrong prompt.
+        head = [0] if maxlen else []
+        return head + encode_rwkv(tok2idx, maxlen, RWKV_RAIL_TEXT)
+    if tok_path and os.path.exists(tok_path):
+        ids = _rwkv_rail_tokens_from_tok(tok_path)
+        if ids:
+            return ids
+    print('note: no %s next to the source; the rail calibration falls back '
+          'to vocabulary runs only' % RWKV_VOCAB_NAME)
+    return []
 
 def check_source_rwkv7(cfg, hdr):
     """The RWKV-7 block, checked before a single tensor is read.
@@ -911,6 +953,176 @@ def load_rwkv7(model_dir, seq=512):
                 # next to the weights in every release, and the peaks only show
                 # up on text (see RWKV_RAIL_TEXT).
                 rail_tokens=rwkv_rail_tokens(model_dir))
+
+
+def load_rwkv7_pth(path, seq=512, tok_path=None):
+    """Read a BlinkDL RWKV-7 .pth torch zip directly into float arrays without torch."""
+    import pth_reader
+    t, _ = pth_reader.load(path, meta=True)
+
+    # Refuse RWKV-7a / DeepEmbed checkpoints loudly instead of silently dropping
+    # per-token FFN modulation tables.
+    deep_keys = []
+    for k in t:
+        if '.s_emb' in k or '.deepemb' in k:
+            deep_keys.append(k)
+        elif k.startswith('blocks.') and '.ffn.' in k:
+            rest = k.split('.ffn.', 1)[1]
+            if rest not in ('x_k', 'key.weight', 'value.weight'):
+                deep_keys.append(k)
+    if deep_keys:
+        deep_keys.sort()
+        raise SystemExit(
+            "%s: detected unsupported RWKV-7a / DeepEmbed FFN tensor(s) (%s%s); "
+            "the MMCF v4 RWKV-7 engine supports standard RWKV-7 only."
+            % (path, ', '.join(deep_keys[:3]), ', ...' if len(deep_keys) > 3 else ''))
+
+    def get(name, optional=False, pop=False):
+        if name not in t:
+            if optional:
+                return None
+            raise SystemExit("%s: the checkpoint has no %s" % (path, name))
+        arr = t.pop(name) if pop else t[name]
+        return np.asarray(arr, np.float32)
+
+    emb = get('emb.weight', pop=True)
+    vocab, dim = emb.shape
+    wcls = get('head.weight', pop=True)
+    if wcls.shape != emb.shape:
+        raise SystemExit("head.weight %s does not match emb.weight %s"
+                         % (list(wcls.shape), list(emb.shape)))
+    layer_ids = [int(k.split('.')[1]) for k in t if k.startswith('blocks.')]
+    if not layer_ids:
+        raise SystemExit("%s: no blocks.* tensors found" % path)
+    layers = max(layer_ids) + 1
+    hidden = int(get('blocks.0.ffn.key.weight').shape[0])
+
+    rk0 = get('blocks.0.att.r_k')
+    if rk0.ndim == 2:
+        head_size = int(rk0.shape[1])
+        if rk0.shape[0] * head_size != dim:
+            raise SystemExit("blocks.0.att.r_k %s does not match dim %d"
+                             % (list(rk0.shape), dim))
+    else:
+        head_size = 64
+        if dim % head_size:
+            raise SystemExit("dim %d is not a multiple of head_size %d" % (dim, head_size))
+    heads = dim // head_size
+
+    r_w = int(get('blocks.0.att.w1').shape[1])
+    r_a = int(get('blocks.0.att.a1').shape[1])
+    if layers > 1 and 'blocks.1.att.v1' in t:
+        r_v = int(t['blocks.1.att.v1'].shape[1])
+    elif 'blocks.0.att.v1' in t:
+        r_v = int(t['blocks.0.att.v1'].shape[1])
+    else:
+        r_v = 0
+    r_g = int(t['blocks.0.att.g1'].shape[1]) if 'blocks.0.att.g1' in t else 0
+    ranks = dict(r_w=r_w, r_a=r_a, r_v=r_v, r_g=r_g)
+
+    def vec(name, n, optional=False):
+        a = get(name, optional)
+        if a is None:
+            return None
+        a = a.reshape(-1)
+        if a.size != n:
+            raise SystemExit("%s is %d values, the block wants %d"
+                             % (name, a.size, n))
+        return a
+
+    def mat(name, shape):
+        a = get(name, pop=True)
+        if a.shape != shape:
+            raise SystemExit("%s is %s, the block wants %s"
+                             % (name, list(a.shape), list(shape)))
+        return a
+
+    def norm(name):
+        return np.concatenate([vec(name + '.weight', dim), vec(name + '.bias', dim)])
+
+    att_norm = np.stack([norm('blocks.%d.ln1' % l) for l in range(layers)])
+    att_norm_2 = np.stack([norm('blocks.%d.ln2' % l) for l in range(layers)])
+    ln_x = np.stack([norm('blocks.%d.att.ln_x' % l) for l in range(layers)])
+    cm_lerp = np.stack([vec('blocks.%d.ffn.x_k' % l, dim) for l in range(layers)])
+    tok_norm = None
+    if 'blocks.0.ln0.weight' in t:
+        tok_norm = np.concatenate([vec('blocks.0.ln0.weight', dim),
+                                   vec('blocks.0.ln0.bias', dim)])
+    out_norm = np.concatenate([vec('ln_out.weight', dim), vec('ln_out.bias', dim)])
+    ln_bound = float(np.sqrt(dim) * np.abs(out_norm[:dim]).max()
+                     + np.abs(out_norm[dim:]).max())
+
+    lerp, bias, scale = [], [], []
+    for l in range(layers):
+        p = 'blocks.%d.att.' % l
+        lerp.append(np.concatenate([vec(p + 'x_' + k, dim) for k in 'rwkvag']))
+        w0 = vec(p + 'w0', dim)
+        a0 = vec(p + 'a0', dim)
+        v0 = np.zeros(dim, np.float32) if l == 0 else vec(p + 'v0', dim, optional=True)
+        if v0 is None:
+            v0 = np.zeros(dim, np.float32)
+        bias.append(np.concatenate([w0, a0, v0]))
+        scale.append(np.concatenate([vec(p + 'k_k', dim), vec(p + 'k_a', dim),
+                                     vec(p + 'r_k', dim)]))
+    lerp = np.stack(lerp)
+    bias = np.stack(bias)
+    scale = np.stack(scale)
+
+    rkv, wo, cm_key, cm_value = [], [], [], []
+    for l in range(layers):
+        p = 'blocks.%d.' % l
+        rkv.append(np.concatenate([mat(p + 'att.receptance.weight', (dim, dim)),
+                                   mat(p + 'att.key.weight', (dim, dim)),
+                                   mat(p + 'att.value.weight', (dim, dim))],
+                                  axis=0))
+        wo.append(mat(p + 'att.output.weight', (dim, dim)))
+        cm_key.append(mat(p + 'ffn.key.weight', (hidden, dim)))
+        cm_value.append(mat(p + 'ffn.value.weight', (dim, hidden)))
+    rkv, wo = np.stack(rkv), np.stack(wo)
+    cm_key, cm_value = np.stack(cm_key), np.stack(cm_value)
+
+    lora = {}
+    for br, r in (('w', ranks['r_w']), ('a', ranks['r_a']),
+                  ('v', ranks['r_v']), ('g', ranks['r_g'])):
+        if not r:
+            lora[br] = None
+            continue
+        down, up = [], []
+        for l in range(layers):
+            if br == 'v' and l == 0:
+                down.append(None)
+                up.append(None)
+                continue
+            p = 'blocks.%d.att.%s' % (l, br)
+            d = get(p + '1', optional=True, pop=True)
+            u = get(p + '2', optional=True, pop=True)
+            if d is None or u is None:
+                raise SystemExit("layer %d is missing %s low-rank pair" % (l, br))
+            if d.shape != (dim, r) or u.shape != (r, dim):
+                raise SystemExit("%s1/%s2 shapes %s/%s do not match (%d,%d)/(%d,%d)"
+                                 % (p, p, list(d.shape), list(u.shape), dim, r, r, dim))
+            down.append(np.ascontiguousarray(d.T))
+            up.append(np.ascontiguousarray(u.T))
+        lora[br] = (down, up)
+    gate = lora['g'] is not None
+    norm_eps = 1e-5
+    t.clear()
+
+    return dict(arch='rwkv7', dim=dim, hidden=hidden, layers=layers,
+                heads=heads, kv=heads, vocab=vocab, seq=seq,
+                head_size=head_size, theta=10000.0, half=False, qk_norm=0,
+                rms_eps=norm_eps,
+                rwkv=dict(arch=1, head_size=head_size,
+                          norm_eps=norm_eps,
+                          gate=gate, **ranks),
+                emb=emb, wcls=wcls, untied=True,
+                att_norm=att_norm, att_norm_2=att_norm_2, ln_x=ln_x,
+                cm_lerp=cm_lerp, lerp=lerp, bias=bias, scale=scale,
+                tok_norm=tok_norm, out_norm=out_norm, final_ln_bound=ln_bound,
+                rkv=rkv, wo=wo, cm_key=cm_key, cm_value=cm_value, lora=lora,
+                moe=None, added_ids=[],
+                rail_tokens=rwkv_rail_tokens(os.path.dirname(os.path.abspath(path)),
+                                             tok_path=tok_path))
 
 def load_minimind(model_dir, seq=512):
     """Read a HF Llama/Qwen-shaped directory into float arrays."""
