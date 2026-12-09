@@ -1290,7 +1290,6 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
         // One vector for the batch would mix in another token (and after the
         // batch the last token's value is what a decode continues from).
         vector<vector<float>> vfirst(N);
-        vector<float> sa((size_t)hs);
         static const bool lprof = env_set("LAYER_PROFILE");
         const bool bprof = gpu_.rwkv_prof_on();
         if (bprof) gpu_.rwkv_batch_prof.reset();
@@ -1384,98 +1383,98 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
             // bonus, the gate and W_o's input row.
             vector<vector<float>> y(N);
             vector<const vector<float>*> py(N);
+            vector<float> w((size_t)dim), a((size_t)dim), kk((size_t)dim), kka((size_t)hs);
+            const float* sk = m_.rwkv_scale.data() + (size_t)l * 3 * dim;
+            const float* kk_s = sk;
+            const float* ka_s = sk + dim;
+            const float* rk_s = sk + 2 * dim;
+            const float* lnw = m_.rwkv_ln_x.data() + (size_t)l * 2 * dim;
+            const float* lnb = lnw + dim;
+            float* S_layer = rwkv_state_.wkv.data() + (size_t)l * H * hdim;
             float hmax = 0.0f, smax = 0.0f, xmax = 0.0f, wmax = 0.0f, amax = 0.0f, gmax = 0.0f;
             static const bool rwkv_diag = env_set("RWKV_DUMP");
             for (int t = 0; t < N; ++t) {
-                vector<float> w((size_t)dim);
                 for (int i = 0; i < dim; ++i)
                     w[i] = expf(-rwkv_sigmoid(uu[t][i] + w0[i]) * kRwkvDecayC);
                 if (l == 0) {
                     vfirst[t] = v[t];
                 } else if (have_vres) {
                     const float* vf = vfirst[t].data();
+                    float* vt = v[t].data();
+                    const float* uvt = uv[t].data();
                     for (int i = 0; i < dim; ++i)
-                        v[t][i] += (vf[i] - v[t][i]) * rwkv_sigmoid(uv[t][i] + v0[i]);
+                        vt[i] += (vf[i] - vt[i]) * rwkv_sigmoid(uvt[i] + v0[i]);
                 }
-                vector<float> a((size_t)dim);
-                for (int i = 0; i < dim; ++i) a[i] = rwkv_sigmoid(ua[t][i] + a0[i]);
-                const float* sk = m_.rwkv_scale.data() + (size_t)l * 3 * dim;
-                const float* kk_s = sk;
-                const float* ka_s = sk + dim;
-                const float* rk_s = sk + 2 * dim;
-                vector<float> kk((size_t)dim);
-                for (int i = 0; i < dim; ++i) kk[i] = k[t][i] * kk_s[i];
-                for (int i = 0; i < dim; ++i) k[t][i] += (a[i] - 1.0f) * k[t][i] * ka_s[i];
+                const float* uat = ua[t].data();
+                float* kt = k[t].data();
+                for (int i = 0; i < dim; ++i) {
+                    const float ai = rwkv_sigmoid(uat[i] + a0[i]);
+                    a[i] = ai;
+                    kk[i] = kt[i] * kk_s[i];
+                    kt[i] += (ai - 1.0f) * kt[i] * ka_s[i];
+                }
                 for (int h = 0; h < H; ++h) {
                     float* z = kk.data() + (size_t)h * hs;
-                    double ss = 0.0;
-                    for (int i = 0; i < hs; ++i) ss += (double)z[i] * (double)z[i];
-                    const float nrm = (float)sqrt(ss);
+                    float ss = 0.0f;
+                    for (int i = 0; i < hs; ++i) ss += z[i] * z[i];
+                    const float nrm = sqrtf(ss);
                     const float inv = 1.0f / (nrm > 1e-12f ? nrm : 1e-12f);
                     for (int i = 0; i < hs; ++i) z[i] *= inv;
                 }
-                vector<float> yt((size_t)dim);
-                {
-                    float* S = rwkv_state_.wkv.data() + (size_t)l * H * hdim;
-                    for (int h = 0; h < H; ++h) {
-                        float* Sh = S + (size_t)h * hdim;
-                        const float* kkh = kk.data() + (size_t)h * hs;
-                        const float* ah = a.data() + (size_t)h * hs;
-                        const float* kh = k[t].data() + (size_t)h * hs;
-                        const float* vh = v[t].data() + (size_t)h * hs;
-                        const float* wh = w.data() + (size_t)h * hs;
-                        const float* rh = r[t].data() + (size_t)h * hs;
-                        for (int i = 0; i < hs; ++i) {
-                            double acc = 0.0;
-                            const float* Si = Sh + (size_t)i * hs;
-                            for (int j = 0; j < hs; ++j) acc -= (double)Si[j] * (double)kkh[j];
-                            sa[i] = (float)acc;
+                y[t].resize((size_t)dim);
+                float* yt = y[t].data();
+                const float* vt = v[t].data();
+                const float* rt = r[t].data();
+                // Fused per-row WKV7 update: keeps each 256-byte row Si hot in
+                // Pi Zero's 16 KB L1D cache across sa, S update, and y dot,
+                // precomputes kka=kk*a once per head, and uses float on VFPv2.
+                for (int h = 0; h < H; ++h) {
+                    float* Sh = S_layer + (size_t)h * hdim;
+                    const float* kkh = kk.data() + (size_t)h * hs;
+                    const float* ah = a.data() + (size_t)h * hs;
+                    const float* kh = kt + (size_t)h * hs;
+                    const float* vh = vt + (size_t)h * hs;
+                    const float* wh = w.data() + (size_t)h * hs;
+                    const float* rh = rt + (size_t)h * hs;
+                    float* yh = yt + (size_t)h * hs;
+                    for (int j = 0; j < hs; ++j) kka[j] = kkh[j] * ah[j];
+                    for (int i = 0; i < hs; ++i) {
+                        float* Si = Sh + (size_t)i * hs;
+                        float s = 0.0f;
+                        for (int j = 0; j < hs; ++j) s -= Si[j] * kkh[j];
+                        const float vi = vh[i];
+                        float acc = 0.0f;
+                        for (int j = 0; j < hs; ++j) {
+                            const float v_new = Si[j] * wh[j] + vi * kh[j] + s * kka[j];
+                            Si[j] = v_new;
+                            acc += v_new * rh[j];
                         }
-                        for (int i = 0; i < hs; ++i) {
-                            float* Si = Sh + (size_t)i * hs;
-                            const float vi = vh[i], s = sa[i];
-                            for (int j = 0; j < hs; ++j)
-                                Si[j] = Si[j] * wh[j] + vi * kh[j] + s * (kkh[j] * ah[j]);
-                        }
-                        float* yh = yt.data() + (size_t)h * hs;
-                        for (int i = 0; i < hs; ++i) {
-                            const float* Si = Sh + (size_t)i * hs;
-                            double acc = 0.0;
-                            for (int j = 0; j < hs; ++j) acc += (double)Si[j] * (double)rh[j];
-                            yh[i] = (float)acc;
-                        }
-                    }
-                }
-                {
-                    const float* lnw = m_.rwkv_ln_x.data() + (size_t)l * 2 * dim;
-                    const float* lnb = lnw + dim;
-                    for (int h = 0; h < H; ++h) {
-                        float* z = yt.data() + (size_t)h * hs;
-                        double sum = 0.0;
-                        for (int i = 0; i < hs; ++i) sum += z[i];
-                        const float mu = (float)(sum / hs);
-                        double vs = 0.0;
-                        for (int i = 0; i < hs; ++i) { const double d = (double)z[i] - (double)mu; vs += d * d; }
-                        const float inv = 1.0f / sqrtf((float)(vs / hs) + kRwkvGroupEps);
-                        for (int i = 0; i < hs; ++i)
-                            z[i] = (z[i] - mu) * inv * lnw[(size_t)h * hs + i] + lnb[(size_t)h * hs + i];
+                        yh[i] = acc;
                     }
                 }
                 for (int h = 0; h < H; ++h) {
-                    double acc = 0.0;
+                    const size_t base = (size_t)h * hs;
+                    float* z = yt + base;
+                    float sum = 0.0f;
+                    for (int i = 0; i < hs; ++i) sum += z[i];
+                    const float mu = sum / (float)hs;
+                    float vs = 0.0f;
+                    for (int i = 0; i < hs; ++i) { const float d = z[i] - mu; vs += d * d; }
+                    const float inv = 1.0f / sqrtf(vs / (float)hs + kRwkvGroupEps);
+                    float rk = 0.0f;
                     for (int i = 0; i < hs; ++i) {
-                        const size_t o = (size_t)h * hs + i;
-                        acc += (double)k[t][o] * (double)r[t][o] * (double)rk_s[o];
+                        const size_t o = base + (size_t)i;
+                        rk += kt[o] * rt[o] * rk_s[o];
                     }
-                    const float rk = (float)acc;
                     for (int i = 0; i < hs; ++i) {
-                        const size_t o = (size_t)h * hs + i;
-                        yt[o] += v[t][o] * rk;
+                        const size_t o = base + (size_t)i;
+                        z[i] = (z[i] - mu) * inv * lnw[o] + lnb[o] + vt[o] * rk;
                     }
                 }
-                if (have_gate)
-                    for (int i = 0; i < dim; ++i) yt[i] *= gg[t][i];
-                y[t] = std::move(yt);
+                if (have_gate) {
+                    const float* ggt = gg[t].data();
+                    for (int i = 0; i < dim; ++i) yt[i] *= ggt[i];
+                }
                 py[t] = &y[t];
                 if (rwkv_diag) {
                     const float* S = rwkv_state_.wkv.data() + (size_t)l * H * hdim;

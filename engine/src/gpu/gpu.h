@@ -511,6 +511,7 @@ public:
     // (max rows x groups*N); both grow monotonically, like rwkv_mvrows_.
     Target rwkv_batch_in_;
     Target rwkv_batch_out_;
+    vector<uint8_t> rwkv_batch_in_buf_;
     GLuint rwkv_upload_slot(const vector<float>& x, int slot);
     // RWKV_PROFILE (docs/test-hooks.md): where a serial-path token's time goes.
     // Wall time around the three GL steps of a matvec, filled only when the

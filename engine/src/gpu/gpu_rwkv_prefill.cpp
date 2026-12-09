@@ -96,12 +96,15 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         const auto tp0 = bprof ? Clock::now() : Clock::time_point{};
         const int tstride = tin.w;
         const size_t stride = (size_t)tstride * 4;
-        vector<uint8_t> in((size_t)tstride * (size_t)bh * 4, 0);
+        const size_t in_bytes = stride * (size_t)bh;
+        if (rwkv_batch_in_buf_.size() < in_bytes) rwkv_batch_in_buf_.resize(in_bytes);
+        uint8_t* in_ptr = rwkv_batch_in_buf_.data();
         // Per matrix: the order its rows are packed in (sorted by k, so equal k
         // runs are contiguous and one viewport covers each group), and the k of
         // each texture row.
         vector<vector<int>> order(G);
         vector<int> krow((size_t)bh, 0);
+        vector<float> scaled;
         for (size_t i = 0; i < G; ++i) {
                 const vector<const vector<float>*>& xs = *groups[i].xs;
                 order[i].resize(xs.size());
@@ -117,13 +120,33 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         const int k = ks[src];
                         krow[i * (size_t)N + b] = k;
                         const vector<float>& x = *xs[src];
-                        vector<float> scaled(x.size());
                         const float inv = k > 0 ? std::ldexp(1.0f, -k) : 1.0f;
-                        for (size_t j = 0; j < x.size(); ++j) scaled[j] = x[j] * inv;
-                        vector<uint8_t> bytes = x_pack(scaled, act_fmt_);
                         const size_t row = i * N + b;
-                        std::memcpy(in.data() + row * stride, bytes.data(),
-                                    std::min(stride, bytes.size()));
+                        uint8_t* dst = in_ptr + row * stride;
+                        if (act_fmt_ == XFormat::I24_1) {
+                                const size_t n = std::min(x.size(), (size_t)tstride);
+                                const float scale = inv * 256.0f;
+                                const float* xp = x.data();
+                                for (size_t j = 0; j < n; ++j) {
+                                        long q = std::lrintf(xp[j] * scale);
+                                        if (q < -8388608L) q = -8388608L;
+                                        else if (q > 8388607L) q = 8388607L;
+                                        q += 8388608L;
+                                        dst[4 * j + 0] = 0;
+                                        dst[4 * j + 1] = (uint8_t)((q >> 16) & 0xFF);
+                                        dst[4 * j + 2] = (uint8_t)((q >> 8) & 0xFF);
+                                        dst[4 * j + 3] = (uint8_t)(q & 0xFF);
+                                }
+                                if (n * 4 < stride)
+                                        std::memset(dst + n * 4, 0, stride - n * 4);
+                        } else {
+                                scaled.resize(x.size());
+                                for (size_t j = 0; j < x.size(); ++j) scaled[j] = x[j] * inv;
+                                vector<uint8_t> bytes = x_pack(scaled, act_fmt_);
+                                const size_t cp = std::min(stride, bytes.size());
+                                std::memcpy(dst, bytes.data(), cp);
+                                if (cp < stride) std::memset(dst + cp, 0, stride - cp);
+                        }
                 }
         }
         if (bprof) rwkv_batch_prof.pack_ms += elapsed_ms(tp0, Clock::now());
@@ -134,21 +157,22 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         const auto tu0 = bprof ? Clock::now() : Clock::time_point{};
         bind_fbo(tout.fbo);
         bind_upload_tex(tin.tex);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tstride, bh, GL_RGBA, GL_UNSIGNED_BYTE, in_ptr);
         if (needs_finish()) { glFlush(); glFinish(); }
         if (bprof) rwkv_batch_prof.upload_ms += elapsed_ms(tu0, Clock::now());
 
         const auto td0 = bprof ? Clock::now() : Clock::time_point{};
         const long d0 = bprof ? (long)draws() : 0;
 
-        // VC4's draw cap: a single draw may cover at most kDrawCap *fragments*
-        // (gpu_internal.h), so a batch of B rows shrinks the strip width to keep
-        // width*B inside it.  That keeps the board's draw count per token the
-        // serial path's -- which is the safe reading of the cap while "width or
-        // fragments?" is open on the board -- and RWKV_PREFILL_STRIP overrides
-        // it for the experiment.
+        // VC4's draw cap: on VC4 (needs_finish()), strip_cap is a per-draw
+        // fragment budget (width * batch_rows <= strip_cap).  Benchmarked on
+        // Pi Zero: 24,576 frags/draw (1536x16 at strip_cap=32768) hits the VC4
+        // DRM hangcheck, while kDrawCap * 12 (12,288 frags/draw) keeps 768x16
+        // in 1 draw and splits 1536x16 into 2 safe draws.  RWKV_PREFILL_STRIP
+        // overrides the cap for tuning.
         static const char* strip_env = getenv("RWKV_PREFILL_STRIP");
-        const int strip_cap = (strip_env && atoi(strip_env) > 0) ? atoi(strip_env) : kDrawCap;
+        const int default_cap = needs_finish() ? kDrawCap * 12 : kDrawCap;
+        const int strip_cap = (strip_env && atoi(strip_env) > 0) ? atoi(strip_env) : default_cap;
         for (size_t i = 0; i < G; ++i) {
                 const Mat& m = *groups[i].m;
                 const vector<const vector<float>*>& xs = *groups[i].xs;
