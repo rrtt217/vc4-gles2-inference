@@ -383,3 +383,8 @@ bool env_zero(const char* name);
 bool env_flag(const char* name);
 int env_int(const char* name, int def);
 double env_double(const char* name, double def);
+// RWKV_GPU (default on; RWKV_GPU=0 restores the CPU serial loop).  Three sites
+// read it -- the layer loop, the ESSL 3.00 request the bit-cast f32 WKV state
+// needs, and that request's warning -- and a default that lived at one of them
+// would leave the other two on the old polarity, so it lives here.
+bool rwkv_gpu_wanted();

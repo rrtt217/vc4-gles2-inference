@@ -149,9 +149,9 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 // again through reset() (the REPL's /model reconstructs the
                 // session, which is what drops a previous model's state).
                 zero_rwkv_state();
-                // P6: RWKV_GPU=1 selects the fused GPU layer loop.  The CPU
-                // serial path stays the default (and the numeric reference).
-                rwkv_gpu_ = env_flag("RWKV_GPU");
+                // P6: the fused GPU layer loop is the default; RWKV_GPU=0
+                // restores the CPU serial loop (the numeric reference).
+                rwkv_gpu_ = rwkv_gpu_wanted();
                 // The bit-cast f32 WKV state needs ESSL 3.00; without it (or with
                 // RWKV_WKV_CPU=1) the recurrence falls back to the host f32 state.
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();
@@ -1567,7 +1567,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
     }
 
 bool Session::prefill_batch_ok() const {
-        static const bool on = env_flag("RWKV_PREFILL");
+        static const bool on = !env_zero("RWKV_PREFILL");
         if (!on || !m_.is_rwkv()) return false;
         // The batched kernel is the q8 one (matvec_q8_batch): a container whose
         // matrices do not advertise WStage::Batch keeps the serial prefill

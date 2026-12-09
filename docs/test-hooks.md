@@ -225,11 +225,11 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs) |
 | `RWKV_CM_SPLIT` | n | the RWKV channel-mix cut point (moves the numbers: the add is per chunk) |
-| `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference |
+| `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6), default on; RWKV_GPU=0 restores the CPU serial loop (the numeric reference) |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |
 | `RWKV_GROUP_CHECK` | `=1` | with the grouping on, recompute every grouped matvec and compare |
 | `RWKV_H2` | `=1` | with RWKV_GPU: H=2 interleaved INT8 matvecs with fused sqrelu and combined cm add (default on); RWKV_H2=0 restores H=1 matvecs |
-| `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens |
+| `RWKV_PREFILL` | `=1` | RWKV chunked prefill (P1): one draw per weight over a batch of tokens, default on; RWKV_PREFILL=0 restores the serial per-token prefill (which shares the GPU decode loop's GLSL elementwise chain) |
 | `RWKV_PREFILL_CHECK` | `=1` | compare every batched matvec row against the serial kernel, in the run |
 | `RWKV_PREFILL_H2` | `=1` | RWKV chunked prefill with two output rows a fragment (default on, bit-exact; halves the batched draw's fragments and shares the X fetch); RWKV_PREFILL_H2=0 restores the one-row batch kernel |
 | `RWKV_PREFILL_N` | n | batch size for RWKV_PREFILL |

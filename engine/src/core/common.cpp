@@ -80,6 +80,11 @@ double env_double(const char* name, double def) {
     return v ? atof(v) : def;
 }
 
+bool rwkv_gpu_wanted() {
+    static const bool on = !env_zero("RWKV_GPU");
+    return on;
+}
+
 uint64_t fnv64(const std::string& s) {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char ch : s) { h ^= ch; h *= 1099511628211ull; }

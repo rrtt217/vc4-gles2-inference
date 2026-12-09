@@ -198,7 +198,7 @@ void GPU::init_egl(){
                 return v && (!strcmp(v, "f32") || !strcmp(v, "bf16"));
         };
         const bool bitcast_axes = es3_fmt(rf) || es3_fmt(af) || es3_fmt(hf) || es3_fmt(rs);
-        if ((q4_shift_wanted() || env_flag("RWKV_GPU") || bitcast_axes) && !getenv("Q4_SHIFT_NO_MESA")) {
+        if ((q4_shift_wanted() || rwkv_gpu_wanted() || bitcast_axes) && !getenv("Q4_SHIFT_NO_MESA")) {
                 setenv("MESA_GLES_VERSION_OVERRIDE", "3.0", 0);
                 setenv("MESA_GLSL_VERSION_OVERRIDE", "300", 0);
         }
@@ -275,7 +275,7 @@ void GPU::init_egl(){
                                 fprintf(stderr, "Q4_SHIFT: %s offers %s; using the float q4 decode\n",
                                         renderer_.c_str(), glsl ? glsl : "(unknown)");
                 }
-                if (env_flag("RWKV_GPU") && !g_es3_ok)
+                if (rwkv_gpu_wanted() && !g_es3_ok)
                         fprintf(stderr, "RWKV_GPU: %s offers no ESSL 3.00; the WKV state falls back to CPU f32\n",
                                 renderer_.c_str());
         }

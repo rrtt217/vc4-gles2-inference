@@ -266,7 +266,7 @@ static const SwitchDef kSwitches[] = {
 
     // ---- Rwkv: the RWKV-7 layer loop --------------------------------------
     {"RWKV_GPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
-     "RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference"},
+     "RWKV's fused GPU layer loop (P6), default on; RWKV_GPU=0 restores the CPU serial loop (the numeric reference)"},
     {"RWKV_WKV_CPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "with RWKV_GPU: the elementwise chain on the GPU, the WKV state on the host"},
     {"RWKV_WKV_ONE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
@@ -282,7 +282,7 @@ static const SwitchDef kSwitches[] = {
     {"RWKV_CM_SPLIT", "", SwKind::Int, "", SwStatus::Probe, SwAxis::Rwkv,
      "the RWKV channel-mix cut point (moves the numbers: the add is per chunk)"},
     {"RWKV_PREFILL", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
-     "RWKV chunked prefill (P1): one draw per weight over a batch of tokens"},
+     "RWKV chunked prefill (P1): one draw per weight over a batch of tokens, default on; RWKV_PREFILL=0 restores the serial per-token prefill (which shares the GPU decode loop's GLSL elementwise chain)"},
     {"RWKV_PREFILL_N", "", SwKind::Int, "", SwStatus::Probe, SwAxis::Rwkv,
      "batch size for RWKV_PREFILL"},
     {"RWKV_PREFILL_STRIP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Rwkv,
