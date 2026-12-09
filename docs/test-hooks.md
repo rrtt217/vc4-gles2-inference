@@ -223,7 +223,7 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets |
+| `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs) |
 | `RWKV_CM_SPLIT` | n | the RWKV channel-mix cut point (moves the numbers: the add is per chunk) |
 | `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |

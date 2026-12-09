@@ -47,7 +47,7 @@ static const SwitchDef kSwitches[] = {
     {"PPL_STRIDE", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Dump,
      "window stride for --ppl (0 restores the cold pre-2026-11-12 windows)"},
     {"PPL_STREAM", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
-     "with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets"},
+     "with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs)"},
     {"MODEL_DUMP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "the parsed container metadata, right after load"},
     {"MMCF_DEBUG", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
