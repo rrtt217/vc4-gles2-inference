@@ -318,6 +318,87 @@ void GPU::clear_rwkv_state(){
         gl_state_forget_bindings();
 }
 
+void GPU::upload_rwkv_state(const float* wkv, const float* shift_att, const float* shift_ffn){
+        const int L = rwkv_layers_, dim = rwkv_dim_, H = rwkv_heads_, hs = rwkv_hs_;
+        const int cur = rwkv_cur_;
+        const int ppar = rwkv_shift_pp() ? (cur ^ 1) : 0;
+        const size_t wkv_elems = (size_t)H * (size_t)hs * (size_t)hs;
+        vector<uint8_t> wkv_px;
+        if (wkv) wkv_px.resize(wkv_elems * 4);
+        vector<float> scaled((size_t)dim);
+        bind_fbo(0);
+        for (int l = 0; l < L; ++l) {
+            if (wkv) {
+                const float* src = wkv + (size_t)l * wkv_elems;
+                for (size_t i = 0; i < wkv_elems; ++i) {
+                    uint32_t u = 0;
+                    memcpy(&u, &src[i], 4);
+                    const size_t o = i * 4;
+                    wkv_px[o]     = (uint8_t)(u & 0xFFu);
+                    wkv_px[o + 1] = (uint8_t)((u >> 8) & 0xFFu);
+                    wkv_px[o + 2] = (uint8_t)((u >> 16) & 0xFFu);
+                    wkv_px[o + 3] = (uint8_t)((u >> 24) & 0xFFu);
+                }
+                Target& st = rwkv_state_[(size_t)l * 2 + (size_t)cur];
+                bind_tex(0, st.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hs, H * hs, GL_RGBA, GL_UNSIGNED_BYTE, wkv_px.data());
+            }
+            if (shift_att) {
+                const float* sa = shift_att + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i) scaled[(size_t)i] = sa[i] * 256.0f;
+                vector<uint8_t> px = x_pack(scaled, XFormat::I24_1);
+                Target& t = rwkv_shift_[(size_t)l * 4 + (size_t)ppar];
+                bind_tex(0, t.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            }
+            if (shift_ffn) {
+                const float* sf = shift_ffn + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i) scaled[(size_t)i] = sf[i] * 256.0f;
+                vector<uint8_t> px = x_pack(scaled, XFormat::I24_1);
+                Target& t = rwkv_shift_[(size_t)l * 4 + 2 + (size_t)ppar];
+                bind_tex(0, t.tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            }
+        }
+        gl_state_forget_bindings();
+}
+
+void GPU::download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn){
+        const int L = rwkv_layers_, dim = rwkv_dim_, H = rwkv_heads_, hs = rwkv_hs_;
+        const int cur = rwkv_cur_;
+        const int ppar = rwkv_shift_pp() ? (cur ^ 1) : 0;
+        const size_t wkv_elems = (size_t)H * (size_t)hs * (size_t)hs;
+        sync();
+        for (int l = 0; l < L; ++l) {
+            if (wkv) {
+                Target& st = rwkv_state_[(size_t)l * 2 + (size_t)cur];
+                vector<uint8_t> b = read_bytes(st, hs, H * hs);
+                float* dst = wkv + (size_t)l * wkv_elems;
+                for (size_t i = 0; i < wkv_elems; ++i) {
+                    const size_t o = i * 4;
+                    const uint32_t u = (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                                       ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
+                    memcpy(&dst[i], &u, 4);
+                }
+            }
+            if (shift_att) {
+                Target& t = rwkv_shift_[(size_t)l * 4 + (size_t)ppar];
+                vector<uint8_t> b = read_bytes(t, dim, 1);
+                float* dst = shift_att + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i)
+                    dst[i] = x_unpack(b.data(), i, XFormat::I24_1) * (1.0f / 256.0f);
+            }
+            if (shift_ffn) {
+                Target& t = rwkv_shift_[(size_t)l * 4 + 2 + (size_t)ppar];
+                vector<uint8_t> b = read_bytes(t, dim, 1);
+                float* dst = shift_ffn + (size_t)l * dim;
+                for (int i = 0; i < dim; ++i)
+                    dst[i] = x_unpack(b.data(), i, XFormat::I24_1) * (1.0f / 256.0f);
+            }
+        }
+        gl_state_forget_bindings();
+}
+
 std::vector<float> GPU::rwkv_read_residual(GLuint tex){
         Target* t = nullptr;
         if (tex == rwkv_tmp(RT_RES).tex) t = &rwkv_tmp(RT_RES);

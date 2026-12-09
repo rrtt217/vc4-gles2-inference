@@ -476,6 +476,8 @@ void Session::zero_rwkv_state(){
         rwkv_state_.shift_ffn.assign((size_t)m_.layers * m_.dim, 0.0f);
         rwkv_state_.v_first.assign(m_.dim, 0.0f);
         rwkv_state_.have_v_first = false;
+        rwkv_gpu_dirty_ = false;
+        rwkv_cpu_dirty_ = false;
 }
 
 void Session::zero_conv_state(){
@@ -1546,7 +1548,9 @@ bool Session::prefill_batch_ok() const {
         // The batched kernel is the q8 one (matvec_q8_batch): a container whose
         // matrices do not advertise WStage::Batch keeps the serial prefill
         // rather than answering from a kernel that cannot decode its weights.
-        if (rwkv_gpu_) return false;   // the fused loop is one draw per op; no batch kernel
+        // With RWKV_GPU=1, batched prefill runs on the host/matvec_batch path
+        // and hands the resulting WKV + shift state over to the fused GPU loop
+        // lazily on the first decode token (and back before a later turn).
         const auto batch_ok = [](const vector<Mat>& v) {
             for (const Mat& m : v) if (m.rows > 0 && !wf_can(m.type, WStage::Batch)) return false;
             return true;
@@ -1554,7 +1558,11 @@ bool Session::prefill_batch_ok() const {
         if (!batch_ok(m_.rwkv_r) || !batch_ok(m_.rwkv_k) || !batch_ok(m_.rwkv_v) || !batch_ok(m_.wo)) return false;
         if (!batch_ok(m_.rwkv_w1) || !batch_ok(m_.rwkv_w2) || !batch_ok(m_.rwkv_a1) || !batch_ok(m_.rwkv_a2)) return false;
         if (!batch_ok(m_.rwkv_v1) || !batch_ok(m_.rwkv_v2) || !batch_ok(m_.rwkv_g1) || !batch_ok(m_.rwkv_g2)) return false;
-        if (m_.ffn_chunked && (!batch_ok(m_.w1a) || !batch_ok(m_.w1b) || !batch_ok(m_.w2a) || !batch_ok(m_.w2b))) return false;
+        if (m_.ffn_chunked) {
+            if (!batch_ok(m_.w1a) || !batch_ok(m_.w1b) || !batch_ok(m_.w2a) || !batch_ok(m_.w2b)) return false;
+        } else {
+            if (!batch_ok(m_.w1) || !batch_ok(m_.w2)) return false;
+        }
         return true;
     }
 
@@ -1631,7 +1639,14 @@ vector<float> Session::prefill_batch(const vector<int>& toks, bool want_logits){
                              << "\n";
         }
         if (rwkv_batch_state_ < 0) return serial();
+        if (rwkv_gpu_ && rwkv_gpu_dirty_) {
+                gpu_.download_rwkv_state(rwkv_wkv_cpu_ ? nullptr : rwkv_state_.wkv.data(),
+                                         rwkv_state_.shift_att.data(),
+                                         rwkv_state_.shift_ffn.data());
+                rwkv_gpu_dirty_ = false;
+        }
         vector<vector<float>> x = forward_rwkv_batch(toks);
+        if (rwkv_gpu_) rwkv_cpu_dirty_ = true;
         if (g_stop || !want_logits || x.empty()) return {};
         return gpu_.logits(m_.logits_tiles, rwkv_head_input(x.back()));
     }
@@ -1665,6 +1680,12 @@ vector<float> Session::rwkv_head_input(const vector<float>& x){
 // the row is O(1), so the q16 residual store is the grid the CPU uses too.  The
 // whole layer loop then runs on textures; only the final residual crosses back.
 vector<float> Session::forward_gpu_rwkv(int token){
+        if (rwkv_cpu_dirty_) {
+            gpu_.upload_rwkv_state(rwkv_wkv_cpu_ ? nullptr : rwkv_state_.wkv.data(),
+                                   rwkv_state_.shift_att.data(),
+                                   rwkv_state_.shift_ffn.data());
+            rwkv_cpu_dirty_ = false;
+        }
         vector<float> x = embedding(token, true);
         if (!m_.rwkv_tok_norm.empty())
             x = rwkv_layernorm(x, m_.rwkv_tok_norm.data(), m_.rwkv.norm_eps);
@@ -1677,6 +1698,7 @@ vector<float> Session::forward_gpu_rwkv(int token){
             resid = gpu_.rwkv_block(l, m_, resid, cs);
         }
         gpu_.rwkv_flip();
+        rwkv_gpu_dirty_ = true;
         gpu_.rwkv_prof_fused_summary();
         return gpu_.rwkv_read_residual(resid);
     }

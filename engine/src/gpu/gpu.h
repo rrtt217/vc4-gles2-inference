@@ -523,6 +523,12 @@ public:
     void rwkv_prof_fused_summary();
     void rwkv_flip() { rwkv_cur_ ^= 1; }
     void clear_rwkv_state();
+    // Bidirectional host <-> GPU state sync for RWKV-7 (used by RWKV_PREFILL=1
+    // with RWKV_GPU=1 so batched prefill and fused GPU decode share one state
+    // across single- and multi-turn chats).  `wkv` may be null in hybrid
+    // RWKV_WKV_CPU=1 mode, where the recurrence stays on the host.
+    void upload_rwkv_state(const float* wkv, const float* shift_att, const float* shift_ffn);
+    void download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn);
     // Read the final q16 residual row back as floats (once per token).
     std::vector<float> rwkv_read_residual(GLuint tex);
 

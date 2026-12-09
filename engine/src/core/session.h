@@ -154,6 +154,12 @@ private:
     vector<float> forward_gpu_rwkv(int token);
     bool rwkv_gpu_ = false;
     bool rwkv_wkv_cpu_ = false;   // RWKV_WKV_CPU=1: hybrid (GPU elementwise + CPU f32 WKV)
+    // Lazy host <-> GPU state coherence when RWKV_PREFILL=1 and RWKV_GPU=1 are
+    // both active: multi-chunk prefills stay on the host with zero mid-prefill
+    // uploads, syncing once into the GPU before the first fused decode token
+    // and back to the host only before a later turn's batched prefill.
+    bool rwkv_gpu_dirty_ = false;
+    bool rwkv_cpu_dirty_ = false;
     // The output LayerNorm, the metadata key 17 head-input scale and the logits
     // matvec: one place, so step() and step_candidates() cannot disagree.
     vector<float> rwkv_head_input(const vector<float>& x);
