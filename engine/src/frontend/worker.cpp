@@ -351,9 +351,16 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         while (common < (int)cache_tokens.size() && common < (int)tokens.size() &&
                cache_tokens[common] == tokens[common]) ++common;
         // Same rule as the CLI: a partial prefix reuse invalidates the
-        // loaded conv history.
-        if (common < (int)cache_tokens.size() && app.model.hybrid)
+        // loaded conv or RWKV running history (RWKV requires an exact prefix
+        // match with at least one trailing token for next-token logits).
+        if (app.model.is_rwkv()) {
+            if (common < (int)cache_tokens.size() || common >= (int)tokens.size()) {
+                session.zero_rwkv_state();
+                common = 0;
+            }
+        } else if (common < (int)cache_tokens.size() && app.model.hybrid) {
             session.zero_conv_state();
+        }
         int prefill_from = common;
         if (prefill_from >= (int)tokens.size()) prefill_from = (int)tokens.size() - 1;
         int prefill_tokens = (int)tokens.size() - prefill_from;

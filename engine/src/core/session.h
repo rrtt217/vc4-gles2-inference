@@ -20,9 +20,11 @@ public:
     void reset();
 
     // A cache whose token prefix is not fully reused must not leave its conv
-    // history behind: the history is a running state, and replaying the prompt
-    // from token 0 with a history from another token stream is wrong.
+    // or RWKV recurrent history behind: the history is a running state, and
+    // replaying the prompt from token 0 with a history from another token
+    // stream is wrong.
     void zero_conv_state();
+    void zero_rwkv_state();
 
     // system_fnv / tools_fnv are hashes of the inputs this cache was built from
     // (0 when the cache came from a prompt file).  They go into the sidecar so a
@@ -188,7 +190,6 @@ private:
     // LayerNorm with weight and bias, f32 statistics (O1): the mean and the
     // biased variance over the whole row, eps from key 16.
     static vector<float> rwkv_layernorm(const vector<float>& x, const float* wb, float eps);
-    void zero_rwkv_state();
 
     vector<float> rms_norm(const vector<float>& x, const float* w);
     // A/B probe: the GPU rmsnorm (fixed-point partial sums) instead of the

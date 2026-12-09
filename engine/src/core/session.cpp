@@ -478,6 +478,7 @@ void Session::zero_rwkv_state(){
         rwkv_state_.have_v_first = false;
         rwkv_gpu_dirty_ = false;
         rwkv_cpu_dirty_ = false;
+        if (rwkv_gpu_) gpu_.clear_rwkv_state();
 }
 
 void Session::zero_conv_state(){

@@ -24,6 +24,69 @@
 
 bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
                                uint64_t system_fnv, uint64_t tools_fnv){
+        // Version 5: RWKV-7 O(1) recurrent state snapshot (WKV f32 state +
+        // att/ffn token-shift vectors).  Fixed ~2.4 MB on 0.1B regardless of
+        // prompt length; works across both RWKV_GPU=1 and CPU paths.
+        if (m_.is_rwkv()) {
+            if (toks.empty()) return false;
+            if (rwkv_gpu_ && rwkv_gpu_dirty_) {
+                gpu_.download_rwkv_state(rwkv_wkv_cpu_ ? nullptr : rwkv_state_.wkv.data(),
+                                         rwkv_state_.shift_att.data(),
+                                         rwkv_state_.shift_ffn.data());
+                rwkv_gpu_dirty_ = false;
+            }
+            const size_t hs = (size_t)m_.rwkv.head_size;
+            const size_t wkv_n = (size_t)m_.layers * (size_t)m_.heads * hs * hs;
+            const size_t sh_n = (size_t)m_.layers * (size_t)m_.dim;
+            if (rwkv_state_.wkv.size() != wkv_n ||
+                rwkv_state_.shift_att.size() != sh_n ||
+                rwkv_state_.shift_ffn.size() != sh_n) return false;
+            ofstream f(path, ios::binary);
+            if (!f) return false;
+            const char magic[8] = {'M','M','K','V','1','\0','\0','\0'};
+            f.write(magic, 8);
+            auto u32 = [&](uint32_t v) { f.write((char*)&v, 4); };
+            auto u64 = [&](uint64_t v) { f.write((char*)&v, 8); };
+            u32(5u);
+            u64(m_.source_size); u64(m_.source_mtime);
+            u32((uint32_t)m_.dim); u32((uint32_t)m_.hidden); u32((uint32_t)m_.layers);
+            u32((uint32_t)m_.heads); u32((uint32_t)m_.rwkv.head_size); u32((uint32_t)m_.vocab);
+            u32((uint32_t)toks.size());
+            for (int t : toks) u32((uint32_t)t);
+            f.write((const char*)rwkv_state_.wkv.data(), (std::streamsize)(wkv_n * sizeof(float)));
+            f.write((const char*)rwkv_state_.shift_att.data(), (std::streamsize)(sh_n * sizeof(float)));
+            f.write((const char*)rwkv_state_.shift_ffn.data(), (std::streamsize)(sh_n * sizeof(float)));
+            if (!f) return false;
+            uint64_t fnv = 1469598103934665603ull;
+            for (int tok : toks) {
+                const uint32_t v = (uint32_t)tok;
+                for (int b = 0; b < 4; ++b) {
+                    fnv ^= (uint8_t)(v >> (8 * b));
+                    fnv *= 1099511628211ull;
+                }
+            }
+            char hex[32], h2[32];
+            snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv);
+            common_json meta = common_json::object();
+            meta["format"] = string("mmkv");
+            meta["version"] = 5LL;
+            meta["rwkv"] = true;
+            meta["source_size"] = (long long)m_.source_size;
+            meta["source_mtime"] = (long long)m_.source_mtime;
+            meta["dim"] = m_.dim; meta["hidden"] = m_.hidden;
+            meta["layers"] = m_.layers; meta["heads"] = m_.heads;
+            meta["head_size"] = m_.rwkv.head_size; meta["vocab"] = m_.vocab;
+            meta["n_tokens"] = (long long)toks.size();
+            meta["tokens_fnv64"] = string(hex);
+            snprintf(h2, sizeof(h2), "%016llx", (unsigned long long)system_fnv);
+            meta["system_fnv64"] = string(h2);
+            snprintf(h2, sizeof(h2), "%016llx", (unsigned long long)tools_fnv);
+            meta["tools_fnv64"] = string(h2);
+            meta["template"] = m_.template_name;
+            ofstream sm(path + ".json");
+            if (sm) sm << meta.dump_safe() << "\n";
+            return true;
+        }
         // A hybrid model's cache carries the conv history too (version 4, flag
         // bit 32); without it a reload would resume from a state that never
         // existed.  That needs the GPU conv path, which owns the state textures.
@@ -140,6 +203,41 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
     }
 
 bool Session::load_prefix_cache(const string& path, vector<int>& toks){
+        if (m_.is_rwkv()) {
+            ifstream f(path, ios::binary);
+            if (!f) return false;
+            char magic[8] {};
+            f.read(magic, 8);
+            if (!f || memcmp(magic, "MMKV1", 5) != 0) return false;
+            auto u32 = [&](uint32_t& v) { f.read((char*)&v, 4); };
+            auto u64 = [&](uint64_t& v) { f.read((char*)&v, 8); };
+            uint32_t version = 0, dim = 0, hidden = 0, layers = 0, heads = 0, hs = 0, vocab = 0, n = 0;
+            uint64_t size = 0, mtime = 0;
+            u32(version); u64(size); u64(mtime);
+            u32(dim); u32(hidden); u32(layers); u32(heads); u32(hs); u32(vocab); u32(n);
+            if (!f || version != 5u || size != m_.source_size || mtime != m_.source_mtime ||
+                dim != (uint32_t)m_.dim || hidden != (uint32_t)m_.hidden ||
+                layers != (uint32_t)m_.layers || heads != (uint32_t)m_.heads ||
+                hs != (uint32_t)m_.rwkv.head_size || vocab != (uint32_t)m_.vocab || n == 0)
+                return false;
+            vector<int> tmp(n);
+            for (uint32_t i = 0; i < n; ++i) { uint32_t v = 0; u32(v); tmp[i] = (int)v; }
+            const size_t wkv_n = (size_t)layers * (size_t)heads * (size_t)hs * (size_t)hs;
+            const size_t sh_n = (size_t)layers * (size_t)dim;
+            vector<float> wkv(wkv_n), sa(sh_n), sf(sh_n);
+            f.read((char*)wkv.data(), (std::streamsize)(wkv_n * sizeof(float)));
+            f.read((char*)sa.data(), (std::streamsize)(sh_n * sizeof(float)));
+            f.read((char*)sf.data(), (std::streamsize)(sh_n * sizeof(float)));
+            if (!f) return false;
+            rwkv_state_.wkv = std::move(wkv);
+            rwkv_state_.shift_att = std::move(sa);
+            rwkv_state_.shift_ffn = std::move(sf);
+            rwkv_state_.have_v_first = false;
+            rwkv_gpu_dirty_ = false;
+            rwkv_cpu_dirty_ = rwkv_gpu_;
+            toks = std::move(tmp);
+            return true;
+        }
         if (m_.hybrid && (!gpu_layer_ || gpu_.conv_state_row_bytes() == 0)) return false;
         if (!gpu_attn_ || gpu_.kv_cache_.empty()) return false;
         ifstream f(path, ios::binary);
