@@ -84,8 +84,10 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // RWKV_PREFILL_H2: two output rows a fragment (the logits kernel's pair
         // form).  The output plane is then ceil(rows_max/4) wide and 2*bh tall,
         // and the staging plane is unchanged -- the fragment's own y/2 is the
-        // batch row and its low bit the row parity.
-        static const bool h2 = env_flag("RWKV_PREFILL_H2");
+        // batch row and its low bit the row parity.  On by default: the board
+        // measures 1.88x on draw and 3.09x on the read-back, Xe 2.35x on draw,
+        // and both machines' logits are bit-identical to the H=1 body.
+        static const bool h2 = !env_zero("RWKV_PREFILL_H2");
         const int bh = (int)G * (int)N;
         const int pw = h2 ? (rows_max + 3) / 4 : rows_max;
         const int th = h2 ? 2 * bh : bh;

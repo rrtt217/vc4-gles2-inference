@@ -290,7 +290,7 @@ static const SwitchDef kSwitches[] = {
     {"RWKV_PREFILL_CHECK", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "compare every batched matvec row against the serial kernel, in the run"},
     {"RWKV_PREFILL_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
-     "RWKV chunked prefill with two output rows a fragment (bit-exact; halves the batched draw's fragments and shares the X fetch)"},
+     "RWKV chunked prefill with two output rows a fragment (default on, bit-exact; halves the batched draw's fragments and shares the X fetch); RWKV_PREFILL_H2=0 restores the one-row batch kernel"},
 
     // ---- Prefill ----------------------------------------------------------
     {"PREFILL_REPEAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,
