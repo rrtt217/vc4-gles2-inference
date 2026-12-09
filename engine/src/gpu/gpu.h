@@ -1091,10 +1091,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     // Scratch targets indexed by RwkvTmp; per-layer WKV state / scale ping-pong
     // and token-shift rows; the uploaded constant vectors.  All released by
     // release_scene()/reset_targets() like the conv scene.
-    enum RwkvTmp { RT_XN, RT_XN2, RT_XR, RT_XW, RT_XK, RT_XV, RT_XA, RT_XG,
+    enum RwkvTmp { RT_XN, RT_XN2, RT_XR, RT_XW, RT_XK, RT_XV, RT_XA, RT_XG, RT_X6,
         RT_R, RT_K, RT_KD, RT_V, RT_V2, RT_TW, RT_TW2, RT_TA, RT_TV, RT_TG, RT_TG2, RT_U,
         RT_DECAY, RT_A, RT_G, RT_KK, RT_Y, RT_Y2, RT_CMH, RT_CMH2, RT_CMH3, RT_CMH4,
-        RT_U_H2, RT_U2_H2, RT_U3_H2, RT_CMH_H2, RT_CMH3_H2,
+        RT_U_H2, RT_U2_H2, RT_U3_H2, RT_G_H2, RT_TW_H2, RT_TA_H2, RT_TV_H2, RT_TG_H2,
+        RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
         RT_RES, RT_RES2, RT_COUNT };
     std::vector<Target> rwkv_tmp_;
@@ -1121,8 +1122,9 @@ private:  // matvec input (qkv/wo/gate/logits)
     Target& rwkv_tmp(RwkvTmp i) { return rwkv_tmp_[i]; }
     // Granular passes (gpu_rwkv.cpp); each writes a pre-sized scratch target.
     GLuint rwkv_mv(const Mat& m, GLuint x, Target& out);
-    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, bool sqrelu);
+    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy = 0.5f);
     GLuint rwkv_h2_to_h1(GLuint src, Target& out);
+    GLuint rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out);
     GLuint ln_affine(GLuint x, GLuint wb, Target& out);
     GLuint ln_affine_p(GLuint x, GLuint wb, Target& out);
     GLuint rwkv_first_add(GLuint x0, GLuint delta, Target& out);
@@ -1137,8 +1139,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out);
     GLuint rwkv_tanh(GLuint x, Target& out);
     GLuint rwkv_sigmoid(GLuint x, GLuint bias, Target& out, int oscale);
+    GLuint rwkv_sigmoid_h2(GLuint x_h2, GLuint bias, Target& out, int oscale);
     GLuint rwkv_decay(GLuint u, GLuint w0, Target& out);
+    GLuint rwkv_decay_h2(GLuint u_h2, GLuint w0, Target& out);
     GLuint rwkv_vres(GLuint v, GLuint vf, GLuint u, GLuint v0, Target& out);
+    GLuint rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out);
     GLuint act_sqrelu(GLuint x, Target& out);
     // The v5 row passes.  `wb` is one texture holding the LayerNorm weight at
     // row 0 and its bias at row 1 (dim-wide each, q16 pairs), which is the same
@@ -1183,7 +1188,7 @@ private:  // matvec input (qkv/wo/gate/logits)
                 logits_b = pos = 0;
         }    } enc_rows_;
     GLuint rwkv_mul(GLuint a, GLuint b, Target& out, int adiv);
-    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0);
+    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0, bool gate_h2 = false);
     GLuint rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
                     GLuint decay, Target& out);
     void rwkv_copy(GLuint src, Target& dst);

@@ -365,9 +365,12 @@ std::string rwkv_wkv_out(int heads, int hs) {
 // into a (rows/2) x 2 target with r = int(gl_FragCoord.x)*2 + int(gl_FragCoord.y).
 // Every VC4 2x2 pixel quad computes 4 consecutive rows (2x, 2x+1, 2x+2, 2x+3),
 // filling 100% of quad lanes instead of 50% on H=1 targets and cutting quad
-// count in half.  x_h2 reads an H=2 I24_1 input; sqrelu fuses max(v,0)^2 with
-// exact q16-clamped rounding matching Q8SingleRow + act_sqrelu.
-std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, bool sqrelu) {
+// count in half.  Coordinates are hoisted and the 5 texture fetches per 4-col
+// step are issued back-to-back before x_q24raw decoding so VC4's TMU pipelines
+// them without serializing.  x_h2 reads an H=2 I24_1 input; otherwise uniform
+// `xy` selects the row of X (0.5 for 1-row inputs, (k+0.5)/6.0 for lerp6).
+// act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid (exact q16-clamped pre-act rounding).
+std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act) {
     need_shape("rwkv_q8_h2", rows, cols, 4);
     if (rows % 2 != 0) {
         fprintf(stderr, "shader rwkv_q8_h2: rows=%d must be even\n", rows);
@@ -377,33 +380,123 @@ std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, bool sqrelu) {
     const string COLS4 = to_string(cols / 4), COLS2 = to_string(cols / 2);
     const string SC = wrow ? "wsr(r)" : "ws";
     string s = head(XFormat::I24_1) + x_proj_glsl(XFormat::I24_1) +
+        (act >= 2 ? poly_src() : string()) +
         "uniform sampler2D W,X;uniform float ws;" +
-        (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string()) +
-        "void main(){int r=int(gl_FragCoord.x)*2+int(gl_FragCoord.y);"
-        "float vr=(float(r)+0.5)/float(" + ROWS + ");"
-        "float s=0.0;"
-        "for(int q=0;q<" + COLS4 + ";q++){"
-        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),vr));"
-        "vec4 w=c*255.0-128.0;";
-    if (x_h2) {
-        s += "float u0=(float(2*q)+0.5)/float(" + COLS2 + ");"
-             "float u1=(float(2*q+1)+0.5)/float(" + COLS2 + ");"
-             "float x0=x_q24raw(texture2D(X,vec2(u0,0.25)));"
-             "float x1=x_q24raw(texture2D(X,vec2(u0,0.75)));"
-             "float x2=x_q24raw(texture2D(X,vec2(u1,0.25)));"
-             "float x3=x_q24raw(texture2D(X,vec2(u1,0.75)));"
-             "s+=w.x*x0+w.y*x1+w.z*x2+w.w*x3;}";
-    } else {
-        s += "vec4 x=X4Q(X,q*4," + COLS + ".0);"
-             "s+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}";
+        (x_h2 ? string() : string("uniform float xy;")) +
+        (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string());
+    if (act == 2) {
+        s += "float th(float x){float a=abs(x);float e=exp(-2.0*a);float t=(1.0-e)/(1.0+e);"
+             "return x<0.0?-t:t;}";
+    } else if (act == 3) {
+        s += "float sg(float z){if(z<0.0){float e=" + EXP("z") + ";return e/(1.0+e);}"
+             "return 1.0/(1.0+" + EXP("-z") + ");}";
     }
-    if (sqrelu) {
+    s += "void main(){int r=int(gl_FragCoord.x)*2+int(gl_FragCoord.y);"
+         "float vr=(float(r)+0.5)/float(" + ROWS + ");"
+         "float iw=1.0/float(" + COLS4 + ");float wq=0.5*iw;";
+    if (x_h2) {
+        s += "float ix=1.0/float(" + COLS2 + ");float ix2=2.0*ix;float xq=0.5*ix;"
+             "float s=0.0;"
+             "for(int q=0;q<" + COLS4 + ";q++){"
+             "vec4 c=texture2D(W,vec2(wq,vr));"
+             "vec4 t0=texture2D(X,vec2(xq,0.25));"
+             "vec4 t1=texture2D(X,vec2(xq,0.75));"
+             "vec4 t2=texture2D(X,vec2(xq+ix,0.25));"
+             "vec4 t3=texture2D(X,vec2(xq+ix,0.75));"
+             "vec4 w=c*255.0-128.0;"
+             "s+=w.x*x_q24raw(t0)+w.y*x_q24raw(t1)+w.z*x_q24raw(t2)+w.w*x_q24raw(t3);"
+             "wq+=iw;xq+=ix2;}";
+    } else {
+        s += "float ix=1.0/float(" + COLS + ");float ix2=2.0*ix;float ix3=3.0*ix;float ix4=4.0*ix;"
+             "float xq=0.5*ix;"
+             "float s=0.0;"
+             "for(int q=0;q<" + COLS4 + ";q++){"
+             "vec4 c=texture2D(W,vec2(wq,vr));"
+             "vec4 t0=texture2D(X,vec2(xq,xy));"
+             "vec4 t1=texture2D(X,vec2(xq+ix,xy));"
+             "vec4 t2=texture2D(X,vec2(xq+ix2,xy));"
+             "vec4 t3=texture2D(X,vec2(xq+ix3,xy));"
+             "vec4 w=c*255.0-128.0;"
+             "s+=w.x*x_q24raw(t0)+w.y*x_q24raw(t1)+w.z*x_q24raw(t2)+w.w*x_q24raw(t3);"
+             "wq+=iw;xq+=ix4;}";
+    }
+    if (act == 1) {
         s += "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0)*0.00390625;"
              "float rv=max(v,0.0);gl_FragColor=x_q24enc(rv*rv);}";
+    } else if (act == 2) {
+        s += "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0)*0.00390625;"
+             "gl_FragColor=x_q24enc(th(v));}";
+    } else if (act == 3) {
+        s += "float v=clamp(floor(s*" + SC + "+0.5),-32768.0,32767.0)*0.00390625;"
+             "gl_FragColor=x_q24enc(sg(v));}";
     } else {
         s += "gl_FragColor=x_projenc(s*" + SC + ");}";
     }
     return s;
+}
+
+std::string rwkv_lerp6(int dim) {
+    need_dim("rwkv_lerp6", dim);
+    const string D = to_string(dim);
+    return rwkv_head() + poly_src() + kRwkvRS +
+        "uniform sampler2D XN,SH,L;"
+        "void main(){int i=int(gl_FragCoord.x);int row=int(gl_FragCoord.y);"
+        "float x=" + rd24("XN", "i", D + ".0") + "*0.00390625;"
+        "float sh=" + rd24("SH", "i", D + ".0") + "*0.00390625;"
+        "float lp=" + rd24_2d("L", "i", "row", D + ".0", "6.0") + "*RS;"
+        "gl_FragColor=x_q24enc(x+(sh-x)*lp);}";
+}
+
+std::string rwkv_decay_h2(int dim) {
+    need_dim("rwkv_decay_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2);
+    return rwkv_head() + poly_src() + kRwkvRS +
+        "uniform sampler2D X,B;"
+        "float sg(float z){if(z<0.0){float e=" + EXP("z") + ";return e/(1.0+e);}return 1.0/(1.0+" + EXP("-z") + ");}"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;float y=(i-x*2==0)?0.25:0.75;"
+        "float u=x_q24(texture2D(X,vec2((float(x)+0.5)/float(" + D2 + "),y)));"
+        "float w0=" + rd24("B", "i", D + ".0") + "*RS;"
+        "float w=exp(-sg(u+w0)*0.60653065971263342);"
+        "gl_FragColor=x_q24enc((1.0-w)*256.0);}";
+}
+
+std::string rwkv_vres_h2(int dim) {
+    need_dim("rwkv_vres_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2);
+    return rwkv_head() + poly_src() + kRwkvRS +
+        "uniform sampler2D V,VF,U,B;"
+        "float sg(float z){if(z<0.0){float e=" + EXP("z") + ";return e/(1.0+e);}return 1.0/(1.0+" + EXP("-z") + ");}"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;float y=(i-x*2==0)?0.25:0.75;"
+        "float v=" + rd24("V", "i", D + ".0") + ";"
+        "float vf=" + rd24("VF", "i", D + ".0") + ";"
+        "float u=x_q24(texture2D(U,vec2((float(x)+0.5)/float(" + D2 + "),y)));"
+        "float v0=" + rd24("B", "i", D + ".0") + "*RS;"
+        "gl_FragColor=x_q24enc(v+(vf-v)*sg(u+v0));}";
+}
+
+std::string rwkv_sigmoid_h2(int dim, bool has_bias, int oscale) {
+    need_dim("rwkv_sigmoid_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2), OS = to_string(oscale);
+    const string bias = has_bias ? ("z+=" + rd24("B", "i", D + ".0") + "*RS;") : "";
+    return rwkv_head() + (has_bias ? kRwkvRS : "") +
+        "uniform sampler2D X;" + (has_bias ? "uniform sampler2D B;" : "") +
+        "float sg(float z){if(z<0.0){float e=" + EXP("z") + ";return e/(1.0+e);}return 1.0/(1.0+" + EXP("-z") + ");}"
+        "void main(){int i=int(gl_FragCoord.x);int x=i/2;float y=(i-x*2==0)?0.25:0.75;"
+        "float z=x_q24(texture2D(X,vec2((float(x)+0.5)/float(" + D2 + "),y)));" + bias +
+        "gl_FragColor=x_q24enc(sg(z)*" + OS + ".0);}";
+}
+
+std::string rwkv_rk_add_gate_h2(int dim, int hs) {
+    need_dim("rwkv_rk_add_gate_h2", dim);
+    const string D = to_string(dim), D2 = to_string(dim / 2), HS = to_string(hs), H = to_string(dim / hs);
+    return rwkv_head() + poly_src() +
+        "uniform sampler2D Y,V,RK,G;"
+        "void main(){int i=int(gl_FragCoord.x);int h=i/" + HS + ";int x=i/2;float gy=(i-x*2==0)?0.25:0.75;"
+        "float y=" + rd24("Y", "i", D + ".0") + "*0.00390625;"
+        "float v=" + rd24("V", "i", D + ".0") + ";"
+        "float rk=x_q24(texture2D(RK,vec2((float(h)+0.5)/" + H + ".0,0.5)));"
+        "float g=x_q24(texture2D(G,vec2((float(x)+0.5)/float(" + D2 + "),gy)));"
+        "gl_FragColor=x_q24enc((y+v*rk)*g);}";
 }
 
 std::string rwkv_h2_to_h1(int dim) {

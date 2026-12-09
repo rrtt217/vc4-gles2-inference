@@ -319,10 +319,15 @@ std::string rwkv_ln_norm_p(int dim);
 std::string rwkv_first_add(int dim);
 std::string rwkv_res_add(int dim);
 // H=2 interleaved matvec ((rows/2) x 2, row = 2*x + y) so VC4 2x2 quads run at
-// 100% lane occupancy instead of 50% on H=1 strips, with optional fused sqrelu
-// and companion H=2 unpack / residual-add kernels.
-std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, bool sqrelu);
+// 100% lane occupancy instead of 50% on H=1 strips, with optional fused post-op
+// (act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid) and companion H=2 elementwise ops.
+std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act);
 std::string rwkv_h2_to_h1(int dim);
+std::string rwkv_lerp6(int dim);
+std::string rwkv_decay_h2(int dim);
+std::string rwkv_vres_h2(int dim);
+std::string rwkv_sigmoid_h2(int dim, bool has_bias, int oscale);
+std::string rwkv_rk_add_gate_h2(int dim, int hs);
 std::string rwkv_first_add_h2(int dim);
 std::string rwkv_res_add_h2(int dim);
 std::string rwkv_res_add2_h2(int dim);
