@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-189 switches: 34 permanent, 127 probe, 28 retired; 16 legacy spellings are translated.
+190 switches: 34 permanent, 128 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -223,6 +223,7 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
+| `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets |
 | `RWKV_CM_SPLIT` | n | the RWKV channel-mix cut point (moves the numbers: the add is per chunk) |
 | `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6); the CPU serial loop is the reference |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |
