@@ -87,7 +87,19 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // batch row and its low bit the row parity.  On by default: the board
         // measures 1.88x on draw and 3.09x on the read-back, Xe 2.35x on draw,
         // and both machines' logits are bit-identical to the H=1 body.
-        static const bool h2 = !env_zero("RWKV_PREFILL_H2");
+        //
+        // The pair body reads its input row through x_q24raw, like every other
+        // rwkv_* builder, so it speaks I24_1 and nothing else -- while the
+        // staging below packs act_fmt_, the format the serial path reads.  Under
+        // the fused loop GPU::init_rwkv() has already made those the same
+        // format; on the CPU loop (RWKV_GPU=0) it has not run and act_fmt_ is
+        // the container's own, so the pair body must not be selected there: it
+        // would read a staging it cannot decode (measured: every output row
+        // saturated at the q16 rail).  The H=1 body is generated for act_fmt_
+        // and stays correct, which is why this is a capability of the pair form
+        // and not a fallback.
+        static const bool h2_wanted = !env_zero("RWKV_PREFILL_H2");
+        const bool h2 = h2_wanted && act_fmt_ == XFormat::I24_1;
         const int bh = (int)G * (int)N;
         const int pw = h2 ? (rows_max + 3) / 4 : rows_max;
         const int th = h2 ? 2 * bh : bh;
