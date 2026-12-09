@@ -548,3 +548,35 @@ std::string rwkv_res_add2_h2(int dim) {
         "float m=clamp(floor((r+a)*256.0+0.5),-32768.0,32767.0)*0.00390625;"
         "gl_FragColor=x_st1(m+b);}";
 }
+
+// H=2 paired-row q8 logits kernel for I24_1 activations: each fragment computes
+// 2 consecutive rows (packed as q16 pair RG=r0, BA=r1) into a ceil(rows/4) x 2
+// tile strip so VC4 2x2 quads compute 8 rows at 100% lane occupancy while
+// sharing the X4Q fetch across both rows (2x fewer TMU quads than H=1).
+// Matches Q8PairLogits's minimal live-register loop body (no hoisted xq/ix
+// steppers) so Mesa VC4 compiles it with zero TMU register spills.
+std::string rwkv_q8_pair_h2(int rows, int cols, bool wrow) {
+    need_shape("rwkv_q8_pair_h2", rows, cols, 4);
+    const string ROWS = to_string(rows), COLS = to_string(cols);
+    const string COLS4 = to_string(cols / 4), LAST = to_string(rows - 1);
+    const string SC0 = wrow ? "sc.x" : "ws";
+    const string SC1 = wrow ? "sc.y" : "ws";
+    return head(XFormat::I24_1) +
+        "uniform sampler2D W,X;uniform float ws;" +
+        (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string()) +
+        "void main(){"
+        "int fy=int(gl_FragCoord.y)-2*int(floor(gl_FragCoord.y*0.5));"
+        "int t=int(gl_FragCoord.x)*2+fy;"
+        "int r0=min(2*t," + LAST + ");int r1=min(r0+1," + LAST + ");" +
+        (wrow ? "vec2 sc=wsr2(r0);" : string()) +
+        "float s0=0.0,s1=0.0;"
+        "for(int q=0;q<" + COLS4 + ";q++){"
+        "vec4 x=X4Q(X,q*4," + COLS + ".0);"
+        "vec4 c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r0)+0.5)/float(" + ROWS + ")));"
+        "vec4 w=c*255.0-128.0;"
+        "s0+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;"
+        "c=texture2D(W,vec2((float(q)+0.5)/float(" + COLS4 + "),(float(r1)+0.5)/float(" + ROWS + ")));"
+        "w=c*255.0-128.0;"
+        "s1+=w.x*x.x+w.y*x.y+w.z*x.z+w.w*x.w;}"
+        "gl_FragColor=x_st2q(s0*" + SC0 + ",s1*" + SC1 + ");}";
+}

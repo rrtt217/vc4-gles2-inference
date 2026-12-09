@@ -714,6 +714,7 @@ private:
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
+    GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
     // LOGITS_R3: the same head with a third row a fragment, carried in
     // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
     // for a spec the emitter refuses -- every shape outside kg_supported's
@@ -750,6 +751,7 @@ private:
     // switch, and what makes the top-k and argmax paths fall back to the full
     // read-back: they sample the colour plane as a two-rows-a-texel texture).
     bool logits_r3_ = false;
+    bool logits_h2_ = false;
     // The width the read-back reads the depth plane over: the target's own
     // width when every tile is triple, the pair fallback's half-width when one
     // is not, and 0 with the lane off.  A width, not a Target, so
