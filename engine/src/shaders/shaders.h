@@ -227,7 +227,7 @@ std::string matvec_i4_add_4x4(int rows, int cols, XFormat xf, XFormat rf, XForma
 // the builder produced before the key existed, so every existing container's
 // programs are byte-identical.
 std::string swiglu_pair(int hidden, XFormat out, int hs = 0);
-std::string swiglu_2row(int hidden, XFormat out, int hs = 0);
+std::string swiglu_2row(int hidden, XFormat out, int hs = 0, XFormat proj = XFormat::I24_1);
 // the FFN gate when the weights are 2-bit: `A` is two rows of q16 pairs
 std::string swiglu_pair2row(int hidden, XFormat out, int hs = 0);
 // 2D batched version: gate pairs in `A` and up pairs in `B`, row-addressed by gl_FragCoord.y.
@@ -238,7 +238,7 @@ std::string swiglu_pair2row_2d(int hidden, XFormat out, int hs = 0);
 bool exp_poly_enabled();
 std::string exp_poly_source();
 
-std::string swiglu(int hidden, bool fused, XFormat out, int hs = 0);
+std::string swiglu(int hidden, bool fused, XFormat out, int hs = 0, XFormat proj = XFormat::I24_1);
 // LFM2 conv block: elementwise gate, 3-tap depthwise convolution, and a copy
 // (the state shift).  All three work in raw q16 units on I16_2 textures.
 // One elementwise multiply of two conv-block activations.  A and B each

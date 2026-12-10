@@ -472,6 +472,7 @@ void Model::apply_q4_fmt(){
                                 want(conv_out[l]);
                         }
         }
+        for (auto& t : logits_tiles) want(t);
         for (Mat* m : mark4) m->fmt4 = true;
 }
 
@@ -1245,7 +1246,7 @@ bool Model::read_tables() {
                              << "cannot be per-expert\n";
                         return false;
                 }
-                if (r.dtype == 4) {   // q4 body: remember it, resolve after the loop
+                if (r.dtype == 4 && base != 1) {   // q4 body: remember it, resolve after the loop
                         q4map[rec_key(r)].body = &r;
                         continue;
                 }
@@ -1271,6 +1272,39 @@ bool Model::read_tables() {
                 }
                 switch (base) {
                 case 1: {  // embedding (stays signed: the CPU reads it)
+                        if (r.dtype == 4) {
+                                if (r.cols % 32 != 0 || r.scale <= 0.0f) {
+                                        cerr << "mmcf: q4 embedding cols " << r.cols
+                                             << " scale " << r.scale << "\n";
+                                        return false;
+                                }
+                                const int groups = (int)(r.cols / 32);
+                                const size_t nbody = (size_t)r.rows * (r.cols / 2);
+                                const size_t nmeta = (size_t)r.rows * groups * 2;
+                                if (r.bytes != nbody + 2 * nmeta) {
+                                        cerr << "mmcf: q4 embedding body is " << r.bytes
+                                             << " bytes, expected " << nbody + 2 * nmeta << "\n";
+                                        return false;
+                                }
+                                const uint8_t* src = fbase_ + data_off_ + r.off;
+                                emb_q4_groups = groups;
+                                emb_q4_param_scale = r.scale;
+                                if (borrow_) {
+                                        emb_q4_ext = src;
+                                        emb_q4_scale_ext = (const int16_t*)(src + nbody);
+                                        emb_q4_min_ext = (const int16_t*)(src + nbody + nmeta);
+                                        emb_ext = src; emb_ext_bytes = nbody + 2 * nmeta;
+                                } else {
+                                        emb_q4.resize(nbody);
+                                        emb_q4_scale.resize((size_t)r.rows * groups);
+                                        emb_q4_min.resize((size_t)r.rows * groups);
+                                        memcpy(emb_q4.data(), src, nbody);
+                                        memcpy(emb_q4_scale.data(), src + nbody, nmeta);
+                                        memcpy(emb_q4_min.data(), src + nbody + nmeta, nmeta);
+                                }
+                                has_q4_emb = true;
+                                break;
+                        }
                         if (r.dtype == 6) {
                                 const size_t nlo = (size_t)r.rows * (r.cols / 2);
                                 const size_t nhi = (size_t)r.rows * (r.cols / 4);
@@ -1928,6 +1962,26 @@ bool Model::read_tables() {
         // each.  Build the tiles as views into the embedding bytes and keep the
         // per-row plane, which is exactly what the logits kernel's wrow variant
         // reads (matvec_q8_pair_logits with `WS`).
+        if (logits_tiles.empty() && has_q4_emb) {
+                for (int st = 0; st < vocab; st += kLogitsGrid) {
+                        const int rows = (vocab - st < kLogitsGrid) ? vocab - st : kLogitsGrid;
+                        Mat m;
+                        m.rows = rows; m.cols = dim;
+                        m.type = WeightType::INT4;
+                        m.group = 32;
+                        m.groups = emb_q4_groups;
+                        m.q4_param_scale = emb_q4_param_scale;
+                        m.ext4 = emb_q4_ptr() + (size_t)st * (dim / 2);
+                        m.ext_scale4 = emb_q4_scale_ptr() + (size_t)st * emb_q4_groups;
+                        m.ext_min4 = emb_q4_min_ptr() + (size_t)st * emb_q4_groups;
+                        logits_tiles.push_back(std::move(m));
+                }
+                if (getenv("MMCF_DEBUG"))
+                        cerr << "MMCF q4 tiles " << logits_tiles.size() << " ps " << emb_q4_param_scale
+                             << " emb " << (emb_q4_ext ? emb_ext_bytes
+                                                       : emb_q4.size() + (emb_q4_scale.size() + emb_q4_min.size()) * 2)
+                             << (emb_q4_ext ? " B borrowed" : " B owned") << "\n";
+        }
         if (logits_tiles.empty() && has_q6_emb && !emb_scale.empty()) {
                 float unit = 0.0f;
                 for (int v = 0; v < (int)emb_scale.size() && v < vocab; ++v)
@@ -1973,7 +2027,7 @@ bool Model::read_tables() {
                         logits_tiles.push_back(std::move(m));
                 }
         }
-        if (!has_q8_emb && !has_i16_emb && !has_q6_emb) {
+        if (!has_q8_emb && !has_i16_emb && !has_q6_emb && !has_q4_emb) {
                 cerr << "mmcf: missing required tensors (no embedding)\n";
                 return false;
         }

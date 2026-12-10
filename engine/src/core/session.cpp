@@ -514,6 +514,20 @@ vector<float> Session::embedding(int token, bool exact_f32){
             const int16_t* e = m_.emb_i16_ptr();
             for (int i = 0; i < m_.dim; ++i)
                 x[i] = q((float)e[(size_t)token * m_.dim + i] * s);
+        } else if (m_.has_q4_emb) {
+            // q4 group-32 asymmetric tied embedding: nibbles + i16 scale + i16 min.
+            const int gsz = 32;
+            const int groups = m_.emb_q4_groups;
+            const float ps = m_.emb_q4_param_scale;
+            const uint8_t* p = m_.emb_q4_ptr() + (size_t)token * (m_.dim / 2);
+            const int16_t* sc = m_.emb_q4_scale_ptr() + (size_t)token * groups;
+            const int16_t* mn = m_.emb_q4_min_ptr() + (size_t)token * groups;
+            for (int i = 0; i < m_.dim; ++i) {
+                const int g = i / gsz;
+                const int qv = (i & 1) ? (p[i / 2] >> 4) : (p[i / 2] & 15);
+                const float v = (float)qv * ((float)sc[g] * ps) + (float)mn[g] * ps;
+                x[i] = q(v);
+            }
         } else if (m_.has_q6_emb) {
             // q6 row: 4-bit low plane, 2-bit high plane, both row-major.
             const float s = m_.emb_scale[token];

@@ -101,15 +101,18 @@ string swiglu_pair(int hidden, XFormat out, int hs) {
            "uniform sampler2D A;" + act + body;
 }
 
-string swiglu_2row(int hidden, XFormat out, int hs) {
+string swiglu_2row(int hidden, XFormat out, int hs, XFormat proj) {
     need_dim("swiglu_2row", hidden);
     const string H = to_string(hidden);
     const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
+    const bool f32_in = (proj == XFormat::F32);
+    const string rd = f32_in ? "x_f32" : "x_q24";
+    const string in_codec = f32_in ? x_codec_glsl(XFormat::F32) : string();
     string read =
         "float yat(int i){float x=float(i);"
         "vec4 ca=texture2D(A,vec2((x+0.5)/float(" + H + "),0.25));"
         "vec4 cb=texture2D(A,vec2((x+0.5)/float(" + H + "),0.75));"
-        "float a=x_q24(ca),b=x_q24(cb);"
+        "float a=" + rd + "(ca),b=" + rd + "(cb);"
         "return (a/(1.0+" + EXP("-a") + "))*b;}";
     string body;
     switch (out) {
@@ -126,7 +129,7 @@ string swiglu_2row(int hidden, XFormat out, int hs) {
         case XFormat::BF16:
             body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
                    "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
-            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD +
+            return head(XFormat::I16_2) + poly_src() + in_codec + x_codec_glsl(XFormat::BF16) + HD +
                    "uniform sampler2D A;" + read + body;
         case XFormat::I8_4:
             body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
@@ -142,7 +145,7 @@ string swiglu_2row(int hidden, XFormat out, int hs) {
             fprintf(stderr, "swiglu_2row: unsupported output format %s\n", x_format_name(out));
             abort();
     }
-    return head(XFormat::I16_2) + HD + "uniform sampler2D A;" + read + body;
+    return head(XFormat::I16_2) + poly_src() + in_codec + HD + "uniform sampler2D A;" + read + body;
 }
 
 // swiglu over the two rows of a buffer that holds **q16 pairs** (x_st2q): row 0
@@ -200,24 +203,27 @@ string swiglu_pair2row_2d(int hidden, XFormat out, int hs) {
     return head(XFormat::I16_2) + HD + rd + body;
 }
 
-string swiglu(int hidden, bool fused, XFormat out, int hs) {
+string swiglu(int hidden, bool fused, XFormat out, int hs, XFormat proj) {
     need_dim("swiglu", hidden);
     const string H = to_string(hidden);
     const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
+    const bool f32_in = (proj == XFormat::F32);
+    const string rd = f32_in ? "x_f32" : "x_q24";
+    const string in_codec = f32_in ? x_codec_glsl(XFormat::F32) : string();
     string read;
     if (fused) {
         read = "uniform sampler2D A;"
                "float yat(int i){float x=float(i);"
                "vec4 ca=texture2D(A,vec2((x+0.5)/float(" + to_string(2 * hidden) + "),0.5));"
                "vec4 cb=texture2D(A,vec2((x+0.5+float(" + H + "))/float(" + to_string(2 * hidden) + "),0.5));"
-               "float a=x_q24(ca),b=x_q24(cb);"
+               "float a=" + rd + "(ca),b=" + rd + "(cb);"
                "return (a/(1.0+" + EXP("-a") + "))*b;}";
     } else {
         read = "uniform sampler2D A,B;"
                "float yat(int i){float x=float(i);"
                "vec4 ca=texture2D(A,vec2((x+0.5)/float(" + H + "),0.5));"
                "vec4 cb=texture2D(B,vec2((x+0.5)/float(" + H + "),0.5));"
-               "float a=x_q24(ca),b=x_q24(cb);"
+               "float a=" + rd + "(ca),b=" + rd + "(cb);"
                "return (a/(1.0+" + EXP("-a") + "))*b;}";
     }
     string body;
@@ -225,11 +231,11 @@ string swiglu(int hidden, bool fused, XFormat out, int hs) {
         case XFormat::F32:
             body = "void main(){int i=int(gl_FragCoord.x);"
                    "gl_FragColor=x_f32enc(yat(i)" + HM + ");}";
-            return head(XFormat::I16_2) + x_codec_glsl(XFormat::F32) + HD + read + body;
+            return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) + HD + read + body;
         case XFormat::BF16:
             body = "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
                    "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}";
-            return head(XFormat::I16_2) + x_codec_glsl(XFormat::BF16) + HD + read + body;
+            return head(XFormat::I16_2) + poly_src() + in_codec + x_codec_glsl(XFormat::BF16) + HD + read + body;
         case XFormat::I8_4:
             body = "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
                    "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM + ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}";
@@ -244,7 +250,7 @@ string swiglu(int hidden, bool fused, XFormat out, int hs) {
             fprintf(stderr, "swiglu: unsupported output format %s\n", x_format_name(out));
             abort();
     }
-    return head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::BF16) + HD + read + body;
+    return head(XFormat::I16_2) + poly_src() + in_codec + x_codec_glsl(XFormat::BF16) + HD + read + body;
 }
 
 string rms_stats_split(int dim, XFormat residual) {

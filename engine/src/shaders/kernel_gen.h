@@ -74,12 +74,14 @@ enum class KFamily : uint8_t {
     Q4Pair,      // one row, two weight planes a fragment (the FFN gate)
     Q4PairSwiglu,   // two rows, gate(W1)/up(W2) + swiglu in one draw
     Q4AddPair,   // two rows, packed residual add
+    Q4PairLogits,  // two output rows a fragment, packed nibbles, q16 pair out
     // q4, the GL_RGBA4 weight view (Q4_FMT=rgba4, the default path).  A texel
     // is four 4-bit weights of one row, so a fragment's fetch is two texels an
     // eight-weight step and the sampler does the decode; the group scale plane
     // (P) and the store are the same as the packed families'.
     Q4Add4,      // one row, residual add, 4x4 view (RES unpacked)
     Q4AddPair4,  // two output rows a fragment, residual add, 4x4 view
+    Q4PairLogits4,  // two output rows a fragment, 4x4 view, q16 pair out
     Q4PairSwiglu4,  // two rows, gate(W1)/up(W2) folded + swiglu, 4x4 view
     Q4Row4,      // one row, projection store, 4x4 view
 };
@@ -204,6 +206,8 @@ KMatvec kg_q4_pair(int rows, int cols, XFormat act, bool q4_shift);
 KMatvec kg_q4_pair_swiglu(int rows, int cols, XFormat act, bool inl, int hs, bool q4_shift);
 KMatvec kg_q4_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool inl,
                        bool q4_shift);
+KMatvec kg_q4_pair_logits(int rows, int cols, XFormat act, bool inl, bool q4_shift);
+KMatvec kg_q4_pair_logits4(int rows, int cols, XFormat act, bool inl);
 
 // The emitted body.  An unsupported shape, codec, row expression or packing
 // returns an empty string -- the caller refuses that spec and keeps the

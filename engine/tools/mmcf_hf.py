@@ -2161,7 +2161,7 @@ def calibrate_encdec(model_dir, tok=None):
 
 
 def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit=None,
-                    q8_row=False, head_dedup=False, head_q6=False, enc_seq=64, tok=None):
+                    q8_row=False, head_dedup=False, head_q6=False, head_q4=False, enc_seq=64, tok=None):
     """Build the tensor list directly from an HF safetensors directory.
 
     Same list shape the legacy reader produces, so build() cannot tell them
@@ -2425,7 +2425,16 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         q = np.clip(np.rint(w / s), -127, 127).astype(np.int8)
         return q, float(s.max()), s[:, 0].astype(np.float32)
 
-    if head_q6:
+    if head_q4:
+        # A 4-bit group-32 asymmetric tied head: nibbles + i16 scale + i16 min
+        # packed in one contiguous T_EMB blob; logits are dedup views into it.
+        if scheme == 'i16':
+            raise SystemExit("--head-q4 is for q8/q4/t3 containers")
+        packed, s16, m16, ps, _groups = q4mat(np.asarray(m['emb'][:vocab], np.float32))
+        body = packed.tobytes() + s16.tobytes() + m16.tobytes()
+        T.append((T_EMB, DT_Q4, vocab, dim, 32, body, ps))
+        head_dedup = True
+    elif head_q6:
         # A 6-bit head: the embedding body is the two q6 planes and the logits
         # are rendered from them (dedup).  Only the q8/q4 containers use it; an
         # i16 container keeps i16 rows.

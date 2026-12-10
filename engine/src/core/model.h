@@ -31,6 +31,13 @@ public:
     // row-major.  The logits are rendered from these rows (dedup).
     vector<uint8_t> emb_q6_lo, emb_q6_hi;
     bool has_q6_emb = false;
+    // A 4-bit group-32 asymmetric tied head (dtype 4 on T_EMB): nibbles + i16
+    // scale + i16 min packed in one contiguous blob; logits are dedup views.
+    vector<uint8_t> emb_q4;
+    vector<int16_t> emb_q4_scale, emb_q4_min;
+    int emb_q4_groups = 0;
+    float emb_q4_param_scale = 1.0f;
+    bool has_q4_emb = false;
     vector<int16_t> emb_i16;
     vector<float> emb_scale;
     bool has_q8_emb = false, has_i16_emb = false;
@@ -42,6 +49,9 @@ public:
     const int8_t* emb_q8_ext = nullptr;
     const uint8_t* emb_q6_lo_ext = nullptr;
     const uint8_t* emb_q6_hi_ext = nullptr;
+    const uint8_t* emb_q4_ext = nullptr;
+    const int16_t* emb_q4_scale_ext = nullptr;
+    const int16_t* emb_q4_min_ext = nullptr;
     const int16_t* emb_i16_ext = nullptr;
     // Those bytes as one range, which release_map() keeps mapped: the upload
     // ends the mapping for every other tensor, and the host still reads here.
@@ -51,6 +61,9 @@ public:
     const int8_t* emb_q8_ptr() const { return emb_q8_ext ? emb_q8_ext : emb_q8.data(); }
     const uint8_t* emb_q6_lo_ptr() const { return emb_q6_lo_ext ? emb_q6_lo_ext : emb_q6_lo.data(); }
     const uint8_t* emb_q6_hi_ptr() const { return emb_q6_hi_ext ? emb_q6_hi_ext : emb_q6_hi.data(); }
+    const uint8_t* emb_q4_ptr() const { return emb_q4_ext ? emb_q4_ext : emb_q4.data(); }
+    const int16_t* emb_q4_scale_ptr() const { return emb_q4_scale_ext ? emb_q4_scale_ext : emb_q4_scale.data(); }
+    const int16_t* emb_q4_min_ptr() const { return emb_q4_min_ext ? emb_q4_min_ext : emb_q4_min.data(); }
     const int16_t* emb_i16_ptr() const { return emb_i16_ext ? emb_i16_ext : emb_i16.data(); }
 
     vector<Mat> qkv, wo, w13, w1, w3, w2, logits_tiles;

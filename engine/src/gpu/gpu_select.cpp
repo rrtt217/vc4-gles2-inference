@@ -577,14 +577,16 @@ GLuint GPU::x_swiglu_pair(int hidden, int hs){
 
 GLuint GPU::x_swiglu_2row(int hidden, int hs){
         return x_prog("xsw2_" + to_string(hidden) + "_" + x_format_name(ffn_fmt_) +
-                          (hs ? "_h" + to_string(hs) : ""),
-                      ::swiglu_2row(hidden, ffn_fmt_, hs));
+                          (hs ? "_h" + to_string(hs) : "") +
+                          (proj_fmt_ == XFormat::F32 ? "_pf32" : ""),
+                      ::swiglu_2row(hidden, ffn_fmt_, hs, proj_fmt_));
     }
 
 GLuint GPU::x_swiglu(int hidden, bool fused, int hs){
         return x_prog(string("xsw_") + (fused ? "f_" : "s_") + to_string(hidden) + "_" +
-                          x_format_name(ffn_fmt_) + (hs ? "_h" + to_string(hs) : ""),
-                      swiglu(hidden, fused, ffn_fmt_, hs));
+                          x_format_name(ffn_fmt_) + (hs ? "_h" + to_string(hs) : "") +
+                          (proj_fmt_ == XFormat::F32 ? "_pf32" : ""),
+                      swiglu(hidden, fused, ffn_fmt_, hs, proj_fmt_));
     }
 
 GLuint GPU::x_rms_split(){
@@ -836,6 +838,28 @@ GLuint GPU::x_top2(int rows, int chunk){
         return x_prog("xt2_" + to_string(rows) + "_" + to_string(chunk) + "_" +
                           x_format_name(proj_fmt_),
                       top2(rows, chunk, proj_fmt_));
+    }
+
+GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4){
+        const bool inl = q4_inline("w2");
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        uint64_t k = key64(0x5200007full, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return string(fmt4 ? "xi4pl4_" : "xi4pl_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(act_fmt_) +
+                       (inl ? "" : "_gen");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                KMatvec s = fmt4 ? kg_q4_pair_logits4(rows, cols, act_fmt_, inl)
+                                 : kg_q4_pair_logits(rows, cols, act_fmt_, inl, shift);
+                return mv_q4_gen(s, key);
+        });
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
@@ -1611,8 +1635,13 @@ void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
                 const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
-                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
+                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 &&
+                                tiles[0].type == WeightType::INT8;
                 for (const Mat& m : tiles) {
+                        if (m.type == WeightType::INT4) {
+                                x_i4_pair_logits(m.rows, m.cols, m.fmt4);
+                                continue;
+                        }
                         const bool wr = m.has_row_scale();
                         if (h2) x_rwkv_q8_pair_h2(m.rows, m.cols, wr);
                         else if (logits_r3_tile(m)) x_q8_triple_logits(m.rows, m.cols, wr);

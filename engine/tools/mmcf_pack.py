@@ -644,6 +644,9 @@ def main():
     ap.add_argument("--head-q6", action="store_true",
                     help="tied embedding stored as signed 6-bit (two planes) and "
                          "used as the logits matrix: --head-dedup plus 6-bit rows")
+    ap.add_argument("--head-q4", action="store_true",
+                    help="tied embedding stored as group-32 asymmetric 4-bit (nibbles + "
+                         "i16 scale + i16 min) and used as the logits matrix (dedup)")
     ap.add_argument("--head-dedup", action="store_true",
                     help="tied embedding: write no logits tiles and let the engine "
                          "render them from the embedding rows with their per-row "
@@ -678,9 +681,8 @@ def main():
     if os.path.isfile(args.src) and args.src.endswith((".pt", ".pth")):
         if args.q8_row_scale and args.quant != "q8":
             raise SystemExit("--q8-row-scale only applies to --quant q8")
-        if args.quant == "t3" and args.head_q6:
-            raise SystemExit("--head-q6 with --quant t3 is not supported; the "
-                             "embedding is q8 in a t3 container")
+        if args.head_q6 and args.head_q4:
+            raise SystemExit("--head-q6 and --head-q4 are mutually exclusive")
         if args.tok_unigram and args.tok_greedy:
             raise SystemExit("--tok-unigram and --tok-greedy are two segmentation "
                              "algorithms; pick one")
@@ -706,6 +708,7 @@ def main():
                                         q8_row=args.q8_row_scale,
                                         head_dedup=args.head_dedup,
                                         head_q6=args.head_q6,
+                                        head_q4=args.head_q4,
                                         enc_seq=args.enc_seq,
                                         tok=args.tok)
         if args.tok_unigram:
@@ -729,17 +732,15 @@ def main():
         _ntok = tok_entry_count(args.tok) if args.tok else 0
         if args.q8_row_scale and args.quant != "q8":
             raise SystemExit("--q8-row-scale only applies to --quant q8")
-        if args.quant == "t3" and args.head_q6:
-            # The head/embedding stays q8 either way; q6 would be the sixth
-            # combination and it is not written.
-            raise SystemExit("--head-q6 with --quant t3 is not supported; the "
-                             "embedding is q8 in a t3 container")
+        if args.head_q6 and args.head_q4:
+            raise SystemExit("--head-q6 and --head-q4 are mutually exclusive")
         meta, tensors = tensors_from_hf(args.src, args.quant, args.seq,
                                         rail_check=not args.no_rail_check,
                                         vocab_limit=_ntok or None,
                                         q8_row=args.q8_row_scale,
                                         head_dedup=args.head_dedup,
                                         head_q6=args.head_q6,
+                                        head_q4=args.head_q4,
                                         enc_seq=args.enc_seq,
                                         tok=args.tok)
         if args.tok_unigram:

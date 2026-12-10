@@ -253,10 +253,12 @@ struct Emit {
             case KFamily::Q4Pair:
             case KFamily::Q4PairSwiglu:
             case KFamily::Q4AddPair:
+            case KFamily::Q4PairLogits:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4Add4:
             case KFamily::Q4AddPair4:
+            case KFamily::Q4PairLogits4:
             case KFamily::Q4Row4:
             case KFamily::Q4FfnMulgate:
             case KFamily::Q4FfnMulgate4:
@@ -281,10 +283,12 @@ struct Emit {
             case KFamily::Q4Pair:
             case KFamily::Q4PairSwiglu:
             case KFamily::Q4AddPair:
+            case KFamily::Q4PairLogits:
             case KFamily::Q4Row:
             case KFamily::Q4Add:
             case KFamily::Q4Add4:
             case KFamily::Q4AddPair4:
+            case KFamily::Q4PairLogits4:
             case KFamily::Q4Row4:
             case KFamily::Q4FfnMulgate:
             case KFamily::Q4FfnMulgate4:
@@ -428,7 +432,9 @@ struct Emit {
             case KFamily::T3Pair:
             case KFamily::T3AddPair:
             case KFamily::Q4AddPair4:
-            case KFamily::Q4AddPair: return kAddPairAcc;
+            case KFamily::Q4PairLogits4:
+            case KFamily::Q4AddPair:
+            case KFamily::Q4PairLogits: return kAddPairAcc;
             case KFamily::Q4Pair: return kQ4PairAcc;
             case KFamily::Q4PairSwiglu: return kPairSwigluAcc;
             // nacc() is 0 for the unrolled gate, so the array is never read.
@@ -468,7 +474,9 @@ struct Emit {
             case KFamily::T3Pair:
             case KFamily::T3AddPair:
             case KFamily::Q4AddPair4:
+            case KFamily::Q4PairLogits4:
             case KFamily::Q4AddPair:
+            case KFamily::Q4PairLogits:
             case KFamily::Q4Pair: return 2;
             case KFamily::Q4PairSwiglu: return 4;
             // The flat gate keeps its temporaries and accumulators across the
@@ -1046,6 +1054,7 @@ struct Emit {
         switch (s.family) {
             case KFamily::Q4Row4:
             case KFamily::Q4AddPair4:
+            case KFamily::Q4PairLogits4:
             case KFamily::Q4PairSwiglu4:
                 return true;
             default:
@@ -1204,8 +1213,10 @@ struct Emit {
             case KFamily::Q4Add4: return body_q4_add4(k);
             case KFamily::Q4Pair: return body_q4_pair(k);
             case KFamily::Q4PairSwiglu: return body_q4_pair_swiglu(k);
-            case KFamily::Q4AddPair: return body_q4_add_pair(k);
+            case KFamily::Q4AddPair:
+            case KFamily::Q4PairLogits: return body_q4_add_pair(k);
             case KFamily::Q4AddPair4:
+            case KFamily::Q4PairLogits4:
                 return lean_q4_body() ? body_q4_add_pair4_lean(k) : body_q4_add_pair4(k);
             case KFamily::Q4PairSwiglu4:
                 return lean_q4_body() ? body_q4_pair_swiglu4_lean(k) : body_q4_pair_swiglu4(k);
@@ -1255,7 +1266,7 @@ struct Emit {
             }
             out += ";";
         }
-        if (s.family == KFamily::Q4AddPair4 || s.family == KFamily::Q4FfnMulgate4)
+        if (s.family == KFamily::Q4AddPair4 || s.family == KFamily::Q4PairLogits4 || s.family == KFamily::Q4FfnMulgate4)
             out += "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
                    ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");";
         if (s.family == KFamily::Q4Row4 || s.family == KFamily::Q4Add4)
@@ -1505,6 +1516,11 @@ struct Emit {
                        "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude() +
                        "float dot4(vec4 w0,vec4 xa,vec4 xb){" + q4_taps("w0") +
                        "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
+            case KFamily::Q4PairLogits:
+                return q4_head() + x_pair2_glsl(XFormat::I16_2) +
+                       "uniform sampler2D W,P,X;uniform float ps;" +
+                       "float dot4(vec4 w0,vec4 xa,vec4 xb){" + q4_taps("w0") +
+                       "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
             case KFamily::Q4Row:
                 return q4_head() + x_proj_glsl(s.out) +
                        "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude();
@@ -1519,6 +1535,9 @@ struct Emit {
             case KFamily::Q4AddPair4:
                 return q4_head() + x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
                        "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude();
+            case KFamily::Q4PairLogits4:
+                return q4_head() + x_pair2_glsl(XFormat::I16_2) +
+                       "uniform sampler2D W,P,X;uniform float ps;";
             case KFamily::Q4PairSwiglu4:
                 return q4_head() + hid_scale_def(s.hs) +
                        "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" +
@@ -1610,6 +1629,9 @@ struct Emit {
             case KFamily::Q4AddPair4:
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+            case KFamily::Q4PairLogits:
+            case KFamily::Q4PairLogits4:
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
             case KFamily::Q4PairSwiglu4:
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
@@ -1884,6 +1906,9 @@ struct Emit {
                 return "float res0=Y1Q(R,r0," + TX + ".0),res1=Y1Q(R,r1," + TX + ".0);"
                        "gl_FragColor=x_p2_stq(s0+res0,s1+res1);}";
             }
+            case KFamily::Q4PairLogits:
+            case KFamily::Q4PairLogits4:
+                return "gl_FragColor=x_p2_stq(s0,s1);}";
             case KFamily::Q4Add4: {
                 const string ST = (s.out == s.res) ? "YST1Q" : "xs1";
                 if (s.batched_y)
@@ -2033,6 +2058,8 @@ int kg_steps(const KMatvec& s) {
         case KFamily::Q4Add:
         case KFamily::Q4Add4:
         case KFamily::Q4AddPair4:
+        case KFamily::Q4PairLogits:
+        case KFamily::Q4PairLogits4:
             return (s.cols + 31) / 32;
         case KFamily::Q4PairSwiglu4:
             return s.cols / 8;
@@ -2317,6 +2344,14 @@ bool kg_supported_impl(const KMatvec& s) {
             // the 4x4 matrix compares all 25 of them, so a gate here would turn
             // a byte comparison into an omission.
             return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 2 &&
+                   s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.wrow &&
+                   !s.bias && s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q4PairLogits:
+            return s.weight == KWeightCodec::Q4 && s.strip == 1 && s.cols % 32 == 0 &&
+                   s.rows >= 1 && s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair &&
+                   !s.wrow && !s.bias && s.hs == 0 && s.xrow == "0.5";
+        case KFamily::Q4PairLogits4:
+            return s.weight == KWeightCodec::Q4 && s.cols % 32 == 0 && s.rows >= 1 &&
                    s.rows_per_frag == 2 && s.pack == KOutPack::Q16Pair && !s.wrow &&
                    !s.bias && s.hs == 0 && s.xrow == "0.5";
     }
@@ -2752,6 +2787,33 @@ KMatvec kg_q4_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of,
     s.out = of;
     s.inline_decode = inl;
     s.q4_shift = q4_shift;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q4_pair_logits(int rows, int cols, XFormat act, bool inl, bool q4_shift) {
+    KMatvec s;
+    s.family = KFamily::Q4PairLogits;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.inline_decode = inl;
+    s.q4_shift = q4_shift;
+    s.rows_per_frag = 2;
+    s.pack = KOutPack::Q16Pair;
+    return s;
+}
+
+KMatvec kg_q4_pair_logits4(int rows, int cols, XFormat act, bool inl) {
+    KMatvec s;
+    s.family = KFamily::Q4PairLogits4;
+    s.weight = KWeightCodec::Q4;
+    s.rows = rows;
+    s.cols = cols;
+    s.act = act;
+    s.inline_decode = inl;
     s.rows_per_frag = 2;
     s.pack = KOutPack::Q16Pair;
     return s;

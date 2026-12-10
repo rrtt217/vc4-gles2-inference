@@ -81,8 +81,8 @@ bool GPU::logits_pair_ok(const vector<Mat>& tiles) const{
 // embedding views with one scale a row -- cannot take the third lane, and the
 // switch stays off for them by construction rather than by default.
 bool GPU::logits_r3_tile(const Mat& m) const{
-        return logits_r3_on() && act_fmt_ == XFormat::I16_2 && m.cols % 4 == 0 &&
-               m.rows >= 3 && !m.has_row_scale();
+        return logits_r3_on() && m.type == WeightType::INT8 && act_fmt_ == XFormat::I16_2 &&
+               m.cols % 4 == 0 && m.rows >= 3 && !m.has_row_scale();
 }
 
 bool GPU::logits_r3_any(const vector<Mat>& tiles) const{
@@ -118,7 +118,8 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
             const bool h2 = !r3 && !env_zero("RWKV_H2") &&
-                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
+                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 &&
+                            tiles[0].type == WeightType::INT8;
             logits_h2_ = h2;
             if (h2) {
                 int tw2 = 0;
@@ -166,6 +167,19 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
             if (r3) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
             for (int i = 0; i < rows; ++i) {
                 const Mat& m = tiles[i];
+                if (m.type == WeightType::INT4) {
+                    GLuint p = x_i4_pair_logits(m.rows, m.cols, m.fmt4);
+                    bind_fbo(logits_target_.fbo);
+                    use_program(p);
+                    bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                    bind_tex(1, x); set_sampler(p, "X", 1);
+                    bind_tex(2, m.q4_param_tex); set_sampler(p, "P", 2);
+                    uniform1f(uloc(p, "ps"), m.q4_param_scale);
+                    setup_attrib(p);
+                    viewport(0, i, (m.rows + 1) / 2, 1);
+                    draw_tri();
+                    continue;
+                }
                 const bool wr = m.has_row_scale();
                 const bool t3 = logits_r3_tile(m);
                 GLuint p = t3 ? x_q8_triple_logits(m.rows, m.cols, wr)
