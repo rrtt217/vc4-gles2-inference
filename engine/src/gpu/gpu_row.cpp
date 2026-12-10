@@ -597,7 +597,8 @@ GLuint GPU::rmsnorm(GLuint x, GLuint w, Target& out){
     }
 
 GLuint GPU::act_sqrelu(GLuint x, Target& out){
-        GLuint p = x_prog("act_sqrelu_" + to_string(out.w), ::act_sqrelu(out.w));
+        GLuint p = x_prog("act_sqrelu_" + to_string(out.w) + "_" + x_format_name(act_fmt_),
+                          ::act_sqrelu(out.w, act_fmt_));
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, x); set_sampler(p, "X", 0);
         draw_row(p, out.w);

@@ -18,6 +18,7 @@
 // build: make -C engine probes/rwkv_probe  /  probes/rwkv_probe_pi
 // run:   ./rwkv_probe [gles2|es3]   (default es3: the MESA override RWKV_GPU asks)
 #include "shaders/shaders.h"
+#include "shaders/kernel_gen.h"
 #include "core/xformat.h"
 
 #include <EGL/egl.h>
@@ -33,6 +34,17 @@
 
 using std::string;
 using std::vector;
+
+static string matvec_q8(int rows, int cols, XFormat xf, bool wrow) {
+    KMatvec s = kg_q8_single_row(rows, cols, XFormat::I24_1, wrow);
+    s.act = xf; s.strip = 1;
+    return kg_matvec(s);
+}
+static string matvec_q8_add(int rows, int cols, XFormat act, XFormat res, bool wrow) {
+    KMatvec s = kg_q8_add(rows, cols, wrow);
+    s.act = act; s.res = res; s.out = res; s.strip = 1;
+    return kg_matvec(s);
+}
 
 bool gpu_q4_shift() { return false; }
 
@@ -194,27 +206,34 @@ static void test_const2d(int dim, int rows) {
     glDeleteTextures(1, &kt);
 }
 
-// A2. The shipped rwkv_lerp reads L as 2D: with xn=0, shift=1.0 the output is
-// exactly the lerp constant, so this names a wrong L row through the real kernel.
+// A2. The shipped rwkv_lerp reads L as 2D F32: with xn=0, shift=1.0 the output
+// is the lerp constant, so this names a wrong L row through the real kernel.
 static void test_lerp_const(int dim, int which, int nrows) {
-    vector<int> lraw((size_t)nrows*dim);
-    // raw q24 units: texture value = lraw/256 = lp*64 (the *64 convention), so
-    // lp = lraw/16384 in [0,1).  With xn=0, shift=1 the lerp output is lp, stored
-    // as raw lp*256 = lraw/64.
+    vector<float> lf((size_t)nrows * dim);
     for (int r = 0; r < nrows; ++r) for (int i = 0; i < dim; ++i)
-        lraw[(size_t)r*dim+i] = (int)((i*40503u + r*65537u) % 16384u);
-    GLuint lt = tex(dim, nrows, q24_bytes(lraw, dim, nrows));
-    vector<int> zero(dim, 0), one(dim, 65536); // xn=0, shift=1.0 (lerp reads XN/SH /256, stored *256 -> raw=1*65536)
-    GLuint xnt = tex(dim, 1, q24_bytes(zero, dim, 1));
-    GLuint sht = tex(dim, 1, q24_bytes(one, dim, 1));
-    GLuint p = prog(rwkv_lerp(dim, which, nrows)); if (!p) { printf("  lerp link fail\n"); ++failures; return; }
+        lf[(size_t)r * dim + i] = ((float)((i * 40503u + r * 65537u) % 16384u)) / 16384.0f;
+    GLuint lt = tex(dim, nrows, x_pack(lf, XFormat::F32));
+    vector<float> zero(dim, 0.0f), one(dim, 1.0f);
+    GLuint xnt = tex(dim, 1, x_pack(zero, XFormat::F32));
+    GLuint sht = tex(dim, 1, x_pack(one, XFormat::F32));
+    GLuint p = prog(rwkv_lerp(dim, which, nrows), true); if (!p) { printf("  lerp link fail\n"); ++failures; return; }
     out_begin(dim); glUseProgram(p);
     bind(p, "XN", 0, xnt); bind(p, "SH", 1, sht); bind(p, "L", 2, lt); tri(p);
-    vector<int> g = read_q24(dim);
-    vector<int> want(dim);
-    for (int i = 0; i < dim; ++i) want[i] = lraw[(size_t)which*dim+i] / 64; // lp*256 = lraw/64
-    char nm[64]; snprintf(nm, sizeof nm, "A2 rwkv_lerp(%d) which%d", dim, which);
-    report(nm, g, want, 1);   // +-1 is the q24 encode rounding; a wrong L row is >>1
+    const uint8_t* rb = out_end();
+    int bad = 0, first = -1;
+    float mx = 0.0f;
+    for (int i = 0; i < dim; ++i) {
+        float got = x_unpack(rb, i, XFormat::F32);
+        float want = lf[(size_t)which * dim + i];
+        float d = fabsf(got - want);
+        mx = std::max(mx, d);
+        if (d > 1e-6f) { ++bad; if (first < 0) first = i; }
+    }
+    printf("  %-34s %s bad=%d/%d max_err=%g",
+           ("A2 rwkv_lerp(" + std::to_string(dim) + ") which" + std::to_string(which)).c_str(),
+           bad ? "FAIL" : "PASS", bad, dim, mx);
+    if (bad) { printf("  first[%d]", first); ++failures; }
+    printf("\n");
     glDeleteProgram(p); glDeleteTextures(1,&lt); glDeleteTextures(1,&xnt); glDeleteTextures(1,&sht);
 }
 
@@ -250,20 +269,27 @@ static void test_i24(int dim, bool dither) {
     glDeleteProgram(p2); glDeleteTextures(1,&it);
 }
 
-// C. The shipped act_sqrelu vs a CPU f32 reference (I24_1 in and out).
+// C. The shipped act_sqrelu vs a CPU f32 reference (F32 in and out).
 static void test_sqrelu(int dim) {
-    vector<int> raw(dim);
-    for (int i = 0; i < dim; ++i) raw[i] = (int)lrintf(sinf(i*0.017f)*30.0f*256.0f);
-    GLuint it = tex(dim, 1, q24_bytes(raw, dim, 1));
-    GLuint p = prog(act_sqrelu(dim)); if (!p) { printf("  sqrelu link fail\n"); ++failures; return; }
+    vector<float> vf(dim);
+    for (int i = 0; i < dim; ++i) vf[i] = sinf(i * 0.017f) * 30.0f;
+    GLuint it = tex(dim, 1, x_pack(vf, XFormat::F32));
+    GLuint p = prog(act_sqrelu(dim, XFormat::F32), true); if (!p) { printf("  sqrelu link fail\n"); ++failures; return; }
     out_begin(dim); glUseProgram(p); bind(p,"X",0,it); tri(p);
-    vector<int> g = read_q24(dim);
-    vector<int> want(dim);
+    const uint8_t* rb = out_end();
+    int bad = 0, first = -1;
+    float mx = 0.0f;
     for (int i = 0; i < dim; ++i) {
-        float v = raw[i]/256.0f; float r = v > 0 ? v*v : 0.0f;
-        long q = lrintf(r*256.0f); want[i] = (int)std::max(-8388608L, std::min(8388607L, q));
+        float got = x_unpack(rb, i, XFormat::F32);
+        float r = vf[i] > 0.0f ? vf[i] : 0.0f;
+        float want = r * r;
+        float d = fabsf(got - want);
+        mx = std::max(mx, d);
+        if (d > 1e-4f) { ++bad; if (first < 0) first = i; }
     }
-    report("C act_sqrelu shipped", g, want, 1);
+    printf("  %-34s %s bad=%d/%d max_err=%g", "C act_sqrelu shipped", bad ? "FAIL" : "PASS", bad, dim, mx);
+    if (bad) { printf("  first[%d]", first); ++failures; }
+    printf("\n");
     glDeleteProgram(p); glDeleteTextures(1,&it);
 }
 

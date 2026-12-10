@@ -275,11 +275,11 @@ probes/conv_probe_pi: probes/conv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp
 probes/lnstats_probe: probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
 	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/lnstats_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
-probes/rwkv_probe: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
-	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
+probes/rwkv_probe: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(HEADERS)
+	$(CXX) $(ALL_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(LDLIBS)
 
-probes/rwkv_probe_pi: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
-	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
+probes/rwkv_probe_pi: probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
+	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/rwkv_probe.cpp $(SHADERLIB) $(SRC)/shaders/kernel_gen.cpp $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)
 
 probes/wrow_probe_pi: probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp | check-cross $(HEADERS)
 	$(CROSS_CXX) $(CROSS_CXXFLAGS) -I$(SRC) -o $@ probes/wrow_probe.cpp $(SHADERLIB) $(SRC)/core/xformat.cpp $(SRC)/core/common.cpp $(SRC)/core/switches.cpp $(CROSS_LDLIBS)

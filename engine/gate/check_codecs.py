@@ -46,10 +46,6 @@ REGISTRY = [
      "the exp poly's exponent-table trick, not a codec"),
     ("src/shaders/shaders_t3.cpp", r"uintBitsToFloat\(0x3F800000u",
      "the T3 weight decode's sign-magnitude bit-cast, not a stream"),
-    # Stream layouts not yet moved: these are the next slice, and they are
-    # named here so the debt is visible rather than silent.
-    ("src/shaders/shaders_rwkv.cpp", r"bcWr|uintBitsToFloat\(u\)|>>24|<<24",
-     "the RWKV state's bit-cast f32/bf16 (docs/rwkv7.md owns the state)"),
 ]
 
 # What a re-typed body looks like.  These are layout fingerprints, not common

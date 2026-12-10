@@ -713,6 +713,8 @@ struct Emit {
                    "vec4 xb=texture2D(X,vec2((float(2*" + Q + "+1)+0.5)/xw,ay));" +
                    acc("s", k) + "+=w.x*dA(xa)+w.y*dB(xa)+w.z*dA(xb)+w.w*dB(xb);";
         auto fetch = [&](const string& i) -> string {
+            if (s.act == XFormat::F32)
+                return "(x_f32(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)))*256.0)";
             if (s.act == XFormat::I24_1)
                 return "x_q24raw(texture2D(X,vec2((float(" + i + ")+0.5)/xw,ay)))";
             if (s.act == XFormat::I16_1)

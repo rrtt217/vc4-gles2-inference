@@ -151,15 +151,16 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 zero_rwkv_state();
                 // P6: the fused GPU layer loop is the default; RWKV_GPU=0
                 // restores the CPU serial loop (the numeric reference).
-                rwkv_gpu_ = rwkv_gpu_wanted();
-                // The bit-cast f32 WKV state needs ESSL 3.00; without it (or with
-                // RWKV_WKV_CPU=1) the recurrence falls back to the host f32 state.
+                if (rwkv_gpu_wanted() && !gpu_es3_ok()) {
+                    fprintf(stderr, "RWKV_GPU: driver offers no ESSL 3.00; falling back to CPU layer loop\n");
+                }
+                rwkv_gpu_ = rwkv_gpu_wanted() && gpu_es3_ok();
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();
+                gpu_.init_rwkv_formats(m_.dim);
                 if (rwkv_gpu_) gpu_.init_rwkv(m_);
-                if (rwkv_gpu_)
-                    fprintf(stderr, "formats: rwkv act %s res %s ffn %s | kv none (recurrent)\n",
-                            x_format_name(gpu_.act_fmt_), x_format_name(gpu_.res_fmt_),
-                            x_format_name(gpu_.ffn_fmt_));
+                fprintf(stderr, "formats: rwkv act %s res %s ffn %s proj %s | kv none (recurrent)\n",
+                        x_format_name(gpu_.act_fmt_), x_format_name(gpu_.res_fmt_),
+                        x_format_name(gpu_.ffn_fmt_), x_format_name(gpu_.proj_fmt_));
                 return;
         }
         // Both loops are correct for a hybrid model since 2026-11-12: the q8
@@ -829,6 +830,12 @@ static inline float rwkv_sigmoid(float z){
     return e / (1.0f + e);
 }
 
+static inline vector<float> add_f32(const vector<float>& a, const vector<float>& b){
+    vector<float> o(a.size());
+    for (size_t i = 0; i < a.size(); ++i) o[i] = a[i] + b[i];
+    return o;
+}
+
 vector<float> Session::rwkv_layernorm(const vector<float>& x, const float* wb, float eps){
         const int n = (int)x.size();
         double sum = 0.0;
@@ -861,6 +868,7 @@ vector<float> Session::rwkv_layernorm(const vector<float>& x, const float* wb, f
 // resolution, which multiplies the output before the kernel's own clamp -- so
 // it cannot be used here: this block's matvec outputs run to 90.
 vector<float> Session::rwkv_mv(const Mat& m, const vector<float>& x){
+        if (gpu_.act_fmt_ == XFormat::F32) return gpu_.matvec(m, x);
         float mx = 0.0f;
         for (float v : x) mx = std::max(mx, fabsf(v));
         int e = 0;
@@ -892,13 +900,17 @@ vector<vector<float>> Session::rwkv_mv_group_impl(const vector<const Mat*>& ms,
         for (size_t i = 0; i < ms.size(); ++i) {
                 const Mat& m = *ms[i];
                 const vector<float>& x = *xs[i];
+                views[i] = m;              // a view: borrowed bytes are not copied
+                rows[i].m = &views[i];
+                if (gpu_.act_fmt_ == XFormat::F32) {
+                        rows[i].x = xs[i];
+                        continue;
+                }
                 float mx = 0.0f;
                 for (float v : x) mx = std::max(mx, fabsf(v));
                 int e = 0;
                 frexpf(mx, &e);
                 const int k = e - 6;
-                views[i] = m;              // a view: borrowed bytes are not copied
-                rows[i].m = &views[i];
                 if (!(mx > 0.0f) || k <= 0) {
                         rows[i].x = xs[i];
                         continue;
@@ -1182,7 +1194,7 @@ vector<float> Session::forward_rwkv(int token){
             // O17-O19: gate, W_o, and the residual on the engine's grid.
             if (have_gate)
                 for (int i = 0; i < dim; ++i) y[i] *= g[i];
-            x = add_q16(x, rwkv_mv(m_.wo[l], y));
+            x = add_f32(x, rwkv_mv(m_.wo[l], y));
             // O20-O25: the channel mix.  attn_norm_2 has its own token shift,
             // one lerp vector, then key matvec -> relu^2 -> value matvec.
             vector<float> xn2 = rwkv_layernorm(x, m_.rwkv_att_norm_2.data() + (size_t)l * 2 * dim, eps);
@@ -1205,13 +1217,13 @@ vector<float> Session::forward_rwkv(int token){
                 vector<float> hb = rwkv_mv(m_.w1b[l], xk2);
                 for (float& z : ha) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
                 for (float& z : hb) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
-                cm_out = add_q16(rwkv_mv(m_.w2a[l], ha), rwkv_mv(m_.w2b[l], hb));
+                cm_out = add_f32(rwkv_mv(m_.w2a[l], ha), rwkv_mv(m_.w2b[l], hb));
             } else {
                 vector<float> h = rwkv_mv(m_.w1[l], xk2);
                 for (float& z : h) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
                 cm_out = rwkv_mv(m_.w2[l], h);
             }
-            x = add_q16(x, cm_out);
+            x = add_f32(x, cm_out);
             // RWKV_DUMP: the peaks the block has to keep inside its rails --
             // the recurrence's |S|max (f32 today, S-1), the residual (q16 rail
             // 128, R-1) and the relu^2 hidden (Q-1, the tensor closest to the
@@ -1491,7 +1503,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
             const GPU::MvBatch wo[1] = {{&m_.wo[l], &py}};
             vector<vector<vector<float>>> wo_out =
                 gpu_.matvec_batch_group(vector<GPU::MvBatch>(wo, wo + 1));
-            for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], wo_out[0][t]);
+            for (int t = 0; t < N; ++t) x[t] = add_f32(x[t], wo_out[0][t]);
             plap.mark("rwkv_pf_wo", l);
             // O20-O25: the channel mix, per-token norm and lerp, batched key.
             vector<vector<float>> xk2(N);
@@ -1530,7 +1542,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 const GPU::MvBatch vb[1] = {{&m_.w2b[l], &phb}};
                 vector<vector<vector<float>>> ca = gpu_.matvec_batch_group(vector<GPU::MvBatch>(va, va + 1));
                 vector<vector<vector<float>>> cb = gpu_.matvec_batch_group(vector<GPU::MvBatch>(vb, vb + 1));
-                for (int t = 0; t < N; ++t) cm_out[t] = add_q16(ca[0][t], cb[0][t]);
+                for (int t = 0; t < N; ++t) cm_out[t] = add_f32(ca[0][t], cb[0][t]);
             } else {
                 const GPU::MvBatch kk1[1] = {{&m_.w1[l], &pxk2}};
                 vector<vector<vector<float>>> h = gpu_.matvec_batch_group(vector<GPU::MvBatch>(kk1, kk1 + 1));
@@ -1543,7 +1555,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 const GPU::MvBatch w2g[1] = {{&m_.w2[l], &ph}};
                 cm_out = gpu_.matvec_batch_group(vector<GPU::MvBatch>(w2g, w2g + 1))[0];
             }
-            for (int t = 0; t < N; ++t) x[t] = add_q16(x[t], cm_out[t]);
+            for (int t = 0; t < N; ++t) x[t] = add_f32(x[t], cm_out[t]);
             plap.mark("rwkv_pf_cm_val", l, l + 1 < L);
             rwkv_state_.have_v_first = l == 0 ? true : rwkv_state_.have_v_first;
             if (rwkv_diag)

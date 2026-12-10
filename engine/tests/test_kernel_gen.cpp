@@ -636,7 +636,7 @@ static void matrix_q8_batch() {
             pinned += '\n';
         }
     const string h = sha256_hex(pinned);
-    const char* want = "da1a6f161010ec4fe80e1e05c4456e7e66db7e3e947caab2906e520aa5141695";
+    const char* want = "b4376ad496fde81cd9e164f11c6e5affe0f466cae1da62cbbfc9390246e570cc";
     if (h != want) {
         printf("Q8BATCHSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q8 batch matrix pin is stale: " + h);
