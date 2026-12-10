@@ -1208,14 +1208,13 @@ std::string mul2(int dim, XFormat out, XFormat af, XFormat bf, bool batched_y) {
         "uniform sampler2D A,B;" + string(batched_y ? "uniform float xh;" : "") + body;
 }
 
-// Squared ReLU on the I24 stream.  The formula is generic; the stream is fixed
-// because the RWKV block writes every activation in I24_1.  A caller with
-// another stream would take the format as a parameter, as act_swish does.
-std::string act_sqrelu(int dim) {
+// Squared ReLU on the caller's activation stream (default I24_1 for legacy
+// callers/digests; RWKV passes F32).
+std::string act_sqrelu(int dim, XFormat xf) {
     need_dim("act_sqrelu", dim);
-    const string D = to_string(dim);
-    return head(XFormat::I24_1) + poly_src() +
+    const string D = to_string(x_texels(dim, xf));
+    return head(xf) +
         "uniform sampler2D X;"
-        "void main(){int i=int(gl_FragCoord.x);float r=max(" + rd24("X", "i", D + ".0") + ",0.0);"
-        "gl_FragColor=x_q24enc(r*r);}";
+        "void main(){int i=int(gl_FragCoord.x);float r=max(X1(X,i," + D + ".0),0.0);"
+        "gl_FragColor=XST1(r*r);}";
 }

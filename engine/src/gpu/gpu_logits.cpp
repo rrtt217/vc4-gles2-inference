@@ -117,7 +117,8 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 r3 = r3 || t3;
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
-            const bool h2 = !r3 && act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2");
+            const bool h2 = !r3 && !env_zero("RWKV_H2") &&
+                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
             logits_h2_ = h2;
             if (h2) {
                 int tw2 = 0;
@@ -391,7 +392,8 @@ bool GPU::logits_argmax_ok(const vector<Mat>& tiles) const{
         // with any three-row tile in it has no GPU argmax; the caller falls back
         // to read_logits_full + max_element, which is what greedy already does.
         if (logits_r3_any(tiles)) return false;
-        if (act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2")) return false;
+        if (!env_zero("RWKV_H2") &&
+            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32) return false;
         return logits_pair_ok(tiles);
     }
 

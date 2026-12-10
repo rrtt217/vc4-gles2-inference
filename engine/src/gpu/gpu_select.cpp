@@ -1610,7 +1610,8 @@ GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
-                const bool h2 = act_fmt_ == XFormat::I24_1 && !env_zero("RWKV_H2") && !logits_r3_any(tiles);
+                const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
+                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
                 for (const Mat& m : tiles) {
                         const bool wr = m.has_row_scale();
                         if (h2) x_rwkv_q8_pair_h2(m.rows, m.cols, wr);

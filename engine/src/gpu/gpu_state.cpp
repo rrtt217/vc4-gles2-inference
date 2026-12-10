@@ -350,6 +350,7 @@ void GPU::reset_format_plan(){
         act_fmt_ = XFormat::I16_2;
         ffn_fmt_ = XFormat::I16_2;
         res_fmt_ = XFormat::I16_1;
+        proj_fmt_ = XFormat::I24_1;
     }
 
 void GPU::reset_targets(){
@@ -372,6 +373,7 @@ void GPU::reset_targets(){
         // braces, and logits_r3_ has always needed the same.
         logits_r3_ = false;
         logits_r3_w_ = 0;
+        logits_h2_ = false;
         candidate_target_ = Target();
         argmax_chunk_ = Target();
         argmax_group_ = Target();
@@ -506,12 +508,19 @@ void GPU::reset_targets(){
         rwkv_tmp_.clear();
         rwkv_state_.clear();
         rwkv_shift_.clear();
+        rwkv_const_.clear();
+        rwkv_in_tex_.clear();
+        rwkv_in_w_.clear();
         rwkv_vfirst_ = Target();
         rwkv_x0_ = Target();
         rwkv_mvrows_ = Target();
         rwkv_batch_in_ = Target();
         rwkv_batch_out_ = Target();
         rwkv_cur_ = 0;
+        rwkv_dim_ = 0;
+        rwkv_layers_ = 0;
+        rwkv_heads_ = 0;
+        rwkv_hs_ = 0;
         rwkv_have_vfirst_ = false;
         // target_for(rows) caches by row count and is filled lazily *during*
         // generation, so it is the one Target store that only exists after a

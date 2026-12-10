@@ -477,12 +477,14 @@ public:
                       const std::function<void(const char*)>* submark = nullptr);
 
     // RWKV-7 (Goose) fused GPU layer loop (docs/rwkv7.md).
-    // init_rwkv uploads the per-channel constant vectors (*64 into I24_1) and
+    // init_rwkv_formats sets the RWKV stream formats (F32 when ESSL 3.00 is
+    // available, I24_1/I16_1 fallback otherwise) for both GPU and CPU loops.
+    // init_rwkv additionally uploads the per-channel constant vectors (F32) and
     // allocates the per-head WKV state ping-pong, the token-shift rows and the
-    // scratch targets; it also switches the format plan to I24_1 activations /
-    // q16 residual.  rwkv_block runs one whole layer on textures and returns the
-    // new residual texel row; the only host read-back is the final residual once
-    // per token.  RWKV_GPU=1 selects it (Session::forward_gpu_rwkv).
+    // scratch targets.  rwkv_block runs one whole layer on textures and returns
+    // the new residual texel row; the only host read-back is the final residual
+    // once per token.  RWKV_GPU=1 selects it (Session::forward_gpu_rwkv).
+    void init_rwkv_formats(int dim);
     void init_rwkv(const Model& m);
     GLuint rwkv_block(int layer, const Model& m, GLuint residual, float* cpu_wkv_state = nullptr);
     // One host sync for a group of matvecs: each is drawn into its own row of one
@@ -536,7 +538,7 @@ public:
     // RWKV_WKV_CPU=1 mode, where the recurrence stays on the host.
     void upload_rwkv_state(const float* wkv, const float* shift_att, const float* shift_ffn);
     void download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn);
-    // Read the final q16 residual row back as floats (once per token).
+    // Read the final residual row back as floats (once per token).
     std::vector<float> rwkv_read_residual(GLuint tex);
 
     vector<float> logits_from(const vector<Mat>& tiles, GLuint x);
@@ -1107,7 +1109,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     std::vector<Target> rwkv_shift_;   // [layer*2 + (0 att, 1 ffn)], dim x 1
     std::vector<GLuint> rwkv_const_;   // per-layer constant textures (RwkvConst)
     Target rwkv_vfirst_;
-    // layer-0 input, *256 I24_1 (precise; the q16 grid would round it coarsely)
+    // layer-0 input, F32 bit-cast (precise; no fixed-point rounding on embeddings)
     Target rwkv_x0_;
     // The grouped matvecs' read-back block (matvec_rows) and their staging
     // textures, one slot per input so equal lengths cannot collide.
@@ -1130,9 +1132,6 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rwkv_h2_to_h1(GLuint src, Target& out);
     GLuint rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out);
     GLuint ln_affine(GLuint x, GLuint wb, Target& out);
-    GLuint ln_affine_p(GLuint x, GLuint wb, Target& out);
-    GLuint rwkv_first_add(GLuint x0, GLuint delta, Target& out);
-    GLuint rwkv_first_add_h2(GLuint x0, GLuint delta_h2, Target& out);
     GLuint rwkv_res_add(GLuint resid, GLuint delta, Target& out);
     GLuint rwkv_res_add_h2(GLuint resid, GLuint delta_h2, Target& out);
     GLuint rwkv_res_add2_h2(GLuint resid, GLuint a_h2, GLuint b_h2, Target& out);

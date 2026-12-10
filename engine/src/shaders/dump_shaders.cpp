@@ -439,28 +439,28 @@ vector<Case> cases() {
     c.kv.vstep = false;
     add_attn(v, "attn_kv8_nostep_unpaired", c);
 
-    // --- RWKV-7 (P6): the elementwise ops and the WKV7 recurrence.  dim 768,
-    // head_size 64, 12 heads (the 0.1B g1d shape).  The residual is q16 (I16_1).
-    add(v, "ln_stats_768_i16_1", [] { return rwkv_ln_stats(768, I16_1); });
-    add(v, "ln_stats_p_768", [] { return rwkv_ln_stats_p(768); });
-    add(v, "ln_norm_p_768", [] { return rwkv_ln_norm_p(768); });
-    add(v, "rwkv_first_add_768", [] { return rwkv_first_add(768); });
+    // --- RWKV-7 (P6 / F32 precision upgrade): elementwise ops, H=2 matvecs,
+    // and WKV7 recurrence.  dim 768, head_size 64, 12 heads (0.1B g1d shape).
+    add(v, "ln_stats_768_f32", [] { return rwkv_ln_stats(768, XFormat::F32); });
     add(v, "rwkv_res_add_768", [] { return rwkv_res_add(768); });
-    add(v, "ln_norm_768_i16_1", [] { return rwkv_ln_norm(768, I16_1); });
+    add(v, "rwkv_res_add_h2_768", [] { return rwkv_res_add_h2(768); });
+    add(v, "rwkv_res_add2_h2_768", [] { return rwkv_res_add2_h2(768); });
+    add(v, "ln_norm_768_f32", [] { return rwkv_ln_norm(768, XFormat::F32); });
     add(v, "rwkv_gn_stats_768_64", [] { return rwkv_gn_stats(768, 64); });
     add(v, "rwkv_gn_norm_768_64", [] { return rwkv_gn_norm(768, 64); });
     add(v, "rwkv_lerp_768_0", [] { return rwkv_lerp(768, 0, 6); });
     add(v, "rwkv_lerp_768_3", [] { return rwkv_lerp(768, 3, 6); });
     add(v, "rwkv_lerp_768_cm", [] { return rwkv_lerp(768, 0, 1); });
+    add(v, "rwkv_lerp6_768", [] { return rwkv_lerp6(768); });
     add(v, "rwkv_l2_stats_768_64", [] { return rwkv_l2_stats(768, 64); });
     add(v, "rwkv_l2_norm_768_64", [] { return rwkv_l2_norm(768, 64); });
     add(v, "rwkv_keydelta_768", [] { return rwkv_keydelta(768); });
     add(v, "rwkv_tanh_768", [] { return rwkv_tanh(768); });
-    add(v, "rwkv_sigmoid_768_bias16", [] { return rwkv_sigmoid(768, true, 16); });
+    add(v, "rwkv_sigmoid_768_bias1", [] { return rwkv_sigmoid(768, true, 1); });
     add(v, "rwkv_sigmoid_768_nobias1", [] { return rwkv_sigmoid(768, false, 1); });
     add(v, "rwkv_decay_768", [] { return rwkv_decay(768); });
     add(v, "rwkv_vres_768", [] { return rwkv_vres(768); });
-    add(v, "act_sqrelu_768", [] { return act_sqrelu(768); });
+    add(v, "act_sqrelu_768", [] { return act_sqrelu(768, XFormat::F32); });
     // post-norm block row passes.  512 is Marian's width; the kernels are
     // dim-parameterised, so one case each is what the digest covers.
     add(v, "ln_split_768_i16_1", [] { return ln_stats_split(768, I16_1); });
@@ -475,6 +475,8 @@ vector<Case> cases() {
     add(v, "rwkv_wkv_sa_12_64", [] { return rwkv_wkv_sa(12, 64); });
     add(v, "rwkv_wkv_update_12_64", [] { return rwkv_wkv_update(12, 64); });
     add(v, "rwkv_wkv_out_12_64", [] { return rwkv_wkv_out(12, 64); });
+    add(v, "rwkv_q8_h2_768x768", [] { return rwkv_q8_h2(768, 768, false, false, 0); });
+    add(v, "rwkv_q8_pair_h2_1536x768", [] { return rwkv_q8_pair_h2(1536, 768, false); });
     // RWKV_PREFILL_H2's batched kernel, the shape the 0.1B container asks for
     // (768 rows, 768 cols).  No wrow entry for the reason matvec_q8_batch has
     // none: the per-row scale plane is wrow_scale()'s own text, shared verbatim.
