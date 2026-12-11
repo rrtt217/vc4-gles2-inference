@@ -1642,6 +1642,10 @@ bool Model::read_tables() {
                 else if (kind == 0x15 && layer < (int)layers_w2.size()) layers_w2[layer] = m;
                 else if (kind == 0x17 && layer < (int)layers_conv_in.size()) layers_conv_in[layer] = m;
                 else if (kind == 0x19 && layer < (int)layers_conv_out.size()) layers_conv_out[layer] = m;
+                else if (kind == 0x20) {
+                        if (layer >= (int)logits_tiles.size()) logits_tiles.resize(layer + 1);
+                        logits_tiles[layer] = m;
+                }
                 // A q4 body is deferred to here, so every kind that can be a q4
                 // matrix needs a case in this chain as well as in the switch
                 // above.  Missing 0x3D/0x3E left the BiCross block's two

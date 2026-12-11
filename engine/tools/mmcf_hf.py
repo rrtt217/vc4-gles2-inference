@@ -2426,14 +2426,16 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         return q, float(s.max()), s[:, 0].astype(np.float32)
 
     if head_q4:
-        # A 4-bit group-32 asymmetric tied head: nibbles + i16 scale + i16 min
-        # packed in one contiguous T_EMB blob; logits are dedup views into it.
+        # A 4-bit group-32 asymmetric embedding/head: nibbles + i16 scale + i16
+        # min packed in one contiguous T_EMB blob.  Tied models dedup logits
+        # into it; untied models pack separate Q4 T_LOGITS tiles below.
         if scheme == 'i16':
             raise SystemExit("--head-q4 is for q8/q4/t3 containers")
         packed, s16, m16, ps, _groups = q4mat(np.asarray(m['emb'][:vocab], np.float32))
         body = packed.tobytes() + s16.tobytes() + m16.tobytes()
         T.append((T_EMB, DT_Q4, vocab, dim, 32, body, ps))
-        head_dedup = True
+        if not m.get('untied'):
+            head_dedup = True
     elif head_q6:
         # A 6-bit head: the embedding body is the two q6 planes and the logits
         # are rendered from them (dedup).  Only the q8/q4 containers use it; an
@@ -2654,7 +2656,16 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
     if not head_dedup:
         for i, st in enumerate(range(0, vocab, LOGITS_GRID)):
             w = m['wcls'][st:st + LOGITS_GRID]
-            if scheme != 'q4':
+            if head_q4:
+                packed, s16, mn, ps, groups = q4mat(np.asarray(w, np.float32))
+                base = T_LOGITS | (i << 8)
+                T.append((base, DT_Q4, int(w.shape[0]), int(w.shape[1]),
+                          32, packed.tobytes(), float(ps)))
+                T.append((base | (1 << 14), DT_I16, int(w.shape[0]), groups,
+                          0, s16.tobytes(), 0.0))
+                T.append((base | (2 << 14), DT_I16, int(w.shape[0]), groups,
+                          0, mn.tobytes(), 0.0))
+            elif scheme != 'q4':
                 mat(T_LOGITS, i, w)
             else:
                 q, sc = q8mat(np.asarray(w, np.float32))

@@ -118,21 +118,22 @@ double lean_worst_drift(int cols4, int K, int iters) {
 // the same texel.  The q4 group plane has no zero point, so this is the
 // coordinate half only.
 struct LeanQ4Note {
-    int cols, step, k, iters;
+    int cols, step, k, iters, per_texel;
     bool ok;
     string text;
 };
-LeanQ4Note g_lean_q4[16];
+LeanQ4Note g_lean_q4[32];
 int g_lean_q4_n = 0;
 
 // step: the columns one loop step covers (32 for the group families, 8 for the
 // flat gate); have_t: the step has an inner four-way loop (row/add pair) or is
 // flat (the gate).  X advances xadv texels and W wadv texels a step.
-double lean_q4_drift(int cols, int step, bool have_t, int K, int iters) {
+double lean_q4_drift(int cols, int step, bool have_t, int K, int iters, int per_texel = 2) {
     const int c4 = cols / 4;
-    const int axw = cols / 2;  // I16_2: two activations a texel
+    const int axw = cols / per_texel;  // 2 for I16_2, 1 for F32
     const int wadv = step / 4;
-    const int xadv = step / 2;
+    const int xadv = step / per_texel;
+    const int x_step = 8 / per_texel;
     const float itw = lean_literal(1.0 / c4);
     const float ix = lean_literal(1.0 / axw);
     const float wmul = lean_literal((double)wadv / c4);
@@ -156,11 +157,11 @@ double lean_q4_drift(int cols, int step, bool have_t, int K, int iters) {
                     const double d = std::fabs((double)em - (double)ship) * c4;
                     if (d > worst) worst = d;
                 }
-                // X: four texels a step; the shipped form is (float(ix)+0.5)/axw
-                for (int j = 0; j < 4; ++j) {
-                    const int idx = Q * xadv + (have_t ? t * 4 : 0) + j;
+                // X: x_step texels a step; the shipped form is (float(ix)+0.5)/axw
+                for (int j = 0; j < x_step; ++j) {
+                    const int idx = Q * xadv + (have_t ? t * x_step : 0) + j;
                     volatile float ship = ((float)idx + 0.5f) / (float)axw;
-                    volatile float em = xq + (float)((have_t ? t * 4 : 0) + j) * ix;
+                    volatile float em = xq + (float)((have_t ? t * x_step : 0) + j) * ix;
                     const double d = std::fabs((double)em - (double)ship) * axw;
                     if (d > worst) worst = d;
                 }
@@ -170,18 +171,19 @@ double lean_q4_drift(int cols, int step, bool have_t, int K, int iters) {
     return worst;
 }
 
-const LeanQ4Note& lean_note_q4(int cols, int step, bool have_t, int K, int iters) {
+const LeanQ4Note& lean_note_q4(int cols, int step, bool have_t, int K, int iters, int per_texel = 2) {
     for (int i = 0; i < g_lean_q4_n; ++i) {
         const LeanQ4Note& e = g_lean_q4[i];
-        if (e.cols == cols && e.step == step && e.k == K && e.iters == iters) return e;
+        if (e.cols == cols && e.step == step && e.k == K && e.iters == iters && e.per_texel == per_texel) return e;
     }
-    LeanQ4Note& e = g_lean_q4[g_lean_q4_n < 16 ? g_lean_q4_n++ : 15];
+    LeanQ4Note& e = g_lean_q4[g_lean_q4_n < 32 ? g_lean_q4_n++ : 31];
     e.cols = cols;
     e.step = step;
     e.k = K;
     e.iters = iters;
+    e.per_texel = per_texel;
     e.ok = true;
-    const double drift = lean_q4_drift(cols, step, have_t, K, iters);
+    const double drift = lean_q4_drift(cols, step, have_t, K, iters, per_texel);
     if (drift >= 0.5) {
         fprintf(stderr, "kernel_gen: the q4 lean coordinate drifts %.4f texel on a "
                         "%d-column body with K=%d (limit 0.5); refusing to emit it\n",
@@ -1050,7 +1052,8 @@ struct Emit {
     // digest table and the matrix pin do not move by default.  The group
     // plane has no zero point, so only the coordinate half exists here.
     bool lean_q4_body() const {
-        if (!s.q4_lean || s.act != XFormat::I16_2 || !s.inline_decode) return false;
+        if (!s.q4_lean || !s.inline_decode) return false;
+        if (s.act != XFormat::I16_2 && s.act != XFormat::F32) return false;
         switch (s.family) {
             case KFamily::Q4Row4:
             case KFamily::Q4AddPair4:
@@ -1064,18 +1067,32 @@ struct Emit {
     string q4_lean_decls() const {
         if (!lean_q4_body()) return string();
         const bool flat = s.family == KFamily::Q4PairSwiglu4;
-        const LeanQ4Note& note = lean_note_q4(s.cols, flat ? 8 : 32, !flat, K, steps() / K);
+        const int pt = x_per_texel(s.act);
+        const LeanQ4Note& note = lean_note_q4(s.cols, flat ? 8 : 32, !flat, K, steps() / K, pt);
         if (!note.ok) abort();  // the message is printed by lean_note_q4()
         string out = note.text;
         out += "float G=0.0;";
         out += "float q4ix=" + fnum(1.0 / x_texels(s.cols, s.act)) + ";";
         return out;
     }
-    // The four activation texels of one eight-column step, from the hoisted
-    // coordinate.  Identical dA/dB decode to q4_act's inline form.
+    // The activation texels of one eight-column step, from the hoisted
+    // coordinate.  I16_2 fetches four texels (two values each via dA/dB);
+    // F32 fetches eight texels (one float each via x_f32 * 256.0).
     string q4_lean_act(const char* idx, const char* row = "0.5") const {
         const string I = string(idx);
         const string R = string(row);
+        if (s.act == XFormat::F32) {
+            return "vec4 xa=vec4("
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+0)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+1)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+2)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+3)*q4ix," + R + "))))*256.0;"
+                   "vec4 xb=vec4("
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+4)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+5)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+6)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(" + I + "*8+7)*q4ix," + R + "))))*256.0;";
+        }
         return "vec4 t0=texture2D(X,vec2(xq+float(" + I + "*4+0)*q4ix," + R + "));"
                "vec4 t1=texture2D(X,vec2(xq+float(" + I + "*4+1)*q4ix," + R + "));"
                "vec4 t2=texture2D(X,vec2(xq+float(" + I + "*4+2)*q4ix," + R + "));"
@@ -1085,8 +1102,21 @@ struct Emit {
                "vec4 xa=vec4(a0,a1,a2,a3);vec4 xb=vec4(a4,a5,a6,a7);";
     }
     string q4_lean_act_at(const char* row = "0.5") const {
-        // The flat gate has no inner step loop: its four texels are j=0..3.
+        // The flat gate has no inner step loop: its texels are j=0..3 (I16_2)
+        // or j=0..7 (F32).
         const string R = string(row);
+        if (s.act == XFormat::F32) {
+            return "vec4 xa=vec4("
+                   "x_f32(texture2D(X,vec2(xq+float(0)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(1)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(2)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(3)*q4ix," + R + "))))*256.0;"
+                   "vec4 xb=vec4("
+                   "x_f32(texture2D(X,vec2(xq+float(4)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(5)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(6)*q4ix," + R + "))),"
+                   "x_f32(texture2D(X,vec2(xq+float(7)*q4ix," + R + "))))*256.0;";
+        }
         return "vec4 t0=texture2D(X,vec2(xq+float(0)*q4ix," + R + "));"
                "vec4 t1=texture2D(X,vec2(xq+float(1)*q4ix," + R + "));"
                "vec4 t2=texture2D(X,vec2(xq+float(2)*q4ix," + R + "));"
@@ -1098,8 +1128,7 @@ struct Emit {
     string body_q4_row4_lean(int k) const {
         const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
         const string GROUPS = to_string(steps());
-        const string c4 = to_string(s.cols / 4);
-        const string axw = to_string(x_texels(s.cols, s.act));
+        const double xadv = 32.0 / x_per_texel(s.act);
         const string DOT = "w0.x*xa.x+w0.y*xa.y+w0.z*xa.z+w0.w*xa.w+"
                            "w1.x*xb.x+w1.y*xb.y+w1.z*xb.z+w1.w*xb.w";
         return "float gq=" + GQ + ";"
@@ -1108,7 +1137,7 @@ struct Emit {
                "float sc=p.r*u+p.g*v,mn=x_i16raw(p.ba)*ps;"
                "float xsum=0.0,d=0.0;"
                "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
-               ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
+               ",xq=gq*" + fnum(xadv / x_texels(s.cols, s.act)) + "+" +
                fnum(0.5 / x_texels(s.cols, s.act)) + ";"
                "for(int t=0;t<4;t++){" + q4_lean_act("t", act_row()) +
                "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
@@ -1120,6 +1149,7 @@ struct Emit {
     string body_q4_add_pair4_lean(int k) const {
         const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
         const string GROUPS = to_string(steps());
+        const double xadv = 32.0 / x_per_texel(s.act);
         const auto D8 = [](const char* d, const char* w0, const char* w1) {
             const string a(w0), c(w1);
             return string(d) + "+=" + a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" +
@@ -1134,7 +1164,7 @@ struct Emit {
                "float ma=x_i16raw(pa.ba)*ps,mb=x_i16raw(pb.ba)*ps;"
                "float xsum=0.0,dota=0.0,dotb=0.0;"
                "float wq=gq*" + fnum(8.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
-               ",xq=gq*" + fnum(16.0 / x_texels(s.cols, s.act)) + "+" +
+               ",xq=gq*" + fnum(xadv / x_texels(s.cols, s.act)) + "+" +
                fnum(0.5 / x_texels(s.cols, s.act)) + ";"
                "for(int q=0;q<4;q++){" + q4_lean_act("q", act_row()) +
                "xsum+=xa.x+xa.y+xa.z+xa.w+xb.x+xb.y+xb.z+xb.w;"
@@ -1150,6 +1180,7 @@ struct Emit {
         const string Q = q(k);
         const string GQ = K == 1 ? string("G") : "(G+" + to_string(k) + ")";
         const string GROUPS = to_string((s.cols + 31) / 32);
+        const double xadv = 8.0 / x_per_texel(s.act);
         const auto DOT8 = [](const char* w0, const char* w1) {
             const string a(w0), b(w1);
             return a + ".x*xa.x+" + a + ".y*xa.y+" + a + ".z*xa.z+" + a + ".w*xa.w+" +
@@ -1157,7 +1188,7 @@ struct Emit {
         };
         return "float gq=" + GQ + ";"
                "float wq=gq*" + fnum(2.0 / (s.cols / 4)) + "+" + fnum(0.5 / (s.cols / 4)) +
-               ",xq=gq*" + fnum(4.0 / x_texels(s.cols, s.act)) + "+" +
+               ",xq=gq*" + fnum(xadv / x_texels(s.cols, s.act)) + "+" +
                fnum(0.5 / x_texels(s.cols, s.act)) + ";"
                "int g=" + Q + "/4;"
                "if(" + Q + "-g*4==0){"
