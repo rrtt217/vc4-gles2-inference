@@ -279,7 +279,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         const int rows_px = h2 ? 2 * (b1 - b) : (b1 - b);
                         int strip = std::min(strip_cap, cols_px);
                         if (needs_finish())
-                                strip = std::max(1, std::min(strip, strip_cap / rows_px));
+                                strip = std::max(1, std::min({strip, kDrawCap, strip_cap / rows_px}));
                         for (int x0 = 0; x0 < cols_px; x0 += std::max(1, strip)) {
                                 const int w = std::min(std::max(1, strip), cols_px - x0);
                                 viewport(x0, h2 ? 2 * yn : yn, w, rows_px);
