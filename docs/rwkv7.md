@@ -107,14 +107,23 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   `RWKV_PREFILL_CHECK=1` reports 0 diffs across all matrices/rows).  `gpu_ser`
   and `cpu_ser` agree to 1 q16 LSB of the logits head (`max|d|=0.003906`,
   `mean|d|=0.000016`).
-* The batched path needs the container's matrices to advertise `WStage::Batch`,
-  and its one-time probe compares the batched kernel with the serial matvec on
-  the first projection before any token is committed: past max|d| 1.0 it falls
-  back to the serial prefill for the whole session.  `RWKV_PREFILL_H2` (H=2
-  interleaved `x_f32enc`, 1 row per texel over a `(rows/2) x 2*bh` strip so VC4
-  2x2 quads run at full occupancy without q16 loss) is selected when
-  `act_fmt_ == XFormat::F32`; `RWKV_PREFILL_H2=0` falls back to the H=1
-  `x_q8_batch` body.
+* The batched path needs the container's matrices to advertise `WStage::Batch`
+  (`WeightType::INT8` and `WeightType::INT4`, including mixed `q4`+`q8r`
+  containers; see [`quantization.md`](quantization.md)), and its one-time probe
+  compares the batched kernel with the serial matvec on the first projection
+  before any token is committed: past max|d| 1.0 it falls back to the serial
+  prefill for the whole session.  `RWKV_PREFILL_H2` (H=2 interleaved
+  `x_f32enc`, 1 row per texel over a `(rows/2) x 2*bh` strip so VC4 2x2 quads
+  run at full occupancy without q16 loss) is selected for all-`INT8` groups when
+  `act_fmt_ == XFormat::F32`; `RWKV_PREFILL_H2=0` or any group containing an
+  `INT4` matrix uses the H=1 layout so `x_q8_batch` and `x_q4_batch`
+  (`Q4BatchRow` / `Q4BatchRow4`) write into the same staging target and single
+  read-back.  Measured 2026-12-11 on Xe (0.1B g1d, `data/ppl_test.txt`, 420
+  tokens, ~128-tok prompt): pure `q4` (`--head-q4`) prefills in 4.40 s vs
+  15.80 s serial (**3.59x**), PPL `10.7936` vs `10.7936` (0 diffs under
+  `RWKV_PREFILL_CHECK=1` across `rgba4`, `Q4_FMT=0`, and `RWKV_GPU=0`);
+  balanced mixed (`--quant-preset balanced --head-q4`) prefills in 3.18 s vs
+  13.50 s serial (**4.24x**), PPL `8.9419` vs `8.9419`.
 
 ### The 0.4B has three tiers, and they are not interchangeable
 

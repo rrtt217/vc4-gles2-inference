@@ -174,4 +174,74 @@ the 2026-10-31 engine, not a current expectation.
 
 Full numbers and caveats: [benchmarks.md](benchmarks.md#pi-zero-decode).
 
+## Mixed-precision packing
+
+Every weight matrix in an MMCF container carries its own dtype in the tensor
+table, and the engine plans per-layer / per-matrix shaders from those types
+directly.  `mmcf_pack.py` exposes per-layer and per-component precision rules
+via `--quant-rule` (parsed by the stdlib-only `engine/tools/mmcf_quant.py`):
+
+```sh
+# Transformer: q4 FFN, per-row q8 attention + first/last layers
+python3 engine/tools/mmcf_pack.py --in models/minimind3 --tok models/minimind3/minimind3.tok \
+  --out /tmp/minimind3.mix.mmcf --name minimind3 --template minimind3 --chat \
+  --quant-rule "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r" --verify
+
+# RWKV-7: q4 body + q4 head, per-row q8 LoRA branches + first/last layers
+python3 engine/tools/mmcf_pack.py --in <rwkv7.pth> --tok <g1d.tok> \
+  --out /tmp/rwkv7.mix.mmcf --name rwkv7 --template chatml --chat \
+  --quant-rule "default=q4,lora=q8r,layer:0=q8r,layer:-1=q8r" --head-q4 --verify
+```
+
+Rules are comma-separated `TARGET=PREC` clauses (repeatable; last match wins):
+
+- **Targets**: `default`/`all`, component groups (`attn`, `ffn`, `lora`, `enc`,
+  `cross`, `head`, `emb`, `logits`, `router`), individual matrices (`qkv`/`rkv`,
+  `wo`, `w1`, `w3`, `w13`, `w2`, `conv_in`, `conv_out`, `rwkv_{w,v,a,g}[1|2]`,
+  `enc_*`, `cross_*`, `bicross_*`), and layer selectors
+  `layer:<N>[..<M>][.<target>]` (negative indices count from the end, e.g.
+  `layer:-1`).
+- **Precisions**: `i16`, `q8`, `q8r` (per-row q8), `q4` (group-32, requires
+  `cols % 32 == 0`), `t3` (certified ternary); `head`/`emb` also accept `q6`.
+- **Auto-upgrade**: `--auto-q8-outliers <RATIO>` upgrades any `q4`/`q8` matrix
+  whose `max(row_max) / median(row_max)` exceeds `RATIO` to `q8r` (keeping
+  `w1`/`w3` paired so layers stay on Tier 2 `FfnFusedGate`).
+- **Architecture presets**: `--quant-preset light|balanced` expands to the
+  validated architecture-specific rule set (Dense/MoE/LFM2, RWKV-7, Marian v5);
+  explicit `--quant-rule` clauses can still override individual targets.
+- **Automatic sensitivity allocation**: `--quant-auto` (with optional
+  `--budget-mb <MiB>` or `--target-bpp <bits/param>`, defaulting to 35% of the
+  full `q4 -> q8r` delta) reuses the calibration forward pass's per-channel
+  activation RMS to rank each matrix (keeping `w1`/`w3` paired) by
+  activation-weighted relative Q4 MSE reduction per extra byte, greedily
+  upgrading the most sensitive units to `q8r` and printing the equivalent
+  `--quant-rule` string.
+- **Inspection**: `mmcf_dump.py <file>` prints a `precisions` summary line, and
+  `mmcf_dump.py <file> --mix` breaks down precisions per tensor kind and layer.
+
+### Recommended mixed-precision recipes (2026-12-11)
+
+Measured against `engine/data/ppl_test.txt` (`--verify` clean):
+
+- **Dense Transformer (light)**: `--quant-rule "default=q4,layer:0=q8r,layer:-1=q8r"`
+  — protects only the first and last layers (`MiniMind3`: 50.03 MiB vs 44.70 MiB
+  pure q4, PPL 330.30 -> 299.06).
+- **Dense Transformer (balanced)**: `--quant-rule "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r"`
+  — keeps `w1`/`w3`/`w2` at q4 in middle layers and upgrades attention + first/last
+  layers to `q8r` (`MiniMind3`: 53.88 MiB, PPL 330.30 -> 288.21, recovering 91.9%
+  of the q4 -> q8r gap at 43% of the size overhead; upgrading `w2` alone yields no
+  PPL gain).
+- **RWKV-7 (minimal)**: `--quant-rule "default=q4,lora=q8r" --head-q4`
+  — upgrades the 94 small low-rank LoRA matrices to `q8r` (`RWKV-7 0.1B`: 117.36 MiB
+  vs 115.33 MiB pure q4+q4head, +2.03 MiB, PPL 10.7936 -> 9.9348, recovering 38.7%
+  of the q4 -> q8r gap).
+- **RWKV-7 (balanced)**: `--quant-rule "default=q4,lora=q8r,attn=q8r,layer:0=q8r,layer:-1=q8r" --head-q4`
+  — keeps middle-layer ChannelMix (`w1`/`w2`) at q4 and upgrades TimeMix (`lora`,
+  `rkv`, `wo`) plus first/last layers to `q8r` (`RWKV-7 0.1B`: 131.02 MiB vs
+  148.05 MiB pure q8r+q4head, PPL 10.7936 -> 8.9419, recovering 83.5% of the
+  q4 -> q8r gap; TimeMix is significantly more quantization-sensitive than
+  ChannelMix).
+
+
+
 

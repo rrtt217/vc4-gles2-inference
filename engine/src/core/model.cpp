@@ -471,6 +471,21 @@ void Model::apply_q4_fmt(){
                                 want(conv_in_b[l]); want(conv_in_c[l]); want(conv_in_x[l]);
                                 want(conv_out[l]);
                         }
+                // RWKV-7: split_rwkv() runs before apply_q4_fmt() and slices qkv[l]
+                // into rwkv_r/k/v (which are what upload_weights() uploads), plus
+                // the low-rank branches.  Mark them too so Q4 RWKV matrices take
+                // the GL_RGBA4 + Q4_LEAN path rather than the packed view.
+                if ((int)rwkv_r.size() >= layers)
+                        for (int l = 0; l < layers; ++l) {
+                                want(rwkv_r[l]); want(rwkv_k[l]); want(rwkv_v[l]);
+                        }
+                for (auto* vec : {&rwkv_w1, &rwkv_w2, &rwkv_v1, &rwkv_v2,
+                                  &rwkv_a1, &rwkv_a2, &rwkv_g1, &rwkv_g2})
+                        for (auto& m : *vec) want(m);
+                // v5 encoder-decoder stacks and cross-attention projections.
+                for (auto* vec : {&u_enc_qkv, &u_enc_wo, &u_enc_w1, &u_enc_w2,
+                                  &u_cross_q, &u_cross_k, &u_cross_v, &u_cross_o})
+                        for (auto& m : *vec) want(m);
         }
         for (auto& t : logits_tiles) want(t);
         for (Mat* m : mark4) m->fmt4 = true;

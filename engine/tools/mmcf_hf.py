@@ -29,10 +29,14 @@ from mmcf_grid import LOGITS_GRID
 # They live in mmcf_format.py so the packer, the dump tool and the reader
 # name the same numbers (the K_ names below are the packer's spelling).
 from mmcf_format import (  # noqa: E402
+    KINDS,
     K_RWKV_A1, K_RWKV_A2, K_RWKV_ATT_NORM, K_RWKV_ATT_NORM_2, K_RWKV_BIAS,
     K_RWKV_CM_LERP, K_RWKV_G1, K_RWKV_G2, K_RWKV_LERP, K_RWKV_LN_X,
     K_RWKV_OUT_NORM, K_RWKV_SCALE, K_RWKV_TOK_NORM, K_RWKV_V1, K_RWKV_V2,
     K_RWKV_W1, K_RWKV_W2)
+from mmcf_quant import (  # noqa: E402
+    QuantPolicy, allocate_auto_budget, format_auto_rules,
+    parse_quant_rules, preset_rules, q4_to_q8r_delta_bytes)
 
 DT_F32, DT_I16, DT_Q8I8, DT_Q4, DT_Q6, DT_T3 = 0, 1, 3, 4, 6, 7
 T_EMB, T_EMB_SCALE, T_RMS_ATT, T_RMS_FFN, T_RMS_FINAL = 1, 2, 3, 4, 5
@@ -1547,7 +1551,7 @@ def residual_peaks_lfm2(m, seq=8):
     return peaks
 
 
-def rail_peaks_rwkv7(m, seq=8):
+def rail_peaks_rwkv7(m, seq=8, collect_act=False):
     """(residual peaks, channel-mix hidden peaks) for RWKV-7; final LN via m.
 
     Same calibration idea as rail_peaks(): three contiguous vocabulary runs
@@ -1576,6 +1580,17 @@ def rail_peaks_rwkv7(m, seq=8):
     hid = [0.0] * layers
     stp = [0.0] * layers
     fin = 0.0
+    act_sq = {}
+    act_n = {}
+
+    def _rec_act(tid, layer, arr):
+        if not collect_act:
+            return
+        a = np.asarray(arr, np.float32).reshape(-1, arr.shape[-1])
+        k = (tid, layer)
+        sq = (a * a).sum(axis=0)
+        act_sq[k] = sq if k not in act_sq else (act_sq[k] + sq)
+        act_n[k] = act_n.get(k, 0) + a.shape[0]
 
     def ln(x, wb):
         w, b = wb[:dim], wb[dim:]
@@ -1609,22 +1624,45 @@ def rail_peaks_rwkv7(m, seq=8):
             sx = xprev - xn
             xr, xw, xk, xv, xa, xg = [xn + sx * lp[i] for i in range(6)]
             mtx = m['rkv'][l]
+            if collect_act:
+                _rec_act(T_QKV, l, xr)
+                _rec_act(T_QKV, l, xk)
+                _rec_act(T_QKV, l, xv)
             r = xr @ mtx[0:dim].T
             k = xk @ mtx[dim:2 * dim].T
             v = xv @ mtx[2 * dim:3 * dim].T
             bias = m['bias'][l].reshape(3, dim)               # w0, a0, v0
             scale = m['scale'][l].reshape(3, dim)             # k_k, k_a, r_k
             wd, wu = m['lora']['w']
-            w = np.exp(-sig(np.tanh(xw @ wd[l].T) @ wu[l].T + bias[0]) / np.e ** 0.5)
+            w_mid = np.tanh(xw @ wd[l].T)
+            if collect_act:
+                _rec_act(K_RWKV_W1, l, xw)
+                _rec_act(K_RWKV_W2, l, w_mid)
+            w = np.exp(-sig(w_mid @ wu[l].T + bias[0]) / np.e ** 0.5)
             lv = m['lora']['v']
             if v_first is None:
                 v_first = v
             elif lv is not None and lv[0][l] is not None:
-                v = v + (v_first - v) * sig(xv @ lv[0][l].T @ lv[1][l].T + bias[2])
+                v_mid = xv @ lv[0][l].T
+                if collect_act:
+                    _rec_act(K_RWKV_V1, l, xv)
+                    _rec_act(K_RWKV_V2, l, v_mid)
+                v = v + (v_first - v) * sig(v_mid @ lv[1][l].T + bias[2])
             ad, au = m['lora']['a']
-            a = sig(xa @ ad[l].T @ au[l].T + bias[1])
+            a_mid = xa @ ad[l].T
+            if collect_act:
+                _rec_act(K_RWKV_A1, l, xa)
+                _rec_act(K_RWKV_A2, l, a_mid)
+            a = sig(a_mid @ au[l].T + bias[1])
             lg = m['lora']['g']
-            g = None if lg is None else sig(xg @ lg[0][l].T) @ lg[1][l].T
+            if lg is None:
+                g = None
+            else:
+                g_mid = sig(xg @ lg[0][l].T)
+                if collect_act:
+                    _rec_act(K_RWKV_G1, l, xg)
+                    _rec_act(K_RWKV_G2, l, g_mid)
+                g = g_mid @ lg[1][l].T
             kk = k * scale[0]
             k = k + (a - 1.0) * k * scale[1]
             kkn = kk.reshape(T, nh, hs)
@@ -1658,13 +1696,19 @@ def rail_peaks_rwkv7(m, seq=8):
             yy = yy + (rkh[:, :, None] * vw).reshape(T, dim)
             if g is not None:
                 yy = yy * g
+            if collect_act:
+                _rec_act(T_WO, l, yy)
             x = x + yy @ m['wo'][l].T
             res[l] = max(res[l], float(np.abs(x).max()))
             fn = ln(x, m['att_norm_2'][l])
             fprev = np.concatenate([sh_ffn[None], fn[:-1]], 0)
             xk2 = fn + (fprev - fn) * m['cm_lerp'][l]
+            if collect_act:
+                _rec_act(T_W1, l, xk2)
             h = np.maximum(xk2 @ m['cm_key'][l].T, 0.0) ** 2
             hid[l] = max(hid[l], float(np.abs(h).max()))
+            if collect_act:
+                _rec_act(T_W2, l, h)
             x = x + h @ m['cm_value'][l].T
             res[l] = max(res[l], float(np.abs(x).max()))
             if not np.isfinite(res[l] + hid[l] + stp[l]):
@@ -1677,6 +1721,9 @@ def rail_peaks_rwkv7(m, seq=8):
         fin = max(fin, float(np.abs(z).max()))
     m['state_peaks'] = stp
     m['final_ln_peak'] = fin
+    if collect_act:
+        m['act_rms'] = {k: np.sqrt(sq / max(act_n[k], 1)).astype(np.float32)
+                        for k, sq in act_sq.items()}
     return res, hid
 
 def _act_np(code, x):
@@ -1694,7 +1741,7 @@ def _act_np(code, x):
     raise SystemExit("activation code %r is not in key 23's set (1 silu, 2 gelu)" % (code,))
 
 
-def rail_peaks(m, seq=8):
+def rail_peaks(m, seq=8, collect_act=False):
     """(residual peaks, FFN hidden peaks) from a float32 forward pass.
 
     Two streams travel through the engine's q16 activation format (grid 1/256,
@@ -1714,7 +1761,7 @@ def rail_peaks(m, seq=8):
     model (LFM2), whose conv block has no such check yet.
     """
     if m.get('arch') == 'rwkv7':
-        return rail_peaks_rwkv7(m, seq)
+        return rail_peaks_rwkv7(m, seq, collect_act=collect_act)
     if m.get('layer_types'):
         return residual_peaks_lfm2(m, seq), None
     dim, hidden, layers = m['dim'], m['hidden'], m['layers']
@@ -1729,6 +1776,17 @@ def rail_peaks(m, seq=8):
     peaks = [0.0] * layers
     hpeaks = [0.0] * layers
     seq = max(1, min(seq, vocab))
+    act_sq = {}
+    act_n = {}
+
+    def _rec_act(tid, layer, arr):
+        if not collect_act:
+            return
+        a = np.asarray(arr, np.float32).reshape(-1, arr.shape[-1])
+        k = (tid, layer)
+        sq = (a * a).sum(axis=0)
+        act_sq[k] = sq if k not in act_sq else (act_sq[k] + sq)
+        act_n[k] = act_n.get(k, 0) + a.shape[0]
 
     def rotate(a, pos):          # a: (T, H, hd)
         # rotate_half pairs (i, i + hd/2); the interleaved convention pairs
@@ -1765,6 +1823,8 @@ def rail_peaks(m, seq=8):
             an = m['rms_att'][l]
             fn = m['rms_ffn'][l]
             h = x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * an
+            if collect_act:
+                _rec_act(T_QKV, l, h)
             q = (h @ m['wq'][l].T).reshape(T, heads, hd)
             k = (h @ m['wk'][l].T).reshape(T, kv, hd)
             v = (h @ m['wv'][l].T).reshape(T, kv, hd)
@@ -1781,8 +1841,15 @@ def rail_peaks(m, seq=8):
                     pr = np.exp(sc - sc.max())
                     pr /= pr.sum()
                     out[t, hh] = pr @ v[: t + 1, kh]
-            x1 = x + out.reshape(T, dim) @ m['wo'][l].T
+            out_flat = out.reshape(T, dim)
+            if collect_act:
+                _rec_act(T_WO, l, out_flat)
+            x1 = x + out_flat @ m['wo'][l].T
             h2 = x1 / np.sqrt((x1 * x1).mean(-1, keepdims=True) + eps) * fn
+            if collect_act:
+                _rec_act(T_W1, l, h2)
+                _rec_act(T_W3, l, h2)
+                _rec_act(T_W13, l, h2)
             if m.get('moe'):
                 # Top-1 with a normalised gate is exactly the selected expert's
                 # FFN (weight 1.0), so the router only has to pick the expert.
@@ -1795,6 +1862,8 @@ def rail_peaks(m, seq=8):
                     u = h2[t:t + 1] @ w3e.T
                     hh = (g / (1 + np.exp(-g))) * u
                     hpeaks[l] = max(hpeaks[l], float(np.abs(hh).max()))
+                    if collect_act:
+                        _rec_act(T_W2, l, hh)
                     x[t] = x1[t] + hh @ w2e.T
             else:
                 if m.get('bicross'):
@@ -1804,26 +1873,38 @@ def rail_peaks(m, seq=8):
                     # measured against a model that does not exist -- and this is
                     # the model whose residual is one value at one position.
                     b = m['bicross']
+                    if collect_act:
+                        _rec_act(T_BICROSS_Q, l, h2)
                     qq = h2 @ b['q'][l].T
                     q1, q2 = qq[..., :dim], qq[..., dim:]
                     a = _act_np(b['act1'], q1 * h2)
                     c = _act_np(b['act2'], q2 * h2)
-                    gate = np.concatenate([a, c], -1) @ b['gate'][l].T
+                    ac = np.concatenate([a, c], -1)
+                    if collect_act:
+                        _rec_act(T_BICROSS_GATE, l, ac)
+                    gate = ac @ b['gate'][l].T
                     u = h2 @ m['w1'][l].T
                     hh = gate * u
                     hpeaks[l] = max(hpeaks[l], float(np.abs(hh).max()))
+                    if collect_act:
+                        _rec_act(T_W2, l, hh)
                     x = x1 + hh @ m['w2'][l].T
                 else:
                     g = h2 @ m['w1'][l].T
                     u = h2 @ m['w3'][l].T
                     hh = (g / (1 + np.exp(-g))) * u
                     hpeaks[l] = max(hpeaks[l], float(np.abs(hh).max()))
+                    if collect_act:
+                        _rec_act(T_W2, l, hh)
                     x = x1 + hh @ m['w2'][l].T
             mx = float(np.abs(x).max())
             if not np.isfinite(mx):
                 raise SystemExit("residual calibration produced %s at layer %d; the "
                                  "check cannot vouch for this model" % (mx, l))
             peaks[l] = max(peaks[l], mx)
+    if collect_act:
+        m['act_rms'] = {k: np.sqrt(sq / max(act_n[k], 1)).astype(np.float32)
+                        for k, sq in act_sq.items()}
     return peaks, hpeaks
 
 
@@ -2160,8 +2241,170 @@ def calibrate_encdec(model_dir, tok=None):
     return res, hid, head
 
 
+def _q4_weighted_rel_err(w, act_rms=None):
+    """Activation-weighted (or weight-only) relative Frobenius error of group-32 q4."""
+    w = np.asarray(w, dtype=np.float32)
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if cols % 32 != 0:
+        return 1.0
+    groups = cols // 32
+    z = w.reshape(rows, groups, 32)
+    lo = z.min(axis=2, keepdims=True)
+    hi = z.max(axis=2, keepdims=True)
+    sc = (hi - lo) / 15.0
+    sc[sc == 0] = 1.0
+    q = np.clip(np.rint((z - lo) / sc), 0, 15).astype(np.float32)
+    flat_sc = sc[:, :, 0]
+    flat_lo = lo[:, :, 0]
+    ps = float(max(np.abs(flat_sc).max(), np.abs(flat_lo).max(), 1e-12) / 32767.0)
+    s16 = np.clip(np.rint(flat_sc / ps), -32767, 32767).astype(np.float32) * ps
+    m16 = np.clip(np.rint(flat_lo / ps), -32767, 32767).astype(np.float32) * ps
+    w_hat = (m16[:, :, None] + q * s16[:, :, None]).reshape(rows, cols)
+    diff = w - w_hat
+    if act_rms is not None and len(act_rms) == cols:
+        s = np.asarray(act_rms, dtype=np.float32)[None, :]
+        num = float(np.linalg.norm(diff * s))
+        den = float(np.linalg.norm(w * s))
+    else:
+        num = float(np.linalg.norm(diff))
+        den = float(np.linalg.norm(w))
+    return num / max(den, 1e-12)
+
+
+def _auto_quant_plan(m, split, layers, enc_layers, budget_mb=None, target_bpp=None):
+    """Build a data-driven q4/q8r plan ranked by activation-weighted error / byte."""
+    rwkv = m.get('arch') == 'rwkv7'
+    encdec = m.get('arch') == 'marian'
+    moe = m.get('moe')
+    ltypes = m.get('layer_types') or []
+    act_rms = m.get('act_rms') or {}
+
+    units = []
+    total_params = 0
+    total_opt_delta = 0
+
+    def add_unit(label, mats_with_keys, layer, n_l):
+        nonlocal total_params, total_opt_delta
+        # mats_with_keys: [(tid, w), ...]
+        keys = [(tid, layer) for tid, _ in mats_with_keys]
+        must_q8r = any(int(w.shape[1]) % 32 != 0 for _, w in mats_with_keys)
+        delta_bytes = sum(q4_to_q8r_delta_bytes(int(w.shape[0]), int(w.shape[1]))
+                          for _, w in mats_with_keys)
+        params = sum(int(w.shape[0]) * int(w.shape[1]) for _, w in mats_with_keys)
+        total_params += params
+        if must_q8r:
+            err = 1.0
+            err_sq_sum = 1.0
+        else:
+            total_opt_delta += delta_bytes
+            errs = [_q4_weighted_rel_err(w, act_rms.get((tid, layer)))
+                    for tid, w in mats_with_keys]
+            err_sq_sum = float(sum(e * e for e in errs))
+            err = float(np.sqrt(err_sq_sum / max(len(errs), 1)))
+        # Unit score: total relative MSE reduction per extra byte (summing e^2
+        # across paired matrices like w1+w3 keeps the ratio scale-invariant),
+        # with a mild 1.5x structural prior on first/last layers.
+        edge = 1.5 if (n_l > 1 and (layer == 0 or layer == n_l - 1)) else 1.0
+        score = edge * err_sq_sum / max(delta_bytes, 1)
+        units.append({
+            "label": label,
+            "keys": keys,
+            "err": err,
+            "delta_bytes": delta_bytes,
+            "must_q8r": must_q8r,
+            "score": score,
+        })
+
+    for l in range(layers):
+        if encdec:
+            qkv = np.concatenate([m['wq'][l], m['wk'][l], m['wv'][l]], axis=0)
+            add_unit("qkv.L%d" % l, [(T_QKV, qkv)], l, layers)
+            add_unit("wo.L%d" % l, [(T_WO, m['wo'][l])], l, layers)
+            add_unit("w1.L%d" % l, [(T_W1, m['w1'][l])], l, layers)
+            add_unit("w2.L%d" % l, [(T_W2, m['w2'][l])], l, layers)
+            add_unit("cross_q.L%d" % l, [(T_CROSS_Q, m['cross_q'][l])], l, layers)
+            add_unit("cross_k.L%d" % l, [(T_CROSS_K, m['cross_k'][l])], l, layers)
+            add_unit("cross_v.L%d" % l, [(T_CROSS_V, m['cross_v'][l])], l, layers)
+            add_unit("cross_o.L%d" % l, [(T_CROSS_O, m['cross_o'][l])], l, layers)
+            continue
+        if rwkv:
+            add_unit("rkv.L%d" % l, [(T_QKV, m['rkv'][l])], l, layers)
+            add_unit("wo.L%d" % l, [(T_WO, m['wo'][l])], l, layers)
+            add_unit("w1.L%d" % l, [(T_W1, m['cm_key'][l])], l, layers)
+            add_unit("w2.L%d" % l, [(T_W2, m['cm_value'][l])], l, layers)
+            for br, kd, ku in (('w', K_RWKV_W1, K_RWKV_W2),
+                               ('v', K_RWKV_V1, K_RWKV_V2),
+                               ('a', K_RWKV_A1, K_RWKV_A2),
+                               ('g', K_RWKV_G1, K_RWKV_G2)):
+                pair = m['lora'].get(br)
+                if pair is None or pair[0][l] is None:
+                    continue
+                add_unit("rwkv_%s1.L%d" % (br, l), [(kd, pair[0][l])], l, layers)
+                add_unit("rwkv_%s2.L%d" % (br, l), [(ku, pair[1][l])], l, layers)
+            continue
+        if ltypes and ltypes[l] == 'conv':
+            add_unit("conv_in.L%d" % l, [(T_CONV_IN, m['conv_in'][l])], l, layers)
+            add_unit("conv_out.L%d" % l, [(T_CONV_OUT, m['conv_out'][l])], l, layers)
+        else:
+            qkv = np.concatenate([m['wq'][l], m['wk'][l], m['wv'][l]], axis=0)
+            add_unit("qkv.L%d" % l, [(T_QKV, qkv)], l, layers)
+            add_unit("wo.L%d" % l, [(T_WO, m['wo'][l])], l, layers)
+        if moe:
+            # Experts share layer-level rules in mmcf_quant; aggregate all experts
+            # per layer so w1/w3 stay paired across experts.
+            w13_mats = ([(T_W1, m['expert_w1'][l][e]) for e in range(moe['n_experts'])]
+                        + [(T_W3, m['expert_w3'][l][e]) for e in range(moe['n_experts'])])
+            w2_mats = [(T_W2, m['expert_w2'][l][e]) for e in range(moe['n_experts'])]
+            add_unit("w1+w3.L%d" % l, w13_mats, l, layers)
+            add_unit("w2.L%d" % l, w2_mats, l, layers)
+        elif m.get('bicross'):
+            add_unit("w1.L%d" % l, [(T_W1, m['w1'][l])], l, layers)
+            add_unit("bicross_q.L%d" % l, [(T_BICROSS_Q, m['bicross']['q'][l])], l, layers)
+            add_unit("bicross_gate.L%d" % l, [(T_BICROSS_GATE, m['bicross']['gate'][l])], l, layers)
+            add_unit("w2.L%d" % l, [(T_W2, m['w2'][l])], l, layers)
+        else:
+            # Pair w1+w3 into one atomic unit so Tier 2 FfnFusedGate is preserved.
+            if split:
+                add_unit("w1+w3.L%d" % l, [(T_W1, m['w1'][l]), (T_W3, m['w3'][l])], l, layers)
+            else:
+                w13 = np.concatenate([m['w1'][l], m['w3'][l]], axis=0)
+                add_unit("w13.L%d" % l, [(T_W13, w13)], l, layers)
+            add_unit("w2.L%d" % l, [(T_W2, m['w2'][l])], l, layers)
+    if encdec:
+        for l in range(enc_layers):
+            add_unit("enc_qkv.L%d" % l, [(T_ENC_QKV, m['enc_qkv'][l])], l, enc_layers)
+            add_unit("enc_wo.L%d" % l, [(T_ENC_WO, m['enc_wo'][l])], l, enc_layers)
+            add_unit("enc_w1.L%d" % l, [(T_ENC_W1, m['enc_w1'][l])], l, enc_layers)
+            add_unit("enc_w2.L%d" % l, [(T_ENC_W2, m['enc_w2'][l])], l, enc_layers)
+
+    if budget_mb is not None:
+        budget_bytes = int(max(0.0, float(budget_mb)) * 1024 * 1024)
+        budget_desc = "+%.2f MiB budget" % float(budget_mb)
+    elif target_bpp is not None:
+        extra_bpp = max(0.0, float(target_bpp) - 5.0)
+        budget_bytes = int(extra_bpp / 8.0 * total_params)
+        budget_desc = "target %.2f bpp (+%.2f MiB)" % (
+            float(target_bpp), budget_bytes / (1024.0 * 1024.0))
+    else:
+        # Default balanced budget: ~35% of the full q4 -> q8r delta (~6.0 bpp).
+        budget_bytes = int(0.35 * total_opt_delta)
+        budget_desc = "default 35%% delta (+%.2f MiB)" % (budget_bytes / (1024.0 * 1024.0))
+
+    selected, used_bytes, chosen = allocate_auto_budget(units, budget_bytes)
+    rule_str = format_auto_rules(selected, KINDS, layers)
+    mode = "activation-weighted" if act_rms else "weight-only"
+    eff_bpp = 5.0 + (8.0 * used_bytes / max(total_params, 1))
+    print("quant auto (%s, %s): upgraded %d/%d unit(s) to q8r (+%.2f MiB, ~%.2f bpp)"
+          % (mode, budget_desc, len(chosen), len(units),
+             used_bytes / (1024.0 * 1024.0), eff_bpp))
+    print("quant auto rule: %s" % rule_str)
+    return rule_str
+
+
 def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit=None,
-                    q8_row=False, head_dedup=False, head_q6=False, head_q4=False, enc_seq=64, tok=None):
+                    q8_row=False, head_dedup=False, head_q6=False, head_q4=False, enc_seq=64, tok=None,
+                    quant_rules=None, auto_q8_outliers=0.0,
+                    quant_preset=None, quant_auto=False, budget_mb=None, target_bpp=None):
     """Build the tensor list directly from an HF safetensors directory.
 
     Same list shape the legacy reader produces, so build() cannot tell them
@@ -2337,7 +2580,7 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
                       "the residual and hidden rails are unchecked" % e)
                 res_peaks, hid_peaks = None, None
         else:
-            res_peaks, hid_peaks = rail_peaks(m)
+            res_peaks, hid_peaks = rail_peaks(m, collect_act=bool(quant_auto))
         if res_peaks is not None:
             meta['res_peaks'] = res_peaks
         # The per-layer RMSNorm weight vectors are read in kLnPairFmt (I16_2:
@@ -2397,6 +2640,47 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             else:
                 meta['logit_shift'] = min(5, max(0, int(
                     math.ceil(math.log2(peak / ACTIVATION_RAIL)))))
+    # Finalize mixed-precision policy after rail calibration (so --quant-auto
+    # can reuse activation RMS from the calibration forward pass).
+    if quant_auto and not rail_check and not encdec and not m.get('layer_types'):
+        rail_peaks(m, collect_act=True)
+    rule_specs = []
+    if quant_preset:
+        arch_kind = 'rwkv7' if rwkv else ('marian' if encdec else 'dense')
+        pspec = preset_rules(quant_preset, arch=arch_kind)
+        print("quant preset (%s, %s): %s" % (quant_preset, arch_kind, pspec))
+        rule_specs.append(pspec)
+    if quant_auto:
+        rule_specs.append(_auto_quant_plan(
+            m, split, layers, enc_layers, budget_mb=budget_mb, target_bpp=target_bpp))
+    if isinstance(quant_rules, QuantPolicy):
+        rule_specs.extend(r.raw for r in quant_rules.rules)
+    elif quant_rules:
+        rule_specs.extend(quant_rules)
+    policy = parse_quant_rules(rule_specs, default_scheme=scheme, default_q8_row=q8_row)
+    eff_scheme = policy.base_scheme
+    emb_rule, logits_rule = policy.resolve_head()
+    if emb_rule == 'q4' and not head_q4 and not head_q6:
+        head_q4 = True
+    elif emb_rule == 'q6' and not head_q6 and not head_q4:
+        head_q6 = True
+    if not rwkv and not encdec and not m.get('bicross'):
+        mismatched = []
+        for l in range(layers):
+            pw1, pw3, _ = policy.resolve_w13(l, layers)
+            if pw1 != pw3:
+                mismatched.append((l, pw1, pw3))
+        if mismatched:
+            if not split:
+                split = 1
+            sample = ", ".join("L%d(%s/%s)" % x for x in mismatched[:4])
+            if len(mismatched) > 4:
+                sample += ", ..."
+            print("warning: w1/w3 precision mismatch on %d layer(s) [%s]; "
+                  "using split_w13=1 (drops out of Tier 2 FfnFusedGate)"
+                  % (len(mismatched), sample))
+    meta['scheme'] = eff_scheme
+    meta['split'] = bool(split)
     T = []
 
     def f32(a):
@@ -2429,18 +2713,18 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         # A 4-bit group-32 asymmetric embedding/head: nibbles + i16 scale + i16
         # min packed in one contiguous T_EMB blob.  Tied models dedup logits
         # into it; untied models pack separate Q4 T_LOGITS tiles below.
-        if scheme == 'i16':
+        if eff_scheme == 'i16' and emb_rule is None:
             raise SystemExit("--head-q4 is for q8/q4/t3 containers")
         packed, s16, m16, ps, _groups = q4mat(np.asarray(m['emb'][:vocab], np.float32))
         body = packed.tobytes() + s16.tobytes() + m16.tobytes()
         T.append((T_EMB, DT_Q4, vocab, dim, 32, body, ps))
-        if not m.get('untied'):
+        if not m.get('untied') and (logits_rule is None or logits_rule == 'q4'):
             head_dedup = True
     elif head_q6:
         # A 6-bit head: the embedding body is the two q6 planes and the logits
         # are rendered from them (dedup).  Only the q8/q4 containers use it; an
         # i16 container keeps i16 rows.
-        if scheme == 'i16':
+        if eff_scheme == 'i16' and emb_rule is None:
             raise SystemExit("--head-q6 is for q8/q4 containers")
         lo = np.empty((vocab, dim // 2), np.uint8)
         hi = np.empty((vocab, dim // 4), np.uint8)
@@ -2451,7 +2735,7 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         T.append((T_EMB, DT_Q6, vocab, dim, 0, body, 0.0))
         T.append((T_EMB_SCALE, DT_F32, vocab, 1, 0, es.tobytes(), 0.0))
         head_dedup = True
-    elif scheme == 'i16':
+    elif emb_rule == 'i16' or (emb_rule is None and eff_scheme == 'i16'):
         er = np.empty((vocab, dim), np.int16)
         es = np.empty(vocab, np.float32)
         for i in range(vocab):
@@ -2461,8 +2745,9 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
     else:
         er = np.empty((vocab, dim), np.int8)
         es = np.empty(vocab, np.float32)
+        use_i16_q8 = (emb_rule == 'q8') or (emb_rule is None and eff_scheme == 'q8')
         for i in range(vocab):
-            if scheme == 'q8':
+            if use_i16_q8:
                 er[i], es[i] = q8_from_i16(m['emb'][i])
             else:
                 er[i], es[i] = q8mat(np.asarray(m['emb'][i], np.float32))
@@ -2501,23 +2786,41 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             T.append((T_Q_NORM, DT_F32, layers, head_dim, 0, f32(m['q_norm']), 0.0))
             T.append((T_K_NORM, DT_F32, layers, head_dim, 0, f32(m['k_norm']), 0.0))
 
-    def mat(tid, layer, w, aux=0):
+    mix_stats = {}
+    auto_upgraded = []
+
+    def row_outlier_ratio(w):
+        rm = np.abs(np.asarray(w, np.float32)).max(axis=1)
+        med = float(np.median(rm))
+        if med <= 1e-12:
+            return 0.0
+        return float(rm.max()) / med
+
+    def mat(tid, layer, w, aux=0, prec_override=None, allow_auto_upgrade=True):
         rows, cols = int(w.shape[0]), int(w.shape[1])
         base = tid | (layer << 8)
-        if scheme == 'i16':
+        prec = (prec_override if prec_override is not None
+                else policy.resolve(tid, layer, layers, enc_layers))
+        if allow_auto_upgrade and auto_q8_outliers and auto_q8_outliers > 0.0 and prec in ('q4', 'q8'):
+            ratio = row_outlier_ratio(w)
+            if ratio > auto_q8_outliers:
+                auto_upgraded.append((KINDS.get(tid & 0xFF, "0x%02x" % (tid & 0xFF)), layer, ratio))
+                prec = 'q8r'
+        n_before = len(T)
+        if prec == 'i16':
             q, s = i16_pair(w)
             T.append((base, DT_I16, rows, cols, 0, q.astype('<i2').tobytes(), float(s), aux))
-        elif scheme == 'q8' and q8_row:
+        elif prec == 'q8r':
             q, unit, srow = q8_per_row(w)
             T.append((base, DT_Q8I8, rows, cols, 0, q.tobytes(), float(unit), aux))
             # part 3 is the per-row plane: one f32 per output row, the row's
             # scale divided by the matrix unit the record already carries.
             T.append((base | (3 << 14), DT_F32, rows, 1, 0,
                       (srow / unit).astype('<f4').tobytes(), 0.0, aux))
-        elif scheme == 'q8':
+        elif prec == 'q8':
             q, s = q8_from_i16(w)
             T.append((base, DT_Q8I8, rows, cols, 0, q.tobytes(), float(s), aux))
-        elif scheme == 't3':
+        elif prec == 't3':
             # A 2-bit ternary body plus the per-row plane the q8 path already
             # uses (part 3), so the engine reads a t3 matrix with the same row
             # scale code it reads a --q8-row-scale one.
@@ -2525,7 +2828,13 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             T.append((base, DT_T3, rows, cols, 0, packed, float(unit), aux))
             T.append((base | (3 << 14), DT_F32, rows, 1, 0,
                       plane.astype('<f4').tobytes(), 0.0, aux))
-        else:
+        elif prec == 'q4':
+            if cols % 32 != 0:
+                kname = KINDS.get(tid & 0xFF, "0x%02x" % (tid & 0xFF))
+                raise SystemExit(
+                    "q4 requires cols %% 32 == 0, but %s layer %d has shape %dx%d "
+                    "(override it with e.g. --quant-rule %s=q8r)"
+                    % (kname, layer, rows, cols, kname))
             packed, s16, mn, ps, groups = q4mat(np.asarray(w, np.float32))
             # The record's group byte is the q4 group size for the body
             # (docs/checkpoint-container.md); it used to be written as 0.  The
@@ -2533,6 +2842,28 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             T.append((base, DT_Q4, rows, cols, 32, packed.tobytes(), float(ps), aux))
             T.append((base | (1 << 14), DT_I16, rows, groups, 0, s16.tobytes(), 0.0, aux))
             T.append((base | (2 << 14), DT_I16, rows, groups, 0, mn.tobytes(), 0.0, aux))
+        else:
+            raise SystemExit("unknown matrix precision %r" % prec)
+        added_bytes = sum(len(rec[5]) for rec in T[n_before:])
+        st = mix_stats.setdefault(prec, [0, 0])
+        st[0] += 1
+        st[1] += added_bytes
+
+    def mat_w1_w3_pair(layer, w1, w3, aux=0):
+        """Emit split w1/w3; keep them paired if auto_q8_outliers triggers on either."""
+        pw1, pw3, _ = policy.resolve_w13(layer, layers)
+        if (auto_q8_outliers and auto_q8_outliers > 0.0
+                and pw1 == pw3 and pw1 in ('q4', 'q8')):
+            r1 = row_outlier_ratio(w1)
+            r3 = row_outlier_ratio(w3)
+            if r1 > auto_q8_outliers or r3 > auto_q8_outliers:
+                auto_upgraded.append(("w1+w3", layer, max(r1, r3)))
+                pw1 = pw3 = 'q8r'
+                mat(T_W1, layer, w1, aux=aux, prec_override=pw1, allow_auto_upgrade=False)
+                mat(T_W3, layer, w3, aux=aux, prec_override=pw3, allow_auto_upgrade=False)
+                return
+        mat(T_W1, layer, w1, aux=aux, prec_override=pw1)
+        mat(T_W3, layer, w3, aux=aux, prec_override=pw3)
 
     ltypes = m.get('layer_types') or []
     for l in range(layers):
@@ -2585,25 +2916,30 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             # The router stays i16 in every container, q4 included: it is
             # 4x768 values and a route flip is not a rounding error, it is a
             # different FFN.  Top-1 with norm_topk_prob needs only the argmax.
-            q, s = i16_pair(m['router'][l])
-            T.append((T_ROUTER | (l << 8), DT_I16, moe['n_experts'], dim, 0,
-                      q.astype('<i2').tobytes(), float(s), 0))
+            rprec = policy.resolve_explicit(T_ROUTER, l, layers)
+            if rprec is None or rprec == 'i16':
+                q, s = i16_pair(m['router'][l])
+                T.append((T_ROUTER | (l << 8), DT_I16, moe['n_experts'], dim, 0,
+                          q.astype('<i2').tobytes(), float(s), 0))
+            else:
+                mat(T_ROUTER, l, m['router'][l], prec_override=rprec)
             for e in range(moe['n_experts']):
-                mat(T_W1, l, m['expert_w1'][l][e], aux=e)
-                mat(T_W3, l, m['expert_w3'][l][e], aux=e)
+                mat_w1_w3_pair(l, m['expert_w1'][l][e], m['expert_w3'][l][e], aux=e)
                 mat(T_W2, l, m['expert_w2'][l][e], aux=e)
         elif split:
             # A BiCrossGate block has no w3: its gate_proj is 2*dim -> hidden and
             # got its own kind.  `split` is still true (it is what the loader
             # requires for a w1/w2 pair), so the w3 write is what is skipped.
-            mat(T_W1, l, m['w1'][l])
             if m.get('bicross'):
+                mat(T_W1, l, m['w1'][l])
                 mat(T_BICROSS_Q, l, m['bicross']['q'][l])
                 mat(T_BICROSS_GATE, l, m['bicross']['gate'][l])
             else:
-                mat(T_W3, l, m['w3'][l])
+                mat_w1_w3_pair(l, m['w1'][l], m['w3'][l])
         else:
-            mat(T_W13, l, np.concatenate([m['w1'][l], m['w3'][l]], axis=0))
+            pw1, pw3, pw13 = policy.resolve_w13(l, layers)
+            mat(T_W13, l, np.concatenate([m['w1'][l], m['w3'][l]], axis=0),
+                prec_override=(pw13 if pw13 is not None else pw1))
         if not moe:
             mat(T_W2, l, m['w2'][l])
     if encdec:
@@ -2656,7 +2992,9 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
     if not head_dedup:
         for i, st in enumerate(range(0, vocab, LOGITS_GRID)):
             w = m['wcls'][st:st + LOGITS_GRID]
-            if head_q4:
+            if logits_rule is not None:
+                mat(T_LOGITS, i, w, prec_override=logits_rule, allow_auto_upgrade=False)
+            elif head_q4:
                 packed, s16, mn, ps, groups = q4mat(np.asarray(w, np.float32))
                 base = T_LOGITS | (i << 8)
                 T.append((base, DT_Q4, int(w.shape[0]), int(w.shape[1]),
@@ -2665,8 +3003,8 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
                           0, s16.tobytes(), 0.0))
                 T.append((base | (2 << 14), DT_I16, int(w.shape[0]), groups,
                           0, mn.tobytes(), 0.0))
-            elif scheme != 'q4':
-                mat(T_LOGITS, i, w)
+            elif eff_scheme != 'q4':
+                mat(T_LOGITS, i, w, prec_override=policy.default_prec, allow_auto_upgrade=False)
             else:
                 q, sc = q8mat(np.asarray(w, np.float32))
                 T.append((T_LOGITS | (i << 8), DT_Q8I8, int(w.shape[0]), int(w.shape[1]),
@@ -2679,6 +3017,17 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         for i, rec in enumerate(T):
             if (rec[0] & 0xFF) == T_LOGITS and (rec[0] >> 14) == 0:
                 T[i] = rec[:6] + (float(rec[6]) * mult,) + rec[7:]
+    meta['group'] = 32 if any(rec[1] == DT_Q4 for rec in T) else 0
+    if policy.is_active or auto_upgraded or len(mix_stats) > 1:
+        parts = ["%s=%d (%.2f MiB)" % (p, c, b / (1024.0 * 1024.0))
+                 for p, (c, b) in sorted(mix_stats.items())]
+        print("quant mix: %s" % (", ".join(parts) if parts else "none"))
+    if auto_upgraded:
+        sample = ", ".join("%s.L%d(%.1fx)" % x for x in auto_upgraded[:5])
+        if len(auto_upgraded) > 5:
+            sample += ", ..."
+        print("auto-q8-outliers (>%.1fx): upgraded %d matrix/pair(s) to q8r [%s]"
+              % (auto_q8_outliers, len(auto_upgraded), sample))
     return meta, T
 
 

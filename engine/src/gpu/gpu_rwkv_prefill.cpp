@@ -57,12 +57,16 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         size_t N = 0;
         int rows_max = 0, in_w = 0;
         bool all_batch = true;
+        bool all_q8 = true;
         for (const MvBatch& g : groups) {
-                // The batched kernel is q8 today.  prefill_batch_ok() asks the
-                // same table; this is the belt-and-braces arm: answer from the
-                // serial path per input rather than from a kernel that cannot
+                // Batched prefill supports every format advertising WStage::Batch
+                // (q8 and q4, including mixed groups).  prefill_batch_ok() asks
+                // the same table; this is the belt-and-braces arm: answer from
+                // the serial path per input rather than from a kernel that cannot
                 // decode the weights.
-                if (!wf_can(g.m->type, WStage::Batch)) all_batch = false;
+                if (!wf_can(g.m->type, WStage::Batch) || !wf_accepts(g.m->type, act_fmt_))
+                        all_batch = false;
+                if (g.m->type != WeightType::INT8) all_q8 = false;
                 N = std::max(N, g.xs->size());
                 rows_max = std::max(rows_max, g.m->rows);
                 for (const vector<float>* x : *g.xs)
@@ -99,7 +103,7 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
         // and stays correct, which is why this is a capability of the pair form
         // and not a fallback.
         static const bool h2_wanted = !env_zero("RWKV_PREFILL_H2");
-        const bool h2 = h2_wanted && rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
+        const bool h2 = h2_wanted && all_q8 && rwkv_dim_ > 0 && act_fmt_ == XFormat::F32;
         const int bh = (int)G * (int)N;
         const int pw = h2 ? (rows_max + 1) / 2 : rows_max;
         const int th = h2 ? 2 * bh : bh;
@@ -215,15 +219,33 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                 const vector<const vector<float>*>& xs = *groups[i].xs;
                 if (xs.empty()) continue;
                 const bool wrow = wf(m.type).wrow && wf_can(m.type, WStage::Batch) && m.has_row_scale();
-                const GLuint p = h2 ? x_rwkv_q8_batch_h2(m.rows, m.cols, wrow)
-                                    : x_q8_batch(m.rows, m.cols, wrow);
+                GLuint p = 0;
+                switch (m.type) {
+                    case WeightType::INT8:
+                        p = h2 ? x_rwkv_q8_batch_h2(m.rows, m.cols, wrow)
+                               : x_q8_batch(m.rows, m.cols, wrow);
+                        break;
+                    case WeightType::INT4:
+                        p = x_q4_batch(m.rows, m.cols, m.fmt4);
+                        break;
+                    case WeightType::INT16:
+                    case WeightType::INT6:
+                    case WeightType::T3:
+                        wf_no_kernel("matvec_batch_group", m.type);
+                }
                 bind_fbo(tout.fbo);
                 use_program(p);
                 bind_tex(0, m.tex);
                 set_sampler(p, "W", 0);
                 bind_tex(1, tin.tex);
                 set_sampler(p, "X", 1);
-                if (wrow) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+                if (m.type == WeightType::INT4) {
+                        bind_tex(2, m.q4_param_tex);
+                        set_sampler(p, "P", 2);
+                } else if (wrow) {
+                        bind_tex(3, m.row_scale_tex);
+                        set_sampler(p, "WS", 3);
+                }
                 // The kernel indexes its input row as (row + 0.5) / xh, i.e. in
                 // the *texture's* normalized space: both divisors are the
                 // texture's own dimensions, not the logical block.  They differ
@@ -235,7 +257,10 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                 // while a short prompt (one block size) looks clean.
                 uniform1f(uloc(p, "xh"), (float)tin.h);
                 uniform1f(uloc(p, "xw"), (float)tstride);
-                uniform1f(uloc(p, "ws"), m.scale);
+                if (m.type == WeightType::INT4)
+                        uniform1f(uloc(p, "ps"), m.q4_param_scale);
+                else
+                        uniform1f(uloc(p, "ws"), m.scale);
                 setup_attrib(p);
                 int b = 0;
                 while (b < (int)xs.size()) {
@@ -245,7 +270,10 @@ vector<vector<vector<float>>> GPU::matvec_batch_group(const vector<MvBatch>& gro
                         // The serial path's Mat view: the same matrix with its
                         // scale pre-multiplied by this group's 2^k.  A power of
                         // two, so the multiply the kernel does is exact.
-                        uniform1f(uloc(p, "ws"), k > 0 ? std::ldexp(m.scale, k) : m.scale);
+                        if (m.type == WeightType::INT4)
+                                uniform1f(uloc(p, "ps"), k > 0 ? std::ldexp(m.q4_param_scale, k) : m.q4_param_scale);
+                        else
+                                uniform1f(uloc(p, "ws"), k > 0 ? std::ldexp(m.scale, k) : m.scale);
                         const int yn = (int)i * (int)N + b;
                         const int cols_px = h2 ? (m.rows + 1) / 2 : m.rows;
                         const int rows_px = h2 ? 2 * (b1 - b) : (b1 - b);

@@ -37,6 +37,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("path")
     ap.add_argument("--tensors", action="store_true")
+    ap.add_argument("--mix", action="store_true",
+                    help="print per-component precision breakdown")
     ap.add_argument("--check", action="store_true")
     # The template text is what a model actually sees; printing only its length
     # is how a container ends up "using the right template" for months without
@@ -275,8 +277,62 @@ def main():
         print("rwkv lora   " + (" ".join("%s %d/%d" % (k, v[0], v[1])
                                           for k, v in sorted(pairs.items()))
                                 or "none"))
+    # Precision breakdown across weight matrices (and embedding).  Sidecar
+    # planes (part 1/2 for q4, part 3 for q8r/t3) are rolled into their body's
+    # precision so the summary reflects true on-disk weight precision.
+    row_scale_keys = {(t[0] & 0x3FFF, t[8]) for t in rows if (t[0] >> 14) == 3}
+    sidecar_bytes = {}
+    for t in rows:
+        part = t[0] >> 14
+        if part in (1, 2, 3):
+            k = (t[0] & 0x3FFF, t[8])
+            sidecar_bytes[k] = sidecar_bytes.get(k, 0) + t[5]
+    mat_kinds = PER_LAYER_KINDS | {0x01, 0x08, 0x20, 0x31, 0x32, 0x33, 0x34,
+                                   0x35, 0x36, 0x37, 0x38}
+    prec_totals = {}       # prec -> [count, unique_bytes]
+    prec_seen_blobs = {}   # prec -> set((off, blen))
+    comp_mix = {}          # kind_name -> {prec: [layers...]}
+    for tid, dt, rws, cls, off, blen, crc, scale, aux in rows:
+        if (tid >> 14) != 0:
+            continue
+        kind = tid & 0xFF
+        if kind not in mat_kinds or dt in (0, 5):  # skip f32 (e.g. conv_w) / blob
+            continue
+        base_key = (tid & 0x3FFF, aux)
+        if dt in (2, 3) and base_key in row_scale_keys:
+            pname = "q8r"
+        else:
+            pname = DTYPES.get(dt, str(dt))
+        st = prec_totals.setdefault(pname, [0, 0])
+        st[0] += 1
+        seen = prec_seen_blobs.setdefault(pname, set())
+        if (off, blen) not in seen:
+            seen.add((off, blen))
+            st[1] += blen + sidecar_bytes.get(base_key, 0)
+        kname = KINDS.get(kind, f"0x{kind:02x}")
+        layer = (tid >> 8) & 0x3F
+        comp_mix.setdefault(kname, {}).setdefault(pname, []).append(layer)
+    if prec_totals:
+        def _fmt_sz(b):
+            return f"{b / (1024 * 1024):.2f} MiB" if b >= 1024 * 1024 else f"{b / 1024:.1f} KiB"
+        parts = [f"{p}: {c} ({_fmt_sz(b)})" for p, (c, b) in sorted(prec_totals.items())]
+        print(f"precisions  {', '.join(parts)}")
     print(f"tensor data {total} B in {n} tensors, {len(raw) - total - table} B of headers/padding"
           + (f"; {n_alias} record(s) share another's blob" if n_alias else ""))
+    if args.mix and comp_mix:
+        print("mix by kind:")
+        for kname in sorted(comp_mix):
+            pdict = comp_mix[kname]
+            if len(pdict) == 1:
+                p, ls = next(iter(pdict.items()))
+                print(f"  {kname:18s} {p} ({len(ls)})")
+            else:
+                segs = []
+                for p, ls in sorted(pdict.items()):
+                    uniq = sorted(set(ls))
+                    lstr = ",".join(str(x) for x in uniq[:6]) + (",..." if len(uniq) > 6 else "")
+                    segs.append(f"{p}:{len(ls)}[L{lstr}]")
+                print(f"  {kname:18s} {' '.join(segs)}")
     if args.tensors:
         for tid, dt, rws, cls, off, blen, crc, scale, aux in rows:
             kind = tid & 0xFF

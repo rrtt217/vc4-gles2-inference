@@ -1009,6 +1009,18 @@ GLuint GPU::x_q8_batch(int rows, int cols, bool wrow){
         return x_prog(key, mv_gen_k1(kg_q8_batch(rows, cols, act_fmt_, proj_fmt_, wrow), key));
 }
 
+GLuint GPU::x_q4_batch(int rows, int cols, bool fmt4){
+        const bool inl = q4_inline("qkv");
+        const int strip = fmt4 ? 1 : mv_strip_k_for(needs_finish(), act_fmt_);
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        std::string key = std::string(fmt4 ? "xq4b4_" : "xq4b_") + std::to_string(rows) + "_" +
+                          std::to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                          x_format_name(proj_fmt_) + (inl ? "" : "_gen");
+        KMatvec s = kg_q4_batch(rows, cols, act_fmt_, proj_fmt_, fmt4, inl, shift);
+        s.strip = strip;
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
 static bool ffn_sw_inline() {
         static const bool v = !env_zero("FFN_SW_INLINE");
         return v;
@@ -1634,9 +1646,12 @@ GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
+                bool all_q8 = true;
+                for (const Mat& t : tiles) {
+                        if (t.type != WeightType::INT8) { all_q8 = false; break; }
+                }
                 const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
-                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 &&
-                                tiles[0].type == WeightType::INT8;
+                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_q8;
                 for (const Mat& m : tiles) {
                         if (m.type == WeightType::INT4) {
                                 x_i4_pair_logits(m.rows, m.cols, m.fmt4);

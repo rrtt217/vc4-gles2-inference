@@ -56,6 +56,7 @@ from mmcf_format import (MAGIC, REC_SIZE_V2, REC_SIZE_V3, HEADER_SIZE, TEMPLATE_
                          KEY_RWKV, KEY_LOGIT_SHIFT, KEY_ROPE_FACTORS,
                          RWKV_FLAG_GATE, pack_rwkv_meta, pack_rope_factors)
 from mmcf_hf import T_EMB, T_EMB_I16, T_LOGITS  # noqa: E402
+from mmcf_quant import VALID_PRESETS, parse_quant_rules  # noqa: E402
 
 # Tensor ids the extract left behind (2ca97cf); the values are the format's.
 T_TOKENIZER = 0x30
@@ -657,6 +658,23 @@ def main():
                          "rows span more than ~100:1")
     ap.add_argument("--quant", choices=["i16", "q8", "q4", "t3"], default="i16",
                     help="precision to build when --in is a HuggingFace directory (default i16)")
+    ap.add_argument("--quant-rule", action="append", default=[], metavar="SPEC",
+                    help="mixed-precision rules, comma-separated TARGET=PREC (repeatable, "
+                         "last match wins), e.g. 'default=q4,attn=q8r' or "
+                         "'default=q4,lora=q8r,layer:0=q8r,layer:-1=q8r'")
+    ap.add_argument("--quant-preset", choices=list(VALID_PRESETS), default=None,
+                    help="architecture-aware mixed-precision preset (light or balanced); "
+                         "explicit --quant-rule clauses override the preset")
+    ap.add_argument("--quant-auto", action="store_true",
+                    help="automatically assign q4/q8r per matrix using activation-weighted "
+                         "Q4 reconstruction sensitivity within --budget-mb / --target-bpp")
+    ap.add_argument("--budget-mb", type=float, default=None, metavar="MIB",
+                    help="with --quant-auto: extra MiB above pure q4 allowed for q8r upgrades")
+    ap.add_argument("--target-bpp", type=float, default=None, metavar="BPP",
+                    help="with --quant-auto: target average weight bits/param (5.0=q4, 8.0=q8r)")
+    ap.add_argument("--auto-q8-outliers", type=float, default=0.0, metavar="RATIO",
+                    help="upgrade any q4/q8 matrix whose max(row_max)/median(row_max) "
+                         "exceeds RATIO to per-row q8 (q8r); 0 disables (default)")
     ap.add_argument("--seq", type=int, default=512,
                     help="KV length to record for a HuggingFace source (default 512)")
     ap.add_argument("--verify", action="store_true")
@@ -672,6 +690,27 @@ def main():
     if args.template not in TEMPLATE_KINDS:
         raise SystemExit("unknown --template %r; known: %s"
                          % (args.template, ", ".join(sorted(TEMPLATE_KINDS))))
+    if args.auto_q8_outliers < 0.0:
+        raise SystemExit("--auto-q8-outliers must be >= 0")
+    if args.quant_preset and args.quant_auto:
+        raise SystemExit("--quant-preset and --quant-auto are mutually exclusive")
+    if (args.budget_mb is not None or args.target_bpp is not None) and not args.quant_auto:
+        raise SystemExit("--budget-mb and --target-bpp require --quant-auto")
+    if args.budget_mb is not None and args.target_bpp is not None:
+        raise SystemExit("--budget-mb and --target-bpp are mutually exclusive")
+    if args.budget_mb is not None and args.budget_mb < 0.0:
+        raise SystemExit("--budget-mb must be >= 0")
+    if args.target_bpp is not None and not (4.0 <= args.target_bpp <= 8.5):
+        raise SystemExit("--target-bpp must be between 4.0 and 8.5")
+    try:
+        quant_policy = parse_quant_rules(args.quant_rule, default_scheme=args.quant,
+                                         default_q8_row=args.q8_row_scale)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    _has_mix_mode = quant_policy.is_active or bool(args.quant_preset) or bool(args.quant_auto)
+    if quant_policy.is_active:
+        print("quant rules: %s (default %s)"
+              % (quant_policy.describe(), quant_policy.default_prec))
 
     # A torch zip the training script wrapped (`{"model", "cfg"}`): MiniYuanYuan
     # publishes that and nothing else, and it is not a HF directory, so it needs
@@ -679,7 +718,7 @@ def main():
     # call it an unknown magic.
     _pt = False
     if os.path.isfile(args.src) and args.src.endswith((".pt", ".pth")):
-        if args.q8_row_scale and args.quant != "q8":
+        if args.q8_row_scale and args.quant != "q8" and not _has_mix_mode:
             raise SystemExit("--q8-row-scale only applies to --quant q8")
         if args.head_q6 and args.head_q4:
             raise SystemExit("--head-q6 and --head-q4 are mutually exclusive")
@@ -688,7 +727,7 @@ def main():
                              "algorithms; pick one")
         if is_rwkv7_pth(args.src):
             print("source: %s (RWKV-7 .pth, quant %s, seq %d)"
-                  % (args.src, args.quant, args.seq))
+                  % (args.src, quant_policy.default_prec if quant_policy.is_active else args.quant, args.seq))
             _m = load_rwkv7_pth(args.src, seq=args.seq, tok_path=args.tok)
         else:
             import mmcf_bicross
@@ -710,7 +749,13 @@ def main():
                                         head_q6=args.head_q6,
                                         head_q4=args.head_q4,
                                         enc_seq=args.enc_seq,
-                                        tok=args.tok)
+                                        tok=args.tok,
+                                        quant_rules=quant_policy,
+                                        auto_q8_outliers=args.auto_q8_outliers,
+                                        quant_preset=args.quant_preset,
+                                        quant_auto=args.quant_auto,
+                                        budget_mb=args.budget_mb,
+                                        target_bpp=args.target_bpp)
         if args.tok_unigram:
             meta['tok_unigram'] = True
         if args.tok_greedy:
@@ -722,7 +767,8 @@ def main():
     elif os.path.isdir(args.src):
         # Straight from HuggingFace: no intermediate checkpoint, and the rope
         # comes from config.json rather than a flag.
-        print("source: %s (quant %s, seq %d)" % (args.src, args.quant, args.seq))
+        print("source: %s (quant %s, seq %d)"
+              % (args.src, quant_policy.default_prec if quant_policy.is_active else args.quant, args.seq))
         import json as _json
         _cfg = _json.load(open(os.path.join(args.src, "config.json")))
         _want = float(_cfg.get("rms_norm_eps") or 0.0)
@@ -730,7 +776,7 @@ def main():
             print("note: config says rms_norm_eps %g, the engine default is 1e-05; "
                   "pass --rms-eps %g to use the model's value" % (_want, _want))
         _ntok = tok_entry_count(args.tok) if args.tok else 0
-        if args.q8_row_scale and args.quant != "q8":
+        if args.q8_row_scale and args.quant != "q8" and not _has_mix_mode:
             raise SystemExit("--q8-row-scale only applies to --quant q8")
         if args.head_q6 and args.head_q4:
             raise SystemExit("--head-q6 and --head-q4 are mutually exclusive")
@@ -742,7 +788,13 @@ def main():
                                         head_q6=args.head_q6,
                                         head_q4=args.head_q4,
                                         enc_seq=args.enc_seq,
-                                        tok=args.tok)
+                                        tok=args.tok,
+                                        quant_rules=quant_policy,
+                                        auto_q8_outliers=args.auto_q8_outliers,
+                                        quant_preset=args.quant_preset,
+                                        quant_auto=args.quant_auto,
+                                        budget_mb=args.budget_mb,
+                                        target_bpp=args.target_bpp)
         if args.tok_unigram:
             meta['tok_unigram'] = True
         if args.tok_greedy:
@@ -761,10 +813,17 @@ def main():
     elif is_llama2c(args.src):
         # llama2.c fp32, also straight to a container; its rope is the llama2
         # layout by construction, so nothing has to be declared.
-        print("source: %s (llama2c, quant %s)" % (args.src, args.quant))
+        print("source: %s (llama2c, quant %s)"
+              % (args.src, quant_policy.default_prec if quant_policy.is_active else args.quant))
         _m = load_llama2c(args.src)
         meta, tensors = tensors_from_hf(args.src, args.quant, _m['seq'], m=_m,
-                                        rail_check=not args.no_rail_check)
+                                        rail_check=not args.no_rail_check,
+                                        quant_rules=quant_policy,
+                                        auto_q8_outliers=args.auto_q8_outliers,
+                                        quant_preset=args.quant_preset,
+                                        quant_auto=args.quant_auto,
+                                        budget_mb=args.budget_mb,
+                                        target_bpp=args.target_bpp)
     else:
         meta, tensors = parse_legacy(args.src)
         if not args.no_rail_check:
