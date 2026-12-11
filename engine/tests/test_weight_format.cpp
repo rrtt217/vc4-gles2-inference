@@ -59,11 +59,12 @@ void test_caps() {
     CHECK(!has(WeightType::INT16, WStage::FfnPair));
     CHECK(!has(WeightType::INT6, WStage::Add));
     CHECK(!has(WeightType::INT6, WStage::Batch));
-    // q4: FFN pair/fused and logits pair; no qkv pair kernel (runs serial).
+    // q4: FFN pair/fused, logits pair, and RWKV batched prefill; no qkv pair kernel (runs serial).
     CHECK(has(WeightType::INT4, WStage::FfnPair));
     CHECK(has(WeightType::INT4, WStage::FfnFusedGate));
     CHECK(!has(WeightType::INT4, WStage::QkvPair));
     CHECK(has(WeightType::INT4, WStage::LogitsPair));
+    CHECK(has(WeightType::INT4, WStage::Batch));
     // t3: qkv pair and its bespoke FFN pair; no logits pair.
     CHECK(has(WeightType::T3, WStage::QkvPair));
     CHECK(has(WeightType::T3, WStage::FfnPair));

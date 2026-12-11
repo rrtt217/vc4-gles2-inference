@@ -643,6 +643,7 @@ private:
     }
     GLuint x_q8(int rows, int cols, bool wrow = false);
     GLuint x_q8_batch(int rows, int cols, bool wrow);
+    GLuint x_q4_batch(int rows, int cols, bool fmt4 = false);
     GLuint x_q8_2d(int rows, int cols, bool wrow = false);
     GLuint x_i4_2d(int rows, int cols, bool fmt4 = false);
     GLuint x_i16_2d(int rows, int cols, XFormat proj);

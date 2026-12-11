@@ -57,6 +57,11 @@ enum class KFamily : uint8_t {
     // fragment (row r, input b) -- the RWKV chunked prefill and the
     // encoder-decoder cross projection.
     Q8BatchRow,
+    // q4 batch: Q4Row / Q4Row4 with the input row from gl_FragCoord.y and
+    // variable staging stride xw -- RWKV chunked prefill for q4 and mixed
+    // q4+q8 containers.
+    Q4BatchRow,
+    Q4BatchRow4,
     // t3
     T3Row,       // one row, 2-bit ternary weights, projection store
     T3Add,       // one row, 2-bit ternary weights, residual add
@@ -187,6 +192,8 @@ KMatvec kg_q8_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool wr
 KMatvec kg_i16_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj);
 KMatvec kg_q4_ffn_mulgate(int rows, int cols, XFormat act, XFormat proj, bool fmt4, bool q4_shift);
 KMatvec kg_q8_batch(int rows, int cols, XFormat act, XFormat proj, bool wrow);
+KMatvec kg_q4_batch(int rows, int cols, XFormat act, XFormat proj, bool fmt4, bool inl,
+                    bool q4_shift);
 
 KMatvec kg_i16_row(int rows, int cols, XFormat act, XFormat of);
 KMatvec kg_i16_add(int rows, int cols, XFormat act, XFormat res, XFormat of);

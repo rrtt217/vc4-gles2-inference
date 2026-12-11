@@ -1009,6 +1009,18 @@ GLuint GPU::x_q8_batch(int rows, int cols, bool wrow){
         return x_prog(key, mv_gen_k1(kg_q8_batch(rows, cols, act_fmt_, proj_fmt_, wrow), key));
 }
 
+GLuint GPU::x_q4_batch(int rows, int cols, bool fmt4){
+        const bool inl = q4_inline("qkv");
+        const int strip = fmt4 ? 1 : mv_strip_k_for(needs_finish(), act_fmt_);
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        std::string key = std::string(fmt4 ? "xq4b4_" : "xq4b_") + std::to_string(rows) + "_" +
+                          std::to_string(cols) + "_" + x_format_name(act_fmt_) + "_" +
+                          x_format_name(proj_fmt_) + (inl ? "" : "_gen");
+        KMatvec s = kg_q4_batch(rows, cols, act_fmt_, proj_fmt_, fmt4, inl, shift);
+        s.strip = strip;
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
 static bool ffn_sw_inline() {
         static const bool v = !env_zero("FFN_SW_INLINE");
         return v;

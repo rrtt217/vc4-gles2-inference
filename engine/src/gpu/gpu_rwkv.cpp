@@ -1223,10 +1223,14 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                         }
                 }
                 if (need_batch && wf_can(mat.type, WStage::Batch)) {
-                        const bool wrow = wf(mat.type).wrow && mat.has_row_scale();
-                        if (!env_zero("RWKV_PREFILL_H2") && act_fmt_ == XFormat::F32)
-                                x_rwkv_q8_batch_h2(mat.rows, mat.cols, wrow);
-                        else x_q8_batch(mat.rows, mat.cols, wrow);
+                        if (mat.type == WeightType::INT4) {
+                                x_q4_batch(mat.rows, mat.cols, mat.fmt4);
+                        } else {
+                                const bool wrow = wf(mat.type).wrow && mat.has_row_scale();
+                                if (!env_zero("RWKV_PREFILL_H2") && act_fmt_ == XFormat::F32)
+                                        x_rwkv_q8_batch_h2(mat.rows, mat.cols, wrow);
+                                x_q8_batch(mat.rows, mat.cols, wrow);
+                        }
                 }
         };
         if (need_decode) {

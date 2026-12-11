@@ -1597,9 +1597,10 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
 bool Session::prefill_batch_ok() const {
         static const bool on = !env_zero("RWKV_PREFILL");
         if (!on || !m_.is_rwkv()) return false;
-        // The batched kernel is the q8 one (matvec_q8_batch): a container whose
-        // matrices do not advertise WStage::Batch keeps the serial prefill
-        // rather than answering from a kernel that cannot decode its weights.
+        // Batched prefill supports every format that advertises WStage::Batch
+        // (q8 and q4, including mixed containers); a container with any other
+        // matrix format keeps the serial prefill rather than answering from a
+        // kernel that cannot decode its weights.
         // With RWKV_GPU=1, batched prefill runs on the host/matvec_batch path
         // and hands the resulting WKV + shift state over to the fused GPU loop
         // lazily on the first decode token (and back before a later turn).
