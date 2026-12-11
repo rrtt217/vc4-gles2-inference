@@ -174,4 +174,40 @@ the 2026-10-31 engine, not a current expectation.
 
 Full numbers and caveats: [benchmarks.md](benchmarks.md#pi-zero-decode).
 
+## Mixed-precision packing
+
+Every weight matrix in an MMCF container carries its own dtype in the tensor
+table, and the engine plans per-layer / per-matrix shaders from those types
+directly.  `mmcf_pack.py` exposes per-layer and per-component precision rules
+via `--quant-rule` (parsed by the stdlib-only `engine/tools/mmcf_quant.py`):
+
+```sh
+# Transformer: q4 FFN, per-row q8 attention + first/last layers
+python3 engine/tools/mmcf_pack.py --in models/minimind3 --tok models/minimind3/minimind3.tok \
+  --out /tmp/minimind3.mix.mmcf --name minimind3 --template minimind3 --chat \
+  --quant-rule "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r" --verify
+
+# RWKV-7: q4 body + q4 head, per-row q8 LoRA branches + first/last layers
+python3 engine/tools/mmcf_pack.py --in <rwkv7.pth> --tok <g1d.tok> \
+  --out /tmp/rwkv7.mix.mmcf --name rwkv7 --template chatml --chat \
+  --quant-rule "default=q4,lora=q8r,layer:0=q8r,layer:-1=q8r" --head-q4 --verify
+```
+
+Rules are comma-separated `TARGET=PREC` clauses (repeatable; last match wins):
+
+- **Targets**: `default`/`all`, component groups (`attn`, `ffn`, `lora`, `enc`,
+  `cross`, `head`, `emb`, `logits`, `router`), individual matrices (`qkv`/`rkv`,
+  `wo`, `w1`, `w3`, `w13`, `w2`, `conv_in`, `conv_out`, `rwkv_{w,v,a,g}[1|2]`,
+  `enc_*`, `cross_*`, `bicross_*`), and layer selectors
+  `layer:<N>[..<M>][.<target>]` (negative indices count from the end, e.g.
+  `layer:-1`).
+- **Precisions**: `i16`, `q8`, `q8r` (per-row q8), `q4` (group-32, requires
+  `cols % 32 == 0`), `t3` (certified ternary); `head`/`emb` also accept `q6`.
+- **Auto-upgrade**: `--auto-q8-outliers <RATIO>` upgrades any `q4`/`q8` matrix
+  whose `max(row_max) / median(row_max)` exceeds `RATIO` to `q8r` (keeping
+  `w1`/`w3` paired so layers stay on Tier 2 `FfnFusedGate`).
+- **Inspection**: `mmcf_dump.py <file>` prints a `precisions` summary line, and
+  `mmcf_dump.py <file> --mix` breaks down precisions per tensor kind and layer.
+
+
 

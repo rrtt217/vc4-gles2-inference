@@ -30,6 +30,7 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "engine/tools"))
 
 import mmcf_format as fmt  # noqa: E402
+import mmcf_quant as qrules  # noqa: E402
 
 
 def containers():
@@ -191,6 +192,58 @@ def check_cpp():
     return (not bad), bad
 
 
+def check_quant_rules():
+    """(ok, messages) unit-testing mmcf_quant.py (stdlib-only)."""
+    errs = []
+
+    def eq(label, got, want):
+        if got != want:
+            errs.append("quant_rules %s: got %r, want %r" % (label, got, want))
+
+    # Empty rules preserve legacy defaults.
+    p = qrules.parse_quant_rules([], default_scheme="q8", default_q8_row=True)
+    eq("empty.active", p.is_active, False)
+    eq("empty.qkv", p.resolve(0x10, 0, 12), "q8r")
+    eq("empty.head", p.resolve_head(), (None, None))
+
+    # Order-sensitive precedence + negative layer indexing + ranges.
+    p = qrules.parse_quant_rules(
+        ["default=q4,attn=q8r,layer:0=i16,layer:-1.ffn=q8r,layer:2..3.w2=q8"],
+        default_scheme="i16")
+    eq("mix.base", p.base_scheme, "q4")
+    eq("mix.L0.qkv", p.resolve(0x10, 0, 12), "i16")
+    eq("mix.L0.w1", p.resolve(0x12, 0, 12), "i16")
+    eq("mix.L1.qkv", p.resolve(0x10, 1, 12), "q8r")
+    eq("mix.L1.w1", p.resolve(0x12, 1, 12), "q4")
+    eq("mix.L2.w2", p.resolve(0x15, 2, 12), "q8")
+    eq("mix.L3.w2", p.resolve(0x15, 3, 12), "q8")
+    eq("mix.L4.w2", p.resolve(0x15, 4, 12), "q4")
+    eq("mix.L11.w1", p.resolve(0x12, 11, 12), "q8r")
+    eq("mix.L11.qkv", p.resolve(0x10, 11, 12), "q8r")
+    eq("mix.router.explicit", p.resolve_explicit(0x16, 0, 12), None)
+
+    # RWKV lora + head/logits rules + w1/w3 mismatch detection.
+    p2 = qrules.parse_quant_rules(
+        ["default=q4,lora=q8r,head=q4,logits=q8r,layer:0.w1=q8r,router=q8r"],
+        default_scheme="q4")
+    eq("rwkv.w1_lora", p2.resolve(0x24, 5, 12), "q8r")
+    eq("rwkv.g2_lora", p2.resolve(0x2B, 5, 12), "q8r")
+    eq("head.pair", p2.resolve_head(), ("q4", "q8r"))
+    eq("w13.L0", p2.resolve_w13(0, 12)[:2], ("q8r", "q4"))
+    eq("w13.L1", p2.resolve_w13(1, 12)[:2], ("q4", "q4"))
+    eq("router.explicit", p2.resolve_explicit(0x16, 0, 12), "q8r")
+
+    # Invalid rules must raise ValueError.
+    for bad_spec in ("bogus=q4", "attn=fp16", "layer:0.head=q4",
+                     "logits=q6", "layer:x=q4", "no_equals"):
+        try:
+            qrules.parse_quant_rules([bad_spec])
+            errs.append("quant_rules should reject %r" % bad_spec)
+        except ValueError:
+            pass
+    return (not errs), errs
+
+
 def main() -> int:
     bad = 0
     files = containers()
@@ -219,10 +272,15 @@ def main() -> int:
         print("FAIL  " + m)
     bad += 0 if ok else 1
 
+    ok, msgs = check_quant_rules()
+    for m in msgs:
+        print("FAIL  " + m)
+    bad += 0 if ok else 1
+
     if bad:
         return 1
-    print("mmcf format: ok (%d containers round-tripped, C++ constants agree)"
-          % len(files) if files else "mmcf format: ok (no store here; C++ constants agree)")
+    print("mmcf format: ok (%d containers round-tripped, C++ constants and quant rules agree)"
+          % len(files) if files else "mmcf format: ok (no store here; C++ constants and quant rules agree)")
     return 0
 
 
