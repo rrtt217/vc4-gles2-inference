@@ -209,5 +209,29 @@ Rules are comma-separated `TARGET=PREC` clauses (repeatable; last match wins):
 - **Inspection**: `mmcf_dump.py <file>` prints a `precisions` summary line, and
   `mmcf_dump.py <file> --mix` breaks down precisions per tensor kind and layer.
 
+### Recommended mixed-precision recipes (2026-12-11)
+
+Measured against `engine/data/ppl_test.txt` (`--verify` clean):
+
+- **Dense Transformer (light)**: `--quant-rule "default=q4,layer:0=q8r,layer:-1=q8r"`
+  — protects only the first and last layers (`MiniMind3`: 50.03 MiB vs 44.70 MiB
+  pure q4, PPL 330.30 -> 299.06).
+- **Dense Transformer (balanced)**: `--quant-rule "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r"`
+  — keeps `w1`/`w3`/`w2` at q4 in middle layers and upgrades attention + first/last
+  layers to `q8r` (`MiniMind3`: 53.88 MiB, PPL 330.30 -> 288.21, recovering 91.9%
+  of the q4 -> q8r gap at 43% of the size overhead; upgrading `w2` alone yields no
+  PPL gain).
+- **RWKV-7 (minimal)**: `--quant-rule "default=q4,lora=q8r" --head-q4`
+  — upgrades the 94 small low-rank LoRA matrices to `q8r` (`RWKV-7 0.1B`: 117.36 MiB
+  vs 115.33 MiB pure q4+q4head, +2.03 MiB, PPL 10.7936 -> 9.9348, recovering 38.7%
+  of the q4 -> q8r gap).
+- **RWKV-7 (balanced)**: `--quant-rule "default=q4,lora=q8r,attn=q8r,layer:0=q8r,layer:-1=q8r" --head-q4`
+  — keeps middle-layer ChannelMix (`w1`/`w2`) at q4 and upgrades TimeMix (`lora`,
+  `rkv`, `wo`) plus first/last layers to `q8r` (`RWKV-7 0.1B`: 131.02 MiB vs
+  148.05 MiB pure q8r+q4head, PPL 10.7936 -> 8.9419, recovering 83.5% of the
+  q4 -> q8r gap; TimeMix is significantly more quantization-sensitive than
+  ChannelMix).
+
+
 
 
