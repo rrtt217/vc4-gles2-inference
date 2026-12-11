@@ -473,6 +473,84 @@ void test_validate_catches_slot_hazard_and_format_plan() {
     CHECK(err.find("reads and writes same slot") != std::string::npos);
 }
 
+void test_mixed_precision_plans_and_q4_fmt() {
+    // 1. Cross-layer mixed precision (chunked): L0 & L2 Q8, L1 Q4;
+    //    each layer independently gets its own Tier 2 fused gate path.
+    {
+        Model m = make_chunked_model(3, 64, 128, 64, WeightType::INT8);
+        m.qkv[1].type = WeightType::INT4;
+        m.wo[1].type = WeightType::INT4;
+        m.w1a[1].type = WeightType::INT4;
+        m.w3a[1].type = WeightType::INT4;
+        m.w2a[1].type = WeightType::INT4;
+        m.w1b[1].type = WeightType::INT4;
+        m.w3b[1].type = WeightType::INT4;
+        m.w2b[1].type = WeightType::INT4;
+
+        ExecCaps caps;
+        ExecPlan p = build_exec_plan(m, caps);
+        assert_no_slot_hazard(p);
+        const ExecOp* f0 = find_op(p, 0, ExecOpKind::FfnSplitChunked);
+        const ExecOp* f1 = find_op(p, 1, ExecOpKind::FfnSplitChunked);
+        const ExecOp* f2 = find_op(p, 2, ExecOpKind::FfnSplitChunked);
+        CHECK(f0 && f0->ffn_path == FfnPath::ChunkedFusedGateInt8 && f0->tier == ExecTier::Tier2);
+        CHECK(f1 && f1->ffn_path == FfnPath::ChunkedFusedGateInt4 && f1->tier == ExecTier::Tier2);
+        CHECK(f2 && f2->ffn_path == FfnPath::ChunkedFusedGateInt8 && f2->tier == ExecTier::Tier2);
+    }
+
+    // 2. Attn Q8 + FFN Q4 (unchunked) keeps Tier 2 Q4 fused gate, while
+    //    heterogeneous w1/w3 within a layer safely lowers to Tier 1 SplitSerial.
+    {
+        Model m = make_base_model(2, 64, 128);
+        m.w1.assign(2, make_mat(128, 64, WeightType::INT4));
+        m.w3.assign(2, make_mat(128, 64, WeightType::INT4));
+        m.w2.assign(2, make_mat(64, 128, WeightType::INT4));
+        // Layer 1 has mismatched w1 (Q8) vs w3 (Q4).
+        m.w1[1].type = WeightType::INT8;
+
+        ExecCaps caps;
+        ExecPlan p = build_exec_plan(m, caps);
+        assert_no_slot_hazard(p);
+        const ExecOp* f0 = find_op(p, 0, ExecOpKind::FfnDense);
+        const ExecOp* f1 = find_op(p, 1, ExecOpKind::FfnDense);
+        CHECK(f0 && f0->ffn_path == FfnPath::SplitFusedGateInt4 && f0->tier == ExecTier::Tier2);
+        CHECK(f1 && f1->ffn_path == FfnPath::SplitSerial && f1->tier == ExecTier::Tier1);
+    }
+
+    // 3. apply_q4_fmt() marks INT4 matrices (and skips INT8) across RWKV-7 and v5.
+    {
+        Model rwkv;
+        rwkv.layers = 2;
+        rwkv.rwkv.arch = 1;
+        rwkv.rwkv_r.push_back(make_mat(64, 64, WeightType::INT8));
+        rwkv.rwkv_r.push_back(make_mat(64, 64, WeightType::INT4));
+        rwkv.rwkv_k.push_back(make_mat(64, 64, WeightType::INT8));
+        rwkv.rwkv_k.push_back(make_mat(64, 64, WeightType::INT4));
+        rwkv.rwkv_v.push_back(make_mat(64, 64, WeightType::INT8));
+        rwkv.rwkv_v.push_back(make_mat(64, 64, WeightType::INT4));
+        rwkv.rwkv_w1.push_back(make_mat(32, 64, WeightType::INT8));
+        rwkv.rwkv_w1.push_back(make_mat(32, 64, WeightType::INT4));
+        rwkv.apply_q4_fmt();
+        CHECK(!rwkv.rwkv_r[0].fmt4);
+        CHECK(rwkv.rwkv_r[1].fmt4);
+        CHECK(rwkv.rwkv_k[1].fmt4);
+        CHECK(rwkv.rwkv_v[1].fmt4);
+        CHECK(!rwkv.rwkv_w1[0].fmt4);
+        CHECK(rwkv.rwkv_w1[1].fmt4);
+    }
+    {
+        Model v5;
+        v5.layers = 1;
+        v5.u_enc_qkv.push_back(make_mat(192, 64, WeightType::INT4));
+        v5.u_enc_wo.push_back(make_mat(64, 64, WeightType::INT8));
+        v5.u_cross_q.push_back(make_mat(64, 64, WeightType::INT4));
+        v5.apply_q4_fmt();
+        CHECK(v5.u_enc_qkv[0].fmt4);
+        CHECK(!v5.u_enc_wo[0].fmt4);
+        CHECK(v5.u_cross_q[0].fmt4);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +563,7 @@ int main() {
     test_bicross_fused_split_and_cpu_oracle();
     test_unchunked_split_and_fused_w13();
     test_validate_catches_slot_hazard_and_format_plan();
+    test_mixed_precision_plans_and_q4_fmt();
     if (checks::g_fail) return 1;
     std::printf("test_exec_plan: all checks passed\n");
     return 0;

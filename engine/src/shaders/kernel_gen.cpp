@@ -19,7 +19,10 @@ namespace {
 string fnum(double v) {
     char b[40];
     snprintf(b, sizeof b, "%.16g", v);
-    return string(b);
+    string s(b);
+    if (s.find('.') == string::npos && s.find('e') == string::npos &&
+        s.find('E') == string::npos) s += ".0";
+    return s;
 }
 
 // ---------------------------------------------------------------------------

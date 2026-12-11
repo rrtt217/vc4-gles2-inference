@@ -1166,7 +1166,48 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
         const int hs = rwkv_hs_ > 0 ? rwkv_hs_ : m.rwkv.head_size;
         const bool pp = rwkv_shift_pp();
         const bool h2 = rwkv_h2_on() && (dim & 1) == 0;
-        const bool h2_elem = h2 && !m.rwkv_r.empty() && rwkv_h2_ok(m.rwkv_r[0]);
+        const bool have_gate = m.rwkv.gate && !m.rwkv_g1.empty();
+        bool any_lerp6 = false, any_lerp1 = false;
+        bool any_h2_w = false, any_h1_w = false;
+        bool any_h2_v = false, any_h1_v = false;
+        bool any_h2_a = false, any_h1_a = false;
+        bool any_h2_g = false, any_h1_g = false;
+        bool any_h2_res = false, any_h2_res2 = false, any_h1_res = false;
+        bool any_h2_to_h1 = false, any_h1_cm = false;
+        for (int l = 0; l < m.layers; ++l) {
+                const bool h2_rkv = h2 && l < (int)m.rwkv_r.size() &&
+                                    rwkv_h2_ok(m.rwkv_r[l]) && rwkv_h2_ok(m.rwkv_k[l]) &&
+                                    rwkv_h2_ok(m.rwkv_v[l]);
+                const bool h2_w = h2 && l < (int)m.rwkv_w1.size() &&
+                                  rwkv_h2_ok(m.rwkv_w1[l]) && rwkv_h2_ok(m.rwkv_w2[l]);
+                const bool have_v = (l > 0) && l < (int)m.rwkv_v1.size() && m.rwkv_v1[l].rows > 0;
+                const bool h2_v = !have_v || (h2 && rwkv_h2_ok(m.rwkv_v1[l]) && rwkv_h2_ok(m.rwkv_v2[l]));
+                const bool h2_a = h2 && l < (int)m.rwkv_a1.size() &&
+                                  rwkv_h2_ok(m.rwkv_a1[l]) && rwkv_h2_ok(m.rwkv_a2[l]);
+                const bool h2_g = !have_gate || (h2 && l < (int)m.rwkv_g1.size() &&
+                                                 rwkv_h2_ok(m.rwkv_g1[l]) && rwkv_h2_ok(m.rwkv_g2[l]));
+                if (h2_rkv && h2_w && h2_v && h2_a && h2_g) any_lerp6 = true;
+                else any_lerp1 = true;
+                if (h2_rkv) any_h2_to_h1 = true;
+                if (h2_w) any_h2_w = true; else any_h1_w = true;
+                if (have_v) { if (h2_v) any_h2_v = true; else any_h1_v = true; }
+                if (h2_a) any_h2_a = true; else any_h1_a = true;
+                if (have_gate) { if (h2_g) any_h2_g = true; else any_h1_g = true; }
+                const bool h2_wo = h2 && l < (int)m.wo.size() && rwkv_h2_ok(m.wo[l]);
+                if (h2_wo) any_h2_res = true; else any_h1_res = true;
+                if (m.ffn_chunked) {
+                        const bool h2_cm = h2 && l < (int)m.w1a.size() &&
+                                           rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
+                                           rwkv_h2_ok(m.w2a[l]) && rwkv_h2_ok(m.w2b[l]);
+                        if (h2_cm) any_h2_res2 = true;
+                        else { any_h1_res = true; any_h1_cm = true; }
+                } else {
+                        const bool h2_cm = h2 && l < (int)m.w1.size() &&
+                                           rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]);
+                        if (h2_cm) any_h2_res = true;
+                        else { any_h1_res = true; any_h1_cm = true; }
+                }
+        }
         auto pre_h2 = [&](const Mat& mat, bool x_h2, int act) {
                 if (mat.rows <= 0) return;
                 if (need_decode) {
@@ -1193,9 +1234,10 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 const string af = x_format_name(act_fmt_);
                 x_prog("lns_" + to_string(dim) + "_" + rf, rwkv_ln_stats(dim, res_fmt_));
                 x_prog("lnn_" + to_string(dim) + "_" + rf, rwkv_ln_norm(dim, res_fmt_));
-                if (h2_elem) {
+                if (any_lerp6) {
                         x_prog("rwkv_lerp6_" + to_string(dim), ::rwkv_lerp6(dim));
-                } else {
+                }
+                if (any_lerp1) {
                         for (int w = 0; w < 6; ++w)
                                 x_prog("rwkv_lerp_" + to_string(dim) + "_" + to_string(w) + "_6",
                                        ::rwkv_lerp(dim, w, 6));
@@ -1203,15 +1245,12 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 x_prog("rwkv_lerp_" + to_string(dim) + "_0_1", ::rwkv_lerp(dim, 0, 1));
                 x_prog("rwkv_copy_" + to_string(dim) + "_" + af, copy_act(dim, act_fmt_));
                 (void)pp;
-                if (h2_elem) {
-                        x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
-                        x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
-                        x_prog("rwkv_sig_h2_" + to_string(dim) + "_b_1", ::rwkv_sigmoid_h2(dim, true, 1));
-                } else {
-                        x_prog("rwkv_decay_" + to_string(dim), ::rwkv_decay(dim));
-                        x_prog("rwkv_vres_" + to_string(dim), ::rwkv_vres(dim));
-                        x_prog("rwkv_sig_" + to_string(dim) + "_b_1", ::rwkv_sigmoid(dim, true, 1));
-                }
+                if (any_h2_w) x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
+                if (any_h1_w) x_prog("rwkv_decay_" + to_string(dim), ::rwkv_decay(dim));
+                if (any_h2_v) x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
+                if (any_h1_v) x_prog("rwkv_vres_" + to_string(dim), ::rwkv_vres(dim));
+                if (any_h2_a) x_prog("rwkv_sig_h2_" + to_string(dim) + "_b_1", ::rwkv_sigmoid_h2(dim, true, 1));
+                if (any_h1_a) x_prog("rwkv_sig_" + to_string(dim) + "_b_1", ::rwkv_sigmoid(dim, true, 1));
                 x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_stats(dim, hs));
                 x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_norm(dim, hs));
                 x_prog("rwkv_kd_" + to_string(dim), ::rwkv_keydelta(dim));
@@ -1225,26 +1264,26 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 x_prog("rwkv_gnn_" + to_string(dim) + "_" + to_string(hs), rwkv_gn_norm(dim, hs));
                 x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
                 if (m.rwkv.gate) {
-                        if (h2_elem)
+                        if (any_h2_g)
                                 x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate_h2(dim, hs));
-                        else
+                        if (any_h1_g)
                                 x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
                 } else {
                         x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
                 }
-                if (h2_elem) {
+                if (any_h2_to_h1)
                         x_prog("rwkv_h2_to_h1_" + to_string(dim), ::rwkv_h2_to_h1(dim));
+                if (any_h2_res)
                         x_prog("rwkv_res_add_h2_" + to_string(dim), ::rwkv_res_add_h2(dim));
-                        if (m.ffn_chunked)
-                                x_prog("rwkv_res_add2_h2_" + to_string(dim), ::rwkv_res_add2_h2(dim));
-                } else if (needs_finish()) {
+                if (any_h2_res2)
+                        x_prog("rwkv_res_add2_h2_" + to_string(dim), ::rwkv_res_add2_h2(dim));
+                if (any_h1_res && needs_finish())
                         x_prog("rwkv_res_add_" + to_string(dim), ::rwkv_res_add(dim));
-                }
-                if (!h2_elem) {
-                        if (m.rwkv.r_w > 0)
-                                x_prog("rwkv_tanh_" + to_string(m.rwkv.r_w), ::rwkv_tanh(m.rwkv.r_w));
-                        if (m.rwkv.gate && m.rwkv.r_g > 0)
-                                x_prog("rwkv_sig_" + to_string(m.rwkv.r_g) + "_1", ::rwkv_sigmoid(m.rwkv.r_g, false, 1));
+                if (any_h1_w && m.rwkv.r_w > 0)
+                        x_prog("rwkv_tanh_" + to_string(m.rwkv.r_w), ::rwkv_tanh(m.rwkv.r_w));
+                if (any_h1_g && m.rwkv.gate && m.rwkv.r_g > 0)
+                        x_prog("rwkv_sig_" + to_string(m.rwkv.r_g) + "_1", ::rwkv_sigmoid(m.rwkv.r_g, false, 1));
+                if (any_h1_cm) {
                         if (m.ffn_chunked) {
                                 if (rwkv_tmp(RT_CMH2).w > 0)
                                         x_prog("act_sqrelu_" + to_string(rwkv_tmp(RT_CMH2).w) + "_" + af,
@@ -1259,33 +1298,42 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 }
         }
         for (int l = 0; l < m.layers; ++l) {
+                const bool h2_w = h2 && rwkv_h2_ok(m.rwkv_w1[l]) && rwkv_h2_ok(m.rwkv_w2[l]);
+                const bool have_v = (l > 0) && l < (int)m.rwkv_v1.size() && m.rwkv_v1[l].rows > 0;
+                const bool h2_v = have_v && h2 && rwkv_h2_ok(m.rwkv_v1[l]) && rwkv_h2_ok(m.rwkv_v2[l]);
+                const bool h2_a = h2 && rwkv_h2_ok(m.rwkv_a1[l]) && rwkv_h2_ok(m.rwkv_a2[l]);
+                const bool h2_g = have_gate && l < (int)m.rwkv_g1.size() &&
+                                  h2 && rwkv_h2_ok(m.rwkv_g1[l]) && rwkv_h2_ok(m.rwkv_g2[l]);
                 pre_h2(m.rwkv_r[l], false, 0);
                 pre_h2(m.rwkv_k[l], false, 0);
                 pre_h2(m.rwkv_v[l], false, 0);
-                pre_h2(m.rwkv_w1[l], false, 2);
-                pre_h2(m.rwkv_w2[l], true, 0);
+                pre_h2(m.rwkv_w1[l], false, h2_w ? 2 : 0);
+                pre_h2(m.rwkv_w2[l], h2_w, 0);
                 if (l < (int)m.rwkv_v1.size()) pre_h2(m.rwkv_v1[l], false, 0);
-                if (l < (int)m.rwkv_v2.size()) pre_h2(m.rwkv_v2[l], true, 0);
+                if (l < (int)m.rwkv_v2.size()) pre_h2(m.rwkv_v2[l], h2_v, 0);
                 pre_h2(m.rwkv_a1[l], false, 0);
-                pre_h2(m.rwkv_a2[l], true, 0);
-                if (l < (int)m.rwkv_g1.size()) pre_h2(m.rwkv_g1[l], false, 3);
-                if (l < (int)m.rwkv_g2.size()) pre_h2(m.rwkv_g2[l], true, 0);
+                pre_h2(m.rwkv_a2[l], h2_a, 0);
+                if (l < (int)m.rwkv_g1.size()) pre_h2(m.rwkv_g1[l], false, h2_g ? 3 : 0);
+                if (l < (int)m.rwkv_g2.size()) pre_h2(m.rwkv_g2[l], h2_g, 0);
                 pre_h2(m.wo[l], false, 0);
                 if (need_decode && !(h2 && rwkv_h2_ok(m.wo[l])) && !needs_finish())
                         precompile_matvec_add(m.wo[l], act_fmt_, false);
                 if (m.ffn_chunked) {
-                        pre_h2(m.w1a[l], false, 1);
-                        pre_h2(m.w1b[l], false, 1);
-                        pre_h2(m.w2a[l], true, 0);
-                        pre_h2(m.w2b[l], true, 0);
-                        if (need_decode && !h2_elem && !needs_finish()) {
+                        const bool h2_cm = h2 && rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
+                                           rwkv_h2_ok(m.w2a[l]) && rwkv_h2_ok(m.w2b[l]);
+                        pre_h2(m.w1a[l], false, h2_cm ? 1 : 0);
+                        pre_h2(m.w1b[l], false, h2_cm ? 1 : 0);
+                        pre_h2(m.w2a[l], h2_cm, 0);
+                        pre_h2(m.w2b[l], h2_cm, 0);
+                        if (need_decode && !h2_cm && !needs_finish()) {
                                 precompile_matvec_add(m.w2a[l], act_fmt_, false);
                                 precompile_matvec_add(m.w2b[l], act_fmt_, false);
                         }
                 } else {
-                        pre_h2(m.w1[l], false, 1);
-                        pre_h2(m.w2[l], true, 0);
-                        if (need_decode && !h2_elem && !needs_finish())
+                        const bool h2_cm = h2 && rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]);
+                        pre_h2(m.w1[l], false, h2_cm ? 1 : 0);
+                        pre_h2(m.w2[l], h2_cm, 0);
+                        if (need_decode && !h2_cm && !needs_finish())
                                 precompile_matvec_add(m.w2[l], act_fmt_, false);
                 }
         }

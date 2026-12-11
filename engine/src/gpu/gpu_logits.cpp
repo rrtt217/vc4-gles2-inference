@@ -117,9 +117,12 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 r3 = r3 || t3;
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
+            bool all_q8 = true;
+            for (const Mat& t : tiles) {
+                if (t.type != WeightType::INT8) { all_q8 = false; break; }
+            }
             const bool h2 = !r3 && !env_zero("RWKV_H2") &&
-                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 &&
-                            tiles[0].type == WeightType::INT8;
+                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_q8;
             logits_h2_ = h2;
             if (h2) {
                 int tw2 = 0;

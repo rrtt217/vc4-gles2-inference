@@ -220,7 +220,8 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // configuration's own conditions.
         bool qkv_triple = env_flag("QKV_R3");
         for (const Mat& m : m_.qkv) {
-            if ((m.type != WeightType::INT8 && m.type != WeightType::T3) || (m.rows & 1))
+            if (m.rows <= 0) continue;
+            if (!wf_can(m.type, WStage::QkvPair) || (m.rows & 1))
                 qkv_pair = false;
             if (m.type != WeightType::INT8 || (m.rows % 3) != 0 || m.has_row_scale())
                 qkv_triple = false;
@@ -2284,8 +2285,7 @@ bool Session::prefill_2d_ok() const {
                         if ((m_.conv_out[l].rows & 1) != 0) return false;
                 } else {
                         if (!ok_proj(m_.qkv[l]) || !ok_add(m_.wo[l])) return false;
-                        if (gpu_.att_qkv_pair_ && m_.qkv[l].type != WeightType::INT8 &&
-                            m_.qkv[l].type != WeightType::T3)
+                        if (gpu_.att_qkv_pair_ && !wf_can(m_.qkv[l].type, WStage::QkvPair))
                                 return false;
                 }
                 if (!m_.is_moe() && !ok_ffn(ffn_mats(m_, l, -1))) return false;
@@ -3253,10 +3253,18 @@ void Session::encdec_encode(const vector<int>& src) {
         const bool lnb = !env_flag("LN_SERIAL") && !vb;
         if (lnb) gpu_.alloc_ln_batch();
         const bool front_batch = !env_flag("ATTB_SERIAL") && gpu_.enc_front_batch_ok();
+        auto all_q8_enc = [&](const vector<Mat>& v) {
+                if ((int)v.size() < E) return false;
+                for (int l = 0; l < E; ++l)
+                        if (v[l].type != WeightType::INT8) return false;
+                return E > 0;
+        };
+        const bool enc_all_q8 = all_q8_enc(m.u_enc_qkv) && all_q8_enc(m.u_enc_wo) &&
+                                all_q8_enc(m.u_enc_w1) && all_q8_enc(m.u_enc_w2);
         const bool enc_2d = front_batch && stats_batch && lnb && wo_fused && enc_ffn_fused &&
                             xproj_batch &&
                             gpu_.act_fmt_ == XFormat::I16_2 && gpu_.res_fmt_ == XFormat::I16_2 &&
-                            !m.u_enc_qkv.empty() && m.u_enc_qkv[0].type == WeightType::INT8 &&
+                            enc_all_q8 &&
                             m.heads * n <= 2048;
         vector<GLuint> h;
         if (enc_2d) {

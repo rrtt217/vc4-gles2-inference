@@ -1634,9 +1634,12 @@ GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
+                bool all_q8 = true;
+                for (const Mat& t : tiles) {
+                        if (t.type != WeightType::INT8) { all_q8 = false; break; }
+                }
                 const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
-                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 &&
-                                tiles[0].type == WeightType::INT8;
+                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_q8;
                 for (const Mat& m : tiles) {
                         if (m.type == WeightType::INT4) {
                                 x_i4_pair_logits(m.rows, m.cols, m.fmt4);
