@@ -40,6 +40,7 @@ _LAYER_SPEC_RE = re.compile(r"^(-?\d+(?:\.\.-?\d+)?)(?:\.([a-z0-9_]+))?$")
 
 VALID_MAT_PRECS = ("i16", "q8", "q8r", "q4", "t3")
 VALID_HEAD_PRECS = ("i16", "q8", "q8r", "q6", "q4")
+VALID_PRESETS = ("light", "balanced")
 
 # Special virtual target IDs for head/embedding rules.
 T_EMB_TARGET = 0x01
@@ -311,3 +312,94 @@ def parse_quant_rules(specs: Iterable[str], default_scheme: str = "i16",
                 kinds=kinds, layer_range=layer_range, is_default=is_default,
             ))
     return QuantPolicy(default_prec=default_prec, rules=rules)
+
+
+def preset_rules(preset: str, arch: str = "dense") -> str:
+    """Return the validated `--quant-rule` string for an architecture preset."""
+    p = (preset or "").strip().lower()
+    if p not in VALID_PRESETS:
+        raise ValueError("unknown --quant-preset %r (valid: %s)"
+                         % (preset, ", ".join(VALID_PRESETS)))
+    a = (arch or "dense").strip().lower()
+    if a == "rwkv7":
+        if p == "light":
+            return "default=q4,lora=q8r"
+        return "default=q4,lora=q8r,attn=q8r,layer:0=q8r,layer:-1=q8r"
+    if a == "marian":
+        if p == "light":
+            return "default=q4,cross=q8r"
+        return "default=q4,cross=q8r,enc=q8r"
+    # Dense Transformer, MoE, LFM2, BiCrossGate
+    if p == "light":
+        return "default=q4,layer:0=q8r,layer:-1=q8r"
+    return "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r"
+
+
+def q4_to_q8r_delta_bytes(rows: int, cols: int) -> int:
+    """Net on-disk byte increase when upgrading a (rows, cols) matrix from q4 to q8r."""
+    groups = (cols + 31) // 32
+    q4_bytes = rows * (cols // 2) + 2 * rows * groups * 2
+    q8r_bytes = rows * cols + rows * 4
+    return max(0, q8r_bytes - q4_bytes)
+
+
+def allocate_auto_budget(items, budget_extra_bytes: int):
+    """Greedily upgrade sensitivity units from q4 to q8r within budget_extra_bytes.
+
+    Each item is a dict:
+        {
+            "label": str,                  # human-readable name, e.g. "qkv.L0"
+            "keys": [(tid, layer), ...],   # tensor (kind, layer) keys in this unit
+            "err": float,                  # activation-weighted relative Q4 error
+            "delta_bytes": int,            # net byte overhead of upgrading to q8r
+            "must_q8r": bool,              # True if cols % 32 != 0 (cannot be q4)
+            "score": float,                # priority score (higher = upgrade first)
+        }
+    Returns (selected_keys_set, used_bytes, chosen_items).
+    """
+    selected = set()
+    chosen = []
+    used = 0
+    optional = []
+    for it in items:
+        if it.get("must_q8r"):
+            selected.update(it["keys"])
+            chosen.append(it)
+            used += int(it["delta_bytes"])
+        else:
+            optional.append(it)
+    optional.sort(key=lambda x: (x["score"], x["err"]), reverse=True)
+    for it in optional:
+        db = int(it["delta_bytes"])
+        if used + db <= budget_extra_bytes:
+            selected.update(it["keys"])
+            chosen.append(it)
+            used += db
+    return selected, used, chosen
+
+
+def format_auto_rules(selected_keys, kind_names, n_layers: int) -> str:
+    """Compress a set of upgraded (kind, layer) keys into a `--quant-rule` string."""
+    by_kind = {}
+    for kind, layer in selected_keys:
+        by_kind.setdefault(kind, set()).add(layer)
+    clauses = ["default=q4"]
+    for kind in sorted(by_kind):
+        kname = kind_names.get(kind, "0x%02x" % kind)
+        ls = sorted(by_kind[kind])
+        if n_layers > 0 and len(ls) == n_layers:
+            clauses.append("%s=q8r" % kname)
+            continue
+        # Compress contiguous layer runs into a..b ranges.
+        i = 0
+        while i < len(ls):
+            j = i
+            while j + 1 < len(ls) and ls[j + 1] == ls[j] + 1:
+                j += 1
+            if i == j:
+                clauses.append("layer:%d.%s=q8r" % (ls[i], kname))
+            else:
+                clauses.append("layer:%d..%d.%s=q8r" % (ls[i], ls[j], kname))
+            i = j + 1
+    return ",".join(clauses)
+

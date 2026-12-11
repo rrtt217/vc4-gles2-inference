@@ -241,6 +241,23 @@ def check_quant_rules():
             errs.append("quant_rules should reject %r" % bad_spec)
         except ValueError:
             pass
+
+    # Presets + auto-budget allocator + rule compression.
+    eq("preset.dense.bal", qrules.preset_rules("balanced", "dense"),
+       "default=q4,attn=q8r,layer:0=q8r,layer:-1=q8r")
+    eq("preset.rwkv.light", qrules.preset_rules("light", "rwkv7"),
+       "default=q4,lora=q8r")
+    items = [
+        {"label": "must", "keys": [(0x10, 0)], "err": 1.0, "delta_bytes": 100, "must_q8r": True, "score": 1.0},
+        {"label": "hi",   "keys": [(0x11, 0)], "err": 0.2, "delta_bytes": 200, "must_q8r": False, "score": 10.0},
+        {"label": "mid",  "keys": [(0x11, 1)], "err": 0.1, "delta_bytes": 200, "must_q8r": False, "score": 5.0},
+        {"label": "big",  "keys": [(0x12, 0)], "err": 0.3, "delta_bytes": 500, "must_q8r": False, "score": 2.0},
+    ]
+    sel, used, _ = qrules.allocate_auto_budget(items, budget_extra_bytes=550)
+    eq("auto.used", used, 500)
+    eq("auto.sel", sel, {(0x10, 0), (0x11, 0), (0x11, 1)})
+    eq("auto.fmt", qrules.format_auto_rules(sel, fmt.KINDS, n_layers=2),
+       "default=q4,layer:0.qkv=q8r,wo=q8r")
     return (not errs), errs
 
 

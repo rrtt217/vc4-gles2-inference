@@ -206,6 +206,16 @@ Rules are comma-separated `TARGET=PREC` clauses (repeatable; last match wins):
 - **Auto-upgrade**: `--auto-q8-outliers <RATIO>` upgrades any `q4`/`q8` matrix
   whose `max(row_max) / median(row_max)` exceeds `RATIO` to `q8r` (keeping
   `w1`/`w3` paired so layers stay on Tier 2 `FfnFusedGate`).
+- **Architecture presets**: `--quant-preset light|balanced` expands to the
+  validated architecture-specific rule set (Dense/MoE/LFM2, RWKV-7, Marian v5);
+  explicit `--quant-rule` clauses can still override individual targets.
+- **Automatic sensitivity allocation**: `--quant-auto` (with optional
+  `--budget-mb <MiB>` or `--target-bpp <bits/param>`, defaulting to 35% of the
+  full `q4 -> q8r` delta) reuses the calibration forward pass's per-channel
+  activation RMS to rank each matrix (keeping `w1`/`w3` paired) by
+  activation-weighted relative Q4 MSE reduction per extra byte, greedily
+  upgrading the most sensitive units to `q8r` and printing the equivalent
+  `--quant-rule` string.
 - **Inspection**: `mmcf_dump.py <file>` prints a `precisions` summary line, and
   `mmcf_dump.py <file> --mix` breaks down precisions per tensor kind and layer.
 
