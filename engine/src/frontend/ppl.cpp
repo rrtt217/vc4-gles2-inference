@@ -119,6 +119,7 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
                exp(nll / cnt), nll / cnt, cnt);
         return 0;
     }
+    const int bos_id = tokenizer.bos_id();
     long next = 1;                                  // first token still to score
     // One line over the whole run: on the board this is minutes.  Its size is
     // not stated -- the window count comes from this loop's own warm-up
@@ -128,33 +129,56 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
     g_progress.begin_open("ppl", "win");
     while (next < n) {
         if (g_stop) break;
-        const long a = windows == 0 ? 0 : next - warm;   // first token fed
-        const long len = std::min((long)span, n - a);
-        if (len < 2 || a < 0) break;
+        // Models with an explicit BOS (e.g. LFM2.5 bos=1) rely on it at pos 0
+        // as an attention sink.  Pinning it at j=0 of every sliding window
+        // (matching llama-perplexity) keeps win1+ on the same distribution as
+        // win0; win0 already has tokens[0] == bos_id, so single-window runs
+        // (including regression.sh) are bit-for-bit unchanged.
+        const bool win_bos = (windows > 0 && bos_id >= 0);
+        vector<int> wtoks;
+        long t_base = 0;                            // doc index predicted by wtoks[j] is t_base + j
+        if (win_bos) {
+            const long warm_doc = std::max(0L, (long)warm - 1);
+            const long a = std::max(0L, next - warm_doc);
+            const long doc_len = std::min((long)(span - 1), n - a);
+            if (doc_len < 1) break;
+            wtoks.reserve((size_t)(doc_len + 1));
+            wtoks.push_back(bos_id);
+            wtoks.insert(wtoks.end(), tokens.begin() + a, tokens.begin() + a + doc_len);
+            t_base = a;                             // j=0 (bos) predicts tokens[a]
+        } else {
+            const long a = windows == 0 ? 0 : next - warm;
+            const long len = std::min((long)span, n - a);
+            if (len < 2 || a < 0) break;
+            wtoks.assign(tokens.begin() + a, tokens.begin() + a + len);
+            t_base = a + 1;                         // j=0 (tokens[a]) predicts tokens[a+1]
+        }
+        const long wlen = (long)wtoks.size();
         Session win(model, gpu);
-        for (long j = 0; j + 1 < len; ++j) {
+        for (long j = 0; j + 1 < wlen; ++j) {
             if (g_stop) break;
-            const long t = a + j + 1;               // token this position predicts
+            const long t = t_base + j;              // doc token this position predicts
             const bool score = t >= next;
             // Prefill query batching: the warm-up run (positions whose
             // prediction is not scored) goes through the group path when it
             // is on, so --ppl exercises it; scored positions stay serial
             // because each needs its own logits.
-            if (!score && win.group_ok() && a + j + 2 < next && j + 2 < len) {
+            if (!score && win.group_ok() && t + 1 < next && j + 2 < wlen) {
                 size_t group_n = (size_t)win.group_size();
-                group_n = std::min(group_n, (size_t)(next - a - j - 1));
-                group_n = std::min(group_n, (size_t)(len - j - 1));
-                vector<int> group_toks(tokens.begin() + (a + j),
-                                       tokens.begin() + (a + j + (long)group_n));
+                group_n = std::min(group_n, (size_t)(next - t));
+                group_n = std::min(group_n, (size_t)(wlen - j - 1));
+                vector<int> group_toks(wtoks.begin() + j,
+                                       wtoks.begin() + j + (long)group_n);
                 win.step_group(group_toks, (int)j, false);
                 j += (long)group_n - 1;
                 continue;
             }
-            vector<float> lg = win.step(tokens[a + j], (int)j, score);
+            vector<float> lg = win.step(wtoks[j], (int)j, score);
             if (!score) continue;
-            if (tokens[t] < 0 || (int)lg.size() <= tokens[t]) {
+            const int target = wtoks[j + 1];
+            if (target < 0 || (int)lg.size() <= target) {
                 cerr << "ppl: logits size " << lg.size()
-                     << " out of range for token " << tokens[t]
+                     << " out of range for token " << target
                      << " at pos " << t << "\n";
                 failed = true;
                 break;
@@ -163,12 +187,12 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             for (float v : lg) mx = max((double)v, mx);
             double se = 0.0;
             for (float v : lg) se += exp((double)v - mx);
-            double logp = ((double)lg[tokens[t]] - mx) - log(se);
+            double logp = ((double)lg[target] - mx) - log(se);
             nll += -logp;
             // PPL_DUMP=path writes one line per scored token.  The mean is
             // not enough to see what a gap is made of: a handful of
             // catastrophic positions and a uniform 2% error both raise PPL.
-            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
+            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, target, -logp);
             ++cnt;
             next = t + 1;
         }

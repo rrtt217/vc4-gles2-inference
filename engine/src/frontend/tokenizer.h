@@ -16,6 +16,7 @@ public:
     // MMCF stores the same blob inside the container; n is the vocab size.
     bool load_memory(const void* data, size_t bytes, int n);
     void set_bos(int id) { bos_id_ = id; }
+    int bos_id() const { return bos_id_; }
     void set_qwen(bool q);
     void set_bytelevel(bool b);
     // Metadata key 10's third byte: prefix *every* text run between special

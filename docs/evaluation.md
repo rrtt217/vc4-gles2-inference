@@ -601,10 +601,28 @@ Key findings from the 2026-12-12 campaign:
   spike at `pos=1`, so pure head deltas are measured on `[16:]`.
 * **Architecture & QAT effects**: Feng-30M tolerates Q4 unusually well (+5.37%),
   MiniMind3-MoE loses +28.31% with sharp tail spikes (`max |dNLL|=16.5206` from
-  top-1 routing flips), and MiniMind2-small collapses under Q4 (+244.20%).  For
-  MNN-Pocket 0.3B, the QAT checkpoint (`pocket-qat.q4q24.dedup.q6.mmcf`,
-  198.0 MB) beats the non-QAT `pocket-q4.dedupq8.mmcf` (212.7 MB) by -16.61%
-  despite using a 6-bit head.
+  top-1 routing flips), and MiniMind2-small collapses under Q4 (+244.20% in the
+  table above — see BOS note below).  For MNN-Pocket 0.3B, the QAT checkpoint
+  (`pocket-qat.q4q24.dedup.q6.mmcf`, 198.0 MB) beats the non-QAT
+  `pocket-q4.dedupq8.mmcf` (212.7 MB) by -16.61% despite using a 6-bit head.
+* **BOS / attention-sink findings (2026-12-12)**:
+  - `mmcf_pack.py:specials_from()` forces `bos = -1` for `chatml`/`minimind3`
+    templates even when `<|im_start|>` (id 1) is the model's real BOS /
+    attention sink.  Prepending `<|im_start|>` on `ppl_test.txt` drops
+    MiniMind2-small `i16` from 15616.6566 to 23.9148 (and its true `q4` vs `i16`
+    loss is +30.51%, 31.2120 vs 23.9148, rather than the no-BOS collapse),
+    MiniMind3 `q8` from 273.0840 to 24.2405, and MiniMind3-MoE `q8` from
+    345.8316 to 23.2067, while also rescuing all three from repetition loops in
+    raw completion mode.
+  - Before the sliding-window BOS fix in `engine/src/frontend/ppl.cpp`,
+    `windows >= 1` omitted `bos_id` at `j=0`, causing LFM2.5 `q4.dedup` (`bos=1`)
+    on `long_doc` to degrade from `win0` 22.3174 to `win1+` 134.32 (table row
+    above was measured pre-fix).  Pinning `bos_id` at `j=0` of every sliding
+    window brings `win1+` back down to 26.9649 (first 1,270 `win1+` tokens,
+    2026-12-12) while leaving `win0` and all single-window `regression.sh` pins
+    bit-for-bit unchanged.
+  - Both RWKV-7 `.q4head.` containers were packed without explicit
+    `--bos 0 --eos 261 --stop 261 --add-bos 0`, leaving `specials: -1/-1/-1`.
 
 ```bash
 python3 engine/eval/eval_ppl.py --selftest
