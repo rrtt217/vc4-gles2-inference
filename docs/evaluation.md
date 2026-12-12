@@ -563,18 +563,48 @@ report paired $\Delta\text{NLL}$, moving-block bootstrap 95% CIs (block size 64)
 tail quantiles (`p50`/`p90`/`p95`/`p99`/`max`), worst degraded positions, and
 position buckets (`0-127` through `2048+`).
 
-Reference Iris Xe pairs (2026-12-12, `GPU_LAYER=1 KV=q16`):
+Reference Iris Xe quantization-loss pairs (2026-12-12, `GPU_LAYER=1 KV=q16`;
+Pocket adds `KV_GRID=512 RES=f32 ACT=f32`):
 
 | Pair | Scope | Tokens | Baseline PPL | Target PPL | Paired $\Delta\text{NLL}$ | Relative PPL (95% block-CI) |
 |---|---|---:|---:|---:|---:|---|
 | MiniMind3 `q4` vs `q8` (`SEQ=768`) | all 4 splits (54 windows) | 21,251 | 99.1964 | 136.1265 | +0.31648 | +37.23% [+34.93%, +39.71%] |
 | MiniMind3 `q4` vs `q8` (`SEQ=768`) | `zh_prose` / `en_prose` / `code_tech` / `long_doc` | 3,550 / 4,734 / 6,979 / 5,988 | 206.2450 / 155.6370 / 43.3548 / 118.1226 | 279.1569 / 227.6988 / 57.3388 / 162.1946 | +0.30271 / +0.38050 / +0.27956 / +0.31707 | +35.35% / +46.30% / +32.25% / +37.31% |
+| MiniMind3 `q8` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 146.5298 | 145.3527 | -0.00807 | -0.80% [-1.40%, -0.17%] |
+| MiniMind3 `q4` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 146.5298 | 198.5201 | +0.30365 | +35.48% [+32.06%, +39.04%] |
+| Feng-30M `q4` vs `q8` (`SEQ=512`) | `zh_prose + long_doc` | 9,369 | 108.3448 | 114.1650 | +0.05233 | +5.37% [+4.67%, +6.12%] |
+| MiniMind3-MoE `q4` vs `q8` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 129.8492 | 166.6043 | +0.24925 | +28.31% [+24.56%, +32.03%] |
+| MiniMind2-small `q8` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,575 | 62279.0074 | 60473.6523 | -0.02942 | -2.90% [-6.57%, +0.56%] |
+| MiniMind2-small `q4` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,575 | 62279.0074 | 214367.1175 | +1.23607 | +244.20% [+200.61%, +291.78%] |
 | RWKV-7 0.1B `q4` vs `q8r` (`SEQ=512`, `PPL_STREAM=1`) | `long_doc` (1 continuous pass) | 3,321 | 23.7875 | 30.5764 | +0.25107 | +28.54% [+24.43%, +32.10%] |
+| RWKV-7 0.1B `q8r.q4head` vs `q8r` (`[16:]`, `PPL_STREAM=1`) | `long_doc` (pure Q4 head) | 3,304 | 23.7615 | 24.4457 | +0.02839 | +2.88% [+1.91%, +3.90%] |
+| RWKV-7 0.1B `q4.q4head` vs `q4` (`[16:]`, `PPL_STREAM=1`) | `long_doc` (pure Q4 head on Q4) | 3,304 | 30.4502 | 31.1647 | +0.02319 | +2.35% [+0.97%, +3.56%] |
+| RWKV-7 0.1B `q4.q4head` vs `q8r` (aligned, `PPL_STREAM=1`) | `long_doc` (Q4 body + Q4 head) | 3,320 | 23.7400 | 31.3157 | +0.27696 | +31.91% [+26.96%, +35.60%] |
+| LFM2.5-230M `q4.q6` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 102.0150 | 103.4993 | +0.01445 | +1.45% [-1.91%, +5.27%] |
+| LFM2.5-230M `qad.q4` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 102.0150 | 121.2595 | +0.17281 | +18.86% [+11.59%, +26.20%] |
+| MNN-Pocket 0.3B `qat.q4q24.q6` vs `q4.dedupq8` (`SEQ=512`) | `long_doc` (12 windows, diff ckpt) | 3,292 | 186.5210 | 155.5466 | -0.18160 | -16.61% [-23.61%, -9.27%] |
 
-On `engine/data/ppl_test.txt` alone, MiniMind3 `q4` vs `q8` looks like +19.74%
-(272.5036 vs 326.2876, 2026-12-12); across the 21,251-token corpus the true
-quantization gap is +37.23% (worst on `en_prose` at +46.30%, tightest on
-`code_tech` at +32.25%).
+Key findings from the 2026-12-12 campaign:
+
+* **Short-text bias**: on `engine/data/ppl_test.txt` alone, MiniMind3 `q4` vs
+  `q8` looks like +19.74% (272.5036 vs 326.2876, 2026-12-12); across the
+  21,251-token corpus the true quantization gap is +37.23% (worst on `en_prose`
+  at +46.30%, tightest on `code_tech` at +32.25%).
+* **Q8 is lossless against `i16`**: both MiniMind3 (-0.80%) and MiniMind2-small
+  (-2.90%, CI crosses 0) show no degradation from `i16` to `q8`.
+* **Head quantization is cheap compared to body Q4**: on RWKV-7 0.1B, `q4head`
+  saves 38 MB for only +2.88% PPL on `q8r` (+2.35% on `q4`), an order of
+  magnitude smaller than Q4 body (+28.54%).  On LFM2.5-230M, `q6` head vs
+  `dedup` saves 16.5 MB with +1.45% (CI `[-1.91%, +5.27%]`, indistinguishable
+  from zero).  Note that both RWKV-7 `.q4head.` containers lack a BOS metadata
+  entry (`3,320` vs `3,321` tokens on `long_doc`), causing a one-token startup
+  spike at `pos=1`, so pure head deltas are measured on `[16:]`.
+* **Architecture & QAT effects**: Feng-30M tolerates Q4 unusually well (+5.37%),
+  MiniMind3-MoE loses +28.31% with sharp tail spikes (`max |dNLL|=16.5206` from
+  top-1 routing flips), and MiniMind2-small collapses under Q4 (+244.20%).  For
+  MNN-Pocket 0.3B, the QAT checkpoint (`pocket-qat.q4q24.dedup.q6.mmcf`,
+  198.0 MB) beats the non-QAT `pocket-q4.dedupq8.mmcf` (212.7 MB) by -16.61%
+  despite using a 6-bit head.
 
 ```bash
 python3 engine/eval/eval_ppl.py --selftest
