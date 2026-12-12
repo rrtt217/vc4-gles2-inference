@@ -11,6 +11,7 @@ engine runs is scored on them, one row each.
 | Multiple-choice knowledge/reasoning | [`engine/eval/bench_mc.py`](../engine/eval/bench_mc.py) | does the model pick the right option, and can it even answer in the asked format? |
 | Instruction following | [`engine/eval/eval_ifeval.py`](../engine/eval/eval_ifeval.py) | does the reply obey the constraint (JSON, word count, exact prefix/suffix, language)? |
 | Translation | [`engine/eval/eval_translate.py`](../engine/eval/eval_translate.py) | does it translate the sentence, or just talk about translating it? |
+| Stratified long-text PPL | [`engine/eval/eval_ppl.py`](../engine/eval/eval_ppl.py) | how much does quantization or a kernel change move NLL across domains and long contexts (with paired 95% block-bootstrap CI)? |
 
 The data lives next to the tools, so a re-run needs no download:
 
@@ -537,3 +538,53 @@ A-D, or a letter-prior model scores above chance for free.
 For instruction cases the schema is
 `{"id","lang","prompt","gen","checks":[...],"good_example","bad_example"}`;
 after editing, `--selftest` must report zero mismatches.
+
+## Stratified long-text perplexity
+
+`engine/data/ppl_test.txt` (1,264 B, ~250–420 tokens) stays pinned for
+`engine/scripts/regression.sh` and must not be modified.  Because it fits inside
+one window (`SEQ=512`–`768`) and covers a single Chinese paragraph, it never
+exercises sliding-window warm-up, long-position KV/RoPE drift, or RWKV-7
+continuous streaming (`PPL_STREAM=1`).
+
+[`engine/eval/eval_ppl.py`](../engine/eval/eval_ppl.py) scores four self-contained
+splits under `engine/eval/data/ppl/` (`manifest.json` pins SHA-256 checksums;
+`--selftest` checks the corpus and statistics without a GPU):
+
+| Split | Bytes | Domain | Role |
+|---|---:|---|---|
+| `zh_prose.txt` | 11,029 | Chinese science & history essays | long-form Chinese prose (non-AI domain) |
+| `en_prose.txt` | 13,468 | English science & history essays | long-form English prose (non-AI domain) |
+| `code_tech.txt` | 16,414 | repo C++ & Python (`ppl.cpp` + `evalkit.py`) | zero-contamination code, symbols & numeric stress |
+| `long_doc.txt` | 17,490 | single unbroken physics treatise | 10–15 sliding windows; tests warm-up & `PPL_STREAM=1` |
+
+Every run captures `PPL_DUMP` per `(model, split)` so same-tokenizer A/B pairs
+report paired $\Delta\text{NLL}$, moving-block bootstrap 95% CIs (block size 64),
+tail quantiles (`p50`/`p90`/`p95`/`p99`/`max`), worst degraded positions, and
+position buckets (`0-127` through `2048+`).
+
+Reference Iris Xe pairs (2026-12-12, `GPU_LAYER=1 KV=q16`):
+
+| Pair | Scope | Tokens | Baseline PPL | Target PPL | Paired $\Delta\text{NLL}$ | Relative PPL (95% block-CI) |
+|---|---|---:|---:|---:|---:|---|
+| MiniMind3 `q4` vs `q8` (`SEQ=768`) | all 4 splits (54 windows) | 21,251 | 99.1964 | 136.1265 | +0.31648 | +37.23% [+34.93%, +39.71%] |
+| MiniMind3 `q4` vs `q8` (`SEQ=768`) | `zh_prose` / `en_prose` / `code_tech` / `long_doc` | 3,550 / 4,734 / 6,979 / 5,988 | 206.2450 / 155.6370 / 43.3548 / 118.1226 | 279.1569 / 227.6988 / 57.3388 / 162.1946 | +0.30271 / +0.38050 / +0.27956 / +0.31707 | +35.35% / +46.30% / +32.25% / +37.31% |
+| RWKV-7 0.1B `q4` vs `q8r` (`SEQ=512`, `PPL_STREAM=1`) | `long_doc` (1 continuous pass) | 3,321 | 23.7875 | 30.5764 | +0.25107 | +28.54% [+24.43%, +32.10%] |
+
+On `engine/data/ppl_test.txt` alone, MiniMind3 `q4` vs `q8` looks like +19.74%
+(272.5036 vs 326.2876, 2026-12-12); across the 21,251-token corpus the true
+quantization gap is +37.23% (worst on `en_prose` at +46.30%, tightest on
+`code_tech` at +32.25%).
+
+```bash
+python3 engine/eval/eval_ppl.py --selftest
+python3 engine/eval/eval_ppl.py \
+  --model mm3-q8=models/minimind3/minimind3.q8.mmcf \
+  --model mm3-q4=models/minimind3/minimind3.q4.mmcf \
+  --seq 768 --out /tmp/eval_ppl_mm3 --resume
+python3 engine/eval/eval_ppl.py \
+  --model rwkv7-q8r=models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
+  --model rwkv7-q4=models/rwkv7/packed/rwkv7-g1d-0.1b.q4.chat.mmcf \
+  --seq 512 --stream --splits long_doc --out /tmp/eval_ppl_rwkv --resume
+```
+

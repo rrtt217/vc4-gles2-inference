@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "splits": [
+    {
+      "name": "zh_prose",
+      "file": "zh_prose.txt",
+      "lang": "zh",
+      "domain": "science+history",
+      "bytes": 11029,
+      "sha256": "98c9ebd9dc511b61015bd3f091a858513cab51bbb11b946570350c4efa5c77a9",
+      "description": "Two long-form Chinese essays (adaptive optics/EWOD and Silk Road historical geography); non-AI domain."
+    },
+    {
+      "name": "en_prose",
+      "file": "en_prose.txt",
+      "lang": "en",
+      "domain": "science+history",
+      "bytes": 13468,
+      "sha256": "49d64bbcfc54ed1f5a96626448d3b08ff4b2f4f978a7b65b599e730cf5f8c2dd",
+      "description": "Two long-form English essays (marine chronometers and deep-sea hydrothermal vents); non-AI domain."
+    },
+    {
+      "name": "code_tech",
+      "file": "code_tech.txt",
+      "lang": "code",
+      "domain": "cpp+python",
+      "bytes": 16414,
+      "sha256": "b1675af84627b15a97cc894319025df06d5dbc01e86239b52770600e0c202cc2",
+      "description": "Repo-owned C++ and Python source (ppl.cpp + evalkit.py); zero pretraining contamination, stresses symbols/brackets/numbers."
+    },
+    {
+      "name": "long_doc",
+      "file": "long_doc.txt",
+      "lang": "en",
+      "domain": "physics-treatise",
+      "bytes": 17490,
+      "sha256": "f401496da4b62529ccca970170803daed364e075b338b3d1b7741a4fb9366c15",
+      "description": "Single unbroken treatise on optical interferometry from Michelson-Morley to LIGO/LISA; tests multi-window warm-up and RWKV PPL_STREAM=1."
+    }
+  ]
+}

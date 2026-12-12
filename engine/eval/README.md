@@ -15,5 +15,7 @@ its own copy of that is the bug this file exists to prevent.
 | `bench_mc.py` | letter-logit accuracy, calibrated accuracy and format compliance | engine + container | manual |
 | `eval_ifeval.py` | does the reply obey the instruction (`--selftest` checks the case file) | engine + container | manual, `--selftest` in CI |
 | `eval_translate.py` | does it translate, or talk about translating (chrF, script leakage) | engine + container | manual |
+| `eval_ppl.py` | stratified long-text PPL and paired `PPL_DUMP` statistics (`--selftest` checks manifest & math) | engine + container | manual |
 | `worker_engine.py` | one engine process for a whole battery (a Pi Zero start is ~15 s) | engine + container | imported by the batteries |
 | `data/ifeval.jsonl`, `data/mc_*.jsonl`, `data/translate.jsonl` | the cases | — | read by the batteries |
+| `data/ppl/manifest.json`, `data/ppl/zh_prose.txt`, `data/ppl/en_prose.txt`, `data/ppl/code_tech.txt`, `data/ppl/long_doc.txt` | stratified long-text PPL splits (zh/en prose, repo code, unbroken long doc) | — | read by `eval_ppl.py` |
