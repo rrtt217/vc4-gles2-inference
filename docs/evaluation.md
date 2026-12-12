@@ -621,8 +621,10 @@ Key findings from the 2026-12-12 campaign:
     window brings `win1+` back down to 26.9649 (first 1,270 `win1+` tokens,
     2026-12-12) while leaving `win0` and all single-window `regression.sh` pins
     bit-for-bit unchanged.
-  - Both RWKV-7 `.q4head.` containers were packed without explicit
-    `--bos 0 --eos 261 --stop 261 --add-bos 0`, leaving `specials: -1/-1/-1`.
+  - Both RWKV-7 `.q4head.` containers were packed before `mmcf_pack.py`
+    auto-populated RWKV-7 specials (`bos=0, eos=0, stop=261, add_bos=0`) and
+    refused `--chat` containers with `eos < 0` and `stop < 0`, leaving
+    `specials: -1/-1/-1`.
 
 ```bash
 python3 engine/eval/eval_ppl.py --selftest

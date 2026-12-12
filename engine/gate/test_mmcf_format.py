@@ -261,6 +261,45 @@ def check_quant_rules():
     return (not errs), errs
 
 
+def check_specials():
+    """Verify specials_from() defaults for RWKV-7, MiniMind3, ChatML, and CLI overrides."""
+    import types
+    import mmcf_pack as pack
+    errs = []
+
+    def eq(label, got, want):
+        if got != want:
+            errs.append("%s: got %r, want %r" % (label, got, want))
+
+    def mkargs(**kw):
+        d = dict(template="chatml", chat=True, bos=None, eos=None, stop=None)
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    # RWKV-7 World vocab: id 0 = EOT/BOS, id 261 = "\n\n" (G1 chat EOT).
+    rwkv_vocab = [""] * 262
+    rwkv_vocab[0] = "<|rwkv_tokenizer_end_of_text|>"
+    rwkv_vocab[261] = "\n\n"
+    eq("rwkv.chat", pack.specials_from(b"", rwkv_vocab, mkargs(chat=True), meta={"rwkv": {"arch": 7}}),
+       (0, 0, 261, -1, -1, -1))
+    eq("rwkv.completion", pack.specials_from(b"", rwkv_vocab, mkargs(chat=False), meta={"rwkv": {"arch": 7}}),
+       (0, 0, -1, -1, -1, -1))
+    eq("rwkv.override", pack.specials_from(b"", rwkv_vocab, mkargs(bos=5, eos=6, stop=7), meta={"rwkv": {"arch": 7}}),
+       (5, 6, 7, -1, -1, -1))
+
+    # MiniMind3: <|im_start|> (id 1) is preserved as BOS; key 10 add_bos=0 handles chat.
+    mm3_vocab = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    eq("mm3.default", pack.specials_from(b"", mm3_vocab, mkargs(template="minimind3")),
+       (1, 0, 2, 0, -1, 1))
+
+    # Qwen/generic chatml: keeps bos=-1 unless explicitly passed.
+    eq("chatml.default", pack.specials_from(b"", mm3_vocab, mkargs(template="chatml")),
+       (-1, 0, 2, 0, -1, 1))
+    eq("chatml.override", pack.specials_from(b"", mm3_vocab, mkargs(template="chatml", bos=1)),
+       (1, 0, 2, 0, -1, 1))
+    return (not errs), errs
+
+
 def main() -> int:
     bad = 0
     files = containers()
@@ -290,6 +329,11 @@ def main() -> int:
     bad += 0 if ok else 1
 
     ok, msgs = check_quant_rules()
+    for m in msgs:
+        print("FAIL  " + m)
+    bad += 0 if ok else 1
+
+    ok, msgs = check_specials()
     for m in msgs:
         print("FAIL  " + m)
     bad += 0 if ok else 1

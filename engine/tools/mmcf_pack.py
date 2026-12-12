@@ -246,9 +246,15 @@ def vocab_of(tok_blob, n):
     return out
 
 
-def specials_from(tok_blob, vocab, args):
-    """-1 means absent.  A chatml template already opens with <|im_start|>, so it
-    must not also get a BOS token in front of it."""
+def specials_from(tok_blob, vocab, args, meta=None):
+    """-1 means absent.
+
+    Chat templates that open with <|im_start|> use key 10 (`add_bos = 0`) to
+    avoid double-BOS in chat mode.  MiniMind3 still needs `bos = <|im_start|>`
+    in key 8 so raw completion and `--ppl` do not lose its attention sink;
+    Qwen/generic chatml keep `bos = -1` unless `--bos` is given.  RWKV-7's
+    World vocabulary uses id 0 (`<|rwkv_tokenizer_end_of_text|>`) for both BOS
+    and EOS (matching config.json) and id 261 (`\\n\\n`) as the G1 chat EOT."""
     # llama2.c stores "<s>" as "\n<s>\n", so match on the trimmed form
     stripped = [t.strip() for t in vocab]
 
@@ -257,16 +263,29 @@ def specials_from(tok_blob, vocab, args):
             if nm in stripped:
                 return stripped.index(nm)
         return -1
-    bos = -1 if args.template in ("qwen", "chatml", "minimind3", "tinybrainbot") else find(BOS_NAMES)
-    eos = find(EOS_NAMES)
-    stop = find(STOP_NAMES)
-    pad = find(PAD_NAMES)
-    unk = find(UNK_NAMES)
     im_start = stripped.index("<|im_start|>") if "<|im_start|>" in stripped else -1
-    # A <|...|>-style end marker is this model's terminator; </s> is the
-    # SentencePiece default it does not use to end a turn.
-    if stop >= 0 and args.template == "tinybrainbot":
-        eos = stop
+    if meta and meta.get("rwkv"):
+        bos = 0 if len(vocab) > 0 else -1
+        eos = 0 if len(vocab) > 0 else -1
+        stop = (261 if (getattr(args, "chat", False) and len(vocab) > 261
+                        and vocab[261] == "\n\n") else -1)
+        pad = -1
+        unk = -1
+    else:
+        if args.template == "minimind3" and im_start >= 0:
+            bos = im_start
+        elif args.template in ("qwen", "chatml", "minimind3", "tinybrainbot"):
+            bos = -1
+        else:
+            bos = find(BOS_NAMES)
+        eos = find(EOS_NAMES)
+        stop = find(STOP_NAMES)
+        pad = find(PAD_NAMES)
+        unk = find(UNK_NAMES)
+        # A <|...|>-style end marker is this model's terminator; </s> is the
+        # SentencePiece default it does not use to end a turn.
+        if stop >= 0 and args.template == "tinybrainbot":
+            eos = stop
     if args.bos is not None: bos = args.bos
     if args.eos is not None: eos = args.eos
     if args.stop is not None: stop = args.stop
@@ -366,10 +385,13 @@ def build(meta, tensors, tok_blob, args):
     # tokenizer prefixes *every* text run with its space marker.  A reader that
     # only looks at two bytes sees the old policy, which is why the byte is
     # appended rather than put in a key of its own.
-    if (args.add_bos is not None or args.add_eos is not None
+    add_bos = args.add_bos
+    if add_bos is None and args.chat and (meta.get("rwkv") or args.template == "minimind3"):
+        add_bos = 0
+    if (add_bos is not None or args.add_eos is not None
             or meta.get("sp_prefix") or meta.get("tok_unigram")
             or meta.get("tok_greedy")):
-        body = struct.pack("<BB", 255 if args.add_bos is None else args.add_bos,
+        body = struct.pack("<BB", 255 if add_bos is None else add_bos,
                            255 if args.add_eos is None else args.add_eos)
         # Third byte: the per-run space marker.  Fourth: the segmentation
         # algorithm (1 = SentencePiece unigram), because the same blob layout
@@ -423,7 +445,11 @@ def build(meta, tensors, tok_blob, args):
     specials = (-1, -1, -1, -1, -1, -1)
     if tok_blob is not None:
         vocab = vocab_of(tok_blob, len(tok_blob) and 200000 or 0)
-        specials = specials_from(tok_blob, vocab, args)
+        specials = specials_from(tok_blob, vocab, args, meta=meta)
+        if args.chat and specials[1] < 0 and specials[2] < 0:
+            raise SystemExit(
+                "mmcf_pack: --chat container has neither eos nor stop token "
+                "(pass --eos / --stop explicitly)")
         md += tlv(8, 1, struct.pack("<6i", *specials))
     if tok_blob is not None:
         tensors = tensors + [(T_TOKENIZER, DT_BLOB, len(tok_blob), 1, 0, tok_blob, 0.0)]

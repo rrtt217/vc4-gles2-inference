@@ -268,7 +268,8 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             // exactly when the worker would end the turn on it.
             vector<int> eos_ids;
             if (app.model.have_specials) {
-                eos_ids.push_back(app.model.id_eos);
+                if (app.model.id_bos >= 0) eos_ids.push_back(app.model.id_bos);
+                if (app.model.id_eos >= 0) eos_ids.push_back(app.model.id_eos);
                 if (app.model.id_stop >= 0) eos_ids.push_back(app.model.id_stop);
             } else {
                 eos_ids.push_back(1);
@@ -465,7 +466,9 @@ mt19937 rng(seed);
             // reproduces mask()'s end state, so the next step's mask is exact.
             if (constrained) active->accept(next);
             const bool is_eos = app.model.have_specials
-                    ? (next == app.model.id_eos || (app.model.id_stop >= 0 && next == app.model.id_stop))
+                    ? ((app.model.id_bos >= 0 && next == app.model.id_bos) ||
+                       (app.model.id_eos >= 0 && next == app.model.id_eos) ||
+                       (app.model.id_stop >= 0 && next == app.model.id_stop))
                     : (next == 1 || next == 2);
             if (is_eos) {
                 session.step(next, pos++, false);
