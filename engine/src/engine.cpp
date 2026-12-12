@@ -154,6 +154,10 @@ int main(int argc, char** argv) {
     // A v5 container has no chat path and no single-stream forward: it is a
     // source sentence in and a target sentence out, so `--prompt` is the source.
     const bool translate_mode = app.model.is_encdec();
+    if (translate_mode && !opt.ppl_path.empty()) {
+        cerr << "--ppl is not supported for encoder-decoder models\n";
+        return 1;
+    }
     // Tool definitions, normalised to one JSON array for the template context.
     const string tools_array = chat_tools_array(opt.tools_json);
     // BOS policy: the container states it when it can (key 10); otherwise the

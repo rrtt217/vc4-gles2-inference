@@ -20,10 +20,15 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
 int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& tokenizer) {
+    if (model.is_encdec()) {
+        cerr << "--ppl is not supported for encoder-decoder models\n";
+        return 1;
+    }
     string text;
     if (!read_text_file(ppl_path, text)) { cerr << "cannot read " << ppl_path << "\n"; return 1; }
     // BOS, because this path feeds raw text to the model and no template is
@@ -60,11 +65,21 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
     if (stride == 0) stride = span - 1;             // cold windows
     if (stride > span - 1) stride = span - 1;
     const int warm = span - stride;                 // context tokens per window
-    FILE* ppl_dump = nullptr;
-    if (const char* dp = getenv("PPL_DUMP")) ppl_dump = fopen(dp, "w");
+    std::unique_ptr<FILE, int(*)(FILE*)> ppl_dump(nullptr, fclose);
+    if (const char* dp = getenv("PPL_DUMP")) {
+        if (*dp) {
+            FILE* f = fopen(dp, "w");
+            if (!f) {
+                cerr << "ppl: cannot open PPL_DUMP path " << dp << "\n";
+                return 1;
+            }
+            ppl_dump.reset(f);
+        }
+    }
     double nll = 0.0;
     long cnt = 0;
     int windows = 0;
+    bool failed = false;
     const long n = (long)tokens.size();
     // RWKV-7 keeps an O(1) recurrent state with no fixed context window:
     // PPL_STREAM=1 scores the whole file in a single continuous pass instead of
@@ -76,19 +91,29 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             if (g_stop) break;
             const long t = j + 1;
             vector<float> lg = win.step(tokens[j], (int)j, true);
-            if ((int)lg.size() <= tokens[t]) break;
+            if (tokens[t] < 0 || (int)lg.size() <= tokens[t]) {
+                cerr << "ppl: logits size " << lg.size()
+                     << " out of range for token " << tokens[t]
+                     << " at pos " << t << "\n";
+                failed = true;
+                break;
+            }
             double mx = -1e30;
             for (float v : lg) mx = max((double)v, mx);
             double se = 0.0;
             for (float v : lg) se += exp((double)v - mx);
             double logp = ((double)lg[tokens[t]] - mx) - log(se);
             nll += -logp;
-            if (FILE* pf = ppl_dump) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
+            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
             ++cnt;
             g_progress.set((size_t)cnt);
         }
         g_progress.end();
-        if (ppl_dump) fclose(ppl_dump);
+        if (failed) return 1;
+        if (g_stop) {
+            cerr << "ppl: interrupted after " << cnt << "/" << (n - 1) << " tokens\n";
+            return 130;
+        }
         if (!cnt) { cerr << "no tokens scored\n"; return 1; }
         printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=1  stream=1\n",
                exp(nll / cnt), nll / cnt, cnt);
@@ -116,17 +141,24 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             // is on, so --ppl exercises it; scored positions stay serial
             // because each needs its own logits.
             if (!score && win.group_ok() && a + j + 2 < next && j + 2 < len) {
-                size_t n = (size_t)win.group_size();
-                n = std::min(n, (size_t)(next - a - j - 1));
-                n = std::min(n, (size_t)(len - j - 1));
-                vector<int> span(tokens.begin() + (a + j), tokens.begin() + (a + j + (long)n));
-                win.step_group(span, (int)j, false);
-                j += (long)n - 1;
+                size_t group_n = (size_t)win.group_size();
+                group_n = std::min(group_n, (size_t)(next - a - j - 1));
+                group_n = std::min(group_n, (size_t)(len - j - 1));
+                vector<int> group_toks(tokens.begin() + (a + j),
+                                       tokens.begin() + (a + j + (long)group_n));
+                win.step_group(group_toks, (int)j, false);
+                j += (long)group_n - 1;
                 continue;
             }
             vector<float> lg = win.step(tokens[a + j], (int)j, score);
             if (!score) continue;
-            if ((int)lg.size() <= tokens[t]) break;
+            if (tokens[t] < 0 || (int)lg.size() <= tokens[t]) {
+                cerr << "ppl: logits size " << lg.size()
+                     << " out of range for token " << tokens[t]
+                     << " at pos " << t << "\n";
+                failed = true;
+                break;
+            }
             double mx = -1e30;
             for (float v : lg) mx = max((double)v, mx);
             double se = 0.0;
@@ -136,14 +168,20 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             // PPL_DUMP=path writes one line per scored token.  The mean is
             // not enough to see what a gap is made of: a handful of
             // catastrophic positions and a uniform 2% error both raise PPL.
-            if (FILE* pf = ppl_dump) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
+            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
             ++cnt;
             next = t + 1;
         }
+        if (failed) break;
         ++windows;
         g_progress.set((uint64_t)windows);
     }
     g_progress.end();
+    if (failed) return 1;
+    if (g_stop) {
+        cerr << "ppl: interrupted after " << cnt << "/" << (n - 1) << " tokens\n";
+        return 130;
+    }
     if (!cnt) { cerr << "no tokens scored\n"; return 1; }
     printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=%d  span=%d  stride=%d\n",
            exp(nll / cnt), nll / cnt, cnt, windows, span, stride);
