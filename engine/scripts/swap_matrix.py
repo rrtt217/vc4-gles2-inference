@@ -20,7 +20,7 @@ What it covers, in one run:
              the per-row scale planes appear/disappear on the family change,
              and no RWKV state may survive the way back out)
   deepembed  minimind3.q8 -> rwkv7a q8r -> rwkv7 q8r -> rwkv7a q8r -> minimind3.q8
-             (the per-token table's sidecar opens on the way in, and its LRU and
+             (the embedded non-mmap tail opens on the way in, and its LRU and
              two modulation targets drop on the way out; a stale one would
              modulate the plain RWKV-7 hop or the dense model that follows)
   slash line a line that starts with "/" but is not a command is still a prompt
@@ -162,20 +162,20 @@ def main():
         chains.append(("rwkv", rwkv))
     else:
         skip("rwkv", "no RWKV container under ../models/rwkv7")
-    # RWKV-7a DeepEmbed (docs/rwkv7.md): the swap has to open the table's
-    # sidecar on the way in and close it on the way out, and the two modulation
-    # targets must not survive into the plain RWKV-7 hop or the dense model.
-    # Skipped when the store has no DeepEmbed container or its `.de` is missing:
-    # the sidecar is 771 MiB and is not part of a checkout.
+    # RWKV-7a DeepEmbed (docs/rwkv7.md): the swap has to open the embedded
+    # non-mmap tail on the way in and close it on the way out, and the two
+    # modulation targets must not survive into the plain RWKV-7 hop or the
+    # dense model.  Skipped when the store has no DeepEmbed container: the
+    # single-file container is ~960 MiB and is not part of a checkout.
     de = ["../models/minimind3/minimind3.q8.mmcf",
           "../models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf",
           "../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf",
           "../models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf",
           "../models/minimind3/minimind3.q8.mmcf"]
-    if all(os.path.exists(p) for p in de) and os.path.exists(de[1] + ".de"):
+    if all(os.path.exists(p) for p in de):
         chains.append(("deepembed", de))
     else:
-        skip("deepembed", "no DeepEmbed container + .de sidecar under ../models/rwkv7")
+        skip("deepembed", "no DeepEmbed container under ../models/rwkv7")
     # The RWKV chain runs whichever loop RWKV_GPU selects.  Say which one this
     # run exercised: the pins in regression.sh are the CPU path's only.
     if os.environ.get("RWKV_GPU", "") not in ("", "0"):

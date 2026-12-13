@@ -53,7 +53,8 @@ vector<float> Session::rwkv_layernorm(const vector<float>& x, const float* wb, f
 // multiplied by a vector that depends on the token, which is what an RWKV-7a
 // checkpoint's answers are made of (the ablation without the table scores PPL
 // 6069 against 7.34).  The three projections are f32 vectors in the container;
-// the per-token table is the sidecar DeepEmbedStore reads one record of.
+// the per-token table is the embedded non-mmap tail DeepEmbedStore reads one
+// record of.
 //
 // The table row is rank x rank, so the whole thing is a 32-wide projection, a
 // 32x32 matvec and a 3072 x 32 one: 124K MAC a layer, 1.5M a token, which is
@@ -66,9 +67,9 @@ void Session::rwkv_de_modulate(int token, int layer, const vector<float>& xn2,
         // forward_gpu_rwkv, so both loops ablate together.
         if (!rwkv_de_) return;
         const int dim = m_.dim, hidden = m_.hidden, rank = m_.de.rank;
-        const float* s1 = m_.de_s1.data() + (size_t)layer * dim * rank;
-        const float* s2 = m_.de_s2.data() + (size_t)layer * hidden * rank;
-        const float* s0 = m_.de_s0.data() + (size_t)layer * hidden;
+        const float* s1 = m_.de_s1_ptr() + (size_t)layer * dim * rank;
+        const float* s2 = m_.de_s2_ptr() + (size_t)layer * hidden * rank;
+        const float* s0 = m_.de_s0_ptr() + (size_t)layer * hidden;
         vector<float> semb((size_t)m_.de.de_dim);
         de_store_.row(token, layer, semb.data());
         // `h` is this chunk of the hidden: the VC4 split hands the same
@@ -983,6 +984,8 @@ vector<float> Session::forward_gpu_rwkv(int token){
         if (!m_.rwkv_tok_norm.empty())
             x = rwkv_layernorm(x, m_.rwkv_tok_norm.data(), m_.rwkv.norm_eps);
         GLuint resid = gpu_.rwkv_upload_x0(x);
+        if (rwkv_de_ && gpu_.rwkv_de_gpu_active())
+            gpu_.rwkv_upload_de_semb(de_store_, token);
         for (int l = 0; l < m_.layers; ++l) {
             if (g_stop) break;
             float* cs = rwkv_wkv_cpu_

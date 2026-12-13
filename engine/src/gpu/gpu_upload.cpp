@@ -119,7 +119,7 @@ void GPU::upload(Mat& m){
                     }
                     m.tex = make_texture(W * tiles, TH, tile.data());
             }
-            return;
+            break;
         }
         case WeightType::INT6: {
             // Two planes: nibbles (cols/2 bytes a row) and two-bit values
@@ -128,20 +128,20 @@ void GPU::upload(Mat& m){
             m.tex_lo = make_texture(m.cols / 8, m.rows, m.lo6());
             m.tex_hi = make_texture(m.cols / 16, m.rows, m.hi6());
             m.tex = m.tex_lo;
-            return;
+            break;
         }
         case WeightType::INT8: {
             const int8_t* src = m.w8();
+            if (m.prebiased) {
+                // Already biased at pack time: upload straight from src without
+                // an intermediate copy, and fall through to free any owned q8.
+                m.tex = make_texture(m.cols / 4, m.rows, src);
+                break;
+            }
             const size_t n = (size_t)m.rows * m.cols;
             vector<uint8_t> data(n);
             // +128 on int8 is a bit flip: (v + 128) & 255 == v ^ 0x80, so the
             // matrix converts four bytes at a time (UPLOAD_XOR=0 for an A/B).
-            if (m.prebiased) {
-                // Already biased at pack time: no arithmetic, just the copy.
-                memcpy(data.data(), src, n);
-                m.tex = make_texture(m.cols / 4, m.rows, data.data());
-                return;
-            }
             size_t i = 0;
             const char* xo = getenv("UPLOAD_XOR");
             if (!(xo && strcmp(xo, "0") == 0)) {
@@ -196,6 +196,9 @@ void GPU::upload(Mat& m){
         if (!getenv("KEEP_CPU_WEIGHTS")) {
             vector<int8_t>().swap(m.q8);
             vector<int16_t>().swap(m.q16);
+            vector<uint8_t>().swap(m.q3);
+            vector<uint8_t>().swap(m.q6_lo);
+            vector<uint8_t>().swap(m.q6_hi);
             if (m.type == WeightType::INT4) {
                 vector<uint8_t>().swap(m.q4);
                 vector<int16_t>().swap(m.q4_scale);

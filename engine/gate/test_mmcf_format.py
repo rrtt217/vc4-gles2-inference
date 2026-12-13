@@ -189,23 +189,18 @@ def check_bicross(path):
 def check_deepembed(path):
     """(ok, message) for an RWKV-7a DeepEmbed container (metadata key 24).
 
-    The block has three halves, and any one or two of them alone is a file that
-    either cannot be run or -- worse -- runs a plain RWKV-7 channel mix, which
-    is PPL 6574 where the checkpoint answers 7.30 (docs/rwkv7.md):
+    The block has three parts inside the same container, and any partial
+    declaration is refused rather than running a plain RWKV-7 channel mix
+    (which is PPL 6574 where the checkpoint answers 7.30, docs/rwkv7.md):
 
-      - key 24 declares the modulation and says the table is in the sidecar;
+      - key 24 declares the modulation and gives `tail_off` (4 KB-aligned);
       - kinds 0x2C/0x2D/0x2E carry the three projections, one f32 record each
-        with rows = layers (they are vector groups like every other RWKV
-        per-channel vector, not per-layer matrices);
-      - `<container>.de` is the 816M-parameter table itself.
+        with rows = layers (vector groups, not per-layer matrices);
+      - `[tail_off, file_size)` holds the embedded non-mmap `MMCFDE01` tail.
 
-    So the kinds without the key, the key without the kinds, the key in a
-    container that is not RWKV-7, and the key without a readable sidecar are
-    all refused here; the sidecar's header is then cross-checked against the
-    key, the way the reader (`core/deepembed.cpp`) does.
-
-    Only the header, the metadata, the record table and the sidecar's 64-byte
-    header are read -- the 800 MB payload CRC is `mmcf_pack.py --verify`'s job.
+    Only the header, metadata, record table and the 64-byte tail header are
+    read -- the 800 MB payload CRC is `mmcf_pack.py --verify` / `mmcf_dump.py
+    --check`'s job.
     """
     with path.open("rb") as f:
         head = f.read(fmt.HEADER_SIZE)
@@ -253,8 +248,8 @@ def check_deepembed(path):
     # The key's own arithmetic -- each of these is a refusal in model.cpp too,
     # so a container that reaches the engine is not discovered here first.
     if de["version"] != fmt.DE_VERSION:
-        return False, "%s: deepembed version %d is unknown (%d = the merged table in a " \
-                      "sidecar)" % (path.name, de["version"], fmt.DE_VERSION)
+        return False, "%s: deepembed version %d is unknown (%d = the merged table in the " \
+                      "embedded tail)" % (path.name, de["version"], fmt.DE_VERSION)
     if de["dtype"] not in fmt.DE_DTYPE_NAMES:
         return False, "%s: deepembed storage %d is unknown (1 bf16, 2 q8-row, 3 q8-g32, " \
                       "4 q4-g32)" % (path.name, de["dtype"])
@@ -264,10 +259,21 @@ def check_deepembed(path):
     if de["vocab"] != vocab:
         return False, "%s: the deepembed table has %d rows but the vocabulary is %d" % (
             path.name, de["vocab"], vocab)
-    if not (de["merged"] and de["sidecar"]):
-        return False, "%s: deepembed flags say merged=%s sidecar=%s; the engine reads only " \
-                      "the merged table in the <container>.de sidecar" % (
-                          path.name, de["merged"], de["sidecar"])
+    if not (de["merged"] and de["tail"]):
+        return False, "%s: deepembed flags say merged=%s tail=%s; the engine reads only " \
+                      "the merged table in the embedded non-mmap tail" % (
+                          path.name, de["merged"], de["tail"])
+    size = path.stat().st_size
+    tail_off = de["tail_off"]
+    if tail_off < h.data_off or tail_off >= size or (tail_off % fmt.DE_RECORD_ALIGN) != 0:
+        return False, "%s: deepembed tail_off %d is invalid (data_off %d, size %d)" % (
+            path.name, tail_off, h.data_off, size)
+    for i in range(h.n_tensors):
+        _tid, _dt, _fl, _gr, _rw, _cl, off, blen, _crc, _sc, _aux = \
+            fmt.rec_unpack(table[i * h.rec_size:][:h.rec_size])
+        if h.data_off + off + blen > tail_off:
+            return False, "%s: tensor %d (%d + %d + %d) overlaps deepembed tail @%d" % (
+                path.name, i, h.data_off, off, blen, tail_off)
     grouped = de["dtype"] in (fmt.DE_DTYPE_Q8_G32, fmt.DE_DTYPE_Q4_G32)
     if grouped != (de["group"] > 0) or (grouped and de["de_dim"] % de["group"]):
         return False, "%s: deepembed storage %s with group %d (%s)" % (
@@ -288,34 +294,164 @@ def check_deepembed(path):
         if dt != fmt.DT_F32 or rows != layers or got_cols != cols or blen != rows * cols * 4:
             return False, "%s: deepembed %s is dtype %d %dx%d (%d B); the block wants f32 " \
                           "%dx%d" % (path.name, name, dt, rows, got_cols, blen, layers, cols)
-    # The sidecar the key names.
-    side = path.with_name(path.name + ".de")
-    if not side.exists():
-        return False, "%s: key 24 says the table is in %s, which is not next to it" % (
-            path.name, side.name)
+    # The embedded non-mmap tail at tail_off.
+    if tail_off + fmt.DE_HEADER_SIZE > size:
+        return False, "%s: truncated before deepembed tail header @%d" % (path.name, tail_off)
     try:
-        with side.open("rb") as f:
+        with path.open("rb") as f:
+            f.seek(tail_off)
             sh = fmt.parse_de_header(f.read(fmt.DE_HEADER_SIZE))
     except ValueError as e:
-        return False, "%s: %s" % (side.name, e)
+        return False, "%s: %s" % (path.name, e)
     for field in ("version", "dtype", "rank", "vocab", "de_dim", "group"):
         if sh[field] != de[field]:
-            return False, "%s: sidecar %s is %d, key 24 says %d" % (
+            return False, "%s: tail %s is %d, key 24 says %d" % (
                 path.name, field, sh[field], de[field])
     if sh["layers"] != layers:
-        return False, "%s: sidecar layers is %d, the container has %d" % (
+        return False, "%s: tail layers is %d, the container has %d" % (
             path.name, sh["layers"], layers)
     row = fmt.de_payload_bytes(sh["dtype"], sh["de_dim"]) * layers
     want_scale = fmt.de_scale_bytes(sh["dtype"], sh["de_dim"], sh["group"], layers)
-    if row > sh["record_bytes"] or want_scale != sh["scale_bytes"]:
-        return False, "%s: the sidecar's record layout does not match its own header" % side.name
-    size = side.stat().st_size
-    need = max(sh["payload_off"] + sh["vocab"] * sh["record_bytes"],
-               sh["scale_off"] + sh["vocab"] * sh["scale_bytes"])
-    if size < need:
-        return False, "%s: truncated (%d B, the table needs %d)" % (side.name, size, need)
-    return True, "  deepembed %-46s key24, %s, rank %d, %d layers, %s" % (
-        path.name, fmt.DE_DTYPE_NAMES[de["dtype"]], de["rank"], layers, side.name)
+    inline = (sh["scale_off"] == 0 and sh["scale_bytes"] > 0)
+    need_rec = row + (sh["scale_bytes"] if inline else 0)
+    if need_rec > sh["record_bytes"] or want_scale != sh["scale_bytes"]:
+        return False, "%s: the deepembed tail's record layout does not match its own header" % path.name
+    if sh["payload_off"] < fmt.DE_HEADER_SIZE or (sh["payload_off"] % fmt.DE_RECORD_ALIGN) != 0:
+        return False, "%s: invalid deepembed tail payload offset" % path.name
+    if not inline and sh["scale_bytes"] > 0 and sh["scale_off"] < fmt.DE_HEADER_SIZE:
+        return False, "%s: invalid deepembed tail scale offset" % path.name
+    scale_end = (sh["scale_off"] + sh["vocab"] * sh["scale_bytes"]) if (sh["scale_off"] and sh["scale_bytes"]) else 0
+    need = tail_off + max(sh["payload_off"] + sh["vocab"] * sh["record_bytes"], scale_end)
+    if size < need or h.file_size != size:
+        return False, "%s: truncated deepembed tail (%d B, header %d, needs %d)" % (
+            path.name, size, h.file_size, need)
+    return True, "  deepembed %-46s key24, %s, rank %d, %d layers, tail @%d" % (
+        path.name, fmt.DE_DTYPE_NAMES[de["dtype"]], de["rank"], layers, tail_off)
+
+
+def check_deepembed_refusals():
+    """Unit-test embedded-tail DeepEmbed validation and refusal cases."""
+    import tempfile
+    import zlib
+
+    dim, hidden, layers, heads, kv, vocab, seq = 4, 8, 1, 1, 1, 2, 16
+
+    def build_synth(dtype=fmt.DE_DTYPE_Q8_ROW, group=0, rank=2, de_dim=4,
+                    drop_kinds=(), drop_key24=False, old_key24=False,
+                    bad_tail_off=None, bad_magic=False, truncate_tail=0,
+                    overlap_tensor=False, shrink_inline_rec=False):
+        rec_bytes, scale_bytes, scale_off, payload_off, tail_size = \
+            fmt.de_tail_layout(dtype, de_dim, group, layers, vocab)
+        if shrink_inline_rec:
+            rec_bytes = fmt.de_payload_bytes(dtype, de_dim) * layers
+        md = (fmt.tlv(1, 1, struct.pack("<7i", dim, hidden, layers, heads, kv, vocab, seq)) +
+              fmt.tlv(16, 1, fmt.pack_rwkv_meta(arch=1, head_size=4, flags=0, norm_eps=1e-5,
+                                                r_w=2, r_a=2, r_v=2, r_g=0)))
+        recs = []
+        for kind, cols in ((fmt.K_DE_S1, dim * rank),
+                           (fmt.K_DE_S2, hidden * rank),
+                           (fmt.K_DE_S0, hidden)):
+            if kind in drop_kinds:
+                continue
+            recs.append((kind, fmt.DT_F32, layers, cols, b"\0" * (layers * cols * 4)))
+        if overlap_tensor:
+            recs.append((0x11, fmt.DT_F32, 1, 4, b"\0" * 16))
+        rsize = fmt.rec_size(fmt.VERSION_RWKV7)
+        key24_pos = len(md)
+        if not drop_key24:
+            if old_key24:
+                md += fmt.tlv(fmt.KEY_DEEPEMBED, 1, struct.pack(
+                    "<BBBBHHII", fmt.DE_VERSION, dtype, rank,
+                    fmt.DE_FLAG_MERGED | fmt.DE_FLAG_TAIL, group, 0, de_dim, vocab))
+            else:
+                md += fmt.tlv(fmt.KEY_DEEPEMBED, 1, fmt.pack_de_meta(
+                    version=fmt.DE_VERSION, dtype=dtype, rank=rank,
+                    flags=fmt.DE_FLAG_MERGED | fmt.DE_FLAG_TAIL,
+                    group=group, de_dim=de_dim, vocab=vocab, tail_off=0))
+        meta_off = fmt.HEADER_SIZE
+        table_off = (meta_off + len(md) + 15) // 16 * 16
+        data_off = table_off + len(recs) * rsize
+        data = bytearray()
+        table = bytearray()
+        for tid, dt, rows, cols, payload in recs:
+            while (data_off + len(data)) % 16:
+                data.append(0)
+            off = len(data)
+            data += payload
+            table += fmt.pack_rec(tid, dt, 0, 0, rows, cols, off, len(payload),
+                                  fmt.crc32(payload), 0.0, size=rsize)
+        regular_end = data_off + len(data)
+        tail_off = (-(-regular_end // fmt.DE_RECORD_ALIGN) * fmt.DE_RECORD_ALIGN
+                    if bad_tail_off is None else bad_tail_off)
+        if not drop_key24 and not old_key24:
+            patched = fmt.tlv(fmt.KEY_DEEPEMBED, 1, fmt.pack_de_meta(
+                version=fmt.DE_VERSION, dtype=dtype, rank=rank,
+                flags=fmt.DE_FLAG_MERGED | fmt.DE_FLAG_TAIL,
+                group=group, de_dim=de_dim, vocab=vocab, tail_off=tail_off))
+            md = md[:key24_pos] + patched + md[key24_pos + len(patched):]
+        actual_tail_start = (-(-regular_end // fmt.DE_RECORD_ALIGN) * fmt.DE_RECORD_ALIGN)
+        if overlap_tensor:
+            # Force the last tensor record's offset past tail_off.
+            last = bytearray(table[-rsize:])
+            struct.pack_into("<Q", last, 14, (tail_off - data_off) + 16)
+            table[-rsize:] = last
+        tail_total = payload_off + vocab * rec_bytes
+        file_size = (regular_end if drop_key24 else actual_tail_start + tail_total - truncate_tail)
+        body = fmt.MAGIC + struct.pack("<HHIIIIQQ", fmt.VERSION_RWKV7, fmt.HEADER_SIZE,
+                                       len(recs), 0, meta_off, len(md), data_off, file_size)
+        head = (body + struct.pack("<I", fmt.crc32(body))).ljust(fmt.HEADER_SIZE, b"\0")
+        out = bytearray(head)
+        out += md
+        out += b"\0" * (table_off - len(out))
+        out += table
+        out += data
+        if not drop_key24:
+            out += b"\0" * (actual_tail_start - len(out))
+            pay = b"\0" * (vocab * rec_bytes)
+            de_hdr = fmt.pack_de_header(
+                fmt.DE_VERSION, dtype, rank, vocab, layers, de_dim, group,
+                rec_bytes, payload_off, scale_off, scale_bytes,
+                zlib.crc32(pay) & 0xFFFFFFFF)
+            if bad_magic:
+                de_hdr = b"BADMAGIC" + de_hdr[8:]
+            tail = bytearray(de_hdr)
+            tail += b"\0" * (payload_off - len(tail))
+            tail += pay
+            if truncate_tail:
+                tail = tail[:-truncate_tail]
+            out += tail
+        return bytes(out)
+
+    errs = []
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "valid.mmcf"
+        p.write_bytes(build_synth())
+        ok, msg = check_deepembed(p)
+        if not ok:
+            errs.append("valid embedded-tail container rejected: %s" % msg)
+        pq4 = Path(td) / "valid_q4g32_inline.mmcf"
+        pq4.write_bytes(build_synth(dtype=fmt.DE_DTYPE_Q4_G32, group=32, rank=8, de_dim=64))
+        ok4, msg4 = check_deepembed(pq4)
+        if not ok4:
+            errs.append("valid inline q4-g32 tail container rejected: %s" % msg4)
+        cases = [
+            ("old_key24", dict(old_key24=True)),
+            ("bad_tail_magic", dict(bad_magic=True)),
+            ("truncated_tail", dict(truncate_tail=64)),
+            ("unaligned_tail_off", dict(bad_tail_off=4096 + 16)),
+            ("overlap_tensor", dict(overlap_tensor=True)),
+            ("missing_s0", dict(drop_kinds=(fmt.K_DE_S0,))),
+            ("kinds_without_key24", dict(drop_key24=True)),
+            ("inline_rec_too_small", dict(dtype=fmt.DE_DTYPE_Q4_G32, group=32, rank=8,
+                                          de_dim=64, shrink_inline_rec=True)),
+        ]
+        for label, kw in cases:
+            cp = Path(td) / (label + ".mmcf")
+            cp.write_bytes(build_synth(**kw))
+            ok, _msg = check_deepembed(cp)
+            if ok:
+                errs.append("deepembed negative case %s was accepted" % label)
+    return (not errs), errs
 
 
 def check_cpp():
@@ -487,6 +623,11 @@ def main() -> int:
     bad += 0 if ok else 1
 
     ok, msgs = check_specials()
+    for m in msgs:
+        print("FAIL  " + m)
+    bad += 0 if ok else 1
+
+    ok, msgs = check_deepembed_refusals()
     for m in msgs:
         print("FAIL  " + m)
     bad += 0 if ok else 1

@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -302,6 +305,9 @@ void App::upload_weights() {
     // uploads them after it has.  Doing it here sent them out one-value-a-texel
     // in front of an I16_2 reader.
     model.release_map();
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 bool App::load_prefix_cache_any(const string& path, vector<int>& toks, Session& session) {

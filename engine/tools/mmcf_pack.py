@@ -36,9 +36,9 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mmcf_grid import LOGITS_GRID
 from mmcf_hf import (ACTIVATION_RAIL, RESIDUAL_RAIL, RESIDUAL_WARN, RMS_LANE_RAIL,
-                     is_llama2c, is_rwkv7_pth,
+                     de_meta_of, is_llama2c, is_rwkv7_pth,
                      load_llama2c, load_rwkv7_pth, load_rwkv7a_pth,
-                     tensors_from_hf, tok_entry_count, write_de_sidecar)
+                     tensors_from_hf, tok_entry_count, write_de_tail)
 
 # tensor table record: id, dtype, flags, group, pad, rows, cols, offset, bytes,
 # crc32, scale, aux -> exactly 64 bytes in v3, no implicit padding with "<".
@@ -57,7 +57,9 @@ from mmcf_format import (MAGIC, REC_SIZE_V2, REC_SIZE_V3, HEADER_SIZE, TEMPLATE_
                          KEY_RWKV, KEY_LOGIT_SHIFT, KEY_ROPE_FACTORS,
                          RWKV_FLAG_GATE, pack_rwkv_meta, pack_rope_factors,
                          KEY_DEEPEMBED, DE_DTYPE_NAMES, DE_HEADER_SIZE,
-                         DE_DTYPES, pack_de_meta, parse_de_header)
+                         DE_META_SIZE, DE_RECORD_ALIGN, DE_DTYPES,
+                         de_tail_layout, pack_de_meta, parse_de_meta,
+                         parse_de_header)
 from mmcf_hf import T_EMB, T_EMB_I16, T_LOGITS  # noqa: E402
 from mmcf_quant import VALID_PRESETS, parse_quant_rules  # noqa: E402
 
@@ -440,15 +442,17 @@ def build(meta, tensors, tok_blob, args):
     if meta.get("logit_shift"):
         md += tlv(KEY_LOGIT_SHIFT, 1, struct.pack("<B", int(meta["logit_shift"])))
     # key 24: a DeepEmbed channel mix.  The three projections are records
-    # (kinds 0x2C/0x2D/0x2E); the per-token table is the `<out>.de` sidecar this
-    # key points at, so a reader that finds the key without a readable sidecar
-    # refuses the file instead of running a plain RWKV-7 channel mix.
+    # (kinds 0x2C/0x2D/0x2E); the per-token table is the embedded non-mmap tail
+    # section inside this container (`tail_off` is patched once regular data
+    # length is known).
+    de_meta_pos = None
     if meta.get("deepembed"):
         d = meta["deepembed"]
+        de_meta_pos = len(md)
         md += tlv(KEY_DEEPEMBED, 1, pack_de_meta(
             version=d["version"], dtype=d["dtype"], rank=d["rank"],
             flags=d["flags"], group=d["group"], de_dim=d["de_dim"],
-            vocab=d["vocab"]))
+            vocab=d["vocab"], tail_off=0))
     # key 18: the rope table a `longrope` model needs (BitCPM-CANN-0.5B, i.e.
     # MiniCPM4-0.5B, is the first).  Absent = plain theta, every container
     # packed before 2026-11-18, and the factor list is validated against the
@@ -532,7 +536,23 @@ def build(meta, tensors, tok_blob, args):
         print("alias: %d record(s) share a blob with an earlier one (%d bytes saved)"
               % (n_aliased, saved))
     data_off_final = table_off + len(tensors) * rsize
-    file_size = data_off_final + len(data)
+    regular_end = data_off_final + len(data)
+    tail_off = 0
+    if meta.get("deepembed"):
+        d = meta["deepembed"]
+        tail_off = -(-regular_end // DE_RECORD_ALIGN) * DE_RECORD_ALIGN
+        _, _, _, _, tail_size = de_tail_layout(
+            d["dtype"], d["de_dim"], d["group"], int(meta["layers"]), d["vocab"])
+        d["tail_off"] = tail_off
+        patched = tlv(KEY_DEEPEMBED, 1, pack_de_meta(
+            version=d["version"], dtype=d["dtype"], rank=d["rank"],
+            flags=d["flags"], group=d["group"], de_dim=d["de_dim"],
+            vocab=d["vocab"], tail_off=tail_off))
+        assert len(patched) == 8 + DE_META_SIZE
+        md = md[:de_meta_pos] + patched + md[de_meta_pos + len(patched):]
+        file_size = tail_off + tail_size
+    else:
+        file_size = regular_end
     body = MAGIC + struct.pack("<HHIIIIQQ", version, HEADER_SIZE, len(tensors),
                                caps_val, meta_off, len(md), data_off_final, file_size)
     assert len(body) == 40
@@ -543,6 +563,8 @@ def build(meta, tensors, tok_blob, args):
     out += b"\0" * (table_off - len(out))
     out += table
     out += data
+    if tail_off:
+        out += b"\0" * (tail_off - len(out))
     return bytes(out)
 
 
@@ -554,19 +576,36 @@ def verify(path, tensors, tok=None):
     and the engine then runs the wrong expert.  The records are written in the
     source-tensor order, so this compares them field by field (the audit's
     2026-11-12 mutant test is why the fields are checked and not just the CRC).
+
+    Only the mapped prefix `[0, prefix_end)` is read into memory so a DeepEmbed
+    container's ~800 MB tail is streamed separately by `verify_de_tail`.
     """
-    raw = Path(path).read_bytes()
-    if raw[:4] != MAGIC:
-        raise SystemExit("verify: bad magic")
-    ver, hsz, n, caps, mo, ms, doff, fsz, _crc = struct.unpack("<HHIIIIQQI", raw[4:44])
-    if ver not in (VERSION_DENSE, VERSION_MOE, VERSION_RWKV7, VERSION_ENCDEC) \
-            or hsz != HEADER_SIZE:
-        raise SystemExit("verify: header mismatch")
-    hcrc, = struct.unpack("<I", raw[40:44])
-    if zlib.crc32(raw[:40]) & 0xFFFFFFFF != hcrc:
-        raise SystemExit("verify: header crc mismatch")
-    if fsz != len(raw):
-        raise SystemExit("verify: file size field %d != %d" % (fsz, len(raw)))
+    actual_size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(HEADER_SIZE)
+        if len(head) < HEADER_SIZE or head[:4] != MAGIC:
+            raise SystemExit("verify: bad magic")
+        ver, hsz, n, caps, mo, ms, doff, fsz, _crc = struct.unpack("<HHIIIIQQI", head[4:44])
+        if ver not in (VERSION_DENSE, VERSION_MOE, VERSION_RWKV7, VERSION_ENCDEC) \
+                or hsz != HEADER_SIZE:
+            raise SystemExit("verify: header mismatch")
+        hcrc, = struct.unpack("<I", head[40:44])
+        if zlib.crc32(head[:40]) & 0xFFFFFFFF != hcrc:
+            raise SystemExit("verify: header crc mismatch")
+        if fsz != actual_size:
+            raise SystemExit("verify: file size field %d != %d" % (fsz, actual_size))
+        f.seek(mo)
+        md = f.read(ms)
+        prefix_end = actual_size
+        p = 0
+        while p + 8 <= len(md):
+            k, _t, ln = struct.unpack_from("<HHI", md, p)
+            if k == KEY_DEEPEMBED and ln >= DE_META_SIZE:
+                de = parse_de_meta(md[p + 8:p + 8 + ln])
+                prefix_end = de["tail_off"]
+            p += 8 + ln
+        f.seek(0)
+        raw = f.read(prefix_end)
     rsize = rec_size(ver)
     table = doff - n * rsize
     want = []
@@ -592,6 +631,9 @@ def verify(path, tensors, tok=None):
     for i in range(n):
         rec = raw[table + i * rsize: table + (i + 1) * rsize]
         tid, dt, _flags, group, rows, cols, off, blen, crc, scale, aux = rec_unpack(rec)
+        if doff + off + blen > prefix_end:
+            raise SystemExit("verify: record %d overruns mapped prefix (%d + %d + %d > %d)"
+                             % (i, doff, off, blen, prefix_end))
         body = raw[doff + off: doff + off + blen]
         if zlib.crc32(body) & 0xFFFFFFFF != crc:
             bad += 1
@@ -622,29 +664,37 @@ def verify(path, tensors, tok=None):
     if shared:
         print("verify: %d blob(s) shared by %d record(s) — aliasing intact"
               % (len(shared), sum(len(ids) for ids in shared)))
-    return n, caps, mo, ms, doff, len(raw), bad
+    return n, caps, mo, ms, doff, actual_size, bad, prefix_end
 
 
-def verify_de_sidecar(path, de_meta):
-    """Re-read the DeepEmbed sidecar and check it against the container's key 24.
+def verify_de_tail(path, de_meta):
+    """Re-read the embedded DeepEmbed tail and check it against the container's key 24.
 
     The header carries the layout and its own CRC; the payload CRC is checked by
-    streaming the file, because a container's own verify already reads the whole
-    container and a second 800 MB slurp would only make the check slower.
+    streaming from `tail_off + payload_off` so we never slurp the 800 MB tail.
     """
     import zlib
+    tail_off = de_meta["tail_off"]
+    actual_size = os.path.getsize(path)
     with open(path, "rb") as f:
+        f.seek(tail_off)
         try:
             h = parse_de_header(f.read(DE_HEADER_SIZE))
         except ValueError as e:
-            raise SystemExit("verify: %s: %s" % (path, e))
+            raise SystemExit("verify: %s tail @%d: %s" % (path, tail_off, e))
         want = (de_meta["version"], de_meta["dtype"], de_meta["rank"],
                 de_meta["vocab"], de_meta["de_dim"], de_meta["group"])
         got = (h["version"], h["dtype"], h["rank"], h["vocab"], h["de_dim"], h["group"])
         if got != want:
-            raise SystemExit("verify: sidecar %s is %s, the container's key 24 says %s"
+            raise SystemExit("verify: %s tail %s != container key 24 %s"
                              % (path, got, want))
-        f.seek(h["payload_off"])
+        inline = (h["scale_off"] == 0 and h["scale_bytes"] > 0)
+        scale_end = (h["scale_off"] + h["vocab"] * h["scale_bytes"]) if (h["scale_off"] and h["scale_bytes"]) else 0
+        need_end = tail_off + max(h["payload_off"] + h["vocab"] * h["record_bytes"], scale_end)
+        if need_end != actual_size:
+            raise SystemExit("verify: %s tail ends at %d != file size %d"
+                             % (path, need_end, actual_size))
+        f.seek(tail_off + h["payload_off"])
         crc, left = 0, h["vocab"] * h["record_bytes"]
         while left > 0:
             b = f.read(min(1 << 22, left))
@@ -653,10 +703,12 @@ def verify_de_sidecar(path, de_meta):
             crc = zlib.crc32(b, crc)
             left -= len(b)
         if left or (crc & 0xFFFFFFFF) != h["payload_crc"]:
-            raise SystemExit("verify: sidecar %s payload crc mismatch" % path)
-    print("verify: deepembed sidecar ok (%d tokens, %d B/token, %s)"
-          % (h["vocab"], h["record_bytes"] + h["scale_bytes"],
-             DE_DTYPE_NAMES.get(h["dtype"], h["dtype"])))
+            raise SystemExit("verify: %s tail payload crc mismatch" % path)
+    bpt = h["record_bytes"] + (h["scale_bytes"] if h["scale_off"] else 0)
+    sc_note = "inline scales" if inline else ("resident/separate scales" if h["scale_bytes"] else "no scales")
+    print("verify: deepembed tail ok @%d (%d tokens, %d B/token, %s, %s)"
+          % (tail_off, h["vocab"], bpt,
+             DE_DTYPE_NAMES.get(h["dtype"], h["dtype"]), sc_note))
 
 
 def main():
@@ -751,10 +803,10 @@ def main():
     ap.add_argument("--seq", type=int, default=512,
                     help="KV length to record for a HuggingFace source (default 512)")
     ap.add_argument("--de-quant", choices=sorted(DE_DTYPE_NAMES.values()), default=None,
-                    help="pack an RWKV-7a (DeepEmbed) checkpoint and store its "
-                         "per-token channel-mix table in <out>.de at this "
-                         "precision.  Without it a DeepEmbed checkpoint is "
-                         "refused rather than packed as a plain RWKV-7.")
+                    help="pack an RWKV-7a (DeepEmbed) checkpoint and embed its "
+                         "per-token channel-mix table as a non-mmap tail section "
+                         "inside <out> at this precision.  Without it a DeepEmbed "
+                         "checkpoint is refused rather than packed as a plain RWKV-7.")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--no-alias", action="store_true",
                     help="give every record its own bytes.  By default two records whose "
@@ -795,6 +847,7 @@ def main():
     # a reader of its own.  Tried before the legacy parser, which would otherwise
     # call it an unknown magic.
     _pt = False
+    _de_model = None
     if os.path.isfile(args.src) and args.src.endswith((".pt", ".pth")):
         if args.q8_row_scale and args.quant != "q8" and not _has_mix_mode:
             raise SystemExit("--q8-row-scale only applies to --quant q8")
@@ -839,11 +892,9 @@ def main():
                                         budget_mb=args.budget_mb,
                                         target_bpp=args.target_bpp)
         if _m.get('de') is not None:
-            # The table is written before the container, so a pack that dies
-            # half way never leaves a container pointing at a sidecar that is
-            # not there.  The rail calibration above has already used the merged
-            # f32 rows, which is the last thing that needs them.
-            meta['deepembed'] = write_de_sidecar(_m, args.out + ".de")
+            meta['deepembed'] = de_meta_of(_m['de'])
+            _de_model = {'de': _m['de'], 'layers': _m['layers']}
+            del _m
         if args.tok_unigram:
             meta['tok_unigram'] = True
         if args.tok_greedy:
@@ -1185,22 +1236,31 @@ def main():
 
     tok = Path(args.tok).read_bytes() if args.tok else None
     raw = build(meta, tensors, tok, args)
-    Path(args.out).write_bytes(raw)
+    if _de_model is not None:
+        tmp = args.out + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(raw)
+            write_de_tail(_de_model, f, meta["deepembed"]["tail_off"])
+        os.replace(tmp, args.out)
+        total_bytes = os.path.getsize(args.out)
+    else:
+        Path(args.out).write_bytes(raw)
+        total_bytes = len(raw)
     print("wrote %s: %d tensors, %d bytes (source %s)" %
-          (args.out, len(tensors) + (1 if tok else 0), len(raw), args.src))
+          (args.out, len(tensors) + (1 if tok else 0), total_bytes, args.src))
 
     if args.verify:
-        n, caps, mo, ms, doff, fsz, bad = verify(args.out, tensors, tok)
+        n, caps, mo, ms, doff, fsz, bad, prefix_end = verify(args.out, tensors, tok)
         print("verify: %d tensors, caps=0x%x meta=%d+%d data@%d size=%d crc_bad=%d" %
               (n, caps, mo, ms, doff, fsz, bad))
         if bad:
             raise SystemExit("verify failed")
         if meta.get("deepembed"):
-            verify_de_sidecar(args.out + ".de", meta["deepembed"])
-        # weights must match the source bit for bit (after the bias).  The file
-        # is read once: this loop used to re-read it per tensor, which on a 0.4B
-        # container (795 tensors) is 358 GB of memcpy for no extra check.
-        blob = Path(args.out).read_bytes()
+            verify_de_tail(args.out, meta["deepembed"])
+        # weights must match the source bit for bit (after the bias).  Read only
+        # the mapped prefix `[0, prefix_end)` so a DeepEmbed tail is not slurped.
+        with open(args.out, "rb") as f:
+            blob = f.read(prefix_end)
         for rec in tensors:
             tid, dt, payload = rec[0], rec[1], rec[5]
             if dt == DT_Q8I8 and (tid & 0xFF) != T_EMB:

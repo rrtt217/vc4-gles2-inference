@@ -273,6 +273,8 @@ static const SwitchDef kSwitches[] = {
      "with RWKV_GPU: run the WKV update in one draw (default on, removes 564 draws/token on 0.1B); RWKV_WKV_ONE=0 restores kDrawCap-split strips"},
     {"RWKV_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "with RWKV_GPU: H=2 interleaved INT8 matvecs with fused sqrelu and combined cm add (default on); RWKV_H2=0 restores H=1 matvecs"},
+    {"RWKV_CM_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
+     "with RWKV_GPU + RWKV_H2: H=2 interleaved channel-mix matvecs with fused sqrelu (and DeepEmbed modulation when active, default on); RWKV_CM_H2=0 forces only channel-mix onto H=1 for A/B attribution"},
     {"RWKV_SHIFT_PP", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "with RWKV_GPU: ping-pong the two token-shift copies (default on, removes 24 draws/token); RWKV_SHIFT_PP=0 restores the copy form"},
     {"RWKV_GROUP", "", SwKind::Int, "0..4", SwStatus::Probe, SwAxis::Rwkv,
@@ -293,6 +295,8 @@ static const SwitchDef kSwitches[] = {
      "RWKV chunked prefill with two output rows a fragment (default on, bit-exact; halves the batched draw's fragments and shares the X fetch); RWKV_PREFILL_H2=0 restores the one-row batch kernel.  The pair body speaks I24_1 only, so it is used only where act_fmt_ is I24_1 -- under RWKV_GPU=0 the one-row body (generated for act_fmt_) runs instead"},
     {"RWKV_DE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "the DeepEmbed channel-mix modulation (default on); RWKV_DE=0 is the ablation that drops the per-token table, which is what proves the table is read at all (the 0.1B container scores PPL 6069 without it against 7.34 with it, docs/rwkv7.md)"},
+    {"RWKV_DE_GPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
+     "with RWKV_GPU + DeepEmbed: run s1/semb/s2/s0 modulation on GPU textures (default on, 0 mid-layer host syncs); RWKV_DE_GPU=0 restores host sync + de_modulate + upload for A/B attribution"},
     {"DE_CACHE_MB", "", SwKind::Int, "", SwStatus::Probe, SwAxis::Rwkv,
      "the DeepEmbed token-record cache's fixed RAM budget in MiB (default 8, about 680 q8-row tokens); it never grows, so a long prompt cannot turn the table into a second copy of itself"},
 

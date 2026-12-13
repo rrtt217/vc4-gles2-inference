@@ -1,6 +1,9 @@
 // Session members for PREFILL_2D height-batched prefill, MoE 2D routing, and program precompile.
 
 #include "core/session_internal.h"
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 // ---- Prefill batching (PREFILL_2D) -----------------------------------------
 // PREFILL_2D evaluates a batch of H positions as a W x H target: every pass of
@@ -368,7 +371,7 @@ void Session::precompile_programs(bool need_decode) {
                 const auto t0 = Clock::now();
                 const size_t n0 = gpu_.program_count();
                 ProgressScope prog("shaders", "prg");
-                gpu_.precompile_rwkv(m_, want_dec, want_bat, rwkv_wkv_cpu_);
+                gpu_.precompile_rwkv(m_, want_dec, want_bat, rwkv_wkv_cpu_, rwkv_de_);
                 gpu_.precompile_logits(m_.logits_tiles);
                 const size_t compiled = gpu_.program_count() - n0;
                 const double ms = elapsed_ms(t0, Clock::now());
@@ -376,6 +379,9 @@ void Session::precompile_programs(bool need_decode) {
                         cerr << "PRECOMPILE rwkv programs=" << compiled
                              << " (total=" << gpu_.program_count() << ")"
                              << " ms=" << ms << "\n";
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
                 return;
         }
         if (!gpu_layer_ || m_.is_encdec() || !precompile_wanted()) return;
@@ -613,6 +619,9 @@ void Session::precompile_programs(bool need_decode) {
                 fprintf(stderr, "STARTUP %7.1f ms  precompiled %zu programs (+%zu in %.1f ms)\n",
                         run_time_ms(), n1, n1 - n0, elapsed_ms(t0, Clock::now()));
         }
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
 }
 
 int Session::group_size() const {

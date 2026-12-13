@@ -1,4 +1,4 @@
-// The DeepEmbed sidecar reader (core/deepembed.h).
+// The DeepEmbed embedded non-mmap tail reader (core/deepembed.h).
 
 #include "core/deepembed.h"
 #include "core/switches.h"
@@ -14,10 +14,10 @@
 
 namespace {
 
-// The sidecar's 64-byte header, as engine/tools/mmcf_format.py writes it:
+// The tail's 64-byte header, as engine/tools/mmcf_format.py writes it:
 // <8sHBBIIIIIQQQII> -- magic, version, dtype, rank, vocab, layers, de_dim,
 // group, record_bytes, payload_off, scale_off, scale_bytes, payload_crc,
-// header_crc.  The layout is stated once there; this is its reader.
+// header_crc.  `payload_off` and `scale_off` are relative to `de.tail_off`.
 constexpr int kHeaderSize = 64;
 constexpr char kMagic[8] = {'M', 'M', 'C', 'F', 'D', 'E', '0', '1'};
 // A scale table up to this size is read whole at open and kept resident; above
@@ -116,22 +116,29 @@ void de_modulate(const float* s1, const float* s2, const float* s0,
 }
 
 bool DeepEmbedStore::open(const std::string& path, const Model::DeepEmbed& de,
-                          int layers, std::string* err){
+                          int layers, std::string* err, bool validate_only){
     close();
     auto fail = [&](const std::string& what) {
         if (err) *err = what;
         close();
         return false;
     };
+    if ((de.tail_off % 4096) != 0)
+        return fail(path + ": unaligned DeepEmbed tail_off");
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) return fail("cannot open " + path + ": " + strerror(errno));
     struct stat st {};
     if (fstat(fd_, &st) != 0) return fail("cannot stat " + path);
+    const uint64_t file_size = (uint64_t)st.st_size;
+    if (de.tail_off + kHeaderSize > file_size)
+        return fail(path + ": truncated before DeepEmbed tail header");
     uint8_t head[kHeaderSize];
-    if (!pread_full(fd_, head, sizeof head, 0)) return fail(path + ": short header");
+    if (!pread_full(fd_, head, sizeof head, de.tail_off))
+        return fail(path + ": short DeepEmbed tail header");
     if (memcmp(head, kMagic, sizeof kMagic) != 0)
-        return fail(path + ": not a DeepEmbed sidecar (bad magic)");
-    if (crc32(head, 60) != rd32(head + 60)) return fail(path + ": header crc mismatch");
+        return fail(path + ": missing or corrupt DeepEmbed tail (bad magic)");
+    if (crc32(head, 60) != rd32(head + 60))
+        return fail(path + ": DeepEmbed tail header crc mismatch");
     const int version = rd16(head + 8);
     dtype_ = head[10];
     rank_ = head[11];
@@ -140,13 +147,13 @@ bool DeepEmbedStore::open(const std::string& path, const Model::DeepEmbed& de,
     de_dim_ = (int)rd32(head + 20);
     group_ = (int)rd32(head + 24);
     record_bytes_ = rd32(head + 28);
-    payload_off_ = rd64(head + 32);
-    scale_off_ = rd64(head + 40);
+    const uint64_t rel_payload = rd64(head + 32);
+    const uint64_t rel_scale = rd64(head + 40);
     scale_bytes_ = (size_t)rd64(head + 48);
     if (version != de.version || dtype_ != de.dtype || rank_ != de.rank ||
         vocab_ != de.vocab || de_dim_ != de.de_dim || group_ != de.group ||
         layers_ != layers) {
-        return fail(path + ": the sidecar describes a different table than the "
+        return fail(path + ": the DeepEmbed tail describes a different table than the "
                     "container's key 24 (version " + std::to_string(version) +
                     " dtype " + std::to_string(dtype_) + " rank " + std::to_string(rank_) +
                     " vocab " + std::to_string(vocab_) + " dim " + std::to_string(de_dim_) +
@@ -163,36 +170,77 @@ bool DeepEmbedStore::open(const std::string& path, const Model::DeepEmbed& de,
                               : dtype_ == 2 ? (size_t)layers_ * 4
                               : dtype_ == 3 ? (size_t)layers_ * groups * 2
                                             : (size_t)layers_ * groups * 4;
-    if (row_bytes_ * (size_t)layers_ > record_bytes_ || want_scale != scale_bytes_)
+    if (want_scale != scale_bytes_)
         return fail(path + ": the record layout does not match its own header");
-    const uint64_t need = std::max(payload_off_ + (uint64_t)vocab_ * record_bytes_,
-                                   scale_off_ + (uint64_t)vocab_ * scale_bytes_);
-    if ((uint64_t)st.st_size < need)
-        return fail(path + ": truncated (" + std::to_string(st.st_size) + " B, the table needs " +
-                    std::to_string(need) + ")");
-    scales_resident_ = (uint64_t)vocab_ * scale_bytes_ <= kResidentScaleBytes;
-    if (scales_resident_ && scale_bytes_) {
+    scales_inline_ = (rel_scale == 0 && scale_bytes_ > 0);
+    if (rel_payload < kHeaderSize || (rel_payload % 4096) != 0)
+        return fail(path + ": invalid DeepEmbed tail payload offset");
+    if (!scales_inline_ && scale_bytes_ > 0 && rel_scale < kHeaderSize)
+        return fail(path + ": invalid DeepEmbed tail scale offset");
+    payload_off_ = de.tail_off + rel_payload;
+    scale_off_ = (!scales_inline_ && scale_bytes_ > 0) ? (de.tail_off + rel_scale) : 0;
+    const size_t need_rec = row_bytes_ * (size_t)layers_ + (scales_inline_ ? scale_bytes_ : 0);
+    if (need_rec > record_bytes_)
+        return fail(path + ": the record layout does not match its own header");
+    const uint64_t scale_end = (!scales_inline_ && scale_bytes_ > 0)
+        ? (scale_off_ + (uint64_t)vocab_ * scale_bytes_)
+        : 0;
+    const uint64_t need = std::max(payload_off_ + (uint64_t)vocab_ * record_bytes_, scale_end);
+    if (file_size < need)
+        return fail(path + ": truncated DeepEmbed tail (" + std::to_string(file_size) +
+                    " B, the table needs " + std::to_string(need) + ")");
+    if (validate_only) {
+        // RWKV_DE=0 ablation: tail is verified above, keep zero RAM allocated.
+        ::close(fd_); fd_ = -1;
+        scales_resident_ = false;
+        n_slots_ = 0; slot_bytes_ = record_bytes_; chunk_slots_ = 1;
+        return true;
+    }
+    scales_resident_ = !scales_inline_ && scale_bytes_ > 0 &&
+                       (uint64_t)vocab_ * scale_bytes_ <= kResidentScaleBytes;
+    if (scales_resident_) {
         scales_.resize((size_t)vocab_ * scale_bytes_);
         if (!pread_full(fd_, scales_.data(), scales_.size(), scale_off_))
-            return fail(path + ": short scale table");
+            return fail(path + ": short scale table in DeepEmbed tail");
+        posix_fadvise(fd_, (off_t)scale_off_, (off_t)scales_.size(), POSIX_FADV_DONTNEED);
     }
     // DE_CACHE_MB: the fixed RAM budget for token records (default 8 MiB, about
-    // 680 q8-row tokens at 12 KB).  One slot is the floor: a budget smaller than
-    // a record still has to run, it just re-reads every time.
+    // 680 q8-row tokens at 12 KB), allocated lazily in chunks so short runs or
+    // small vocabularies never pre-commit the full pool.
     const size_t budget = (size_t)std::max(0, sw_int("DE_CACHE_MB", 8)) * 1024u * 1024u;
-    slot_bytes_ = record_bytes_ + (scales_resident_ ? 0 : scale_bytes_);
+    slot_bytes_ = record_bytes_ + ((scales_resident_ || scales_inline_ || scale_bytes_ == 0) ? 0 : scale_bytes_);
     n_slots_ = std::max<size_t>(1, budget / slot_bytes_);
-    pool_.assign(n_slots_ * slot_bytes_, 0);
+    chunk_slots_ = std::min<size_t>(32, n_slots_);
     return true;
 }
 
 void DeepEmbedStore::close(){
     if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
-    scales_.clear();
-    pool_.clear();
+    { std::vector<uint8_t> empty; scales_.swap(empty); }
+    { std::vector<std::vector<uint8_t>> empty; chunks_.swap(empty); }
     lru_.clear();
     map_.clear();
+    scales_resident_ = false;
+    scales_inline_ = false;
     n_slots_ = 0;
+    chunk_slots_ = 1;
+}
+
+uint8_t* DeepEmbedStore::slot_ptr(size_t slot){
+    const size_t cidx = slot / chunk_slots_;
+    const size_t csub = slot % chunk_slots_;
+    while (chunks_.size() <= cidx) {
+        const size_t i = chunks_.size();
+        const size_t cnt = std::min(chunk_slots_, n_slots_ - i * chunk_slots_);
+        chunks_.emplace_back(cnt * slot_bytes_, 0);
+    }
+    return chunks_[cidx].data() + csub * slot_bytes_;
+}
+
+const uint8_t* DeepEmbedStore::scale_ptr(int token, const uint8_t* rec) const {
+    if (scales_resident_) return scales_.data() + (size_t)token * scale_bytes_;
+    if (scales_inline_) return rec + (size_t)layers_ * row_bytes_;
+    return rec + record_bytes_;
 }
 
 int DeepEmbedStore::fetch(int token){
@@ -213,7 +261,7 @@ int DeepEmbedStore::fetch(int token){
         map_.erase(victim);
         lru_.erase(last);
     }
-    uint8_t* rec = pool_.data() + slot * slot_bytes_;
+    uint8_t* rec = slot_ptr(slot);
     const uint64_t off = payload_off_ + (uint64_t)token * record_bytes_;
     if (!pread_full(fd_, rec, record_bytes_, off)) {
         // A short read is not a recoverable state: the row would be garbage.
@@ -231,7 +279,7 @@ int DeepEmbedStore::fetch(int token){
     // The record is in this cache now, so the kernel's copy is waste: on a Pi
     // the page cache and the textures come from the same movable pool.
     posix_fadvise(fd_, (off_t)off, (off_t)record_bytes_, POSIX_FADV_DONTNEED);
-    if (!scales_resident_ && scale_bytes_) {
+    if (!scales_resident_ && !scales_inline_ && scale_bytes_) {
         const uint64_t soff = scale_off_ + (uint64_t)token * scale_bytes_;
         if (!pread_full(fd_, rec + record_bytes_, scale_bytes_, soff))
             memset(rec + record_bytes_, 0, scale_bytes_);
@@ -285,9 +333,15 @@ void DeepEmbedStore::decode(const uint8_t* q, const uint8_t* sc, int layer,
 
 void DeepEmbedStore::row(int token, int layer, float* out){
     const int slot = fetch(token);
-    const uint8_t* rec = pool_.data() + (size_t)slot * slot_bytes_;
-    const uint8_t* sc = scales_resident_
-        ? scales_.data() + (size_t)token * scale_bytes_
-        : rec + record_bytes_;
+    const uint8_t* rec = slot_ptr((size_t)slot);
+    const uint8_t* sc = scale_ptr(token, rec);
     decode(rec + (size_t)layer * row_bytes_, sc, layer, out);
+}
+
+void DeepEmbedStore::token_rows(int token, float* out){
+    const int slot = fetch(token);
+    const uint8_t* rec = slot_ptr((size_t)slot);
+    const uint8_t* sc = scale_ptr(token, rec);
+    for (int l = 0; l < layers_; ++l)
+        decode(rec + (size_t)l * row_bytes_, sc, l, out + (size_t)l * de_dim_);
 }

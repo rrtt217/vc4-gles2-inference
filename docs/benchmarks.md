@@ -1281,7 +1281,7 @@ regression baseline.  Each points at the document that owns the explanation.
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |
 | RWKV-7 0.1B q8r | two layer loops, two pins; the fused GPU loop is the default since `af09bc7` and `RWKV_GPU=0` restores the CPU one | **9.2605** CPU / **9.1966** GPU (`SEQ=512`, 2026-12-09 on `rwkv7-opt` `5686c8b`; main `89641dc` reads 9.2605 / 9.1482, so only the fused loop moved — +0.53% from the decode reassociation) | `docs/rwkv7.md` |
-| RWKV-7a DeepEmbed q8r | key 24 + kinds `0x2C`–`0x2E` + the `<container>.de` sidecar, all three or the file is refused; `RWKV_DE=0` ablates the table on both layer loops | **7.3366** Xe / **7.3369** Pi (`SEQ=512`, 2026-12-13, `rwkv-deepembed` `3912fed`); `RWKV_DE=0` reads 6069.0185 Xe / 6089.1725 Pi | `docs/rwkv7.md` |
+| RWKV-7a DeepEmbed q8r | key 24 + kinds `0x2C`–`0x2E` + the embedded non-mmap tail at `tail_off`, all three or the file is refused; `RWKV_DE=0` ablates the table on both layer loops | **7.3366** Xe / **7.3369** Pi (`SEQ=512`, 2026-12-13, `rwkv-deepembed` `3912fed`); `RWKV_DE=0` reads 6069.0185 Xe / 6089.1725 Pi | `docs/rwkv7.md` |
 | LFM2.5-230M q4 | serial warm path | 29.1588 (28.6196 with `Q16_DECODE=exact`) | `docs/lfm2.5-230m.md` |
 | MoE (v3) | top-1, host routing | see the container's own rows | `AGENTS.md` |
 

@@ -299,19 +299,19 @@ std::string rwkv_wkv_out(int heads, int hs) {
 // filling 100% of quad lanes instead of 50% on H=1 targets and cutting quad
 // count in half.  Inputs and outputs are bit-cast F32 (verified 0-spill and
 // 2-threaded on VC4 via VC4_DEBUG=qpu).
-// act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid (exact f32, no q16 clamp/round).
+// act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid, 4=sqrelu*mod, 5=bias (exact f32, no q16 clamp/round).
 std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act) {
     need_shape("rwkv_q8_h2", rows, cols, 4);
     if (rows % 2 != 0) {
         fprintf(stderr, "shader rwkv_q8_h2: rows=%d must be even\n", rows);
         exit(2);
     }
-    const string ROWS = to_string(rows), COLS = to_string(cols);
+    const string ROWS = to_string(rows), ROWS2 = to_string(rows / 2), COLS = to_string(cols);
     const string COLS4 = to_string(cols / 4), COLS2 = to_string(cols / 2);
     const string SC = wrow ? "wsr(r)" : "ws";
     string s = rwkv_head() +
-        (act >= 2 ? poly_src() : string()) +
-        "uniform sampler2D W,X;uniform float ws;" +
+        ((act == 2 || act == 3) ? poly_src() : string()) +
+        "uniform sampler2D W,X" + ((act == 4 || act == 5) ? ",M" : "") + ";uniform float ws;" +
         (x_h2 ? string() : string("uniform float xy;")) +
         (wrow ? wrow_scale(rows, "WS", "wsr", "ws") : string());
     if (act == 2) {
@@ -352,6 +352,19 @@ std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act) {
     }
     if (act == 1) {
         s += "float rv=max(s*" + SC + ",0.0);gl_FragColor=x_f32enc(rv*rv);}";
+    } else if (act == 4) {
+        // Derive H=2 UV from integer `r` (not raw gl_FragCoord): on VC4,
+        // raw gl_FragCoord.xy UV after a long loop lands on texel boundaries
+        // (PPL 287.6 vs 7.35; verified via GLSL_OVERRIDE 2026-12-13).
+        s += "float rv=max(s*" + SC + ",0.0);int mx=r/2;"
+             "float dm=x_f32(texture2D(M,vec2((float(mx)+0.5)/float(" + ROWS2 + "),"
+             "(r-mx*2==0)?0.25:0.75)));"
+             "gl_FragColor=x_f32enc(rv*rv*dm);}";
+    } else if (act == 5) {
+        // DeepEmbed bias add (`s0`): `M` is `ROWS x 1` bit-cast f32, sampled at
+        // the row coordinate `vr` already live for `W`.
+        s += "float b=x_f32(texture2D(M,vec2(vr,0.5)));"
+             "gl_FragColor=x_f32enc(s*" + SC + "+b);}";
     } else if (act == 2) {
         s += "gl_FragColor=x_f32enc(th(s*" + SC + "));}";
     } else if (act == 3) {
@@ -528,4 +541,34 @@ std::string rwkv_q8_batch_h2(int rows, int cols, bool wrow) {
         "s+=w.x*x_f32(t0)+w.y*x_f32(t1)+w.z*x_f32(t2)+w.w*x_f32(t3);"
         "wq+=iw;xq+=ix4;}"
         "gl_FragColor=x_f32enc(s*" + SC + ");}";
+}
+
+// DeepEmbed low-rank token modulation: ss[k] = sum_j proj[j] * semb[l, j, k],
+// reading H=2 proj P ((rank/2) x 2) and F32 semb E (rank x (layers*rank)),
+// writing H=2 output ((rank/2) x 2).
+std::string rwkv_de_ss(int rank, int layers) {
+    need_dim("rwkv_de_ss", rank);
+    if (rank % 2 != 0 || layers <= 0) {
+        fprintf(stderr, "shader rwkv_de_ss: rank=%d must be even and layers=%d > 0\n",
+                rank, layers);
+        exit(2);
+    }
+    const string RANK = to_string(rank), RANK2 = to_string(rank / 2);
+    const string TOT = to_string(layers * rank);
+    return rwkv_head() +
+        "uniform sampler2D P,E;uniform float y0;"
+        "void main(){"
+        "int k=int(gl_FragCoord.x)*2+int(gl_FragCoord.y);"
+        "float vk=(float(k)+0.5)/float(" + RANK + ");"
+        "float dy=1.0/float(" + TOT + ");"
+        "float s=0.0;"
+        "for(int q=0;q<" + RANK2 + ";q++){"
+        "float px=(float(q)+0.5)/float(" + RANK2 + ");"
+        "float p0=x_f32(texture2D(P,vec2(px,0.25)));"
+        "float p1=x_f32(texture2D(P,vec2(px,0.75)));"
+        "float ey=y0+float(2*q)*dy;"
+        "float e0=x_f32(texture2D(E,vec2(vk,ey)));"
+        "float e1=x_f32(texture2D(E,vec2(vk,ey+dy)));"
+        "s+=p0*e0+p1*e1;}"
+        "gl_FragColor=x_f32enc(s);}";
 }

@@ -179,6 +179,7 @@ b21e248d5eadcac8    5025 rms_norm_768_i16_1_i8_4
 ac83b07bf848623a     727 rms_stats_reduce
 419247b52c8589f6    4125 rms_stats_split_768_i16_1
 99ad90436c625bde    3907 rms_stats_split_768_i8_4
+ac4bc20c36cb943e     889 rwkv_de_ss_32_12
 41314769dc419200     760 rwkv_decay_768
 72a0a76eb8f60683     869 rwkv_gn_norm_768_64
 dfaba860fba74a8b     760 rwkv_gn_stats_768_64
@@ -195,6 +196,11 @@ d4e89653e8cbbc9b     613 rwkv_mul_1536
 46b97794e0d630ac     622 rwkv_mul_768_s256
 18985080f223c539    1110 rwkv_q8_batch_h2_768x3072
 1c744c07a33e16f9    1110 rwkv_q8_batch_h2_768x768
+9305b7418db8ec9b    1371 rwkv_q8_h2_1536x32_de_s2
+d7d002350dae7095    1503 rwkv_q8_h2_1536x768_demod
+f981b52866620530    1372 rwkv_q8_h2_3072x32_de_s2
+213946cc00a12e46    1505 rwkv_q8_h2_3072x768_demod
+3c1209ee435a0032    1376 rwkv_q8_h2_32x768_de_s1
 7f6e5de90d8c98ae    1042 rwkv_q8_h2_768x768
 f52db98fd99fb669    4119 rwkv_q8_pair_h2_1536x768
 ddd2584634cf2c06     719 rwkv_res_add2_h2_768

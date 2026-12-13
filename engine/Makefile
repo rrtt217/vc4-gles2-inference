@@ -10,7 +10,7 @@ WARN ?= -Wall -Wextra
 # many-core host does not start more compilers than its memory can hold.
 JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); [ $$n -gt 8 ] && n=8; echo $$n)
 CXXFLAGS ?=
-ALL_CXXFLAGS := $(CXXSTD) $(OPT) $(CXXFLAGS) $(WARN)
+ALL_CXXFLAGS := $(CXXSTD) $(OPT) $(CXXFLAGS) $(WARN) -D_FILE_OFFSET_BITS=64
 LDLIBS ?= -lEGL -lGLESv2 -lm
 
 SRC := src
@@ -132,7 +132,7 @@ CROSS_CXXFLAGS ?= --sysroot=$(CROSS_SYSROOT) \
                  -B$(CROSS_GCC_DIR)/ -B$(CROSS_TARGETLIB)/ \
                  -I$(CROSS_SYSROOT)/usr/include \
                  -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard \
-                 -ffast-math -std=c++17
+                 -ffast-math -std=c++17 -D_FILE_OFFSET_BITS=64
 CROSS_LDLIBS ?= -L$(CROSS_TARGETLIB) -lEGL -lGLESv2 -lm
 
 .PHONY: pi armv6 armv6-check check-cross clean probes check warncheck test force-stamp
@@ -188,7 +188,7 @@ engine_mm3_pi: $(PI_OBJ) | check-cross
 # Build on the Pi itself: the host compiler already targets ARMv6, so there is
 # no sysroot and no -B.  This target exists so the READMEs stop hand-copying the
 # flag list (they had lost -marm, which the cross target carries).
-ARMV6_CXXFLAGS ?= -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard -ffast-math -std=c++17
+ARMV6_CXXFLAGS ?= -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard -ffast-math -std=c++17 -D_FILE_OFFSET_BITS=64
 armv6: $(ARMV6_OBJ) | armv6-check
 	$(CXX) $(ARMV6_CXXFLAGS) $(WARN) $(SECTIONS) $(INCS) -o engine_mm3 $(ARMV6_OBJ) $(LDLIBS) $(LDFLAGS)
 	@echo "  built engine_mm3 for this host (a Pi Zero reports ARMv6/VFPv2)"

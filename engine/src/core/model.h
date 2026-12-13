@@ -145,7 +145,7 @@ public:
     Rwkv rwkv;
     bool is_encdec() const { return version_ == 5; }
     bool is_rwkv() const { return rwkv.arch != 0; }
-    // RWKV-7a DeepEmbed (metadata key 24 + the `<container>.de` sidecar).
+    // RWKV-7a DeepEmbed (metadata key 24 + embedded non-mmap tail section).
     //
     //   ss  = (xn2 @ s1) @ semb[layer, token].reshape(rank, rank)     [rank]
     //   mod = ss @ s2 + s0                                            [hidden]
@@ -153,10 +153,11 @@ public:
     //
     // `semb` is the merged, quantised per-token table and it is the model's
     // largest tensor (816M parameters at 0.1B, 4.27x the backbone), so it is not
-    // a record: it is read one token at a time by DeepEmbedStore
-    // (core/deepembed.h).  The three projections are f32 vector records with
-    // rows = layers, exactly like every other RWKV vector group; `s2` is stored
-    // transposed to (hidden x rank) so a row is one output channel's weights.
+    // mapped: it lives at `tail_off` inside this `.mmcf` container and is read
+    // one token at a time by DeepEmbedStore (core/deepembed.h) with `pread`.
+    // The three projections are f32 vector records with rows = layers, exactly
+    // like every other RWKV vector group; `s2` is stored transposed to
+    // (hidden x rank) so a row is one output channel's weights.
     struct DeepEmbed {
         int version = 0;      // 0 = this container has no DeepEmbed channel mix
         int dtype = 0;        // 1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32
@@ -165,15 +166,31 @@ public:
         int de_dim = 0;       // rank * rank
         int vocab = 0;        // rows in the table; equals the model's vocab
         bool merged = false;  // s_emb_x folded in at pack time
-        bool sidecar = false; // the table is in `<container>.de`
+        bool tail = false;    // the table lives in the embedded non-mmap tail
+        uint64_t tail_off = 0;
     };
     DeepEmbed de;
     bool has_de() const { return de.version != 0; }
     vector<float> de_s1;      // [layers][dim][rank]
     vector<float> de_s2;      // [layers][hidden][rank]
     vector<float> de_s0;      // [layers][hidden]
-    // Where this container was loaded from: the DeepEmbed sidecar is named
-    // after it, and nothing else in the reader needs the path.
+    // Borrowed views of the three DeepEmbed projections when mmap'd (zero
+    // anonymous RAM; kept mapped across release_map() for CPU prefill / fallback).
+    const float* de_s1_ext = nullptr;
+    const float* de_s2_ext = nullptr;
+    const float* de_s0_ext = nullptr;
+    size_t de_s1_n = 0, de_s2_n = 0, de_s0_n = 0;
+    const uint8_t* de_ext = nullptr;
+    size_t de_ext_bytes = 0;
+    const float* de_s1_ptr() const { return de_s1_ext ? de_s1_ext : de_s1.data(); }
+    const float* de_s2_ptr() const { return de_s2_ext ? de_s2_ext : de_s2.data(); }
+    const float* de_s0_ptr() const { return de_s0_ext ? de_s0_ext : de_s0.data(); }
+    size_t de_s1_size() const { return de_s1_ext ? de_s1_n : de_s1.size(); }
+    size_t de_s2_size() const { return de_s2_ext ? de_s2_n : de_s2.size(); }
+    size_t de_s0_size() const { return de_s0_ext ? de_s0_n : de_s0.size(); }
+    void advise_de_dontneed() const;
+    // Where this container was loaded from: DeepEmbedStore opens the same
+    // container to `pread` the embedded non-mmap tail at `de.tail_off`.
     string container_path;
     // One row per layer, cols = count*dim, groups in the HF/GGUF order (so a
     // row can be compared against llama.cpp's tensor by tensor name).  The
@@ -412,6 +429,8 @@ private:
     size_t fsize_ = 0, fpos_ = 0;
     void* map_ = nullptr;
     size_t map_size_ = 0;
+    void* de_map_ = nullptr;
+    size_t de_map_size_ = 0;
     bool borrow_ = true;
     // Kept open for the upload only, so drop_pages() can ask the kernel to
     // invalidate the pages it has already consumed (POSIX_FADV_DONTNEED needs

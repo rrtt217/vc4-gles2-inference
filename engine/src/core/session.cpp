@@ -79,29 +79,33 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 // `rwkv_de_`, so `RWKV_DE=0` cannot mean "only one of them".
                 rwkv_de_ = m_.has_de() && !env_zero("RWKV_DE");
                 if (m_.has_de()) {
-                        // The per-token table is the sidecar next to the
-                        // container.  A container that declares the modulation
-                        // and cannot open its table does not run at all: the
-                        // unmodulated channel mix answers from a different model
-                        // (PPL 6069 against 7.34), and nothing downstream could
-                        // tell.
+                        // The per-token table lives in the container's embedded
+                        // non-mmap tail section at `m_.de.tail_off`.  A container
+                        // that declares the modulation and cannot open its tail
+                        // does not run at all: the unmodulated channel mix answers
+                        // from a different model (PPL 6069 against 7.34), and
+                        // nothing downstream could tell.  Under RWKV_DE=0 the tail
+                        // is validated without allocating cache or scale memory.
                         std::string err;
-                        const string sidecar = m_.container_path + ".de";
-                        if (!de_store_.open(sidecar, m_.de, m_.layers, &err)) {
+                        if (!de_store_.open(m_.container_path, m_.de, m_.layers, &err, !rwkv_de_)) {
                                 cerr << "deepembed: " << err << "\n"
                                      << "deepembed: this container declares a DeepEmbed "
                                         "channel mix (metadata key 24) and cannot run "
                                         "without its table\n";
                                 exit(1);
                         }
-                        fprintf(stderr, "deepembed: %s (%d tokens, rank %d, %zu B/record, "
-                                        "%zu cache slot(s), scales %s)\n",
-                                sidecar.c_str(), m_.de.vocab, m_.de.rank,
-                                de_store_.slot_bytes(), de_store_.slots(),
-                                de_store_.scales_resident() ? "resident" : "per record");
+                        if (!rwkv_de_)
+                                fprintf(stderr, "deepembed: tail @%llu validated (RWKV_DE=0 ablation, table disabled)\n",
+                                        (unsigned long long)m_.de.tail_off);
+                        else
+                                fprintf(stderr, "deepembed: tail @%llu (%d tokens, rank %d, %zu B/record, "
+                                                "%zu cache slot(s), scales %s)\n",
+                                        (unsigned long long)m_.de.tail_off, m_.de.vocab, m_.de.rank,
+                                        de_store_.slot_bytes(), de_store_.slots(),
+                                        de_store_.scales_mode());
                 }
                 gpu_.init_rwkv_formats(m_.dim);
-                if (rwkv_gpu_) gpu_.init_rwkv(m_);
+                if (rwkv_gpu_) gpu_.init_rwkv(m_, rwkv_de_);
                 fprintf(stderr, "formats: rwkv act %s res %s ffn %s proj %s | kv none (recurrent)\n",
                         x_format_name(gpu_.act_fmt_), x_format_name(gpu_.res_fmt_),
                         x_format_name(gpu_.ffn_fmt_), x_format_name(gpu_.proj_fmt_));

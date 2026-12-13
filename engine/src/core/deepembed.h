@@ -9,9 +9,10 @@
 //
 // `semb` is 65536 x 1024 x 12 layers at 0.1B -- 816M parameters, 4.27x the
 // backbone, 771 MiB at one int8 a value -- so it is not uploaded, not mapped
-// and not held in RAM: it is a sidecar file (`<container>.de`) this class reads
-// one token record at a time with `pread`, keeps in a fixed-size LRU, and hands
-// back as `de_dim` floats per (token, layer).
+// and not held in RAM: it lives in an embedded non-mmap tail section at
+// `de.tail_off` inside the `.mmcf` container, and this class reads one token
+// record at a time with `pread`, keeps it in a fixed-size LRU, and hands back
+// `de_dim` floats per (token, layer).
 //
 // Two properties are deliberate:
 //
@@ -56,18 +57,24 @@ void de_modulate(const float* s1, const float* s2, const float* s0,
 
 class DeepEmbedStore {
 public:
-    // Open `<container>.de` and check it against the container's key 24.
-    // Returns false with `err` filled when the sidecar is missing, truncated,
-    // corrupt or describes a different table -- the caller must refuse to run
-    // rather than fall back to an unmodulated channel mix.
-    bool open(const std::string& sidecar_path, const Model::DeepEmbed& de,
-              int layers, std::string* err);
+    // Open the container and read its embedded DeepEmbed tail at `de.tail_off`,
+    // checking it against metadata key 24.  Returns false with `err` filled
+    // when the tail is missing, truncated, corrupt or describes a different
+    // table -- the caller must refuse to run rather than fall back to an
+    // unmodulated channel mix.  When `validate_only` is true (RWKV_DE=0
+    // ablation), the header/size check still runs and the fd/cache stays closed
+    // with zero bytes allocated.
+    bool open(const std::string& container_path, const Model::DeepEmbed& de,
+              int layers, std::string* err, bool validate_only = false);
     void close();
     ~DeepEmbedStore() { close(); }
     bool is_open() const { return fd_ >= 0; }
 
     // The dequantised table row for (token, layer): `de_dim` floats into `out`.
     void row(int token, int layer, float* out);
+    // All `layers` rows for `token` (`layers * de_dim` floats into `out`) from
+    // a single cache lookup / pread.
+    void token_rows(int token, float* out);
 
     int de_dim() const { return de_dim_; }
     int rank() const { return rank_; }
@@ -77,6 +84,12 @@ public:
     size_t slots() const { return n_slots_; }
     size_t slot_bytes() const { return slot_bytes_; }
     bool scales_resident() const { return scales_resident_; }
+    bool scales_inline() const { return scales_inline_; }
+    const char* scales_mode() const {
+        if (scale_bytes_ == 0) return "none";
+        if (scales_resident_) return "resident";
+        return scales_inline_ ? "inline" : "per record";
+    }
 
 private:
     struct SlotRef {
@@ -84,18 +97,21 @@ private:
         std::list<int>::iterator it;
     };
     int fetch(int token);
+    uint8_t* slot_ptr(size_t slot);
+    const uint8_t* scale_ptr(int token, const uint8_t* rec) const;
     void decode(const uint8_t* q, const uint8_t* sc, int layer, float* out) const;
 
     int fd_ = -1;
     int dtype_ = 0, rank_ = 0, group_ = 0, de_dim_ = 0, layers_ = 0, vocab_ = 0;
-    size_t record_bytes_ = 0;      // one token's payload, page-aligned
+    size_t record_bytes_ = 0;      // one token's payload (+ inline scales), page-aligned
     size_t row_bytes_ = 0;         // one layer's row inside a record
     size_t scale_bytes_ = 0;       // one token's scales
     uint64_t payload_off_ = 0, scale_off_ = 0;
     bool scales_resident_ = false;
+    bool scales_inline_ = false;
     std::vector<uint8_t> scales_;  // the whole scale table when it is resident
-    std::vector<uint8_t> pool_;    // n_slots_ * slot_bytes_
-    size_t n_slots_ = 0, slot_bytes_ = 0;
+    std::vector<std::vector<uint8_t>> chunks_;  // lazy chunked cache up to n_slots_
+    size_t n_slots_ = 0, slot_bytes_ = 0, chunk_slots_ = 1;
     std::list<int> lru_;           // tokens, front = most recently used
     std::unordered_map<int, SlotRef> map_;
     uint64_t hits_ = 0, misses_ = 0, bytes_read_ = 0;

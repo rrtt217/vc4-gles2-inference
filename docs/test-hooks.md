@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-194 switches: 34 permanent, 132 probe, 28 retired; 16 legacy spellings are translated.
+196 switches: 34 permanent, 134 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -225,8 +225,10 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `DE_CACHE_MB` | n | the DeepEmbed token-record cache's fixed RAM budget in MiB (default 8, about 680 q8-row tokens); it never grows, so a long prompt cannot turn the table into a second copy of itself |
 | `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs) |
+| `RWKV_CM_H2` | `=1` | with RWKV_GPU + RWKV_H2: H=2 interleaved channel-mix matvecs with fused sqrelu (and DeepEmbed modulation when active, default on); RWKV_CM_H2=0 forces only channel-mix onto H=1 for A/B attribution |
 | `RWKV_CM_SPLIT` | n | the RWKV channel-mix cut point (moves the numbers: the add is per chunk) |
 | `RWKV_DE` | `=1` | the DeepEmbed channel-mix modulation (default on); RWKV_DE=0 is the ablation that drops the per-token table, which is what proves the table is read at all (the 0.1B container scores PPL 6069 without it against 7.34 with it, docs/rwkv7.md) |
+| `RWKV_DE_GPU` | `=1` | with RWKV_GPU + DeepEmbed: run s1/semb/s2/s0 modulation on GPU textures (default on, 0 mid-layer host syncs); RWKV_DE_GPU=0 restores host sync + de_modulate + upload for A/B attribution |
 | `RWKV_GPU` | `=1` | RWKV's fused GPU layer loop (P6), default on; RWKV_GPU=0 restores the CPU serial loop (the numeric reference) |
 | `RWKV_GROUP` | `0..4` | the serial RWKV path's matvec grouping (P7) |
 | `RWKV_GROUP_CHECK` | `=1` | with the grouping on, recompute every grouped matvec and compare |

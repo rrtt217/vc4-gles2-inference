@@ -50,7 +50,7 @@ struct Mat {
     // plane is packed as (t, t+rows/2) instead of (2t, 2t+1) and the kernel
     // reads it once.  Two fetches from one sampler are undefined on VC4.
     bool row_scale_hi = false;
-    bool has_row_scale() const { return !row_scale.empty(); }
+    bool has_row_scale() const { return !row_scale.empty() || row_scale_tex != 0; }
     GLuint tex = 0, q4_param_tex = 0, row_scale_tex = 0;
     // Borrowed weights: when one of these is set the matching vector above is
     // empty and the bytes live in the checkpoint mmap (page cache) instead of

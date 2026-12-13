@@ -35,8 +35,8 @@ from mmcf_format import (  # noqa: E402
     K_RWKV_OUT_NORM, K_RWKV_SCALE, K_RWKV_TOK_NORM, K_RWKV_V1, K_RWKV_V2,
     K_RWKV_W1, K_RWKV_W2,
     K_DE_S0, K_DE_S1, K_DE_S2, DE_DTYPE_NAMES, DE_DTYPES, DE_FLAG_MERGED,
-    DE_FLAG_SIDECAR, DE_RECORD_ALIGN, DE_VERSION, de_payload_bytes,
-    de_scale_bytes, pack_de_header)
+    DE_FLAG_TAIL, DE_RECORD_ALIGN, DE_VERSION, de_payload_bytes,
+    de_tail_layout, pack_de_header)
 from mmcf_quant import (  # noqa: E402
     QuantPolicy, allocate_auto_budget, format_auto_rules,
     parse_quant_rules, preset_rules, q4_to_q8r_delta_bytes)
@@ -971,10 +971,10 @@ def load_rwkv7a_pth(path, seq=512, tok_path=None, de_dtype='q8-row'):
     """The same, for an RWKV-7a (DeepEmbed) checkpoint.
 
     `de_dtype` is the storage the per-token table is packed into; it is recorded
-    in the model dict and written into the sidecar by `write_de_sidecar`, which
-    is the only place the table is quantised.  The raw bf16 rows stay in `m`
-    until then, because the merge (`s_emb + ln0(emb) @ s_emb_x.T`) is done in
-    f32 and the calibration forward needs the exact rows.
+    in the model dict and written into the non-mmap tail section by `write_de_tail`,
+    which is the only place the table is quantised.  The raw bf16 rows stay in
+    `m` until then, because the merge (`s_emb + ln0(emb) @ s_emb_x.T`) is done
+    in f32 and the calibration forward needs the exact rows.
     """
     return _load_rwkv7_pth(path, seq=seq, tok_path=tok_path, de_dtype=de_dtype)
 
@@ -1176,7 +1176,7 @@ def _load_deepembed(t, path, layers, dim, hidden, vocab, emb, tok_norm, eps,
     (rank, hidden) -- transposed here to (hidden, rank), which is the orientation
     a Mat is read in -- `s0` (hidden,), `s_emb_x` (de_dim, dim) and `s_emb`
     (vocab, de_dim) as its stored bf16.  `emb_ln0` is the token-normed embedding
-    the merge needs, computed once here so the sidecar writer and the rail
+    the merge needs, computed once here so the tail writer and the rail
     calibration share it.
     """
     if tok_norm is None:
@@ -1293,16 +1293,16 @@ def de_group_of(dtype):
     return 32 if dtype in ('q8-g32', 'q4-g32') else 0
 
 
-def de_meta_of(de):
+def de_meta_of(de, tail_off=0):
     """Metadata key 24's dict for a loaded DeepEmbed model."""
     return dict(version=DE_VERSION, dtype=DE_DTYPES[de['dtype']],
-                rank=de['rank'], flags=DE_FLAG_MERGED | DE_FLAG_SIDECAR,
+                rank=de['rank'], flags=DE_FLAG_MERGED | DE_FLAG_TAIL,
                 group=de_group_of(de['dtype']), de_dim=de['de_dim'],
-                vocab=de['vocab'])
+                vocab=de['vocab'], tail_off=tail_off)
 
 
-def write_de_sidecar(m, path, group=None, chunk=4096, verbose=True):
-    """Write the DeepEmbed table for `m` to `path`; returns metadata key 24's dict.
+def write_de_tail(m, f, tail_off, group=None, chunk=4096, verbose=True):
+    """Write the DeepEmbed non-mmap tail section for `m` into open file `f` at `tail_off`.
 
     Token-major, one page-aligned record a token: record t is layer 0's `de_dim`
     values, then layer 1's, ... -- one contiguous `pread` per token, which is
@@ -1311,8 +1311,8 @@ def write_de_sidecar(m, path, group=None, chunk=4096, verbose=True):
     are 3 MiB in total and the engine keeps them resident, so a q8-row record is
     exactly three pages of payload.
 
-    The raw bf16 tables are released at the end: everything that needs them (the
-    rail calibration) has run by the time the packer calls this.
+    `scale_off` and `payload_off` stored in the `MMCFDE01` tail header are
+    relative to `tail_off`.  The raw bf16 tables are released at the end.
     """
     import zlib
     de = m['de']
@@ -1321,46 +1321,54 @@ def write_de_sidecar(m, path, group=None, chunk=4096, verbose=True):
         group = de_group_of(dtype)
     V, L, de_dim = de['vocab'], m['layers'], de['de_dim']
     code = DE_DTYPES[dtype]
+    record_bytes, scale_row, scale_off, payload_off, tail_size = \
+        de_tail_layout(code, de_dim, group, L, V)
     row = de_payload_bytes(code, de_dim)
-    record_bytes = -(-(L * row) // DE_RECORD_ALIGN) * DE_RECORD_ALIGN
-    scale_row = de_scale_bytes(code, de_dim, group, L)
+    inline = (scale_off == 0 and scale_row > 0)
     payload = np.zeros((V, record_bytes), np.uint8)
-    scales = np.zeros((V, scale_row), np.uint8) if scale_row else None
+    scales = np.zeros((V, scale_row), np.uint8) if (scale_row and not inline) else None
+    per_layer = (scale_row // L) if scale_row else 0
     for l in range(L):
         for a in range(0, V, chunk):
             b = min(V, a + chunk)
             q, s = de_quantize(de_merged_rows(m, l, np.arange(a, b)), dtype, group)
             payload[a:b, l * row:(l + 1) * row] = \
                 np.ascontiguousarray(q).view(np.uint8).reshape(b - a, row)
-            if scales is not None:
-                per_layer = scale_row // L
+            if inline:
+                payload[a:b, L * row + l * per_layer:L * row + (l + 1) * per_layer] = \
+                    np.ascontiguousarray(s).view(np.uint8).reshape(b - a, per_layer)
+            elif scales is not None:
                 scales[a:b, l * per_layer:(l + 1) * per_layer] = \
                     np.ascontiguousarray(s).view(np.uint8).reshape(b - a, per_layer)
         if verbose:
             print("deepembed: layer %d/%d merged and quantised (%s)"
                   % (l + 1, L, dtype), flush=True)
     crc = zlib.crc32(memoryview(payload)) & 0xFFFFFFFF
-    scale_off = DE_RECORD_ALIGN
-    payload_off = -(-(scale_off + V * scale_row) // DE_RECORD_ALIGN) * DE_RECORD_ALIGN
     header = pack_de_header(DE_VERSION, code, de['rank'], V, L, de_dim, group,
                             record_bytes, payload_off, scale_off, scale_row, crc)
-    with open(path, 'wb') as f:
-        f.write(header)
+    assert f.tell() == tail_off, "deepembed tail_off %d != %d" % (f.tell(), tail_off)
+    f.write(header)
+    if scales is not None:
         f.write(b'\0' * (scale_off - len(header)))
-        if scales is not None:
-            f.write(scales.tobytes())
-        f.write(b'\0' * (payload_off - f.tell()))
-        for a in range(0, V, 4096):
-            f.write(payload[a:a + 4096].tobytes())
+        f.write(scales.tobytes())
+    pad = (tail_off + payload_off) - f.tell()
+    if pad:
+        f.write(b'\0' * pad)
+    for a in range(0, V, 4096):
+        f.write(payload[a:a + 4096].tobytes())
+    assert f.tell() == tail_off + tail_size, "deepembed tail end %d != %d" % (
+        f.tell(), tail_off + tail_size)
     # The merged rows are the only thing the raw tables are still needed for.
     de['s_emb'] = None
     de['s_emb_x'] = None
     de['emb_ln0'] = None
     if verbose:
-        print("deepembed: wrote %s (%d B payload + %d B scales, %d B/token, "
-              "crc %08x)" % (path, V * record_bytes, V * scale_row,
-                             record_bytes + scale_row, crc))
-    return de_meta_of(de)
+        sc_desc = ("%d B inline scales" % (V * scale_row) if inline
+                   else "%d B scales" % (V * scale_row))
+        bpt = record_bytes if (inline or scale_row == 0) else (record_bytes + scale_row)
+        print("deepembed: appended tail @%d (%d B payload, %s, %d B/token, "
+              "crc %08x)" % (tail_off, V * record_bytes, sc_desc, bpt, crc))
+    return tail_size
 
 def load_minimind(model_dir, seq=512):
     """Read a HF Llama/Qwen-shaped directory into float arrays."""
@@ -3030,8 +3038,9 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         if de is not None:
             # DeepEmbed's three per-layer projections, one record each (rows =
             # layers, like every other RWKV vector group).  The table itself is
-            # not a record: it is in the sidecar `write_de_sidecar` writes, and
-            # metadata key 24 is what says so.
+            # not a mapped tensor record: it is written into the container's
+            # non-mmap tail section by `write_de_tail`, and metadata key 24
+            # names `tail_off`.
             for tid, arr in ((K_DE_S1, de['s1']), (K_DE_S2, de['s2']),
                              (K_DE_S0, de['s0'])):
                 a = np.asarray(arr, np.float32)

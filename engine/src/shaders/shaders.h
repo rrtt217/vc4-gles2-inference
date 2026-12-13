@@ -315,8 +315,9 @@ std::string rwkv_ln_norm(int dim, XFormat rf);
 std::string rwkv_res_add(int dim);
 // H=2 interleaved matvec ((rows/2) x 2, row = 2*x + y) so VC4 2x2 quads run at
 // 100% lane occupancy instead of 50% on H=1 strips, with optional fused post-op
-// (act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid) and companion H=2 elementwise ops.
+// (act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid, 4=sqrelu*mod, 5=bias) and companion H=2 ops.
 std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act);
+std::string rwkv_de_ss(int rank, int layers);
 std::string rwkv_q8_pair_h2(int rows, int cols, bool wrow);
 std::string rwkv_q8_batch_h2(int rows, int cols, bool wrow);
 std::string rwkv_h2_to_h1(int dim);
