@@ -189,6 +189,8 @@ dfaba860fba74a8b     760 rwkv_gn_stats_768_64
 f18a9c83f494a53c     721 rwkv_lerp_768_0
 0ebf92ab851aeb11     721 rwkv_lerp_768_3
 2652837a0f644069     721 rwkv_lerp_768_cm
+d4e89653e8cbbc9b     613 rwkv_mul_1536
+32f4e6b98d4fca07     613 rwkv_mul_3072
 924f9173dcb0e3e7     611 rwkv_mul_768
 46b97794e0d630ac     622 rwkv_mul_768_s256
 18985080f223c539    1110 rwkv_q8_batch_h2_768x3072

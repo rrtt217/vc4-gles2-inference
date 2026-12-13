@@ -13,6 +13,7 @@
 #include "gpu_internal.h"
 #include "shaders/shaders.h"
 #include "core/xformat.h"
+#include "core/deepembed.h"
 #include "core/model.h"
 
 #include <algorithm>
@@ -75,6 +76,10 @@ void GPU::init_rwkv(const Model& m){
         mk(RT_TW, rwm); mk(RT_TW2, rwm); mk(RT_TA, ram); mk(RT_TV, rvm);
         mk(RT_TG, rgm); mk(RT_TG2, rgm);
         mk(RT_CMH, cmwA); mk(RT_CMH2, cmwA); mk(RT_CMH3, cmwB); mk(RT_CMH4, cmwB);
+        // The DeepEmbed modulation, one target per channel-mix chunk: the hidden
+        // is cut the way split_rwkv cut the key, so a VC4 target never exceeds
+        // its 2048 limit.
+        mk(RT_DEMOD, cmwA); mk(RT_DEMOD2, cmwB);
         mk(RT_X6, dim, 6);
         if ((dim & 1) == 0) {
             mk(RT_U_H2, dim / 2, 2);
@@ -723,6 +728,19 @@ GLuint GPU::rwkv_mul(GLuint a, GLuint b, Target& out, int adiv){
         return out.tex;
 }
 
+// The same pass at an explicit width: the DeepEmbed modulation multiplies the
+// channel-mix hidden (the FFN width, or one chunk of it), not the model's dim.
+GLuint GPU::rwkv_mul_w(GLuint a, GLuint b, Target& out, int width, int adiv){
+        if (out.tex == 0 || out.w != width) out = make_target(width, 1);
+        GLuint p = x_prog("rwkv_mul_" + to_string(width) + "_" + to_string(adiv),
+                          ::rwkv_mul(width, adiv));
+        bind_fbo(out.fbo); use_program(p);
+        bind_tex(0, a); set_sampler(p, "A", 0);
+        bind_tex(1, b); set_sampler(p, "B", 1);
+        draw_row(p, width);
+        return out.tex;
+}
+
 GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate, bool gate_h2){
         const int dim = rwkv_dim_, hs = rwkv_hs_, H = rwkv_heads_;
         Target& rk = rwkv_tmp(RT_RK);
@@ -819,7 +837,8 @@ void GPU::rwkv_prof_fused_summary(){
         }
         fprintf(stderr, "\n");
 }
-GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state){
+GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state,
+                        DeepEmbedStore* de_store, int token){
         static const bool layer_prof = env_set("LAYER_PROFILE");
         ProfLap plap(*this, layer_prof, layer_prof && pc_available());
         if (rwkv_prof_on()) {
@@ -1059,6 +1078,43 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         if (!pp) rwkv_copy(xn2, shF);
         cm_lap(CMP_PRE);
         plap.mark("rwkv_cm_pre", l);
+        // DeepEmbed (metadata key 24): the hidden is multiplied by a vector that
+        // depends on the token.  The table is a sidecar and stays on the host, so
+        // this layer's normalised row is read back, the three projections run in
+        // f32 (de_modulate, the same function the CPU loop calls) and the result
+        // is uploaded per channel-mix chunk.  One host sync a layer is what
+        // keeping an 800 MB table off the GPU costs; the alternative is a second
+        // matvec family in GLSL for three matrices of 24K/98K floats.
+        const bool de = de_store != nullptr && m.has_de();
+        GLuint mod_a = 0, mod_b = 0;
+        if (de) {
+                sync();
+                vector<uint8_t> b = read_bytes(xn2T, xn2T.w, 1);
+                vector<float> xn2v((size_t)xn2T.w);
+                for (int i = 0; i < xn2T.w; ++i)
+                        xn2v[(size_t)i] = x_unpack(b.data(), i, XFormat::F32);
+                const int dim = m.dim, hidden = m.hidden, rank = m.de.rank;
+                vector<float> semb((size_t)m.de.de_dim), mod((size_t)hidden);
+                de_store->row(token, l, semb.data());
+                de_modulate(m.de_s1.data() + (size_t)l * dim * rank,
+                            m.de_s2.data() + (size_t)l * hidden * rank,
+                            m.de_s0.data() + (size_t)l * hidden,
+                            semb.data(), xn2v.data(), dim, rank,
+                            mod.data(), 0, hidden);
+                auto upload = [&](Target& t, const float* src, int n) {
+                        if (t.tex == 0 || t.w != n) t = make_target(n, 1);
+                        vector<uint8_t> px = x_pack(src, n, XFormat::F32);
+                        bind_upload_tex(t.tex);
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, n, 1, GL_RGBA,
+                                        GL_UNSIGNED_BYTE, px.data());
+                        return t.tex;
+                };
+                mod_a = upload(rwkv_tmp(RT_DEMOD), mod.data(),
+                               m.ffn_chunked ? m.w1a[l].rows : hidden);
+                if (m.ffn_chunked)
+                        mod_b = upload(rwkv_tmp(RT_DEMOD2), mod.data() + m.w1a[l].rows,
+                                       m.w1b[l].rows);
+        }
         // O23-O25: key matvec -> relu^2 -> value matvec + residual.  The key is
         // chunked on VC4 (split_rwkv); the two halves recombine at the value add.
         // The cm_lap calls below are the RWKV_PROFILE sub-laps (the file's lap
@@ -1066,7 +1122,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         if (m.ffn_chunked) {
             Target& mid = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
             Target& fin = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES) : rwkv_tmp(RT_RES2);
-            if (h2 && rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
+            if (h2 && !de && rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
                 rwkv_h2_ok(m.w2a[l]) && rwkv_h2_ok(m.w2b[l]) &&
                 m.w1a[l].rows == rwkv_tmp(RT_CMH_H2).w * 2 &&
                 m.w1b[l].rows == rwkv_tmp(RT_CMH3_H2).w * 2) {
@@ -1091,12 +1147,16 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             cm_lap(CMP_KEY_A);
             plap.mark("rwkv_cm_key_a", l);
             ha = act_sqrelu(ha, rwkv_tmp(RT_CMH2));
+            // The modulation lands in the key's own target, which the relu^2
+            // above has just left.
+            if (de) ha = rwkv_mul_w(ha, mod_a, rwkv_tmp(RT_CMH), m.w1a[l].rows);
             cm_lap(CMP_SQ_A);
             plap.mark("rwkv_cm_sq_a", l);
             GLuint hb = rwkv_mv(m.w1b[l], xk2, rwkv_tmp(RT_CMH3));
             cm_lap(CMP_KEY_B);
             plap.mark("rwkv_cm_key_b", l);
             hb = act_sqrelu(hb, rwkv_tmp(RT_CMH4));
+            if (de) hb = rwkv_mul_w(hb, mod_b, rwkv_tmp(RT_CMH3), m.w1b[l].rows);
             cm_lap(CMP_SQ_B);
             plap.mark("rwkv_cm_sq_b", l);
             // mid != resid; the final add reuses resid's (now dead) buffer.
@@ -1126,7 +1186,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             return finish(fin.tex);
         }
         Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
-        if (h2 && rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]) &&
+        if (h2 && !de && rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]) &&
             m.w1[l].rows == rwkv_tmp(RT_CMH_H2).w * 2) {
             GLuint h = rwkv_mv_h2(m.w1[l], xk2, rwkv_tmp(RT_CMH_H2), false, 1);
             cm_lap(CMP_KEY);
@@ -1143,6 +1203,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         cm_lap(CMP_KEY);
         plap.mark("rwkv_cm_key", l);
         h = act_sqrelu(h, rwkv_tmp(RT_CMH2));
+        if (de) h = rwkv_mul_w(h, mod_a, rwkv_tmp(RT_CMH), m.w1[l].rows);
         cm_lap(CMP_SQ);
         plap.mark("rwkv_cm_sq", l);
         if (needs_finish()) {

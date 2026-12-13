@@ -470,6 +470,11 @@ vector<Case> cases() {
     add(v, "act_swish_i24_512", [] { return act_swish(512, XFormat::I24_1); });
     add(v, "rwkv_mul_768", [] { return rwkv_mul(768, 1); });
     add(v, "rwkv_mul_768_s256", [] { return rwkv_mul(768, 256); });
+    // The DeepEmbed modulation multiplies the channel-mix hidden, so its width
+    // is the FFN width (3072 at 0.1B) or one chunk of it (1536 on VC4, where
+    // split_rwkv cuts the key in two).
+    add(v, "rwkv_mul_3072", [] { return rwkv_mul(3072, 0); });
+    add(v, "rwkv_mul_1536", [] { return rwkv_mul(1536, 0); });
     add(v, "rwkv_rk_reduce_768_64", [] { return rwkv_rk_reduce(768, 64); });
     add(v, "rwkv_rk_add_768_64", [] { return rwkv_rk_add(768, 64); });
     add(v, "rwkv_wkv_sa_12_64", [] { return rwkv_wkv_sa(12, 64); });

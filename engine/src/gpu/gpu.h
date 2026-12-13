@@ -30,6 +30,7 @@ size_t gpu_scene_bytes();   // textures this scene has uploaded so far
 double gpu_upload_texture_ms();
 
 class Model;
+class DeepEmbedStore;
 
 struct Candidate { float value; int token; };
 struct CandidateResult {
@@ -486,7 +487,14 @@ public:
     // once per token.  RWKV_GPU=1 selects it (Session::forward_gpu_rwkv).
     void init_rwkv_formats(int dim);
     void init_rwkv(const Model& m);
-    GLuint rwkv_block(int layer, const Model& m, GLuint residual, float* cpu_wkv_state = nullptr);
+    // `de` is the DeepEmbed table when the container declares one (metadata key
+    // 24) and null otherwise; `token` is the token this layer is running.  A
+    // DeepEmbed layer reads its normalised FFN row back, computes the
+    // modulation on the host and multiplies the hidden by it, which costs one
+    // sync a layer -- the price of keeping the table off the GPU.
+    GLuint rwkv_block(int layer, const Model& m, GLuint residual,
+                      float* cpu_wkv_state = nullptr,
+                      DeepEmbedStore* de = nullptr, int token = 0);
     // One host sync for a group of matvecs: each is drawn into its own row of one
     // scratch target and the block is read back with a single glReadPixels.  The
     // draws, their programs and their uniforms are unchanged, so the result is
@@ -1105,6 +1113,7 @@ private:  // matvec input (qkv/wo/gate/logits)
         RT_U_H2, RT_U2_H2, RT_U3_H2, RT_G_H2, RT_TW_H2, RT_TA_H2, RT_TV_H2, RT_TG_H2,
         RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
+        RT_DEMOD, RT_DEMOD2,          // the DeepEmbed modulation, per cm chunk
         RT_RES, RT_RES2, RT_COUNT };
     std::vector<Target> rwkv_tmp_;
     std::vector<Target> rwkv_state_;   // [layer*2 + buf], hs x (heads*hs), bit-cast f32
@@ -1193,6 +1202,10 @@ private:  // matvec input (qkv/wo/gate/logits)
                 logits_b = pos = 0;
         }    } enc_rows_;
     GLuint rwkv_mul(GLuint a, GLuint b, Target& out, int adiv);
+    // The same pass at an explicit width: the DeepEmbed modulation multiplies
+    // the channel-mix hidden, which is the FFN width (or one chunk of it), not
+    // the model's dim.
+    GLuint rwkv_mul_w(GLuint a, GLuint b, Target& out, int width, int adiv = 0);
     GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0, bool gate_h2 = false);
     GLuint rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
                     GLuint decay, Target& out);
