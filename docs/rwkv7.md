@@ -21,7 +21,7 @@ measurements said it should ("Known gaps" below).  The 0.4B is desktop-only.
 
 | | |
 |---|---|
-| containers | `models/rwkv7/packed/` — 0.1B and 0.4B, `q8` / `q8r` / `q4`, chat and numeric |
+| containers | `models/rwkv7/packed/` — 0.1B and 0.4B, `q8` / `q8r` / `q4`, chat and numeric, plus the RWKV-7a DeepEmbed container ("DeepEmbed" below) |
 | 0.1B shape | 12 layers, dim 768, FFN 3072, 12 heads of 64, low rank 64/64/32/128, 191M params, 143.7M MAC/token |
 | 0.4B shape | 24 layers, dim 1024, FFN 4096, 16 heads of 64, the same ranks plus a gate at 128, 450.8M params, 393M MAC/token |
 | state | `heads x 64 x 64` f32 a layer (2.36 MB at 0.1B, 6.29 MB at 0.4B) + `2 x dim` token shift; **constant in context length** |
@@ -190,7 +190,77 @@ generation a qualitative jump: it answers 北京 where the 0.1B answers 上海/�
 and it translates instead of repeating the source sentence — but it needs 453 MB
 of texture, so it is Iris Xe only.
 
-## Known gaps
+## DeepEmbed (RWKV-7a)
+
+A second family on the same block (`rwkv7a-g1d-0.1b-20260212-ctx8192`: the
+191.1M-parameter backbone above plus an **816M-parameter per-token table**).
+The channel mix's `relu(x W_k)^2` is multiplied by a vector that depends on the
+token being run, so the same weights answer differently for every id.  The
+container half — key 24, kinds `0x2C`–`0x2E` and the `.de` sidecar — is in
+[`checkpoint-container.md`](checkpoint-container.md) under "DeepEmbed".
+
+| | |
+|---|---|
+| container | `models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf` (199.6 MB) + `.de` (771.0 MiB) |
+| pack | `mmcf_pack.py <pth> --de-quant q8-row …`; a DeepEmbed source without `--de-quant` is refused, and so is `--de-quant` on a plain RWKV-7 source |
+| table | 65536 tokens x 12 layers x 1024 values; q8-row is 12,288 B a token (three pages) plus 3 MiB of scales, which stay resident |
+| read path | `pread` + `POSIX_FADV_DONTNEED` into a fixed LRU of `DE_CACHE_MB` MiB (default 8 = 682 token records) |
+| ablation | `RWKV_DE=0` runs the block without the modulation |
+| swap gate | `engine/scripts/swap_matrix.py` runs a `deepembed` chain (dense → 7a → plain 7 → 7a → dense) and compares every turn with a fresh process |
+| refusal | key 24 without the three kinds, the kinds without key 24, key 24 outside an RWKV container, or a missing/short/mismatched sidecar: the file does not run |
+
+```bash
+cd engine
+MODEL=../models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf \
+RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
+  --system "You are a helpful assistant." --prompt "用一句话介绍你自己。" --gen 48 --greedy
+```
+
+### What it measures
+
+`engine/data/ppl_test.txt`, `SEQ=512`, 421 predicted tokens, Iris Xe, measured
+2026-12-13 on the `rwkv-deepembed` branch:
+
+| path | PPL | nll |
+|---|---:|---:|
+| CPU layer loop (`RWKV_GPU=0`) | **7.3365** | 1.9929 |
+| fused GPU loop (`RWKV_GPU=1`, the default) | **7.3366** | 1.9929 |
+| the same container with `RWKV_DE=0` | 6069.0466 | 8.7110 |
+| numpy oracle, q8-row table, f32 backbone | 7.2996 | — |
+| numpy oracle, q8-row table, simulated q8r backbone | 7.3470 | — |
+
+Against the plain 0.1B's pinned 8.1255 (2026-12-10) that is **-0.102 nats a
+token**, and the two loops agree to 0.0001 PPL — cross-path acceptance is PPL,
+never the greedy string, as above.  The ablation is what proves the table is
+read at all: the same weights score 6069 without it.  The numpy evaluation
+(`models/rwkv7/deepembed-eval/`) puts the pooled gain over four corpora at
+-0.174 nats (-22.6% PPL on Chinese prose, -16.8% on English, -8.5% on code) and
+the q8-row table's own cost at +0.0004 nats against bf16.  The engine sits
++0.005 nats from the pure-f32 oracle carrying the same table, which is the F32
+pipeline's usual distance from it.
+
+Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一个语言模型，不会真正讲话。我可以回答各种问题，但是我不会讲故事、讲笑话` — which is a different string from the plain 0.1B's pinned greedy prefix; the two checkpoints are different models, so that is expected rather than a regression.
+
+### What it costs
+
+- **The fused loop syncs once a layer.**  The table stays on the host, so a
+  DeepEmbed layer reads its normalised FFN row back, runs the three projections
+  in f32 (`de_modulate`, the same function the CPU loop calls) and uploads the
+  modulation per channel-mix chunk: 12 host syncs and 12 uploads a token, which
+  is the price of keeping 771 MiB off the GPU.  The alternative — a second
+  matvec family in GLSL for three matrices of 24K/98K/3K floats — was not
+  written.
+- **The H2 channel-mix path is off when the table is on**, because the
+  modulation multiplies the hidden after `relu^2` and the H2 strip layout has
+  no target at that width for it.
+- **Only q8-row has been packed.**  The reader decodes bf16, q8-row, q8-g32 and
+  q4-g32 and the packer writes all four, but the store holds one container, and
+  the q4-g32 form's file is 608 MiB against q8-row's 771 MiB for +0.0057 nats.
+- **The board has not run it.**  The sidecar is 771 MiB on the SD card and each
+  token is one 12 KB `pread`; the evaluation's I/O benchmark measured 0.24 ms
+  median on the host disk, and the Pi's ~2–4 ms cold read is under 0.5% of a
+  ~850 ms RWKV-7 token — but that is an estimate, not a board measurement.
+
 
 | # | what | status |
 |---|---|---|
@@ -201,6 +271,7 @@ of texture, so it is Iris Xe only.
 | 5 | **two-position dense prefill is not applicable**, because the WKV recurrence is per position; use `RWKV_PREFILL=1` instead | by design |
 | 6 | **the prefix cache is a state snapshot, not a KV copy**: MMKV version 6 holds the WKV f32 state plus both token-shift vectors, a fixed ~2.4 MB at 0.1B whatever the prompt length.  Because the prefill loops do not agree (gap 2), the file records `state_flavour` — bit 0 the fused GPU loop, bit 1 the batched prefill — and a load under a different loop is refused with a line naming both; the same configuration round-trips to the identical reply in all four combinations.  `--build-prefix-cache` runs the same prefill loop a chat turn would | implemented 2026-12-09 |
 | 7 | **0.4B is desktop-only**: 453 MB of texture against a ~170 MB board budget | by size |
+| 8 | **DeepEmbed (RWKV-7a) is Xe-only until the board measures it**: the `.de` sidecar is 771 MiB of SD card and each token is one 12 KB `pread` into a fixed `DE_CACHE_MB` LRU, so the memory side is bounded by construction — the open question is the read's cost against a ~850 ms token, which the host I/O benchmark only estimates | packed, pinned on Xe |
 
 ## Measuring it
 
