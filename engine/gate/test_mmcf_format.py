@@ -54,6 +54,15 @@ def cpp_constants():
     # `if (rd16(h + 6) != 64)` -- the header-size field the reader insists on
     m = re.search(r"rd16\(h \+ 6\) != (\d+)", src)
     out["header_size"] = int(m.group(1)) if m else None
+    # The DeepEmbed key and its three tensor kinds: the packer writes them from
+    # this module and the reader switches on the numbers by hand, so a constant
+    # that moves here without a matching `case` in model.cpp would produce a
+    # container the engine refuses at the first tensor it cannot dispatch.
+    out["de_key"] = (fmt.KEY_DEEPEMBED
+                     if re.search(r"key == %d\b" % fmt.KEY_DEEPEMBED, src) else None)
+    for name, kind in (("K_DE_S1", fmt.K_DE_S1), ("K_DE_S2", fmt.K_DE_S2),
+                       ("K_DE_S0", fmt.K_DE_S0)):
+        out[name] = kind if re.search(r"case 0x%02X:" % kind, src) else None
     return out
 
 
@@ -177,8 +186,145 @@ def check_bicross(path):
     return True, ""
 
 
+def check_deepembed(path):
+    """(ok, message) for an RWKV-7a DeepEmbed container (metadata key 24).
+
+    The block has three halves, and any one or two of them alone is a file that
+    either cannot be run or -- worse -- runs a plain RWKV-7 channel mix, which
+    is PPL 6574 where the checkpoint answers 7.30 (docs/rwkv7.md):
+
+      - key 24 declares the modulation and says the table is in the sidecar;
+      - kinds 0x2C/0x2D/0x2E carry the three projections, one f32 record each
+        with rows = layers (they are vector groups like every other RWKV
+        per-channel vector, not per-layer matrices);
+      - `<container>.de` is the 816M-parameter table itself.
+
+    So the kinds without the key, the key without the kinds, the key in a
+    container that is not RWKV-7, and the key without a readable sidecar are
+    all refused here; the sidecar's header is then cross-checked against the
+    key, the way the reader (`core/deepembed.cpp`) does.
+
+    Only the header, the metadata, the record table and the sidecar's 64-byte
+    header are read -- the 800 MB payload CRC is `mmcf_pack.py --verify`'s job.
+    """
+    with path.open("rb") as f:
+        head = f.read(fmt.HEADER_SIZE)
+        h = fmt.parse_header(head)
+        f.seek(h.meta_off)
+        md = f.read(h.meta_size)
+        f.seek(h.data_off - h.n_tensors * h.rec_size)
+        table = f.read(h.n_tensors * h.rec_size)
+    key24 = None
+    rwkv = False
+    model = None
+    p = 0
+    while p + 8 <= len(md):
+        k, _t, ln = struct.unpack_from("<HHI", md, p)
+        body = md[p + 8:p + 8 + ln]
+        if k == fmt.KEY_DEEPEMBED:
+            key24 = body
+        elif k == fmt.KEY_RWKV:
+            rwkv = True
+        elif k == 1 and ln >= 28:
+            model = struct.unpack_from("<7i", body, 0)
+        p += 8 + ln
+    de_kinds = (fmt.K_DE_S1, fmt.K_DE_S2, fmt.K_DE_S0)
+    recs = {}
+    for i in range(h.n_tensors):
+        rec = fmt.rec_unpack(table[i * h.rec_size:][:h.rec_size])
+        if (rec[0] >> 14) == 0 and (rec[0] & 0xFF) in de_kinds:
+            recs.setdefault(rec[0] & 0xFF, []).append(rec)
+    if key24 is None:
+        if recs:
+            return False, "%s: deepembed tensor kind(s) %s without metadata key 24, so a " \
+                          "reader would run a plain RWKV-7 channel mix over them" % (
+                              path.name, ", ".join("0x%02X" % k for k in sorted(recs)))
+        return True, ""
+    if not rwkv:
+        return False, "%s: metadata key 24 in a container with no RWKV-7 metadata " \
+                      "(key 16); nothing would apply the modulation" % path.name
+    if not model:
+        return False, "%s: metadata key 24 but no model metadata (key 1)" % path.name
+    dim, hidden, layers, _heads, _kv, vocab, _seq = model
+    try:
+        de = fmt.parse_de_meta(key24)
+    except ValueError as e:
+        return False, "%s: %s" % (path.name, e)
+    # The key's own arithmetic -- each of these is a refusal in model.cpp too,
+    # so a container that reaches the engine is not discovered here first.
+    if de["version"] != fmt.DE_VERSION:
+        return False, "%s: deepembed version %d is unknown (%d = the merged table in a " \
+                      "sidecar)" % (path.name, de["version"], fmt.DE_VERSION)
+    if de["dtype"] not in fmt.DE_DTYPE_NAMES:
+        return False, "%s: deepembed storage %d is unknown (1 bf16, 2 q8-row, 3 q8-g32, " \
+                      "4 q4-g32)" % (path.name, de["dtype"])
+    if de["rank"] <= 0 or de["de_dim"] != de["rank"] * de["rank"]:
+        return False, "%s: deepembed rank %d and de_dim %d do not agree (de_dim = " \
+                      "rank*rank)" % (path.name, de["rank"], de["de_dim"])
+    if de["vocab"] != vocab:
+        return False, "%s: the deepembed table has %d rows but the vocabulary is %d" % (
+            path.name, de["vocab"], vocab)
+    if not (de["merged"] and de["sidecar"]):
+        return False, "%s: deepembed flags say merged=%s sidecar=%s; the engine reads only " \
+                      "the merged table in the <container>.de sidecar" % (
+                          path.name, de["merged"], de["sidecar"])
+    grouped = de["dtype"] in (fmt.DE_DTYPE_Q8_G32, fmt.DE_DTYPE_Q4_G32)
+    if grouped != (de["group"] > 0) or (grouped and de["de_dim"] % de["group"]):
+        return False, "%s: deepembed storage %s with group %d (%s)" % (
+            path.name, fmt.DE_DTYPE_NAMES[de["dtype"]], de["group"],
+            "de_dim must be a multiple of it" if grouped else "a per-row scale takes 0")
+    # The three projections: one f32 record each, rows = layers.
+    for kind, (name, cols) in ((fmt.K_DE_S1, ("s1", dim * de["rank"])),
+                               (fmt.K_DE_S2, ("s2", hidden * de["rank"])),
+                               (fmt.K_DE_S0, ("s0", hidden))):
+        got = recs.get(kind)
+        if not got:
+            return False, "%s: key 24 declares a DeepEmbed channel mix but the 0x%02X " \
+                          "(%s) record is missing" % (path.name, kind, name)
+        if len(got) != 1:
+            return False, "%s: %d records of kind 0x%02X (%s); the block reads one with " \
+                          "rows = layers" % (path.name, len(got), kind, name)
+        _tid, dt, _flags, _group, rows, got_cols, _off, blen, _crc, _scale, _aux = got[0]
+        if dt != fmt.DT_F32 or rows != layers or got_cols != cols or blen != rows * cols * 4:
+            return False, "%s: deepembed %s is dtype %d %dx%d (%d B); the block wants f32 " \
+                          "%dx%d" % (path.name, name, dt, rows, got_cols, blen, layers, cols)
+    # The sidecar the key names.
+    side = path.with_name(path.name + ".de")
+    if not side.exists():
+        return False, "%s: key 24 says the table is in %s, which is not next to it" % (
+            path.name, side.name)
+    try:
+        with side.open("rb") as f:
+            sh = fmt.parse_de_header(f.read(fmt.DE_HEADER_SIZE))
+    except ValueError as e:
+        return False, "%s: %s" % (side.name, e)
+    for field in ("version", "dtype", "rank", "vocab", "de_dim", "group"):
+        if sh[field] != de[field]:
+            return False, "%s: sidecar %s is %d, key 24 says %d" % (
+                path.name, field, sh[field], de[field])
+    if sh["layers"] != layers:
+        return False, "%s: sidecar layers is %d, the container has %d" % (
+            path.name, sh["layers"], layers)
+    row = fmt.de_payload_bytes(sh["dtype"], sh["de_dim"]) * layers
+    want_scale = fmt.de_scale_bytes(sh["dtype"], sh["de_dim"], sh["group"], layers)
+    if row > sh["record_bytes"] or want_scale != sh["scale_bytes"]:
+        return False, "%s: the sidecar's record layout does not match its own header" % side.name
+    size = side.stat().st_size
+    need = max(sh["payload_off"] + sh["vocab"] * sh["record_bytes"],
+               sh["scale_off"] + sh["vocab"] * sh["scale_bytes"])
+    if size < need:
+        return False, "%s: truncated (%d B, the table needs %d)" % (side.name, size, need)
+    return True, "  deepembed %-46s key24, %s, rank %d, %d layers, %s" % (
+        path.name, fmt.DE_DTYPE_NAMES[de["dtype"]], de["rank"], layers, side.name)
+
+
 def check_cpp():
-    """(ok, messages) comparing the module's constants with model.cpp's."""
+    """(ok, messages) comparing the module's constants with model.cpp's.
+
+    The four layout constants are read out of the source and compared; the
+    DeepEmbed key and kinds are a presence check (does the reader still switch
+    on the number the packer writes?), which is what the `missing` line reports.
+    """
     cpp = cpp_constants()
     missing = [k for k, v in cpp.items() if v is None]
     if missing:
@@ -317,6 +463,13 @@ def main() -> int:
                 bad += 1
         if ok:
             ok, msg = check_bicross(path)
+            if not ok:
+                print("FAIL  " + msg)
+                bad += 1
+            elif msg:
+                print(msg)
+        if ok:
+            ok, msg = check_deepembed(path)
             if not ok:
                 print("FAIL  " + msg)
                 bad += 1
