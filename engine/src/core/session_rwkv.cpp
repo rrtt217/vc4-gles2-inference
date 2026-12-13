@@ -60,11 +60,11 @@ vector<float> Session::rwkv_layernorm(const vector<float>& x, const float* wb, f
 // host work next to the 143.7M MAC the block's matrices cost.
 void Session::rwkv_de_modulate(int token, int layer, const vector<float>& xn2,
                                vector<float>& h, int offset){
-        // RWKV_DE=0 is the ablation: the channel mix without its per-token
-        // modulation.  The 0.1B container scores PPL 6069 for it against 7.34,
-        // so it is also the proof that the table is read at all.
-        static const bool off = env_zero("RWKV_DE");
-        if (off) return;
+        // `rwkv_de_` is the constructor's verdict: a container that declares
+        // the table and a run that did not switch it off (RWKV_DE=0 is the
+        // ablation).  The fused GPU loop reads the same flag through
+        // forward_gpu_rwkv, so both loops ablate together.
+        if (!rwkv_de_) return;
         const int dim = m_.dim, hidden = m_.hidden, rank = m_.de.rank;
         const float* s1 = m_.de_s1.data() + (size_t)layer * dim * rank;
         const float* s2 = m_.de_s2.data() + (size_t)layer * hidden * rank;
@@ -442,7 +442,7 @@ vector<float> Session::forward_rwkv(int token){
             // <=2048 rows; the two relu^2 halves are recombined by the value halves.
             float hmax = 0.0f;
             vector<float> cm_out;
-            const bool de = m_.has_de();
+            const bool de = rwkv_de_;
             if (m_.ffn_chunked) {
                 vector<float> ha = rwkv_mv(m_.w1a[l], xk2);
                 vector<float> hb = rwkv_mv(m_.w1b[l], xk2);
@@ -758,7 +758,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 // A DeepEmbed projection reads the *normalised* row, not the
                 // token-shifted one, and the batched key below is drawn long
                 // after this loop ends -- so it is kept.
-                if (m_.has_de()) xn2s[t] = std::move(xn2);
+                if (rwkv_de_) xn2s[t] = std::move(xn2);
             }
             plap.mark("rwkv_pf_cm_pre", l);
             vector<vector<float>> cm_out(N);
@@ -774,7 +774,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 for (int t = 0; t < N; ++t) {
                     for (float& z : ha[0][t]) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
                     for (float& z : hb[0][t]) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
-                    if (m_.has_de()) {
+                    if (rwkv_de_) {
                         rwkv_de_modulate(toks[t], l, xn2s[t], ha[0][t], 0);
                         rwkv_de_modulate(toks[t], l, xn2s[t], hb[0][t], m_.ffn_chunk);
                     }
@@ -793,7 +793,7 @@ vector<vector<float>> Session::forward_rwkv_batch(const vector<int>& toks){
                 vector<const vector<float>*> ph(N);
                 for (int t = 0; t < N; ++t) {
                     for (float& z : h[0][t]) { z = z > 0.0f ? z * z : 0.0f; hmax = std::max(hmax, z); }
-                    if (m_.has_de()) rwkv_de_modulate(toks[t], l, xn2s[t], h[0][t], 0);
+                    if (rwkv_de_) rwkv_de_modulate(toks[t], l, xn2s[t], h[0][t], 0);
                     ph[t] = &h[0][t];
                 }
                 plap.mark("rwkv_pf_cm_key", l);
@@ -989,7 +989,7 @@ vector<float> Session::forward_gpu_rwkv(int token){
                 ? rwkv_state_.wkv.data() + (size_t)l * m_.heads * m_.rwkv.head_size * m_.rwkv.head_size
                 : nullptr;
             resid = gpu_.rwkv_block(l, m_, resid, cs,
-                                    m_.has_de() ? &de_store_ : nullptr, token);
+                                    rwkv_de_ ? &de_store_ : nullptr, token);
         }
         gpu_.rwkv_flip();
         rwkv_gpu_dirty_ = true;

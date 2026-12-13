@@ -74,6 +74,10 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 }
                 rwkv_gpu_ = rwkv_gpu_wanted() && gpu_es3_ok();
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();
+                // The ablation switch is read here, once, for all three paths:
+                // the CPU loop, the batched prefill and the fused GPU loop read
+                // `rwkv_de_`, so `RWKV_DE=0` cannot mean "only one of them".
+                rwkv_de_ = m_.has_de() && !env_zero("RWKV_DE");
                 if (m_.has_de()) {
                         // The per-token table is the sidecar next to the
                         // container.  A container that declares the modulation

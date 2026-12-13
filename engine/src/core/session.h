@@ -156,8 +156,15 @@ private:
     RwkvState rwkv_state_;
     // The DeepEmbed per-token table (metadata key 24).  Opened in the
     // constructor for a container that declares one; empty otherwise, and the
-    // channel mix asks `m_.has_de()` before it reaches for it.
+    // channel mix asks `rwkv_de_` before it reaches for it.
     DeepEmbedStore de_store_;
+    // "This run modulates the channel mix": the container declares key 24 and
+    // `RWKV_DE=0` did not switch the table off.  One flag for all three paths
+    // (CPU serial, batched prefill, fused GPU), because the ablation has to
+    // reach the fused loop too -- it reads the table inside GPU::rwkv_block,
+    // and a switch only the CPU loop honoured measured the table twice (the
+    // board read 7.3369 with and without it, 2026-12-13).
+    bool rwkv_de_ = false;
 
     // One token through the block, returning the residual stream after the last
     // layer.  The four big matvecs and the logits matvec go through the GPU;
