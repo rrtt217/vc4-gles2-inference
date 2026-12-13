@@ -111,12 +111,19 @@ def _is_contiguous(size, stride):
     return True
 
 
-def load(path, meta=False):
+def load(path, meta=False, raw_bf16=()):
     """{tensor name: numpy array}, every one widened to float32.
 
     `meta=True` returns `(tensors, rest)`, where `rest` holds the wrapper's
     non-tensor entries (a training script's `cfg`, `step`, `best_val`).
+
+    `raw_bf16` names tensors to hand back as their stored `uint16` instead of
+    widening them.  An RWKV-7a DeepEmbed table is 65536 x 1024 bf16 *per layer*:
+    widening twelve of them costs 3.2 GB of RAM for a table the packer merges
+    and quantises in 4096-row chunks, so it asks for the raw bytes and converts
+    one chunk at a time.
     """
+    keep = raw_bf16 if callable(raw_bf16) else (lambda n: n in set(raw_bf16))
     with zipfile.ZipFile(path) as z:
         pkl = [n for n in z.namelist() if n.endswith("data.pkl")]
         if not pkl:
@@ -142,6 +149,11 @@ def load(path, meta=False):
             byte_strides = tuple(int(st) * flat.itemsize for st in stride)
             a = np.lib.stride_tricks.as_strided(flat[off:], shape=size,
                                                 strides=byte_strides).copy()
+        if keep(name):
+            if dtype != "bfloat16":
+                raise SystemExit("pth_reader: %s is %s, not bfloat16" % (name, dtype))
+            out[name] = a.reshape(size)
+            continue
         if dtype == "bfloat16":
             a = (a.astype(np.uint32) << 16).view(np.float32)
         elif dtype != "float32":

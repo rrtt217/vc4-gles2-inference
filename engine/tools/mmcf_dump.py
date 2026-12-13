@@ -14,6 +14,7 @@ than a claim: everything the engine reads is printed here from the file alone.
 """
 
 import argparse
+import os
 import struct
 import sys
 import zlib
@@ -25,7 +26,8 @@ import zlib
 from mmcf_format import (KINDS, DTYPES, SCHEMES, CAPS,  # noqa: E402
                          PER_LAYER_KINDS, RWKV_ARCH_NAMES, RWKV_MATS,
                          RWKV_VECTORS, parse_rwkv_meta, KEY_ROPE_FACTORS,
-                         unpack_rope_factors,
+                         unpack_rope_factors, DE_DTYPE_NAMES, K_DE_S0, K_DE_S1,
+                         K_DE_S2, parse_de_meta,
                          TEMPLATE_KIND_NAMES as TEMPLATE_KINDS)
 
 
@@ -77,6 +79,7 @@ def main():
     have_eps = False
     have_rms_store = False
     has_rwkv = False
+    has_de = False
     tmpls = {}
     while p + 8 <= mo + ms:
         key, typ, ln = rd(raw, p, "<HHI")
@@ -189,6 +192,16 @@ def main():
                   f"  head {rk['head_size']}  eps {rk['norm_eps']:g}"
                   f"  ranks w {rk['r_w']} a {rk['r_a']} v {rk['r_v']} g {rk['r_g']}"
                   f"  gate {rk['gate']}")
+        elif key == 24 and ln >= 16:
+            # A DeepEmbed channel mix.  The table itself is the `<file>.de`
+            # sidecar, so the line says what to look for next to this file.
+            d = parse_de_meta(bytes(payload[:16]))
+            has_de = True
+            print(f"deepembed   {DE_DTYPE_NAMES.get(d['dtype'], d['dtype'])}"
+                  f"  rank {d['rank']}  dim {d['de_dim']}  group {d['group']}"
+                  f"  vocab {d['vocab']}  merged {d['merged']}"
+                  f"  sidecar {d['sidecar']}"
+                  + ("  -> %s.de" % os.path.basename(args.path) if d['sidecar'] else ""))
         elif key == 10 and ln >= 2:
             ab, ae = payload[0], payload[1]
             fmt = lambda v: "unset" if v == 255 else str(v)
@@ -264,7 +277,8 @@ def main():
     if has_rwkv:
         # The nine f32 vector groups and the four low-rank pairs are what a
         # v4 file has instead of rms_att/qkv-rms norms and an FFN gate pair.
-        vecs = [t for t in rows if (t[0] & 0xFF) in RWKV_VECTORS]
+        vecs = [t for t in rows if (t[0] & 0xFF) in RWKV_VECTORS
+                or (t[0] & 0xFF) in (K_DE_S0, K_DE_S1, K_DE_S2)]
         print("rwkv vecs   %d f32 record(s): %s"
               % (len(vecs), ", ".join("%s %dx%d" % (KINDS[t[0] & 0xFF], t[2], t[3])
                                        for t in vecs)))

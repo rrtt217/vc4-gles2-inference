@@ -128,6 +128,16 @@ KINDS = {
     # what makes the block readable at all: the kinds alone do not say the FFN
     # is a different block.
     0x3D: "bicross_q", 0x3E: "bicross_gate",
+    # RWKV-7a DeepEmbed (metadata key 24).  The channel mix is modulated by a
+    # per-token table, and three small per-layer tensors carry the projection
+    # around it: `s1` (dim x rank, the checkpoint's own orientation), `s2`
+    # **transposed** to (hidden x rank) so a row of the record is one output
+    # channel's rank weights -- a Mat as the engine reads one -- and `s0`
+    # (hidden).  All three are f32, one record each with rows = layers, like
+    # every other RWKV vector group.  The table itself is not a record: it is
+    # 816M parameters, so it lives in a sidecar the container points at (see
+    # DE_MAGIC below).
+    0x2C: "de_s1", 0x2D: "de_s2", 0x2E: "de_s0",
 }
 
 # Kinds a per-layer record uses (the layer bits are 0 for the model-wide
@@ -147,6 +157,9 @@ K_RWKV_W1, K_RWKV_W2 = 0x24, 0x25
 K_RWKV_V1, K_RWKV_V2 = 0x26, 0x27
 K_RWKV_A1, K_RWKV_A2 = 0x28, 0x29
 K_RWKV_G1, K_RWKV_G2 = 0x2A, 0x2B
+# The DeepEmbed projections (metadata key 24), as named constants so the packer,
+# the dump tool and the reader name the same number.
+K_DE_S1, K_DE_S2, K_DE_S0 = 0x2C, 0x2D, 0x2E
 # kind -> (branch, 0 = down projection rank x dim, 1 = up projection dim x rank)
 RWKV_MATS = {
     K_RWKV_W1: ("decay", 0), K_RWKV_W2: ("decay", 1),
@@ -266,6 +279,129 @@ def parse_rwkv_meta(payload):
     return dict(arch=arch, head_size=head, flags=flags, norm_eps=eps,
                 r_w=r_w, r_a=r_a, r_v=r_v, r_g=r_g,
                 gate=bool(flags & RWKV_FLAG_GATE))
+
+
+# --- RWKV-7a DeepEmbed (metadata key 24 and the `.de` sidecar) -----------
+# A DeepEmbed channel mix multiplies relu(x W_k)^2 by a per-token, per-layer
+# vector before the value matvec:
+#
+#     ss  = (xn2 @ s1) @ semb[layer, token].reshape(rank, rank)     # [rank]
+#     mod = ss @ s2 + s0                                            # [hidden]
+#     out = (relu(xk2 @ W_k)^2 * mod) @ W_v
+#
+# `semb` is `s_emb + ln0(emb) @ s_emb_x.T`, merged and quantised at pack time,
+# and it is the model's largest tensor by far (65536 x 1024 x 12 layers = 816M
+# parameters, 4.27x the backbone).  It is therefore **not a container record**:
+# it lives in a sidecar file the container names, read with `pread` and never
+# mapped, so a Pi Zero never spends address space or CMA on a table it touches
+# one 12 KB record of per token.  The container carries the three small
+# projections (kinds 0x2C/0x2D/0x2E) and key 24, which states what the sidecar
+# must contain; a reader that finds the key without a readable sidecar refuses
+# the file rather than running a plain RWKV-7 channel mix.
+KEY_DEEPEMBED = 24
+DE_META_FMT = "<BBBBHHII"    # version, dtype, rank, flags, group, pad, de_dim, vocab
+DE_META_SIZE = struct.calcsize(DE_META_FMT)
+DE_VERSION = 1
+# The table's storage.  The engine reads all four; `bf16` is the unquantised
+# reference the DeepEmbed measurements were taken against (docs/rwkv7.md).
+DE_DTYPE_BF16, DE_DTYPE_Q8_ROW, DE_DTYPE_Q8_G32, DE_DTYPE_Q4_G32 = 1, 2, 3, 4
+DE_DTYPE_NAMES = {DE_DTYPE_BF16: "bf16", DE_DTYPE_Q8_ROW: "q8-row",
+                  DE_DTYPE_Q8_G32: "q8-g32", DE_DTYPE_Q4_G32: "q4-g32"}
+DE_DTYPES = {v: k for k, v in DE_DTYPE_NAMES.items()}
+# flags bit 0: `s_emb_x` was folded into the table at pack time (the only form
+# the engine reads -- the merge is a per-token matvec the runtime would
+# otherwise repeat 12 times a token).
+# flags bit 1: the table is in the sidecar, not in the container.
+DE_FLAG_MERGED = 1
+DE_FLAG_SIDECAR = 2
+
+# The sidecar: a 64-byte header, the per-token scale table, then the payload.
+#
+#   payload   vocab records of `record_bytes` (rounded up to 4 KB), token-major:
+#             record t holds layer 0's `de_dim` values, then layer 1's, ...
+#   scales    vocab records of `scale_bytes`, the same order.  One contiguous
+#             pread per token either way; the scales are read whole into RAM at
+#             open when they fit (3 MiB for q8-row), which is what keeps a q8-row
+#             record at exactly 3 pages of payload.
+DE_MAGIC = b"MMCFDE01"
+DE_HEADER_SIZE = 64
+DE_HEADER_FMT = "<8sHBBIIIIIQQQII"
+DE_RECORD_ALIGN = 4096
+
+
+def pack_de_meta(version=DE_VERSION, dtype=DE_DTYPE_Q8_ROW, rank=32, flags=0,
+                 group=0, de_dim=0, vocab=0):
+    """Metadata key 24's payload (16 bytes; see DE_META_FMT)."""
+    return struct.pack(DE_META_FMT, int(version), int(dtype), int(rank),
+                       int(flags), int(group), 0, int(de_dim), int(vocab))
+
+
+def parse_de_meta(payload):
+    """The inverse: the dict the reader and the dump tool use."""
+    if len(payload) < DE_META_SIZE:
+        raise ValueError("deepembed metadata is %d B, the record is %d"
+                         % (len(payload), DE_META_SIZE))
+    version, dtype, rank, flags, group, _pad, de_dim, vocab = \
+        struct.unpack(DE_META_FMT, payload[:DE_META_SIZE])
+    return dict(version=version, dtype=dtype, rank=rank, flags=flags,
+                group=group, de_dim=de_dim, vocab=vocab,
+                merged=bool(flags & DE_FLAG_MERGED),
+                sidecar=bool(flags & DE_FLAG_SIDECAR))
+
+
+def de_payload_bytes(dtype, de_dim):
+    """Bytes one layer's row occupies in a payload record."""
+    if dtype == DE_DTYPE_BF16:
+        return de_dim * 2
+    if dtype == DE_DTYPE_Q4_G32:
+        return de_dim // 2
+    return de_dim          # q8-row and q8-g32: one int8 a value
+
+
+def de_scale_bytes(dtype, de_dim, group, layers):
+    """Bytes one token's scales occupy in the scale table.
+
+    q8-row keeps one f32 per layer (the row's max/127); the group formats keep
+    one f16 per group of `group` values, plus a second f16 minimum for the
+    asymmetric 4-bit form.  bf16 has no scales at all.
+    """
+    if dtype == DE_DTYPE_BF16:
+        return 0
+    if dtype == DE_DTYPE_Q8_ROW:
+        return layers * 4
+    groups = de_dim // group
+    return layers * groups * 2 * (2 if dtype == DE_DTYPE_Q4_G32 else 1)
+
+
+def pack_de_header(version, dtype, rank, vocab, layers, de_dim, group,
+                   record_bytes, payload_off, scale_off, scale_bytes,
+                   payload_crc):
+    """The sidecar's 64-byte header, header CRC included."""
+    body = struct.pack(DE_HEADER_FMT, DE_MAGIC, int(version), int(dtype),
+                       int(rank), int(vocab), int(layers), int(de_dim),
+                       int(group), int(record_bytes), int(payload_off),
+                       int(scale_off), int(scale_bytes), int(payload_crc), 0)
+    assert len(body) == DE_HEADER_SIZE
+    return body[:60] + struct.pack("<I", crc32(body[:60]))
+
+
+def parse_de_header(raw):
+    """The sidecar header, parsed; raises ValueError on a bad magic or CRC."""
+    if len(raw) < DE_HEADER_SIZE:
+        raise ValueError("deepembed sidecar header is %d B" % len(raw))
+    (magic, version, dtype, rank, vocab, layers, de_dim, group, record_bytes,
+     payload_off, scale_off, scale_bytes, payload_crc, header_crc) = \
+        struct.unpack(DE_HEADER_FMT, raw[:DE_HEADER_SIZE])
+    if magic != DE_MAGIC:
+        raise ValueError("not a deepembed sidecar (magic %r)" % magic)
+    if header_crc != crc32(raw[:60]):
+        raise ValueError("deepembed sidecar header crc mismatch")
+    return dict(version=version, dtype=dtype, rank=rank, vocab=vocab,
+                layers=layers, de_dim=de_dim, group=group,
+                record_bytes=record_bytes, payload_off=payload_off,
+                scale_off=scale_off, scale_bytes=scale_bytes,
+                payload_crc=payload_crc)
+
 
 SCHEMES = {0: "i16", 1: "q8", 2: "q4", 3: "t3"}
 

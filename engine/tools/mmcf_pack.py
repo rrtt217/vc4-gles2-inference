@@ -37,7 +37,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mmcf_grid import LOGITS_GRID
 from mmcf_hf import (ACTIVATION_RAIL, RESIDUAL_RAIL, RESIDUAL_WARN, RMS_LANE_RAIL,
                      is_llama2c, is_rwkv7_pth,
-                     load_llama2c, load_rwkv7_pth, tensors_from_hf, tok_entry_count)
+                     load_llama2c, load_rwkv7_pth, load_rwkv7a_pth,
+                     tensors_from_hf, tok_entry_count, write_de_sidecar)
 
 # tensor table record: id, dtype, flags, group, pad, rows, cols, offset, bytes,
 # crc32, scale, aux -> exactly 64 bytes in v3, no implicit padding with "<".
@@ -54,7 +55,9 @@ from mmcf_format import (MAGIC, REC_SIZE_V2, REC_SIZE_V3, HEADER_SIZE, TEMPLATE_
                          VERSION_DENSE, VERSION_MOE, VERSION_RWKV7,
                          VERSION_ENCDEC,
                          KEY_RWKV, KEY_LOGIT_SHIFT, KEY_ROPE_FACTORS,
-                         RWKV_FLAG_GATE, pack_rwkv_meta, pack_rope_factors)
+                         RWKV_FLAG_GATE, pack_rwkv_meta, pack_rope_factors,
+                         KEY_DEEPEMBED, DE_DTYPE_NAMES, DE_HEADER_SIZE,
+                         DE_DTYPES, pack_de_meta, parse_de_header)
 from mmcf_hf import T_EMB, T_EMB_I16, T_LOGITS  # noqa: E402
 from mmcf_quant import VALID_PRESETS, parse_quant_rules  # noqa: E402
 
@@ -436,6 +439,16 @@ def build(meta, tensors, tok_blob, args):
     # already carry the *2^k (mmcf_hf.py folds it in).  Absent = k = 0.
     if meta.get("logit_shift"):
         md += tlv(KEY_LOGIT_SHIFT, 1, struct.pack("<B", int(meta["logit_shift"])))
+    # key 24: a DeepEmbed channel mix.  The three projections are records
+    # (kinds 0x2C/0x2D/0x2E); the per-token table is the `<out>.de` sidecar this
+    # key points at, so a reader that finds the key without a readable sidecar
+    # refuses the file instead of running a plain RWKV-7 channel mix.
+    if meta.get("deepembed"):
+        d = meta["deepembed"]
+        md += tlv(KEY_DEEPEMBED, 1, pack_de_meta(
+            version=d["version"], dtype=d["dtype"], rank=d["rank"],
+            flags=d["flags"], group=d["group"], de_dim=d["de_dim"],
+            vocab=d["vocab"]))
     # key 18: the rope table a `longrope` model needs (BitCPM-CANN-0.5B, i.e.
     # MiniCPM4-0.5B, is the first).  Absent = plain theta, every container
     # packed before 2026-11-18, and the factor list is validated against the
@@ -612,6 +625,40 @@ def verify(path, tensors, tok=None):
     return n, caps, mo, ms, doff, len(raw), bad
 
 
+def verify_de_sidecar(path, de_meta):
+    """Re-read the DeepEmbed sidecar and check it against the container's key 24.
+
+    The header carries the layout and its own CRC; the payload CRC is checked by
+    streaming the file, because a container's own verify already reads the whole
+    container and a second 800 MB slurp would only make the check slower.
+    """
+    import zlib
+    with open(path, "rb") as f:
+        try:
+            h = parse_de_header(f.read(DE_HEADER_SIZE))
+        except ValueError as e:
+            raise SystemExit("verify: %s: %s" % (path, e))
+        want = (de_meta["version"], de_meta["dtype"], de_meta["rank"],
+                de_meta["vocab"], de_meta["de_dim"], de_meta["group"])
+        got = (h["version"], h["dtype"], h["rank"], h["vocab"], h["de_dim"], h["group"])
+        if got != want:
+            raise SystemExit("verify: sidecar %s is %s, the container's key 24 says %s"
+                             % (path, got, want))
+        f.seek(h["payload_off"])
+        crc, left = 0, h["vocab"] * h["record_bytes"]
+        while left > 0:
+            b = f.read(min(1 << 22, left))
+            if not b:
+                break
+            crc = zlib.crc32(b, crc)
+            left -= len(b)
+        if left or (crc & 0xFFFFFFFF) != h["payload_crc"]:
+            raise SystemExit("verify: sidecar %s payload crc mismatch" % path)
+    print("verify: deepembed sidecar ok (%d tokens, %d B/token, %s)"
+          % (h["vocab"], h["record_bytes"] + h["scale_bytes"],
+             DE_DTYPE_NAMES.get(h["dtype"], h["dtype"])))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="src", required=True,
@@ -703,6 +750,11 @@ def main():
                          "exceeds RATIO to per-row q8 (q8r); 0 disables (default)")
     ap.add_argument("--seq", type=int, default=512,
                     help="KV length to record for a HuggingFace source (default 512)")
+    ap.add_argument("--de-quant", choices=sorted(DE_DTYPE_NAMES.values()), default=None,
+                    help="pack an RWKV-7a (DeepEmbed) checkpoint and store its "
+                         "per-token channel-mix table in <out>.de at this "
+                         "precision.  Without it a DeepEmbed checkpoint is "
+                         "refused rather than packed as a plain RWKV-7.")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--no-alias", action="store_true",
                     help="give every record its own bytes.  By default two records whose "
@@ -752,9 +804,13 @@ def main():
             raise SystemExit("--tok-unigram and --tok-greedy are two segmentation "
                              "algorithms; pick one")
         if is_rwkv7_pth(args.src):
-            print("source: %s (RWKV-7 .pth, quant %s, seq %d)"
-                  % (args.src, quant_policy.default_prec if quant_policy.is_active else args.quant, args.seq))
-            _m = load_rwkv7_pth(args.src, seq=args.seq, tok_path=args.tok)
+            print("source: %s (RWKV-7 .pth, quant %s, seq %d%s)"
+                  % (args.src, quant_policy.default_prec if quant_policy.is_active else args.quant,
+                     args.seq, ", deepembed %s" % args.de_quant if args.de_quant else ""))
+            _m = (load_rwkv7a_pth(args.src, seq=args.seq, tok_path=args.tok,
+                                  de_dtype=args.de_quant)
+                  if args.de_quant else
+                  load_rwkv7_pth(args.src, seq=args.seq, tok_path=args.tok))
         else:
             import mmcf_bicross
             print("source: %s (a wrapped state dict; the block comes from its cfg)"
@@ -782,6 +838,12 @@ def main():
                                         quant_auto=args.quant_auto,
                                         budget_mb=args.budget_mb,
                                         target_bpp=args.target_bpp)
+        if _m.get('de') is not None:
+            # The table is written before the container, so a pack that dies
+            # half way never leaves a container pointing at a sidecar that is
+            # not there.  The rail calibration above has already used the merged
+            # f32 rows, which is the last thing that needs them.
+            meta['deepembed'] = write_de_sidecar(_m, args.out + ".de")
         if args.tok_unigram:
             meta['tok_unigram'] = True
         if args.tok_greedy:
@@ -862,7 +924,28 @@ def main():
     # is the only cheap place to notice, so the packer says so and refuses well
     # past the rail unless told otherwise.
     peaks = meta.get("res_peaks")
-    if peaks:
+    rwkv_container = bool(meta.get("rwkv"))
+    if peaks and rwkv_container:
+        # The RWKV layer loop stores the residual as bit-cast f32 (ESSL 3.00,
+        # which both machines this repository targets grant) and as I16_1 on a
+        # driver without it, so key 12 has no reader there and the dense q16
+        # rail is not this block's.  Saying what the peak means beats refusing
+        # a model that runs.
+        if args.res == "q24":
+            raise SystemExit(
+                "--res q24 has no reader on an RWKV-7 container: the layer loop "
+                "stores the residual as f32 (I16_1 without ESSL 3.00) and never "
+                "reads key 12.")
+        args.res = "q16"
+        worst = max(peaks)
+        print("residual: peak %.1f at layer %d (the RWKV loop stores it as f32; the "
+              "I16_1 fallback rails at %.1f), per layer %s"
+              % (worst, peaks.index(worst), RESIDUAL_RAIL,
+                 " ".join("%.0f" % v for v in peaks)))
+        if worst > RESIDUAL_RAIL:
+            print("warning: the residual passes the %.1f I16_1 rail; a driver without "
+                  "ESSL 3.00 clips it, the f32 path does not" % RESIDUAL_RAIL)
+    elif peaks:
         # `--res auto` decides here, before build() reads args.res for key 12:
         # q24 is a *format pin*, not a free widening (the residual's reader is
         # the one every kernel draws against), so a model that fits q16 must not
@@ -934,7 +1017,11 @@ def main():
     # as advice, because the failure is silent and the operator is not in the
     # loop at run time.  `--rms-store i24` overrides it for an A/B, and
     # `RMS_STORE=f32|i24` still overrides at run time.
-    if peaks and not meta.get('encdec'):
+    #
+    # An RWKV block has no such store either: its norm is a LayerNorm whose mean
+    # and variance are f32 on the host (CPU loop) or in the F32 bit-cast kernel
+    # (fused loop), so key 19 would be a key nothing reads.
+    if peaks and not meta.get('encdec') and not rwkv_container:
         lanebound = worst * worst * (int(meta.get('dim') or 0) / 32.0)
         if args.rms_store == 'i24':
             if lanebound > RMS_LANE_RAIL:
@@ -955,7 +1042,21 @@ def main():
     # cannot see it: MiniMind3-MoE's expert hidden reaches 250 at the chat
     # template's <|im_start|> positions while the dense 64M model peaks at 88.8.
     hpeaks = meta.get("hid_peaks")
-    if hpeaks:
+    if hpeaks and rwkv_container:
+        # The channel mix's relu(x)^2 is the one place an RWKV block amplifies,
+        # and a DeepEmbed checkpoint multiplies it again by a per-token vector,
+        # so this peak is the block's real range.  Its store is f32 (I24_1,
+        # +-32768, without ESSL 3.00), not the dense q16 activation: key 15 is
+        # not written for v4 and the dense refusal below would be refusing a
+        # rail this path does not have.
+        worst = max(hpeaks)
+        print("sqrelu: peak %.2f at layer %d (the RWKV loop stores it as f32; the "
+              "I24_1 fallback rails at 32768), per layer %s"
+              % (worst, hpeaks.index(worst), " ".join("%.0f" % v for v in hpeaks)))
+        if worst > 32768.0:
+            print("warning: the channel-mix hidden passes the I24_1 rail; a driver "
+                  "without ESSL 3.00 clips it, the f32 path does not")
+    elif hpeaks:
         hrail = ACTIVATION_RAIL
         worst = max(hpeaks)
         hscale = meta.get("hid_scale") or [0] * len(hpeaks)
@@ -986,14 +1087,6 @@ def main():
                       "activation rail at the positions that reach %.0f after scaling "
                       "(%.0f%% of that hidden is cut); the error is silent.  See "
                       "docs/checkpoint-container.md." % (scaled, loss))
-    # RWKV-7's channel mix is relu(x)^2 and its *square* is what travels through
-    # the q16 activation rail -- the block's only amplifier, and on 0.1B the
-    # stream closest to the rail.  The block above already reports the peak and
-    # decides key 15; this line states the margin the plan asks for.
-    if meta.get("rwkv") and hpeaks:
-        worst = max(hpeaks)
-        print("sqrelu: peak %.2f at layer %d, %.2fx under the %.1f activation rail"
-              % (worst, hpeaks.index(worst), ACTIVATION_RAIL / worst, ACTIVATION_RAIL))
     # The head's input is the final LayerNorm's output, 2.5x over the same rail
     # on 0.1B.  It cannot be scaled per layer (there is one of it), so key 17
     # stores it *2^-k and the logits tiles read back *2^k.
@@ -1102,6 +1195,8 @@ def main():
               (n, caps, mo, ms, doff, fsz, bad))
         if bad:
             raise SystemExit("verify failed")
+        if meta.get("deepembed"):
+            verify_de_sidecar(args.out + ".de", meta["deepembed"])
         # weights must match the source bit for bit (after the bias).  The file
         # is read once: this loop used to re-read it per tensor, which on a 0.4B
         # container (795 tensors) is 358 GB of memcpy for no extra check.
