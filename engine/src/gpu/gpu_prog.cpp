@@ -138,7 +138,7 @@ static string es3ify(const string& src, bool vertex){
         for (size_t at = body.find("gl_FragColor"); at != string::npos;
              at = body.find("gl_FragColor", at + 12))
                 body.replace(at, 12, "frag_color");
-        return "#version 300 es\nprecision highp float;\nout vec4 frag_color;\n"
+        return "#version 300 es\n" + frag_prec() + "out vec4 frag_color;\n"
                "#define texture2D texture\n#define textureCube texture\n" + body;
     }
 

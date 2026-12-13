@@ -29,7 +29,7 @@ string matvec_q8_pair(int rows, int cols, XFormat xf, bool wrow) {
     const string SC1 = wrow ? "wsr1(r)" : "ws1";
     const string SC2 = wrow ? "wsr2(r)" : "ws2";
     if (xf == XFormat::I16_2) {
-        return "precision highp float;uniform sampler2D W1,W2,X;uniform float ws1,ws2;" + WD +
+        return frag_prec() + "uniform sampler2D W1,W2,X;uniform float ws1,ws2;" + WD +
                kDec16A + kDec16B
                + kEnc16Mul +
                "void main(){int r=int(gl_FragCoord.x);float s1=0.0,s2=0.0;"

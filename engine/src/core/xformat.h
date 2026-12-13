@@ -120,7 +120,7 @@ std::vector<uint8_t> x_pack(const std::vector<float>& values, XFormat f);
 float x_unpack(const uint8_t* row, int index, XFormat f);
 
 // GLSL helpers and the only format-specific macros.  Shader builders prepend
-// "precision highp float;\n" and then this block.
+// frag_prec() (highp float, int, sampler2D) and then this block.
 std::string x_glsl(XFormat f);
 
 // The same read as `X1`, with the *row* as an argument: `X1R(T,I,TW,Y)`.  A

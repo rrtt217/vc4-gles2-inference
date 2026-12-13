@@ -52,40 +52,40 @@ static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 struct StripSha { const char* name; int k; const char* hex; };
 // Filled by the test's own output; see the comment above sha256_hex().
 static const StripSha kStripSha[] = {
-    {"pair_logits", 2, "b9e247eed5835136e8cbd7602f217da4c957e986e5b1fdcc61bda2c3f3cdf08c"},
-    {"pair_swiglu", 2, "243e173e593bfdb504d8276a9b7297c9301b98c4ed6593a51900fbafe1afaa29"},
-    {"pair_fused", 2, "e803d9b41a985382eea5765468aefe9d1285d8d97631d77b79587b8af663bc4d"},
-    {"add", 2, "f4a15d30ade84c9c9c0909edbb43c01b9b17625c133960433ef2c08d29668744"},
-    {"add_xrow", 2, "c4f4c0d738d883d74eefb224978e49ce013cd747ff268d43b27efaf36cafbba8"},
-    {"add_pair", 2, "1f34c84b1fb761e7ca3fb99e55432a50c70257764dc592f61e74dd2306051b3a"},
-    {"single_row", 2, "f5b607924800e933d16fd6586615c0f2af1e5ee0e179311f2598d71dc2566bee"},
-    {"i16_row", 2, "a2363100530d6fc40d843737ce6d3edceb939d22767f8a08c8b7406ae17e1422"},
-    {"i16_add", 2, "c158a857d8aac09e6004d13f49c14eacb280fc5041418f105060be25cdc74560"},
-    {"t3_row", 2, "d35149688ddab25c72def4c1dd254045093fff6ce5000a3a21968ab8b9138bf4"},
-    {"t3_add", 2, "9f3746455dc76adc76d9ac2a7654a17598daa840b0d9abf735e30d3baf710ab8"},
-    {"q4_row", 2, "2fa0060215824688beee6e36e53feacd129ab3e11f025ddbab76bc28c1e5be04"},
-    {"q4_add", 2, "10eca1c4f82b98ea7b401398d380d0d108672df6af5bb10aa3167154040ef833"},
-    {"pair_logits", 4, "b454975216406f31c59fc779d04049eeba8dbd76428ef7f940a74bbaee565a9a"},
-    {"pair_swiglu", 4, "bc8812dd9875693b6fb811a42884d8c7b7c806ffe32033ae839649b0af8269f8"},
-    {"pair_fused", 4, "049e1efcec070cfc3ca5ffebcc07309683246c2ff47fed72fd489c98028d8832"},
-    {"add", 4, "c379ce747acf24ff3644b6b09d7954f21f3116a8504d84b7f5f2f805879e7ecb"},
-    {"add_xrow", 4, "1f8ce7ce33b1b48c13b1aeac69b48c00ebac4e842b71910390f51a6a16c08153"},
-    {"add_pair", 4, "2f8ffe8c51822529275c631cfa24865046c6e8909a899a64624364b199ca07a6"},
-    {"single_row", 4, "2f7f9718ea11d195d7105bc741b1814628f3eb62f252f7c72728ff25fd083267"},
-    {"i16_row", 4, "c8f943af572909de002d167e2e89c2b5ddd42bd6f5b93ceac8df780b4b8defa1"},
-    {"i16_add", 4, "9fcea44fc53b2de2debc368c3b69009db7e508cc541e25fc222e3be60e2f9d8b"},
-    {"t3_row", 4, "42a06ea4276dc8dabe5109727a485456596b1f9a0a46a4c743e7b34f20e97d86"},
-    {"t3_add", 4, "a2f2b606195f8e08ebede419b24a63b280502a0fbe6c928836a5953c20cca4ff"},
-    {"q4_row", 4, "f0c8b6ad5ab16e840e7104c2e4104dc0748c541cdfe63bce22d095ce9fc2e30c"},
-    {"q4_add", 4, "e8f0ef6cba774840373bf4e5e68fb2ff57d4a3b9e3e9fbacc239a28b0ce98d57"},
-    {"q4_add_pair4/768x768", 2, "184f72fa61e6ccebc860899478b6844b5192156b94da8bc40eeada9b1af93428"},
-    {"q4_add_pair4/768x768", 4, "2e347a1f07f5a2f379047728ea52b56a38caf9b8dd465cbee7ef053f3bc58499"},
-    {"q4_add_pair4/768x1216", 2, "922c83efe1df29c37d900dcf696fda57d84c875815e88df1dc99600c67a5793b"},
-    {"q4_pair_swiglu4/1216x768", 2, "41f0ffeb349bbf39415cbb034827274d75b9e65c53e2a9ca52a31bd9144a2b17"},
-    {"q4_pair_swiglu4/1216x768", 4, "260314871b9b7a6814998f23a68f5c9864c8d82a663a7678552abe9d8c0040e4"},
-    {"q4_pair_swiglu4/1280x1024", 2, "f7ca15e383e8b0be862d026007906c0ce6057389958f86a637e97229a184c638"},
-    {"q4_row4/1536x768", 2, "98df52c1d10a31806d3b9f83de5f35665c6e4a77c73568c23f8415f22cc1e592"},
-    {"q4_row4/1536x768", 4, "3e35a0901f755b55eb7a84b0f71dde54bb1daab458fa7933c4545b3d39ea8b65"},
+    {"pair_logits", 2, "0899315e2851d382d62cea507efa2cf29955c949e61decf2312725fd459794e5"},
+    {"pair_swiglu", 2, "8025ba633e7d69981ede606931855de88aad8811be11c8bd769b260a4bb20ea6"},
+    {"pair_fused", 2, "eaa55590d0e408572b49b1ddcbd9715969a85912b649289e26c809ec68e85976"},
+    {"add", 2, "fd1f553451678828391109bb3ced7605f8a366c5333ad551e9a0b8c11b6f42c5"},
+    {"add_xrow", 2, "94157ceefe510e953d0d204439cc66e02b1bb488eb2362ad873a66eded723422"},
+    {"add_pair", 2, "b4f37ca99a1173dbfd94df2a83aaf640030c02390c6f83223ebcd310c665ea09"},
+    {"single_row", 2, "7b56f87c4dff85ec0a77d933d648621ad12393d34ca7031dad02efb9a631c9ea"},
+    {"i16_row", 2, "27ba2b8cd94e0a9a7f0fca1b690095b3ea242be385da7e2c500691965bc49153"},
+    {"i16_add", 2, "0e2ce1fd7ed6835e6343cc2d38ec24378629ba6991f3f22806003d1734bc0130"},
+    {"t3_row", 2, "2a7be2dc0b9767d6747bbc8ffcfbe6c34ecaff2eaf0c1c3dbefd71b9204b6766"},
+    {"t3_add", 2, "ebf979456af25bcb280aa3edab824cbac80aa78d523d51fe716b5072b593ba8b"},
+    {"q4_row", 2, "1e4e5e9446c35391f49827dfd489fc224cc2d4fd3373724b2008b685a41473d0"},
+    {"q4_add", 2, "ba2abb497b22f0129fda0dc03b9dc828917b872ecb8b8859163e0ddd7bf3c11d"},
+    {"pair_logits", 4, "84d6ccc2c8dac9a13bb70711b8a485ab1e9e7615b0380132102c370fd44bcfe5"},
+    {"pair_swiglu", 4, "1b610abd6e40feed2c94de6030add751ed44be765bc3bc50f890f8a00f63c29c"},
+    {"pair_fused", 4, "16b17be47b8f9b3b0105becde5bf6c7fd80822b0ece8a0e931db45f983692786"},
+    {"add", 4, "088b475bc3f278cf2813dec0aefedfaa743fc585397e555dbb66ed1d73793a6b"},
+    {"add_xrow", 4, "19173a258664845e4fb652ddef8112632cd06a1968a941eb141bb09de60e56c1"},
+    {"add_pair", 4, "a6bc0ff337479998f1ea1d2cac2c2255d3420d371c17f06dac5ef4a8dafddea5"},
+    {"single_row", 4, "71ae0b94ecfb17cb651df91f73a5144eab65324ee9f606303376ed1f2bca2516"},
+    {"i16_row", 4, "c659a62c9c8d09ad9a4c3f8191171f49cc1e41dea4d968bcdb2b1c45f3b83263"},
+    {"i16_add", 4, "b17d3b9bd4e5852e95547e9356dd2a48d820b492a4bf20d0cbf48481ff06f4d6"},
+    {"t3_row", 4, "23966f58aea9c39cf2a823f64f4810fca5db0e9f0ee4ad508c671a4bb803d6a8"},
+    {"t3_add", 4, "2a21944b56d485c6e97a28657802e7e4a934a51e8a1381573407daf09efe3b47"},
+    {"q4_row", 4, "c067d692a025151cee1fd1fc12a628fac7833f39d71b485259c416bd4c89583e"},
+    {"q4_add", 4, "bb16070ab4dd7e5d96ddf3aff44429aed0c338d846bda7f474d3b96244bf4713"},
+    {"q4_add_pair4/768x768", 2, "e024bb69b049db1f7d9aabfdd64b87ae8d8ee0cb47e485e78042e21fbe892eb5"},
+    {"q4_add_pair4/768x768", 4, "971d0945380689cc604fe4b3aa9b6acf310f1a71e552c19b53743b987768f4e0"},
+    {"q4_add_pair4/768x1216", 2, "a6ddd1ded6f11d499daf19edbecb0ec95d5b25a99bfdc018df29661b13fe82e6"},
+    {"q4_pair_swiglu4/1216x768", 2, "3a74bdd789ab03b15c1b3fc73220275b46c36720a66d8400aa46141f8b1007b5"},
+    {"q4_pair_swiglu4/1216x768", 4, "2195021e02457355010c05cec2a5585e355bf25a191b469d81156ed784a60950"},
+    {"q4_pair_swiglu4/1280x1024", 2, "c0c7495237d2a4b28f0d9a5e432eced8e5cb8421084b798b6b3b993dac249562"},
+    {"q4_row4/1536x768", 2, "86f7dab275e3b1263d9e94d8446b15d5d7d135c431da556e1b20b89e127cec68"},
+    {"q4_row4/1536x768", 4, "4198e44237fe36f3018ef18f3be59473ac700f5c0d068a32bbb4d9bd159f8946"},
 };
 
 static const char* strip_sha_want(const char* name, int k) {
@@ -103,20 +103,20 @@ static const char* strip_sha_want(const char* name, int k) {
 struct LeanSha { const char* name; int k; const char* hex; };
 // Filled by the test's own output; see the comment above sha256_hex().
 static const LeanSha kLeanSha[] = {
-    {"pair_logits/1536x768", 1, "c7578d112cb081aa1f5a4040ab112e43ff2edd76f47131c22ed8cf7686024819"},
-    {"pair_logits/1536x768", 2, "7118371d582909d2b96a96502f12172f71797f7ef33324628736eda72fde0289"},
-    {"pair_logits/1536x768", 4, "0d0da4f3709bc6116b68d514a54778a95b74633ed24f029b4ea007b3590f156f"},
-    {"pair_logits/6400x768", 2, "203ea37234f1d0d2e6ae4a44acff0c19608317ef3e7c2431a7cf0f67920443d5"},
-    {"pair_swiglu/2432x768", 1, "32dc40c52c3252b808348617c0aac63aa8bb03a6c2cdb059ecd4cff79dabea87"},
-    {"pair_swiglu/2432x768", 2, "abb5073920b193cfb55dc2cb56869a49edf7b3434127e2ab53a030b412921b2e"},
-    {"pair_swiglu/2432x768", 4, "6f7ef51e042bc4a416bc814857285bd5554de50701f120c3656be726414e9263"},
-    {"pair_fused/2432x768", 1, "73081bf021de480fbc41ba5c3ac20b7351b7abd8f55a6714ead0655046a00d93"},
-    {"pair_fused/2432x768", 2, "2fa79a0f050164586288bbabd2ef1aa634f0a04085c9a7e5b46a1d2855eba2ba"},
-    {"pair_fused/2432x768", 4, "b715cbd9ac52d49fd1826b75254c3d473de2e4f7c265ddac5b3d02116ba38e14"},
-    {"add_pair/768x768", 1, "ca005f8ca5f3bc5faa751bc56810cf1cae4868a75b09b16e1a17957dcca58e5b"},
-    {"add_pair/768x768", 2, "6adb95b1c75bed8abf256075147705b3f2c1c2e06fe4317db407f4299ba736fb"},
-    {"add_pair/768x768", 4, "fa0ecf5456f9b298a48de5a36ba8c441823ea40489a744c527c668b4449d3af1"},
-    {"add_pair/768x1216", 2, "bf49e20715e8c03c9ea5c583c808635fb8b04a700ddd98f7a50283f0e95ba897"},
+    {"pair_logits/1536x768", 1, "95e9404707aab0e70981087ec45176f076a635809aefdcc23b45f3e95641712d"},
+    {"pair_logits/1536x768", 2, "c487fe0161f6e8589c2ecc586aa85d7adda75e0beb9e8f5a35f8efd8cc4dc24d"},
+    {"pair_logits/1536x768", 4, "7b5ebd5d215befb0cdb1e029647303d5bad157ce41b717030bbe98a0f2ffd854"},
+    {"pair_logits/6400x768", 2, "bfb0bf998869dbfe0d06ec5f23940d4fec04741a86d6c6a26f41d1d964859ebf"},
+    {"pair_swiglu/2432x768", 1, "0bdf21dffb68fb52ae3dc0727d6ac691e45bf30c9ac0664094a5079b1faa2bb1"},
+    {"pair_swiglu/2432x768", 2, "e2005ecd8b09a4670ad388ed5e5e05bff3aab3088542a82156c2c12d2ed95c71"},
+    {"pair_swiglu/2432x768", 4, "da95dea60c69f48589b9cc459aadac07ca1c1c0f22c7f40502859c0f5c3dcd97"},
+    {"pair_fused/2432x768", 1, "c1f28b83936c946a9e9bfc16f3d8de784e6cf1336faa80a14c307655af059527"},
+    {"pair_fused/2432x768", 2, "ddb8225ab43d32766f94eda7a25cb815aba934bc3f94d4b1b3b80d4c969dee96"},
+    {"pair_fused/2432x768", 4, "34055849bc04bb13f595bcc4f29643eb373ffb79a407ef233b6c9695f96ba286"},
+    {"add_pair/768x768", 1, "a7b44f83bed2f1d95d72076c7bb8d9c988a989c1b3b7fada1545b8ba7ecb046b"},
+    {"add_pair/768x768", 2, "a22875edd3c6fe9d23326cf6ec325f35b88ea79a0fc7995e9261bd9d0c934b5e"},
+    {"add_pair/768x768", 4, "5ec15f9c919885d5c69d74a1415262738d83ff1a4c7016e59a5c8bdb80486cfe"},
+    {"add_pair/768x1216", 2, "de944edfe174c2d4d40d69b003a0fa47d0469bf482b43188f791574951fc4709"},
 };
 
 static const char* lean_sha_want(const char* name, int k) {
@@ -379,7 +379,7 @@ static void matrix_q8_pair_logits() {
         pinned += '\n';
     }
     const string h = sha256_hex(pinned);
-    const char* want = "7777bd5d4112716265663f6b1addee616d55a23d9ff4b851f8e888de00d32417";
+    const char* want = "03d22daed9d853439f5332c53cc3fab97fab2a41cbd3fec204d60658ae955846";
     if (h != want) {
         printf("Q8PAIRLOGITSSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "pair_logits matrix pin is stale: " + h);
@@ -448,7 +448,7 @@ static void matrix_q8_add_pair() {
         pin("Q8AddPair", sub, s);
     }
     const string h = sha256_hex(pinned);
-    const char* want = "0567371374dc5f60eac6df7c3b6ff38925161eecfe1f3f42a9a0705da67f3e9f";
+    const char* want = "5d69986e3104bee3fddc577f306ff4d4f35e3a4b88bc7b4a757ef4fbcbf38c03";
     if (h != want) {
         printf("Q8ADDPAIRSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q8 add_pair matrix pin is stale: " + h);
@@ -482,7 +482,7 @@ static void matrix_q8_add() {
             pinned += '\n';
         }
     const string h = sha256_hex(pinned);
-    const char* want = "a09eb6df32c190b4edf0ef3908f6fa4830220eb54dffd1b68fea24304642cc7e";
+    const char* want = "d9d197b0bf0bd80dd1628a59a78dfcd16b006945a0a8273da789479c980799bb";
     if (h != want) {
         printf("Q8ADDSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q8 add matrix pin is stale: " + h);
@@ -542,7 +542,7 @@ static void matrix_q8_add_xrow() {
             pinned += '\n';
         }
     const string h = sha256_hex(pinned);
-    const char* want = "4f424823656e6e2007010ba34fa33a8883715827d7564d3721a17a7904f7a2f4";
+    const char* want = "e3071461f756770383487b5115bb9642587bc5cabd799278256c07e95318297a";
     if (h != want) {
         printf("Q8ADDXROWSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "add_xrow matrix pin is stale: " + h);
@@ -566,7 +566,7 @@ static void matrix_q8_mulgate() {
         pinned += '\n';
     }
     const string h = sha256_hex(pinned);
-    const char* want = "a8e756a433ed7c318fa4e25a6e347959ee2b2d63971823ced0962ccb5d5f3d65";
+    const char* want = "cfe407dbcd1b48cf2a3ea6fc62a8c544b9ca7f6c958fe5192cfa1b68190c4a32";
     if (h != want) {
         printf("Q8MULGATESHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "mulgate matrix pin is stale: " + h);
@@ -636,7 +636,7 @@ static void matrix_q8_batch() {
             pinned += '\n';
         }
     const string h = sha256_hex(pinned);
-    const char* want = "b4376ad496fde81cd9e164f11c6e5affe0f466cae1da62cbbfc9390246e570cc";
+    const char* want = "e9eb3c5dee13937d2b223165aa45633a1872fae2528e6c37cf8a820583b32c69";
     if (h != want) {
         printf("Q8BATCHSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q8 batch matrix pin is stale: " + h);
@@ -703,7 +703,7 @@ static void matrix_q4_packed() {
         }
     }
     const string h = sha256_hex(pinned);
-    const char* want = "4348d09d4cbb8371381a161f9cd9c42ecd10b79cecd93f5ccd55d5042a29c7d0";
+    const char* want = "89b90e117d133417471865b5d8e5c74aa4dbfd35b4e47186826003f110086c1c";
     if (h != want) {
         printf("Q4PACKEDSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "packed q4 matrix pin is stale: " + h);
@@ -753,7 +753,7 @@ static void matrix_q8_merged() {
                              " spec must emit nothing");
     }
     const string h = sha256_hex(pinned);
-    const char* want = "cc2d05a0452adabfc9be48c8543a750dca24dfe5eb0635fec897312f2cde689a";
+    const char* want = "09195b06e2a288800f88c44833bb27b051b5a9e507942fdcd73f6b0ea54207b1";
     if (h != want) {
         printf("Q8MERGEDSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q8 merged matrix pin is stale: " + h);
@@ -789,7 +789,7 @@ static void matrix_t3_pair() {
     for (XFormat a : acts) for (XFormat r : ios) for (XFormat o : ios) for (int wr = 0; wr < 2; ++wr)
         pin("T3AddPair/1024x1024", kg_t3_add_pair(1024, 1024, a, r, o, wr != 0, 512, 1));
     const string h = sha256_hex(pinned);
-    const char* want = "bfabc9cd79e0dafe246b72a879db709685fc39cced1c0ad5fe8136845cb6daad";
+    const char* want = "e173580e39ce2249910afe22870bb7c5178ad45a73b48a093a7805205b1a3009";
     if (h != want) {
         printf("T3PAIRSHA %d rows %s\n", rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "t3 pair matrix pin is stale: " + h);
@@ -837,7 +837,7 @@ static void matrix_q4() {
     pin("Q4Row4/1024x1024", kg_matvec(kg_q4_row4(1024, 1024, XFormat::I16_2, XFormat::I24_1, true)));
     pin("Q4Row4/2048x1024", kg_matvec(kg_q4_row4(2048, 1024, XFormat::I16_2, XFormat::I24_1, true)));
     const string h = sha256_hex(pinned);
-    const char* want = "6eeaa8d57c1fd213357c50278461506f0869bbf428c917f27ad3f8e56bc0b107";
+    const char* want = "a6c7823aa15558ab5174d847f5d67065f5d0f06d5720fa784306a2c264bc2ae0";
     if (h != want) {
         printf("Q4MATRIXSHA %d rows %s\n", moved, h.c_str());
         checks::fail(__FILE__, __LINE__, "q4 matrix pin is stale: " + h);
@@ -848,7 +848,7 @@ static void matrix_q4() {
 // The q4 lean coordinate hoist (Q4_LEAN).  It has no builder to compare
 // against, so the matrix is structural: every (family, act, res, out, inline)
 // combination is emitted, the combinations the switch does not reach (anything
-// but inline I16_2) must be byte-identical to the shipped text, and the ones it
+// but inline I16_2 or F32) must be byte-identical to the shipped text, and the ones it
 // does reach must carry the texel-exactness note.  The whole set is hashed into
 // one pin so a byte anywhere fails.
 static void matrix_q4_lean() {
@@ -864,7 +864,7 @@ static void matrix_q4_lean() {
         const string off = kg_matvec(s);
         s.q4_lean = true;
         const string on = kg_matvec(s);
-        const bool reached = s.act == XFormat::I16_2 && s.inline_decode;
+        const bool reached = (s.act == XFormat::I16_2 || s.act == XFormat::F32) && s.inline_decode;
         if (reached) {
             ++lean_rows;
             if (on.find("// q4 lean:") == string::npos ||
@@ -896,7 +896,7 @@ static void matrix_q4_lean() {
         pin(K == 1 ? "Q4Row4/K1" : "Q4Row4/K2", s);
     }
     const string h = sha256_hex(pinned);
-    const char* want = "1fb3a4ca19e6e9a89450b43849a0190d9f6e416b6afc0c9b305f258e745637b1";
+    const char* want = "30ff5d9e6e58a6669710b6508e22bcd235a39dbca50de44efdb395d42d6661fb";
     if (h != want) {
         printf("Q4LEANSHA rows=%d lean_rows=%d %s\n", rows, lean_rows, h.c_str());
         checks::fail(__FILE__, __LINE__, "q4 lean matrix pin is stale: " + h);
@@ -927,11 +927,11 @@ void triple_logits() {
     struct V { const char* name; int strip; bool lean; const char* hex; };
     static const V kPins[] = {
         {"triple_logits/1536x768 K=1", 1, false,
-         "7b679d139f6050cd155cbc9e48599e5045e7a8c6f6bb43c42f6398b20d71898c"},
+         "c47f049c23ba38e7407f119b5e23261e1ab9dd135c2afd5fca71c20fce4e6cf1"},
         {"triple_logits/1536x768 K=2 lean", 2, true,
-         "fddc14aa9490f37bfedb0434756ac321ddec6d31e92737f85829e411c59952cc"},
+         "f37140ba7a698ef9cd3267816c78f94fbabf121ad6e0617c25e2cdb25829f10b"},
         {"triple_logits/1536x768 K=2", 2, false,
-         "b83e841d548d4c1d62b24ae2983a58f305a6ce59a07288fe2b36b5b5d7a562b0"},
+         "ef887f9caf1e5aa0bd9656c4dac5fa1edd01fbfa2cab985d337f74c3ffef0479"},
     };
     for (const V& v : kPins) {
         KMatvec s = kg_q8_triple_logits(1536, 768, false);
@@ -1046,13 +1046,13 @@ int main() {
             KMatvec g = kg_q8_pair_swiglu(2432, 768, false, 0);
             g.inline_decode = false;
             g.strip = 1;
-            check_gen_sha("pair_swiglu/gen/2432x768", kg_matvec(g), "97df100cf1d51b499768dedfcd3dc71b7c79fe91e0b1e68d69dfad12ce70325a");
+            check_gen_sha("pair_swiglu/gen/2432x768", kg_matvec(g), "d4af8ee4b7b4fbd62d914b7e564bf9ad9813833aa42476c591c1dee91ed611c5");
         }
         {
             KMatvec g = kg_q8_add_pair(768, 768, false, false);
             g.inline_decode = false;
             g.strip = 1;
-            check_gen_sha("add_pair/gen/768x768", kg_matvec(g), "f024035b29aecf794c3eb3b0c70f43813b3c4d4bbd1660ab230129e300fd4e38");
+            check_gen_sha("add_pair/gen/768x768", kg_matvec(g), "9e702a52fd15ef3161359d39fb45daa7bff99daed6e2b1aef127a7e0611c5f27");
         }
     }
 

@@ -6,6 +6,14 @@
 
 #include <string>
 
+// Default fragment-shader precisions required by GLSL ES 1.00/3.00: without
+// explicit `highp int` and `highp sampler2D`, drivers that lower mediump/lowp
+// to 16-bit (e.g. Mesa llvmpipe) round fragment coordinates >= 1024 in FP16
+// and narrow UNORM8 texture fetches to FP16 before unpacking.
+inline std::string frag_prec() {
+    return "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
+}
+
 // The attention block's grids, in one place: `AttnConfig`'s field defaults and
 // the environment defaults in gpu_attn.cpp have to agree, and a bare 1024 in a
 // gpu*.cpp is what check_draw_cap.sh refuses (kDrawCap has the same value and

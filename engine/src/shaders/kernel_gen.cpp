@@ -1,5 +1,6 @@
 #include "shaders/kernel_gen.h"
 
+#include "shaders/shaders.h"
 #include "shaders_internal.h"
 
 #include <cmath>
@@ -1500,12 +1501,12 @@ struct Emit {
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD;
                 if (s.bias)
-                    return "precision highp float;uniform sampler2D W,X,B;uniform float ws;" + WD +
+                    return frag_prec() + "uniform sampler2D W,X,B;uniform float ws;" + WD +
                            batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
-                return "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
+                return frag_prec() + "uniform sampler2D W,X;uniform float ws;" + WD +
                        batched_y_prelude() + kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8PairSwishBias:
-                return "precision highp float;" + poly_src() +
+                return frag_prec() + poly_src() +
                        "uniform sampler2D W,X,B;uniform float ws;" + WD +
                        batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
             case KFamily::Q8TripleLogits:
@@ -1515,8 +1516,8 @@ struct Emit {
                 // probes/three_lane_probe measured under this engine's forced
                 // ES 3.0 context on both machines: ESSL 1.00 text plus
                 // GL_EXT_frag_depth, whose output name is gl_FragDepthEXT.
-                return "#extension GL_EXT_frag_depth : enable\n"
-                       "precision highp float;uniform sampler2D W,X;uniform float ws;" + WD +
+                return "#extension GL_EXT_frag_depth : enable\n" + frag_prec() +
+                       "uniform sampler2D W,X;uniform float ws;" + WD +
                        kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8PairSwiglu:
                 if (!s.inline_decode || s.act != XFormat::I16_2)
@@ -1539,7 +1540,7 @@ struct Emit {
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + "uniform sampler2D W,X;uniform float ws;" +
                            (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "");
-                return "precision highp float;uniform sampler2D W,X;uniform float ws;" +
+                return frag_prec() + "uniform sampler2D W,X;uniform float ws;" +
                        (s.wrow ? wrow_scale(2 * s.rows, "WS", "wsr", "ws", true) : "") +
                        batched_y_prelude() + kDec16A + kDec16B + kEnc16Mul;
             case KFamily::Q8Add:
@@ -1552,7 +1553,7 @@ struct Emit {
                     return head(s.act) + x_residual_glsl(s.res) +
                            (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                            "uniform sampler2D W,X,R;uniform float ws;" + WD;
-                return "precision highp float;uniform sampler2D W,X,R;uniform float ws;" + WD +
+                return frag_prec() + "uniform sampler2D W,X,R;uniform float ws;" + WD +
                        kDec16A + kDec16B;
             case KFamily::Q8AddXRow:
                 return head(s.act) + x_residual_glsl(s.res) +
@@ -1567,7 +1568,7 @@ struct Emit {
                            ";uniform float ws;" + (s.xrow == "0.5" ? "" : "uniform float xr;") + WD +
                            (s.xrow == "0.5" ? std::string() :
                             "vec2 X2R(int b){return x_i16pairq(texture2D(X,vec2((float(b/2)+0.5)/float(" + AXW + "),xr)));}");
-                return "precision highp float;uniform sampler2D W,X,R" +
+                return frag_prec() + "uniform sampler2D W,X,R" +
                        string(s.bias ? ",B" : "") + ";uniform float ws;" +
                        (s.xrow == "0.5" ? "" : "uniform float xr;") + WD +
                        batched_y_prelude() + kDec16A + kDec16B + kEnc16Raw;
@@ -1575,7 +1576,7 @@ struct Emit {
                 if (s.act != XFormat::I16_2)
                     return head(s.act) + x_proj_glsl(s.proj) +
                            "uniform sampler2D W,X;uniform float ws;" + WD;
-                return "precision highp float;" + x_proj_glsl(s.proj) +
+                return frag_prec() + x_proj_glsl(s.proj) +
                        "uniform sampler2D W,X;uniform float ws;" + WD + batched_y_prelude() +
                        kDec16A + kDec16B;
             case KFamily::Q8BatchRow:
@@ -1586,7 +1587,7 @@ struct Emit {
                     return head(s.act) + x_proj_glsl(s.proj) +
                            "uniform sampler2D W,X;uniform float ws;"
                            "uniform float xh;uniform float xw;" + WD;
-                return "precision highp float;" + x_proj_glsl(s.proj) +
+                return frag_prec() + x_proj_glsl(s.proj) +
                        "uniform sampler2D W,X;uniform float ws;"
                        "uniform float xh;uniform float xw;" + WD + kDec16A + kDec16B;
             case KFamily::I16Row:
@@ -1597,18 +1598,17 @@ struct Emit {
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                        "uniform sampler2D W,X,R;uniform float ws;";
             case KFamily::T3Row:
-                return "//T3\n" + head(s.act) + x_proj_glsl(s.out) +
-                       "precision highp int;\n" + kT3Dec +
+                return "//T3\n" + head(s.act) + x_proj_glsl(s.out) + kT3Dec +
                        (s.batched_y ? kDec16A + "\n" + kDec16B + "\n" : std::string()) +
                        "uniform sampler2D W,X;uniform float ws;" + WD + batched_y_prelude();
             case KFamily::T3Add:
-                return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
+                return "//T3\n" + head(s.act) + kT3Dec +
                        (s.batched_y ? kDec16A + "\n" + kDec16B + "\n" : std::string()) +
                        x_residual_glsl(s.res) +
                        (s.out == s.res ? std::string() : x_store_glsl(s.out)) +
                        "uniform sampler2D W,X,R;uniform float ws;" + WD + batched_y_prelude();
             case KFamily::T3Pair:
-                return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
+                return "//T3\n" + head(s.act) + kT3Dec +
                        (s.batched_y ? kDec16A + "\n" + kDec16B + "\n" : std::string()) +
                        x_pair2_glsl(s.act) + "uniform sampler2D W,X;uniform float ws;" + WD +
                        batched_y_prelude();
@@ -1616,7 +1616,7 @@ struct Emit {
                 // The pair store is the *out* format's: the builder writes
                 // x_p2_stq whatever the residual is, and never asks for
                 // x_store_glsl.
-                return "//T3\n" + head(s.act) + "precision highp int;\n" + kT3Dec +
+                return "//T3\n" + head(s.act) + kT3Dec +
                        (s.batched_y ? kDec16A + "\n" + kDec16B + "\n" : std::string()) +
                        x_pair2_glsl(s.out) + x_residual_glsl(s.res) +
                        "uniform sampler2D W,X,R;uniform float ws;" + WD + batched_y_prelude();
@@ -2141,7 +2141,7 @@ string emit_add_pair_merged(const KMatvec& s) {
         : "";
     const string SA0 = s.wrow ? "sca.x" : "wsa", SA1 = s.wrow ? "sca.y" : "wsa";
     const string SB0 = s.wrow ? "scb.x" : "wsb", SB1 = s.wrow ? "scb.y" : "wsb";
-    return "precision highp float;uniform sampler2D WA,WB,X,R;uniform float wsa,wsb;"
+    return frag_prec() + "uniform sampler2D WA,WB,X,R;uniform float wsa,wsb;"
            + WS + kDec16A + kDec16B + kEnc16Raw +
         "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;" +
         (s.wrow ? "vec2 sca=wsra2(r0),scb=wsrb2(r0);" : "") +

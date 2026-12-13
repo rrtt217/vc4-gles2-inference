@@ -21,7 +21,7 @@ static int hid_scale_max() { return (int)(sizeof(kHidScaleLit) / sizeof(kHidScal
 }  // namespace
 
 string head(XFormat xf) {
-    return "precision highp float;\n" + x_glsl(xf);
+    return frag_prec() + x_glsl(xf);
 }
 
 

@@ -26,6 +26,22 @@ vec2 uv = vec2((x + 0.5) / width, 0.5);
 
 The engine uses this form in all FBO-sampling shaders.
 
+### 1b. Fragment shaders declare `highp` for `int` and `sampler2D`
+
+Per GLSL ES 1.00 / 3.00 defaults, qualifying only `highp float` leaves
+fragment `int` at `mediump` and `sampler2D` at `lowp`. Drivers that honor
+precision lowering (including Mesa `llvmpipe`) lower unqualified `int`
+arithmetic and `texture2D()` fetches to 16-bit floating point: integer row or
+column coordinates (`int(gl_FragCoord.x)`) alias once `>= 1024`, and `RGBA8`
+texels fetched through a `lowp sampler2D` are quantized before bit-cast or
+`q16` unpack (`65280.0 * b`).
+
+Every fragment shader preamble emits `precision highp float;`,
+`precision highp int;`, and `precision highp sampler2D;` after any `#extension`
+directive via `frag_prec()` and `head()` in `engine/src/shaders/`, with
+defensive injection in `es3ify()` in
+[`gpu_prog.cpp`](../engine/src/gpu/gpu_prog.cpp).
+
 ### 2. A single 1536-column matvec draw is unreliable
 
 > **Reproduced on the board, 2026-11-08.**  Lifting the draw cap

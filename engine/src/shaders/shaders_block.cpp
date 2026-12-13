@@ -272,7 +272,7 @@ string rms_stats_reduce() {
     // RMS_STORE=f32 changes what is in those texels, and a hardcoded decoder
     // here silently read the float bytes as fixed point (PPL 6399 instead of
     // 270.32, found 2026-11-18).
-    return std::string("precision highp float;\n") +
+    return frag_prec() +
         "uniform sampler2D S;" + encs_glsl() +
         "void main(){float s=0.0;for(int p=0;p<32;p++){"
         "s+=S_LD(texture2D(S,vec2((float(p)+0.5)/32.0,0.5)));}"
@@ -319,7 +319,7 @@ string rms_stats_split_2d(int dim, XFormat residual) {
 }
 
 string rms_stats_reduce_2d() {
-    return std::string("precision highp float;\n") +
+    return frag_prec() +
         "uniform sampler2D S;uniform float xh,yoff;" + encs_glsl() +
         "void main(){float ay=(float(int(gl_FragCoord.y))+yoff+0.5)/xh;"
         "float s=0.0;for(int p=0;p<32;p++){"
@@ -478,7 +478,7 @@ string perm_row_2d(int tw, int H) {
     if (tw <= 0 || H < 2 || H > 8)
         { fprintf(stderr, "shader perm_row_2d: %dx%d\n", tw, H); exit(2); }
     const string TW = to_string(tw);
-    string s = "precision highp float;\nuniform sampler2D A;uniform float xh";
+    string s = frag_prec() + "uniform sampler2D A;uniform float xh";
     for (int i = 0; i < H; ++i) s += ",u_p" + to_string(i);
     s += ";void main(){int q=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);"
          "float s=u_p0;";

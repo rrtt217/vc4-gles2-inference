@@ -86,7 +86,7 @@ string matvec_t3(int rows, int cols, XFormat xf, XFormat of, bool wrow, int t3_t
     const string AXW = to_string(axw);
     const string WD = wrow ? wrow_scale(rows) : "";
     const string SC = wrow ? "wsr(r)" : "ws";
-    return "//T3\n" + head(xf) + x_proj_glsl(of) + "precision highp int;\n" + t3_dec_def() +
+    return "//T3\n" + head(xf) + x_proj_glsl(of) + t3_dec_def() +
            "uniform sampler2D W,X;uniform float ws;" + WD +
            "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);float s=0.0;"
            "for(int g=0;g<" + to_string(nq) + ";g++){"
@@ -109,7 +109,7 @@ string matvec_t3_add(int rows, int cols, XFormat xf, XFormat rf, XFormat of, boo
     const string WD = wrow ? wrow_scale(rows) : "";
     const string SC = wrow ? "wsr(r)" : "ws";
     const string ST = (of == rf) ? std::string("YST1Q") : std::string("xs1");
-    return "//T3\n" + head(xf) + "precision highp int;\n" + t3_dec_def() + x_residual_glsl(rf) +
+    return "//T3\n" + head(xf) + t3_dec_def() + x_residual_glsl(rf) +
            (of == rf ? std::string() : x_store_glsl(of)) +
            "uniform sampler2D W,X,R;uniform float ws;" + WD +
            "void main(){int r=int(gl_FragCoord.x);int t=r/2;float h=float(r-2*t);float s=0.0;"

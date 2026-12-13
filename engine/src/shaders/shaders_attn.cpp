@@ -168,7 +168,7 @@ string att_cross_kv(const AttnConfig& c, bool v_half, XFormat xf, bool bias) {
     // encKV, so an i24 half (one value a texel) read 2x and kept only the even
     // value -- half of every K/V row, silently.  (KV=q16 hid it; i24 is the
     // v5 default.)
-    string fs = "precision highp float;\n" + att_defs(c) + att_helpers(c) + x_glsl(xf) +
+    string fs = frag_prec() + att_defs(c) + att_helpers(c) + x_glsl(xf) +
         "uniform sampler2D XS" + (bias ? ",BS" : "") + ";uniform float XOFF;"
         "float rv(int j){return X1(XS,j," + TW + ".0)" +
         (bias ? "+X1(BS,j," + TW + ".0)" : "") + ";}"
@@ -211,7 +211,7 @@ string att_cross_kv_batch(const AttnConfig& c, bool v_half, XFormat xf, bool bia
             abort();
     }
     // The uniforms must precede `xrow`, which reads NB.
-    string fs = "precision highp float;\n" + att_defs(c) + att_helpers(c) + x_glsl(xf) +
+    string fs = frag_prec() + att_defs(c) + att_helpers(c) + x_glsl(xf) +
         "uniform sampler2D XS" + (bias ? ",BS" : "") + ";uniform float XOFF,NB;" + xrow +
         "float rv(int j,int b){return xrow(XS,j,b)" +
         (bias ? "+xrow(BS,j,b)" : "") + ";}"
@@ -345,7 +345,7 @@ string att_kv_rope(const AttnConfig& c) {
     // position) and writes row y of the cache; nothing else moves.
     const string qkv_row = c.p2d ? "((float(int(gl_FragCoord.y))-pos+0.5)/xh)"
                           : c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)" : "0.5";
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
+    return frag_prec() + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "RT") + seg_uniforms(c, "VS") +
                           "uniform sampler2D QKV,KN;"
                     : string("uniform sampler2D QKV,RT,KN,VS;")) +
@@ -438,7 +438,7 @@ string att_vscale(const AttnConfig& c) {
     // range.  K keeps the global KVSCALE grid, because it is qk-normed before
     // rope and its range is already about unit RMS, while V head ranges
     // differ by an order of magnitude.
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
+    return frag_prec() + att_defs(c) + att_helpers(c) +
         "uniform sampler2D QKV;" + (c.p2d ? "uniform float pos,xh;" : "") +
         qkv_read(c, "QKV", "QKVQ", c.p2d ? "((float(int(gl_FragCoord.y))-pos+0.5)/xh)" : "0.5") +
         "void main(){int h=int(gl_FragCoord.x);float mx=0.0;"
@@ -450,7 +450,7 @@ string att_vscale(const AttnConfig& c) {
 }
 
 string att_qnorm_scale(const AttnConfig& c) {
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
+    return frag_prec() + att_defs(c) + att_helpers(c) +
         "uniform sampler2D R;" + (c.p2d ? "uniform float xh;" : "") +
         qkv_read(c, "R", "RQKVQ", c.p2d ? "((float(int(gl_FragCoord.y))+0.5)/xh)" : "0.5") +
         "void main(){int h=int(gl_FragCoord.x);float ss=0.0;"
@@ -502,7 +502,7 @@ string att_qrot(const AttnConfig& c) {
         : string();
     const string call0 = qn_inline ? "qval(h,i0,rq)" : "qval(h,i0)";
     const string call1 = qn_inline ? "qval(h,i0+1,rq)" : "qval(h,i0+1)";
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) + decl +
+    return frag_prec() + att_defs(c) + att_helpers(c) + decl +
         (c.p2d ? "uniform float pos,xh;" : "uniform float pos;") +
         qkv_read(c, "R", "RQKVQ", c.p2d ? "((float(int(gl_FragCoord.y))+0.5)/xh)" : "0.5") +
         sig + rq_src +
@@ -564,7 +564,7 @@ string att_score(const AttnConfig& c) {
     const string qden = c.q_from_qkv ? ("float(" + std::to_string(c.q_width) + ")")
                                      : string("float(DIM/2)");
     const string q_texel = "(float((h*HEADDIM+i)/2)+0.5)/" + qden + "," + qrow;
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
+    return frag_prec() + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "KV") + "uniform sampler2D Q;"
                     : string("uniform sampler2D Q,KV;")) +
         (c.p2d ? "uniform float pos,invsqrt,qn;" : "uniform float pos,invsqrt;") +
@@ -644,7 +644,7 @@ string att_stats(const AttnConfig& c) {
         : string();
     const string mx_var = c.nseg > 1 ? "mxg" : "mx";
     const string qpos = c.p2d ? "qpos" : "pos";
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) + gm_decl +
+    return frag_prec() + att_defs(c) + att_helpers(c) + gm_decl +
         (c.nseg > 1 ? seg_uniforms(c, "S") + ((B && !c.stats_batched) ? "uniform float pos,qrow0;"
                                                 : "uniform float pos;")
                     : ((B && !c.stats_batched) ? string("uniform sampler2D S;uniform float pos,qrow0;")
@@ -685,7 +685,7 @@ string att_stats(const AttnConfig& c) {
 }
 
 string att_prob(const AttnConfig& c) {
-    return "precision highp float;\n" + att_defs(c) + att_helpers(c) +
+    return frag_prec() + att_defs(c) + att_helpers(c) +
         "uniform sampler2D S,ST;uniform float pos;"
         "void main(){int t=int(gl_FragCoord.x);int h=int(gl_FragCoord.y);"
         "vec4 sm=texture2D(ST,vec2((float(2*h)+0.5)/float(2*HEADS),0.5));"
@@ -815,7 +815,7 @@ string att_v(const AttnConfig& c, XFormat out) {
                           : "gl_FragColor=x_st2(" + accs + ");}";
 
     const string qpos = c.p2d ? "qpos" : "pos";
-    string fs = "precision highp float;\n" + x_glsl(out) +
+    string fs = frag_prec() + x_glsl(out) +
                 (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
                 att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "S") + seg_uniforms(c, "KV") + seg_uniforms(c, "VS") +
@@ -893,7 +893,7 @@ string att_v_fold_shader(const AttnConfig& c, XFormat out, int nseg, bool accumu
     for (int k = 0; k < nseg; ++k) decl += "uniform sampler2D V" + to_string(k) + ";";
     if (accumulate) decl += "uniform sampler2D ACC;";
     for (int v = 0; v < N; ++v) init += "float a" + to_string(v) + "=0.0;";
-    return "precision highp float;\n" + x_glsl(out) +
+    return frag_prec() + x_glsl(out) +
            (c.p2d ? x_row_glsl(out) : string()) +
            (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
            att_defs(c) + decl + "uniform float VW;"
@@ -907,7 +907,7 @@ string top2_fast(int rows, int chunk, XFormat proj) {
     // L is a projection store: one logit a texel, written by whatever the
     // logits pass drew (the ACT axis does not reach it).  x_projdec is that
     // store's reader, so PROJ=f32 reaches here too.
-    return "precision highp float;" + x_proj_glsl(proj) +
+    return frag_prec() + x_proj_glsl(proj) +
         "uniform sampler2D L;uniform float tr,nr;"
         "void main(){int x=int(gl_FragCoord.x);int ch=x/2;int rank=x-ch*2;int start=ch*" + to_string(chunk) + ";"
         "float best1=-1e30,best2=-1e30;int i1=0,i2=0;"
@@ -921,7 +921,7 @@ string top2_fast(int rows, int chunk, XFormat proj) {
 }
 
 string top2(int rows, int chunk, XFormat proj) {
-    return "precision highp float;" + x_proj_glsl(proj) +
+    return frag_prec() + x_proj_glsl(proj) +
         "uniform sampler2D L;uniform float tr,nr,invt;"
         "void main(){int x=int(gl_FragCoord.x);int ch=x/3;int rank=x-ch*3;int start=ch*" + to_string(chunk) + ";"
         "float best1=-1e30,best2=-1e30,lm=-1e30,ls=0.0;int i1=0,i2=0;"
@@ -942,7 +942,7 @@ string top2(int rows, int chunk, XFormat proj) {
 // (.rg = even vocabulary index, .ba = odd).  Same chunking and same output
 // encoding as the unpacked versions, only the sample changes.
 string top2_fast_packed(int rows, int chunk) {
-    return "precision highp float;" + x_scaled_glsl() +
+    return frag_prec() + x_scaled_glsl() +
         "uniform sampler2D L;uniform float tr,nr;"
         "float dl(vec4 c){return x_q16dec_at(c.rg,256.0);}"
         "float dh(vec4 c){return x_q16dec_at(c.ba,256.0);}"
@@ -975,7 +975,7 @@ string top2_fast_packed(int rows, int chunk) {
 // trailing chunks stay sentinel, and the smallest q16 value can never beat
 // a real winner (a tie keeps the earlier, real chunk).
 string top1_group(int n) {
-    return "precision highp float;" + x_scaled_glsl() +
+    return frag_prec() + x_scaled_glsl() +
         "uniform sampler2D L;uniform float nr;"
         "void main(){int g=int(gl_FragCoord.x);int r=int(gl_FragCoord.y);"
         "int start=g*16;"
@@ -998,7 +998,7 @@ string top1_group(int n) {
 // across tiles, so the global winner is the smallest token id among the
 // maxima -- byte-identical to the full read-back + max_element.
 string top1_final(int groups) {
-    return "precision highp float;" + x_scaled_glsl() +
+    return frag_prec() + x_scaled_glsl() +
         "uniform sampler2D L;uniform float nr;"
         "void main(){int r=int(gl_FragCoord.y);"
         "float best1=-1e30,best2=-1e30;int i1=0,i2=0;"
@@ -1014,7 +1014,7 @@ string top1_final(int groups) {
 }
 
 string top2_packed(int rows, int chunk) {
-    return "precision highp float;"
+    return frag_prec() +
         "uniform sampler2D L;uniform float tr,nr,invt;"
         "float dl(vec4 c){return x_q16dec_at(c.rg,256.0);}"
         "float dh(vec4 c){return x_q16dec_at(c.ba,256.0);}"

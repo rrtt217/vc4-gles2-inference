@@ -6,6 +6,7 @@ Rules for agents modifying shader builders, fixed-point codecs, weight formats, 
 
 - **Inline hot decodes**: Builders in `shaders/*.cpp` are pure `(rows, cols, XFormat) -> std::string` functions. Never wrap hot decodes in GLSL helper functions (on VC4 that adds significant overhead and shifts PPL). Generate repeated decode blocks from shared `k*` constants in `shaders_common.cpp` or the owning format TU.
 - **Literals over uniforms**: Replacing a GLSL literal constant with a uniform changes Mesa/driver constant folding and shifts PPL; keep constants literal unless required per-model (e.g. `rms_eps` metadata key 11).
+- **Explicit fragment precision**: GLSL ES defaults fragment `int` to `mediump` and `sampler2D` to `lowp`. Always emit [`frag_prec()`](shaders.h) (`precision highp float;`, `precision highp int;`, `precision highp sampler2D;`) after any `#extension` directive — via `head(xf)` or directly at the top of standalone builders (with `es3ify()` in [`gpu_prog.cpp`](../gpu/gpu_prog.cpp) enforcing it on `#version 300 es` promotion). Never write bare `"precision highp float;"` alone, or drivers honoring precision lowering (`llvmpipe`) truncate integer coordinates above 1024 and quantize texel fetches.
 - **Keep `shaders_internal.h` scoped** inside `engine/src/shaders/` (never include it from `core/`, `gpu/`, `constrain/`, `frontend/`, or `engine.cpp`).
 
 ## Gates required for shader or format changes

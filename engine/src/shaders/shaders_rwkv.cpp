@@ -16,7 +16,7 @@ using std::to_string;
 // batched prefill matches serial F32 bit-for-bit.
 namespace {
 string rwkv_head() {
-    return string("precision highp float;\n") + x_codec_glsl(XFormat::F32);
+    return frag_prec() + x_codec_glsl(XFormat::F32);
 }
 string rdf32(const char* tex, const string& idx, const string& W) {
     return string("x_f32(texture2D(") + tex + ",vec2((float(" + idx + ")+0.5)/" + W + ",0.5)))";
@@ -430,7 +430,7 @@ std::string rwkv_rk_add_gate_h2(int dim, int hs) {
 std::string rwkv_h2_to_h1(int dim) {
     need_dim("rwkv_h2_to_h1", dim);
     const string D2 = to_string(dim / 2);
-    return "precision highp float;uniform sampler2D A;"
+    return frag_prec() + "uniform sampler2D A;"
         "void main(){int i=int(gl_FragCoord.x);int x=i/2;"
         "float y=(i-x*2==0)?0.25:0.75;"
         "gl_FragColor=texture2D(A,vec2((float(x)+0.5)/float(" + D2 + "),y));}";

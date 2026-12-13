@@ -223,7 +223,8 @@ GLuint gpu_dmabuf_texture(int w, int h, const uint16_t* data) {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
                 static const char* vs = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
                 static const char* fs =
-                    "precision highp float;uniform sampler2D T;uniform highp vec2 UV;"
+                    "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
+                    "uniform sampler2D T;uniform highp vec2 UV;"
                     "void main(){vec4 c=texture2D(T,UV);gl_FragColor=vec4(c.x*15.0,c.y*15.0,c.z*15.0,c.w*15.0)/255.0;}";
                 auto mk = [](GLenum t, const char* src) {
                         GLuint h = glCreateShader(t);
