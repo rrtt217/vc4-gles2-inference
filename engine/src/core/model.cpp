@@ -29,6 +29,7 @@ bool Model::load(const string& path){
     if (fstat(fd, &st) != 0 || st.st_size < 4) {
         close(fd); cerr << "cannot stat model: " << path << "\n"; return false;
     }
+    container_path = path;
     borrow_ = !(getenv("MODEL_BORROW") && !strcmp(getenv("MODEL_BORROW"), "0"));
     void* base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (base != MAP_FAILED && !borrow_) { close(fd); fd = -1; }
@@ -948,6 +949,23 @@ bool Model::parse_metadata() {
                         rwkv.r_a = (int)rd16(payload + 10);
                         rwkv.r_v = (int)rd16(payload + 12);
                         rwkv.r_g = (int)rd16(payload + 14);
+                } else if (key == 24 && type == 1 && len >= 16) {
+                        // RWKV-7a DeepEmbed: version, storage, rank, flags,
+                        // group, pad, de_dim, vocab -- <BBBBHHII>.  The table
+                        // itself is the sidecar; this key is what says the
+                        // channel mix is modulated at all, so a reader that
+                        // ignores it would run a plain RWKV-7 block over a
+                        // checkpoint whose answers depend on the modulation
+                        // (PPL 6574 against 7.30, docs/rwkv7.md).
+                        de.version = (int)payload[0];
+                        de.dtype = (int)payload[1];
+                        de.rank = (int)payload[2];
+                        const int flags = payload[3];
+                        de.merged = (flags & 1) != 0;
+                        de.sidecar = (flags & 2) != 0;
+                        de.group = (int)rd16(payload + 4);
+                        de.de_dim = (int)rd32(payload + 8);
+                        de.vocab = (int)rd32(payload + 12);
                 }
                 p += 8 + len;
         }
@@ -965,6 +983,17 @@ bool Model::parse_metadata() {
         if (!rope_factors.empty() && (int)rope_factors.size() * 2 != head_dim) {
                 cerr << "mmcf: " << rope_factors.size() << " rope factors but a "
                      << head_dim << "-wide head needs " << head_dim / 2 << "\n";
+                return false;
+        }
+        // Key 24's modulation exists only in the RWKV-7a channel mix.  In a
+        // dense container the three projections would load into the DeepEmbed
+        // vectors and no block would ever read them, so the file would answer
+        // as if the checkpoint had no modulation at all -- which is the one
+        // failure this whole key exists to prevent.
+        if (de.version != 0 && rwkv.arch == 0) {
+                cerr << "mmcf: metadata key 24 (DeepEmbed) in a container with no RWKV-7 "
+                     << "metadata (key 16); the modulated channel mix is the RWKV-7a "
+                     << "block, so this file would drop it silently\n";
                 return false;
         }
         // RWKV-7: the version and the metadata have to agree, and the head
@@ -1006,6 +1035,55 @@ bool Model::parse_metadata() {
                         cerr << "mmcf: layer types (key 14) in an RWKV-7 container; "
                              "its layers are all one kind\n";
                         return false;
+                }
+                if (!hid_scale.empty()) {
+                        // Key 15 scales the FFN hidden's store by 2^-k and folds
+                        // 2^k into w2.  No RWKV kernel emits the write-side
+                        // scale, so apply_hidden_scale() would multiply the
+                        // channel mix's output by 2^k with nothing dividing it
+                        // out.  The packer does not write the key for v4.
+                        cerr << "mmcf: metadata key 15 (the FFN hidden store scale) in an "
+                             << "RWKV-7 container; its channel mix stores the hidden as f32 "
+                             << "and never divides by 2^k, so the fold would be wrong by 2^k\n";
+                        return false;
+                }
+                if (de.version != 0) {
+                        if (de.version != 1) {
+                                cerr << "mmcf: deepembed version " << de.version
+                                     << " is unknown (1 = the merged table in a sidecar)\n";
+                                return false;
+                        }
+                        if (de.dtype < 1 || de.dtype > 4) {
+                                cerr << "mmcf: deepembed storage " << de.dtype
+                                     << " is unknown (1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32)\n";
+                                return false;
+                        }
+                        if (de.rank <= 0 || de.de_dim != de.rank * de.rank) {
+                                cerr << "mmcf: deepembed rank " << de.rank << " and de_dim "
+                                     << de.de_dim << " do not agree (de_dim = rank*rank)\n";
+                                return false;
+                        }
+                        if (de.vocab != vocab) {
+                                cerr << "mmcf: the deepembed table has " << de.vocab
+                                     << " rows but the vocabulary is " << vocab << "\n";
+                                return false;
+                        }
+                        if (!de.merged || !de.sidecar) {
+                                cerr << "mmcf: deepembed flags say merged=" << de.merged
+                                     << " sidecar=" << de.sidecar
+                                     << "; this build reads only the merged table in the "
+                                     << "<container>.de sidecar\n";
+                                return false;
+                        }
+                        const bool grouped = de.dtype == 3 || de.dtype == 4;
+                        if (grouped ? (de.group <= 0 || de.de_dim % de.group != 0)
+                                    : de.group != 0) {
+                                cerr << "mmcf: deepembed storage " << de.dtype
+                                     << " with group " << de.group
+                                     << (grouped ? " (de_dim must be a multiple of it)"
+                                                 : " (a per-row scale takes 0)") << "\n";
+                                return false;
+                        }
                 }
         } else if (version_ == 4) {
                 cerr << "mmcf: version 4 without the RWKV-7 metadata (key 16)\n";
@@ -1190,6 +1268,30 @@ bool Model::read_tables() {
         rwkv_v1.resize(layers); rwkv_v2.resize(layers);
         rwkv_a1.resize(layers); rwkv_a2.resize(layers);
         rwkv_g1.resize(layers); rwkv_g2.resize(layers);
+        // DeepEmbed's three projections (metadata key 24): one f32 record each
+        // with rows = layers, like every other RWKV vector group.  A file that
+        // carries them without the key is refused here rather than read as a
+        // plain channel mix -- the modulation is what the checkpoint's answers
+        // depend on.
+        auto as_de_vec = [&](const MmcfRec& r, vector<float>& dst, size_t cols,
+                             const char* name) {
+                if (de.version == 0) {
+                        cerr << "mmcf: deepembed tensor " << name << " (0x" << std::hex
+                             << (r.id & 0xFF) << std::dec << ") in a container with no "
+                             << "metadata key 24; a reader would run a plain RWKV-7 "
+                             << "channel mix over it\n";
+                        return false;
+                }
+                if (r.dtype != 0 || r.rows != (uint32_t)layers || r.cols != cols ||
+                    r.bytes != (uint64_t)r.rows * r.cols * 4) {
+                        cerr << "mmcf: deepembed " << name << " is dtype " << (int)r.dtype
+                             << " " << r.rows << "x" << r.cols << " (" << r.bytes
+                             << " B); the block wants f32 " << layers << "x" << cols << "\n";
+                        return false;
+                }
+                as_f32(r, dst);
+                return true;
+        };
         auto rwkv_mat = [&](int base, int layer) -> Mat* {
                 if (layer < 0 || layer >= layers) return nullptr;
                 switch (base) {
@@ -1530,6 +1632,9 @@ bool Model::read_tables() {
                 case 0x21: if (!as_rwkv_vec(r, rwkv_cm_lerp, 1, false, "channel_mix_lerp")) return false; break;
                 case 0x22: if (!as_rwkv_vec(r, rwkv_tok_norm, 2, true, "tok_norm")) return false; break;
                 case 0x23: if (!as_rwkv_vec(r, rwkv_out_norm, 2, true, "output_norm")) return false; break;
+                case 0x2C: if (!as_de_vec(r, de_s1, (size_t)dim * de.rank, "s1")) return false; break;
+                case 0x2D: if (!as_de_vec(r, de_s2, (size_t)hidden * de.rank, "s2")) return false; break;
+                case 0x2E: if (!as_de_vec(r, de_s0, (size_t)hidden, "s0")) return false; break;
                 case 0x24: case 0x25: case 0x26: case 0x27:
                 case 0x28: case 0x29: case 0x2A: case 0x2B: {
                         Mat* m = rwkv_mat(base, layer);
@@ -1852,6 +1957,26 @@ bool Model::read_tables() {
                                 return false;
                         }
                 }
+                if (de.version != 0) {
+                        // Key 24 declares the modulation and names the sidecar;
+                        // the three projections are what the block multiplies
+                        // the table's row with, so a container that has one
+                        // without the other cannot be run at all.
+                        struct DeWant { const vector<float>* v; size_t n; const char* name; };
+                        const DeWant de_wants[] = {
+                                {&de_s1, (size_t)layers * dim * de.rank, "s1"},
+                                {&de_s2, (size_t)layers * hidden * de.rank, "s2"},
+                                {&de_s0, (size_t)layers * hidden, "s0"},
+                        };
+                        for (const DeWant& w : de_wants) {
+                                if (w.v->size() != w.n) {
+                                        cerr << "mmcf: key 24 declares a DeepEmbed channel mix "
+                                             << "but " << w.name << " has " << w.v->size()
+                                             << " values, the block wants " << w.n << "\n";
+                                        return false;
+                                }
+                        }
+                }
                 // The token norm is optional: a source without a pre_ln has
                 // none, and llama.cpp treats the missing one as absent too.
                 if (!rwkv_tok_norm.empty() && rwkv_tok_norm.size() != (size_t)2 * dim) {
@@ -1975,6 +2100,11 @@ bool Model::read_tables() {
                              << " qkv0=" << qkv[0].rows << "x" << qkv[0].cols
                              << " cm=" << w1[0].rows << "x" << w1[0].cols
                              << " logit_shift=" << logit_shift << "\n";
+                if (is_rwkv() && de.version)
+                        cerr << "MMCF deepembed dtype=" << de.dtype << " rank=" << de.rank
+                             << " de_dim=" << de.de_dim << " group=" << de.group
+                             << " vocab=" << de.vocab << " s1=" << de_s1.size()
+                             << " s2=" << de_s2.size() << " s0=" << de_s0.size() << "\n";
         }
         // A container written with --head-dedup has no T_LOGITS tiles: a tied
         // head *is* the embedding matrix, whose rows already carry one scale

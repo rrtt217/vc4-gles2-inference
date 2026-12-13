@@ -145,6 +145,36 @@ public:
     Rwkv rwkv;
     bool is_encdec() const { return version_ == 5; }
     bool is_rwkv() const { return rwkv.arch != 0; }
+    // RWKV-7a DeepEmbed (metadata key 24 + the `<container>.de` sidecar).
+    //
+    //   ss  = (xn2 @ s1) @ semb[layer, token].reshape(rank, rank)     [rank]
+    //   mod = ss @ s2 + s0                                            [hidden]
+    //   out = (relu(xk2 @ W_k)^2 * mod) @ W_v
+    //
+    // `semb` is the merged, quantised per-token table and it is the model's
+    // largest tensor (816M parameters at 0.1B, 4.27x the backbone), so it is not
+    // a record: it is read one token at a time by DeepEmbedStore
+    // (core/deepembed.h).  The three projections are f32 vector records with
+    // rows = layers, exactly like every other RWKV vector group; `s2` is stored
+    // transposed to (hidden x rank) so a row is one output channel's weights.
+    struct DeepEmbed {
+        int version = 0;      // 0 = this container has no DeepEmbed channel mix
+        int dtype = 0;        // 1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32
+        int rank = 0;         // 32: the table's row is rank x rank
+        int group = 0;        // 0 = one scale a row, 32 = one a group
+        int de_dim = 0;       // rank * rank
+        int vocab = 0;        // rows in the table; equals the model's vocab
+        bool merged = false;  // s_emb_x folded in at pack time
+        bool sidecar = false; // the table is in `<container>.de`
+    };
+    DeepEmbed de;
+    bool has_de() const { return de.version != 0; }
+    vector<float> de_s1;      // [layers][dim][rank]
+    vector<float> de_s2;      // [layers][hidden][rank]
+    vector<float> de_s0;      // [layers][hidden]
+    // Where this container was loaded from: the DeepEmbed sidecar is named
+    // after it, and nothing else in the reader needs the path.
+    string container_path;
     // One row per layer, cols = count*dim, groups in the HF/GGUF order (so a
     // row can be compared against llama.cpp's tensor by tensor name).  The
     // two model-wide norms are a single row and absent when the source has no

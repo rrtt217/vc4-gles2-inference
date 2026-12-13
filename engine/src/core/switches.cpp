@@ -291,6 +291,10 @@ static const SwitchDef kSwitches[] = {
      "compare every batched matvec row against the serial kernel, in the run"},
     {"RWKV_PREFILL_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "RWKV chunked prefill with two output rows a fragment (default on, bit-exact; halves the batched draw's fragments and shares the X fetch); RWKV_PREFILL_H2=0 restores the one-row batch kernel.  The pair body speaks I24_1 only, so it is used only where act_fmt_ is I24_1 -- under RWKV_GPU=0 the one-row body (generated for act_fmt_) runs instead"},
+    {"RWKV_DE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
+     "the DeepEmbed channel-mix modulation (default on); RWKV_DE=0 is the ablation that drops the per-token table, which is what proves the table is read at all (the 0.1B container scores PPL 6069 without it against 7.34 with it, docs/rwkv7.md)"},
+    {"DE_CACHE_MB", "", SwKind::Int, "", SwStatus::Probe, SwAxis::Rwkv,
+     "the DeepEmbed token-record cache's fixed RAM budget in MiB (default 8, about 680 q8-row tokens); it never grows, so a long prompt cannot turn the table into a second copy of itself"},
 
     // ---- Prefill ----------------------------------------------------------
     {"PREFILL_REPEAT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Prefill,

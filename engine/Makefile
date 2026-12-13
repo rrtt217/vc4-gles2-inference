@@ -34,6 +34,7 @@ CORE := $(SRC)/engine.cpp $(SRC)/core/common.cpp $(SRC)/core/xformat.cpp $(SRC)/
         $(wildcard $(SRC)/gpu/gpu*.cpp) \
         $(SRC)/frontend/tokenizer.cpp $(SRC)/core/model.cpp $(SRC)/core/exec_plan.cpp \
         $(SRC)/core/session.cpp $(SRC)/core/session_cpu.cpp $(SRC)/core/session_fused.cpp \
+        $(SRC)/core/deepembed.cpp \
         $(SRC)/core/session_prefill2d.cpp $(SRC)/core/session_rwkv.cpp $(SRC)/core/session_encdec.cpp \
         $(SRC)/core/prefix_cache.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp \
         $(SRC)/frontend/sampling.cpp $(SRC)/constrain/grammar.cpp $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/gbnf_full.cpp $(SRC)/constrain/schema.cpp $(SRC)/constrain/constrain.cpp $(SRC)/frontend/tools.cpp $(SRC)/frontend/ppl.cpp $(SRC)/frontend/cli.cpp $(SRC)/frontend/chat_format.cpp $(SRC)/frontend/prefix_build.cpp $(SRC)/frontend/app.cpp $(SRC)/frontend/worker.cpp $(SRC)/frontend/chat.cpp $(SRC)/frontend/chattmpl.cpp $(JINJA)

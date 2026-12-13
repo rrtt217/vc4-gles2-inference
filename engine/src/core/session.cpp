@@ -74,6 +74,28 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 }
                 rwkv_gpu_ = rwkv_gpu_wanted() && gpu_es3_ok();
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();
+                if (m_.has_de()) {
+                        // The per-token table is the sidecar next to the
+                        // container.  A container that declares the modulation
+                        // and cannot open its table does not run at all: the
+                        // unmodulated channel mix answers from a different model
+                        // (PPL 6069 against 7.34), and nothing downstream could
+                        // tell.
+                        std::string err;
+                        const string sidecar = m_.container_path + ".de";
+                        if (!de_store_.open(sidecar, m_.de, m_.layers, &err)) {
+                                cerr << "deepembed: " << err << "\n"
+                                     << "deepembed: this container declares a DeepEmbed "
+                                        "channel mix (metadata key 24) and cannot run "
+                                        "without its table\n";
+                                exit(1);
+                        }
+                        fprintf(stderr, "deepembed: %s (%d tokens, rank %d, %zu B/record, "
+                                        "%zu cache slot(s), scales %s)\n",
+                                sidecar.c_str(), m_.de.vocab, m_.de.rank,
+                                de_store_.slot_bytes(), de_store_.slots(),
+                                de_store_.scales_resident() ? "resident" : "per record");
+                }
                 gpu_.init_rwkv_formats(m_.dim);
                 if (rwkv_gpu_) gpu_.init_rwkv(m_);
                 fprintf(stderr, "formats: rwkv act %s res %s ffn %s proj %s | kv none (recurrent)\n",
