@@ -218,26 +218,33 @@ RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
 
 ### What it measures
 
-`engine/data/ppl_test.txt`, `SEQ=512`, 421 predicted tokens, Iris Xe, measured
-2026-12-13 on the `rwkv-deepembed` branch:
+`engine/data/ppl_test.txt`, `SEQ=512`, 421 predicted tokens, measured 2026-12-13
+on the `rwkv-deepembed` branch.  The Xe rows are Iris Xe; the two VC4 rows are
+the Pi Zero running `bin/engine_mm3_pi.de`:
 
 | path | PPL | nll |
 |---|---:|---:|
-| CPU layer loop (`RWKV_GPU=0`) | **7.3365** | 1.9929 |
-| fused GPU loop (`RWKV_GPU=1`, the default) | **7.3366** | 1.9929 |
-| the same container with `RWKV_DE=0` | 6069.0466 | 8.7110 |
+| CPU layer loop (`RWKV_GPU=0`, Xe) | **7.3365** | 1.9929 |
+| fused GPU loop (`RWKV_GPU=1`, the default, Xe) | **7.3366** | 1.9929 |
+| `RWKV_DE=0`, CPU loop (Xe) | 6069.0466 | 8.7110 |
+| `RWKV_DE=0`, fused loop (Xe) | 6069.0185 | 8.7110 |
+| fused GPU loop, **Pi Zero VC4** | **7.3369** | 1.9929 |
+| `RWKV_DE=0`, **Pi Zero VC4** | 6089.1725 | 8.7143 |
 | numpy oracle, q8-row table, f32 backbone | 7.2996 | — |
 | numpy oracle, q8-row table, simulated q8r backbone | 7.3470 | — |
 
 Against the plain 0.1B's pinned 8.1255 (2026-12-10) that is **-0.102 nats a
 token**, and the two loops agree to 0.0001 PPL — cross-path acceptance is PPL,
-never the greedy string, as above.  The ablation is what proves the table is
-read at all: the same weights score 6069 without it.  The numpy evaluation
-(`models/rwkv7/deepembed-eval/`) puts the pooled gain over four corpora at
--0.174 nats (-22.6% PPL on Chinese prose, -16.8% on English, -8.5% on code) and
-the q8-row table's own cost at +0.0004 nats against bf16.  The engine sits
-+0.005 nats from the pure-f32 oracle carrying the same table, which is the F32
-pipeline's usual distance from it.
+never the greedy string, as above.  The board sits +0.0003 PPL above Xe, the
+same order as the plain model's 8.1286 against 8.1255.  The ablation is what
+proves the table is read at all: the same weights score 6069 without it, and
+`RWKV_DE=0` reaches **both** layer loops (it did not until the board run found
+that the fused loop read the table regardless, 2026-12-13).  The numpy
+evaluation (`models/rwkv7/deepembed-eval/`) puts the pooled gain over four
+corpora at -0.174 nats (-22.6% PPL on Chinese prose, -16.8% on English, -8.5%
+on code) and the q8-row table's own cost at +0.0004 nats against bf16.  The
+engine sits +0.005 nats from the pure-f32 oracle carrying the same table, which
+is the F32 pipeline's usual distance from it.
 
 Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一个语言模型，不会真正讲话。我可以回答各种问题，但是我不会讲故事、讲笑话` — which is a different string from the plain 0.1B's pinned greedy prefix; the two checkpoints are different models, so that is expected rather than a regression.
 
@@ -256,10 +263,17 @@ Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一
 - **Only q8-row has been packed.**  The reader decodes bf16, q8-row, q8-g32 and
   q4-g32 and the packer writes all four, but the store holds one container, and
   the q4-g32 form's file is 608 MiB against q8-row's 771 MiB for +0.0057 nats.
-- **The board has not run it.**  The sidecar is 771 MiB on the SD card and each
-  token is one 12 KB `pread`; the evaluation's I/O benchmark measured 0.24 ms
-  median on the host disk, and the Pi's ~2–4 ms cold read is under 0.5% of a
-  ~850 ms RWKV-7 token — but that is an estimate, not a board measurement.
+- **The board runs it, and the table costs about a third of a token there.**
+  Pi Zero, `--gen 48`, 34-token prompt, one discarded warm-up plus three timed
+  runs with `drop_caches` before each, median decode: **1114.8 ms/token** with
+  the table, **788.4** on the same container with `RWKV_DE=0`, **763.1** on the
+  plain 0.1B with the same binary.  That +326 ms is the whole DeepEmbed path,
+  not the table alone: it also forces the channel mix off the H2 strip, and no
+  switch keeps the time-mix on H2 while the channel mix goes H=1, so the two
+  cannot be separated.  `RWKV_DE=0 RWKV_H2=0` (everything H=1) reads 1347.5
+  ms/token, which is what the H2 time-mix is worth on this board.  **None of
+  these rows is quotable**: every run swapped (`pswpin` deltas 3,752–17,846
+  pages), the standing condition `benchmarks.md` records for this model.
 
 
 | # | what | status |
@@ -271,7 +285,7 @@ Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一
 | 5 | **two-position dense prefill is not applicable**, because the WKV recurrence is per position; use `RWKV_PREFILL=1` instead | by design |
 | 6 | **the prefix cache is a state snapshot, not a KV copy**: MMKV version 6 holds the WKV f32 state plus both token-shift vectors, a fixed ~2.4 MB at 0.1B whatever the prompt length.  Because the prefill loops do not agree (gap 2), the file records `state_flavour` — bit 0 the fused GPU loop, bit 1 the batched prefill — and a load under a different loop is refused with a line naming both; the same configuration round-trips to the identical reply in all four combinations.  `--build-prefix-cache` runs the same prefill loop a chat turn would | implemented 2026-12-09 |
 | 7 | **0.4B is desktop-only**: 453 MB of texture against a ~170 MB board budget | by size |
-| 8 | **DeepEmbed (RWKV-7a) is Xe-only until the board measures it**: the `.de` sidecar is 771 MiB of SD card and each token is one 12 KB `pread` into a fixed `DE_CACHE_MB` LRU, so the memory side is bounded by construction — the open question is the read's cost against a ~850 ms token, which the host I/O benchmark only estimates | packed, pinned on Xe |
+| 8 | **DeepEmbed runs on the board, but its speed is not measured cleanly**: PPL parity holds (7.3369 against Xe's 7.3366) and the ablation works on both loops, yet every timed run swapped, so the ~+326 ms/token the DeepEmbed path costs is a swapping number; a quotable row needs a reboot and a zero `pswpin` delta | measured 2026-12-13, not quotable |
 
 ## Measuring it
 
