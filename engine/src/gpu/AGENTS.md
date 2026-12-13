@@ -1,6 +1,6 @@
 # GPU backend (`engine/src/gpu/`)
 
-Rules for agents changing the GLES2/EGL host layer (`gpu/` and `session.cpp` GPU execution). Global rules, build commands, and the debugging map live in [`../../../AGENTS.md`](../../../AGENTS.md).
+Rules for agents changing the GLES2/EGL host layer (`gpu/` and `core/session*.cpp` GPU execution). Global rules, build commands, and the debugging map live in [`../../../AGENTS.md`](../../../AGENTS.md).
 
 ## Switching models without restarting (`/model PATH`)
 

@@ -538,7 +538,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         };
         // A replay's delta is a wall delta; DUP_PROFILE=1 answers whether the
         // replay cost QPU cycles or a finish.  Same columns as the PROF stage
-        // line (see session.cpp).
+        // line (see session_fused.cpp).
         static const bool dup_prof = env_set("DUP_PROFILE");
         const bool dup_c = dup_prof && pc_available();
         auto dup_price = [&](const char* name, auto&& fn) {

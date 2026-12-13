@@ -11,7 +11,14 @@ responsibility, not by line count:
 | `src/core/logits_grid.h` | **the only vocabulary-grid definition**: tile rows, the packed half-width, the matvec strip threshold |
 | `src/core/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
 | `src/core/exec_plan.h/.cpp` | GL-free static execution plan for `Session::forward_gpu_hidden()`: Tier 1/2 FFN lowering, strict residual ping-pong slot allocation, hazard validation, and `PLAN_DUMP` |
-| `src/core/session.h/.cpp` + `src/core/prefix_cache.cpp` | KV cache, RoPE, attention, compiled `ExecPlan` GPU execution, CPU/RWKV/encdec forward, prefix cache |
+| `src/core/session.h/.cpp` | construction (format axes, RoPE tables, `ExecPlan` build), embedding, `step*` dispatch, residual read-back helpers |
+| `src/core/session_internal.h` | helpers shared by the `session*.cpp` units (`ffn_mats`, `pick_expert`, `act_f32`, `decode_act_row`, `StepProf`); not API |
+| `src/core/session_cpu.cpp` | CPU reference layer loop and ops, `KV8_SIM` |
+| `src/core/session_fused.cpp` | `forward_gpu_hidden()` `ExecPlan` executor, FFN hidden / BiCross GPU dispatch |
+| `src/core/session_prefill2d.cpp` | `PREFILL_2D` batched prefill, MoE 2D routing, program precompile |
+| `src/core/session_rwkv.cpp` | RWKV-7 CPU, batched-prefill, and fused GPU loops |
+| `src/core/session_encdec.cpp` | v5 encoder-decoder encode and decode step |
+| `src/core/prefix_cache.cpp` | disk prefix cache |
 | `src/core/switches.h/.cpp` | the environment switch registry (canonical names, legacy aliases, kinds, axes) |
 | `src/shaders/shaders.h` | the builder API: pure `(rows, cols, formats…) -> std::string` functions; no GL, no weight type |
 | `src/shaders/shaders_internal.h` + `src/shaders/shaders_common.cpp` | the prelude every builder emits, and the decode text more than one format shares |

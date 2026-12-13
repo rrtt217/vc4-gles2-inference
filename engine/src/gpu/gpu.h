@@ -958,7 +958,7 @@ public:
     Target qkv_biased_;  // v5: the biased qkv, swapped with qkv_target_
     Target cross_q_target_;  // v5: dedicated dim/2 cross-attention Q target
     Target qkv_target_, att_scores_, att_stats_, att_probs_, att_out_, qrot_target_, qscale_target_;
-    // v5 scratch (session.cpp): the LN output, r, the FFN hidden, one matvec
+    // v5 scratch (session_encdec.cpp): the LN output, r, the FFN hidden, one matvec
     // output.  Owned here so release_scene()/reset_targets() cover them.
     Target cd_a_, cd_b_, cd_c_, cd_d_;
 public:

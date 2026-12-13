@@ -283,7 +283,7 @@ def main():
     if is_moe(hdr):
         # Whole-sequence stages, printed in the engine's order: position-major,
         # then layer 0..n, and inside a layer xb, att, x1, xbf, GATE, hidA —
-        # the order session.cpp emits STAGE_DUMP, MOE_DUMP and HIDDEN_DUMP in.
+        # the order session_cpu.cpp / session_fused.cpp emit STAGE_DUMP, MOE_DUMP and HIDDEN_DUMP in.
         st = moe_stages(get, hdr, cfg, ids, a.layers)
         n = len(st['xb'])
         for t in range(T):
