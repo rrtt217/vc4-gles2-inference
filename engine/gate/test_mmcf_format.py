@@ -579,6 +579,39 @@ def check_specials():
        (-1, 0, 2, 0, -1, 1))
     eq("chatml.override", pack.specials_from(b"", mm3_vocab, mkargs(template="chatml", bos=1)),
        (1, 0, 2, 0, -1, 1))
+
+    # ... but `build()` refuses to write that default silently: the completion
+    # path would start on raw text while chat starts on <|im_start|>.
+    def refuses(label, vocab=mm3_vocab, **kw):
+        try:
+            pack.check_completion_bos(mkargs(**kw), pack.specials_from(
+                b"", vocab, mkargs(**kw)), {})
+        except SystemExit:
+            return
+        errs.append("%s: accepted a container whose completion and chat paths "
+                    "start on different tokens" % label)
+
+    def accepts(label, vocab=mm3_vocab, **kw):
+        meta = kw.pop("meta", {})
+        try:
+            pack.check_completion_bos(mkargs(**kw), pack.specials_from(
+                b"", vocab, mkargs(**kw), meta=meta or None), meta)
+        except SystemExit as exc:
+            errs.append("%s: refused (%s)" % (label, str(exc).splitlines()[0]))
+        return
+
+    refuses("bos.completion_bos.chatml", template="chatml")
+    refuses("bos.completion_bos.qwen", template="qwen")
+    accepts("bos.explicit_none", template="chatml", bos=-1)
+    accepts("bos.explicit_marker", template="chatml", bos=1)
+    accepts("bos.minimind3_derives_it", template="minimind3")
+    accepts("bos.no_chat", template="chatml", chat=False)
+    accepts("bos.rwkv", template="chatml", meta={"rwkv": {"arch": 7}})
+    accepts("bos.encdec", template="chatml", meta={"encdec": {"enc_layers": 2}})
+    # A vocabulary with no <|im_start|> has nothing to state: MiniYuanYuan's
+    # flat vocabulary is packed with --chat and no --bos.
+    accepts("bos.no_marker_in_vocab", vocab=["<s>", "</s>", "hello"],
+            template="qwen")
     return (not errs), errs
 
 

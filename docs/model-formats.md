@@ -170,11 +170,14 @@ stay q8.
 ```bash
 # One command per precision, straight from safetensors.  --seq is the KV length
 # recorded in the container; the rope configuration comes from config.json.
+# --bos states what a no-template run (--prompt, --ppl) starts on: a chat
+# container whose vocabulary has <|im_start|> must be given one, because the
+# packer cannot know which the model was trained on.
 for q in i16 q8 q4; do
   python3 engine/tools/mmcf_pack.py --in models/<model> --quant $q --seq 512 \
     --tok models/<model>/<model>.tok \
     --out models/<model>/<model>.$q.mmcf \
-    --name <model> --template chatml --chat \
+    --name <model> --template chatml --chat --bos <id-or--1> --add-bos 0 \
     --chat-template models/<model>/tokenizer_config.json --verify
 done
 

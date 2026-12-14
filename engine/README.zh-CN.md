@@ -245,10 +245,13 @@ CHAT_DUMP=1 ./engine_mm3 --chat --prompt hi --gen 1 --greedy 2>&1 | grep PROMPT
 # 一步到位：打包器直接从 safetensors 量化，不写 .i16/.q8/.q4 中间文件。
 # --quant 选精度，--seq 是 KV 长度；--chat-template 把模型自己的 Jinja 模板
 # 写进容器（metadata key 9），prompt 不再是 C++ 的编译选项。
+# --bos 说明无模板路径（--prompt、--ppl）从哪个 token 开始：词表里有
+# <|im_start|> 的 chat 容器必须显式给出，打包器不会替模型决定
+# “补全从 chat 起始标记开始”还是“补全从裸文本开始”。
 python3 tools/mmcf_pack.py --in ../models/<model> --quant q4 --seq 512 \
   --tok ../models/<model>/<model>.tok \
   --out ../models/<model>/<model>.q4.mmcf \
-  --name <model> --template chatml --chat \
+  --name <model> --template chatml --chat --bos <id-or--1> --add-bos 0 \
   --chat-template ../models/<model>/tokenizer_config.json --verify
 
 # 引擎到底从这个文件里读到了什么？

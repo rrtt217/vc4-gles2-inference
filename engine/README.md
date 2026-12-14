@@ -350,10 +350,14 @@ input to the packer:
 # --chat-template stores the model's own Jinja template (metadata key 9), so the
 # prompt stops being a C++ build option; without it the container falls back to
 # --template's kind.
+# --bos states what a no-template run (--prompt, --ppl) starts on.  A chat
+# container whose vocabulary has <|im_start|> must be given one: the packer
+# refuses to decide between "completion starts on the chat marker" and
+# "completion starts on raw text" on its own.
 python3 tools/mmcf_pack.py --in ../models/<model> --quant q4 --seq 512 \
   --tok ../models/<model>/<model>.tok \
   --out ../models/<model>/<model>.q4.mmcf \
-  --name <model> --template chatml --chat \
+  --name <model> --template chatml --chat --bos <id-or--1> --add-bos 0 \
   --chat-template ../models/<model>/tokenizer_config.json --verify
 
 # what does the engine actually read from it?

@@ -297,6 +297,39 @@ def specials_from(tok_blob, vocab, args, meta=None):
     return bos, eos, stop, pad, unk, im_start
 
 
+def check_completion_bos(args, specials, meta):
+    """A chat container states the token its no-template path starts on.
+
+    `--prompt` and `--ppl` prepend key 8's bos when it is >= 0, and nothing
+    when it is -1, so a chat container that records -1 while its vocabulary has
+    `<|im_start|>` starts a completion run on raw text while the chatml / qwen /
+    minimind3 renderings open on that marker (tinybrainbot opens on `<|user|>`,
+    and a container's own key 9 template opens on whatever it says).  Nothing in
+    the file says so, and the cost is the whole measurement: MiniMind3 q8 read
+    PPL 278.2794 that way against 24.0730 with the marker (2026-12-14, Iris Xe,
+    293 tokens).  Which one the model wants is a property of its training, not
+    of the template -- MNN-Pocket is worse with either candidate (+0.4176 nats
+    with `<|im_start|>`, +0.0959 with `<|endoftext|>`, same tokens) -- so the
+    packer refuses to guess and wants `--bos`.
+    """
+    if not getattr(args, "chat", False) or meta.get("rwkv") or meta.get("encdec"):
+        return
+    bos, _, _, _, _, im_start = specials
+    if im_start < 0 or bos == im_start or getattr(args, "bos", None) is not None:
+        return
+    raise SystemExit(
+        "mmcf_pack: this --chat container would record bos = %d although its\n"
+        "vocabulary has <|im_start|> (id %d), so a no-template run (--prompt,\n"
+        "--ppl) would start on raw text while the chat rendering may start on a\n"
+        "marker.  State what the model was trained on:\n"
+        "  --bos %d --add-bos 0   completion starts on <|im_start|>; chat does not\n"
+        "                         prepend it a second time\n"
+        "  --bos <id> --add-bos 0 completion starts on whatever the model's own\n"
+        "                         template opens with\n"
+        "  --bos -1               completion starts on raw text (what MNN-Pocket\n"
+        "                         measured best)" % (bos, im_start, im_start))
+
+
 # name -> kind byte in metadata key 6.  One table: the packer validates against
 # it, and the engine's fallback path reads the *name* when the kind is unknown,
 # so the two have to agree.
@@ -467,6 +500,7 @@ def build(meta, tensors, tok_blob, args):
             raise SystemExit(
                 "mmcf_pack: --chat container has neither eos nor stop token "
                 "(pass --eos / --stop explicitly)")
+        check_completion_bos(args, specials, meta)
         md += tlv(8, 1, struct.pack("<6i", *specials))
     if tok_blob is not None:
         tensors = tensors + [(T_TOKENIZER, DT_BLOB, len(tok_blob), 1, 0, tok_blob, 0.0)]
