@@ -30,7 +30,7 @@ responsibility, not by line count:
 | `src/shaders/dump_shaders.h/.cpp` | the `--dump-shaders` matrix: every builder's emitted GLSL, digested |
 | `src/gpu/glsl_io.h/.cpp` | runtime GLSL text: `GLSL_DUMP` seeds `<dir>/<key>.glsl`, `GLSL_OVERRIDE` compiles a named program's file (the kernel experiment without a rebuild) |
 | `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes |
-| `src/gpu/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context, the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
+| `src/gpu/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context; `EGL_PLATFORM_DEVICE=1` takes the `EGL_PLATFORM_DEVICE_EXT`/`EGL_NV_device_cuda` device display via `eglQueryDevicesEXT`; the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
 | `src/gpu/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
 | `src/gpu/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
 | `src/gpu/gpu_select.cpp` | **the `x_*` selectors**: builder text to a cached program, and the key policy (causal, rope_none, qbatch, the formats and the row-scale flag all change the text) |

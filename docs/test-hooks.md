@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-196 switches: 34 permanent, 134 probe, 28 retired; 16 legacy spellings are translated.
+197 switches: 34 permanent, 135 probe, 28 retired; 16 legacy spellings are translated.
 
 ### The activation streams
 
@@ -127,6 +127,7 @@ same table with what *this* environment resolved to).
 | `CONV_SKIP` | value | the LFM2 conv layers become identity copies |
 | `CPU_FFN` | value | force the FFN onto the CPU (overrides GPU_LAYER's FFN) |
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
+| `EGL_PLATFORM_DEVICE` | `=1` | use EGL_PLATFORM_DEVICE_EXT from eglQueryDevicesEXT (EGL_EXT_platform_device, an EGL_NV_device_cuda device) instead of Mesa's EGL_PLATFORM_SURFACELESS_MESA display |
 | `GPU_FFN` | value | force the FFN onto the GPU |
 | `LOGITS_R3` | `=1` | the logits pass's third lane: three vocabulary rows a fragment, rows 3t and 3t+1 in the colour texel exactly as the pair family writes them and 3t+2 as (q16 + 32768) * 256 / 16777215 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; a non-I16_2 activation and a per-row scale plane keep the shipped two-row family, and the top-k and argmax reductions fall back to the full read-back because they sample the colour plane; a tile whose row count does not divide by 3 is padded since 2026-12-07 (its phantom rows fetch the last weight texel and are never read); the row-scale plane is refused because a repeated WS fetch inside the matvec loop returns garbage on VC4 from the second tile on (measured, feng q8 2026-12-08), which is why LFM2.5's and BitCPM's --head-dedup heads cannot take the lane; off is the shipped plane |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |

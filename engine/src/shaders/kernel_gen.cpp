@@ -1,5 +1,6 @@
 #include "shaders/kernel_gen.h"
 
+#include "core/switches.h"
 #include "shaders/shaders.h"
 #include "shaders_internal.h"
 
@@ -12,6 +13,17 @@ using std::string;
 using std::to_string;
 
 namespace {
+
+// NVIDIA's ESSL1 compiler has no integer min() overload: min(int,int) there
+// is "implicit cast from int to float" and the shader fails to compile.
+// Keep the shipped text byte-identical on the Mesa targets (the digests
+// gate them); only the EGL device path (EGL_PLATFORM_DEVICE=1) spells the
+// bound as int(min(float(a),float(b))).
+string imin_glsl(const string& a, const string& b) {
+    if (sw_flag("EGL_PLATFORM_DEVICE"))
+        return "int(min(float(" + a + "),float(" + b + ")))";
+    return "min(" + a + "," + b + ")";
+}
 
 // The probe's spelling of a coordinate constant (`%.16g`), so the emitted body
 // and probes/instr_audit_probe's text mode agree byte for byte.  A double here
@@ -389,7 +401,7 @@ struct Emit {
                 break;
             case KFamily::Q8AddPair:
                 out += "float wt0=" + row_coord("r0") + ",wt1=" +
-                       row_coord("min(r1," + to_string(s.rows - 1) + ")") + ";";
+                       row_coord(imin_glsl("r1", to_string(s.rows - 1))) + ";";
                 break;
             case KFamily::Q8PairFused:
                 out += "float wt0=" + row_coord2("r") + ",wt1=" +
@@ -751,7 +763,7 @@ struct Emit {
         const bool lb = lean_body();
         const string w0 = lb ? lean_coord(k, "wt0") : coord(k, "r0");
         const string w1 = lb ? lean_coord(k, "wt1")
-                             : coord(k, "min(r1," + to_string(s.rows - 1) + ")");
+                             : coord(k, imin_glsl("r1", to_string(s.rows - 1)));
         if (!s.inline_decode || s.act != XFormat::I16_2 || s.res != XFormat::I16_2 || s.out != XFormat::I16_2) {
             return "vec4 c0=texture2D(W," + w0 + ");" +
                    "vec4 c1=texture2D(W," + w1 + ");" +
@@ -1693,7 +1705,7 @@ struct Emit {
                 const string rw = to_string((s.rows + 1) / 2);
                 return string("void main(){") + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
-                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
+                       "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";" +
                        (s.wrow ? "vec2 s=wsr2(r0);" : "") +
                        "vec4 bt=texture2D(B,vec2((float(t)+0.5)/float(" + rw +
                        "),0.5));float b0=dA(bt),b1=dB(bt);";
@@ -1714,16 +1726,16 @@ struct Emit {
             case KFamily::Q4FfnMulgate4:
                 return string("void main(){") + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
-                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");";
+                       "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";";
             case KFamily::Q8PairSwiglu:
                 if (s.rows_per_frag == 4)
                     return "void main(){int t=int(gl_FragCoord.x);int r0=4*t;"
-                           "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
-                           "int r2=min(r0+2," + to_string(s.rows - 1) + ");"
-                           "int r3=min(r0+3," + to_string(s.rows - 1) + ");";
+                           "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";"
+                           "int r2=" + imin_glsl("r0+2", to_string(s.rows - 1)) + ";"
+                           "int r3=" + imin_glsl("r0+3", to_string(s.rows - 1)) + ";";
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
-                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");" +
+                       "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";" +
                        (s.wrow ? "vec2 s1=wsr12(r0),s2=wsr22(r0);" : "") +
                        (fold_on() ? "float xsum=0.0;" : "");
             case KFamily::Q8PairFused:
@@ -1751,7 +1763,7 @@ struct Emit {
                 return "void main(){" + batched_y_prologue() + "int r=int(gl_FragCoord.x);";
             case KFamily::Q4PairSwiglu:
                 return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;"
-                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
+                       "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";"
                        "float u0=float(r0),u1=float(r1);";
             case KFamily::Q4AddPair:
                 return "void main(){" + batched_y_prologue() +
@@ -1765,7 +1777,7 @@ struct Emit {
             case KFamily::Q4PairSwiglu4:
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
-                       "int r1=min(r0+1," + to_string(s.rows - 1) + ");"
+                       "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";"
                        "float v0r=(float(r0)+0.5)/float(" + ROWS + "),v1r=(float(r1)+0.5)/float(" +
                        ROWS + ");float itw=1.0/float(" + to_string(s.cols / 4) + ");"
                        "float u1s=65280.0*15.0*ps1,v1s=255.0*15.0*ps1;"
@@ -1784,12 +1796,14 @@ struct Emit {
                 const string TX = to_string(x_texels(s.rows, s.res));
                 if (s.batched_y)
                     return "void main(){" + batched_y_prologue() +
-                           "int t=int(gl_FragCoord.x);int r0=2*t;int r1=min(r0+1," +
-                           to_string(s.rows - 1) + ");" + (s.wrow ? "vec2 sc=wsr2(2*t);" : "") +
+                           "int t=int(gl_FragCoord.x);int r0=2*t;int r1=" +
+                           imin_glsl("r0+1", to_string(s.rows - 1)) + ";" +
+                           (s.wrow ? "vec2 sc=wsr2(2*t);" : "") +
                            "vec4 rc=texture2D(R,vec2((float(t)+0.5)/float(" + TX + "),ay));"
                            "float res0=dA(rc),res1=dB(rc);";
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=min(r0+1," +
-                       to_string(s.rows - 1) + ");" + (s.wrow ? "vec2 sc=wsr2(2*t);" : "") +
+                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=" +
+                       imin_glsl("r0+1", to_string(s.rows - 1)) + ";" +
+                       (s.wrow ? "vec2 sc=wsr2(2*t);" : "") +
                        "float res0=Y1Q(R,r0," + TX + ".0);"
                        "float res1=Y1Q(R,r1," + TX + ".0);";
             }
@@ -2088,7 +2102,7 @@ string emit_pair_swiglu_merged(const KMatvec& s) {
         const string SC11 = s.wrow ? ("sc1.y*" + string(S1)) : string(S1);
         const string SC20 = s.wrow ? ("sc2.x*" + string(S2)) : string(S2);
         const string SC21 = s.wrow ? ("sc2.y*" + string(S2)) : string(S2);
-        return string("int r0=2*") + base + ";int r1=min(r0+1," + rows + "-1);" +
+        return string("int r0=2*") + base + ";int r1=" + imin_glsl("r0+1", rows + "-1") + ";" +
                (s.wrow ? "vec2 sc1=wsr12(2*t),sc2=wsr22(2*t);" : "") +
                "float s10=0.0,s20=0.0,s11=0.0,s21=0.0;"
                "for(int q=0;q<" + COLS4 + ";q++){"
@@ -2152,7 +2166,7 @@ string emit_add_pair_merged(const KMatvec& s) {
         "vec4 c0=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
         "(float(r0)+0.5)/float(" + ROWS + ")));"
         "vec4 c1=texture2D(WA,vec2((float(q)+0.5)/float(" + CH + "),"
-        "(float(min(r1," + to_string(s.rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+        "(float(" + imin_glsl("r1", to_string(s.rows - 1)) + ")+0.5)/float(" + ROWS + ")));"
         "vec4 w0=c0*255.0-128.0,w1=c1*255.0-128.0;"
         "vec4 xa=texture2D(X,vec2((float(2*q)+0.5)/float(" + AXW + "),0.5));"
         "vec4 xb=texture2D(X,vec2((float(2*q+1)+0.5)/float(" + AXW + "),0.5));"
@@ -2164,7 +2178,7 @@ string emit_add_pair_merged(const KMatvec& s) {
         "vec4 d0=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
         "(float(r0)+0.5)/float(" + ROWS + ")));"
         "vec4 d1=texture2D(WB,vec2((float(q)+0.5)/float(" + CH + "),"
-        "(float(min(r1," + to_string(s.rows - 1) + "))+0.5)/float(" + ROWS + ")));"
+        "(float(" + imin_glsl("r1", to_string(s.rows - 1)) + ")+0.5)/float(" + ROWS + ")));"
         "vec4 u0=d0*255.0-128.0,u1=d1*255.0-128.0;"
         "vec4 ya=texture2D(X,vec2((float(2*q+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
         "vec4 yb=texture2D(X,vec2((float(2*q+1+" + CT + ")+0.5)/float(" + AXW + "),0.5));"
@@ -3010,4 +3024,3 @@ int kg_matvec_budget(const KMatvec& s) {
     // A planning number, not a measurement.
     return s.strip * 14 + 6;
 }
-

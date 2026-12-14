@@ -146,6 +146,8 @@ static const SwitchDef kSwitches[] = {
      "clear the target before every draw (a correctness oracle, not a setting)"},
     {"MATVEC_STRIP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Place,
      "override the fragment budget of the matvec draws"},
+    {"EGL_PLATFORM_DEVICE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Place,
+     "use EGL_PLATFORM_DEVICE_EXT from eglQueryDevicesEXT (EGL_EXT_platform_device, an EGL_NV_device_cuda device) instead of Mesa's EGL_PLATFORM_SURFACELESS_MESA display"},
     {"ATTN_FUSE", "", SwKind::Flag, "", SwStatus::Permanent, SwAxis::Att,
      "dense decoder: fold the qk-norm scale into the rotated-Q pass (attention 7 draws -> 6).  On since 2026-12-02: -8.8 ms a token, q8 PPL 270.9168 -> 270.2206; =0 restores the two-draw block"},
     {"FFN_MERGE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,

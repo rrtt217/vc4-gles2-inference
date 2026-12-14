@@ -23,6 +23,9 @@
 #ifndef EGL_OPENGL_ES3_BIT_KHR
 #define EGL_OPENGL_ES3_BIT_KHR 0x00000040
 #endif
+#ifndef EGL_PLATFORM_DEVICE_EXT
+#define EGL_PLATFORM_DEVICE_EXT 0x313F
+#endif
 #include <GLES2/gl2.h>
 
 vector<uint8_t> GPU::read_bytes(Target& t, int w, int h){
@@ -176,6 +179,14 @@ GLint GPU::uloc(GLuint prog, const char* name) {
         return done(loc);
     }
 
+static bool egl_extension_listed(const char* list, const char* name){
+        if (!list || !name) return false;
+        const size_t n = strlen(name);
+        for (const char* p = list; (p = strstr(p, name)); p += n)
+                if ((p == list || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) return true;
+        return false;
+}
+
 void GPU::init_egl(){
         // Q4_SHIFT emits ESSL 3.00 kernels, and Mesa only accepts those when the
         // front end is told the context is ES 3.0.  The overrides change the
@@ -203,9 +214,42 @@ void GPU::init_egl(){
                 setenv("MESA_GLSL_VERSION_OVERRIDE", "300", 0);
         }
         auto get_platform_display = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
-        dpy_ = get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+        dpy_ = EGL_NO_DISPLAY;
+        bool egl_initialized = false;
+        // EGL_PLATFORM_SURFACELESS_MESA is Mesa's platform.  The vendor-neutral
+        // EGL_EXT_platform_device enumerates EGLDevices (eglQueryDevicesEXT);
+        // NVIDIA's headless EGL is reached that way, and its CUDA-capable
+        // device advertises EGL_NV_device_cuda.  EGL_PLATFORM_DEVICE is the
+        // opt-in for this path -- a plain Mesa machine has no such device and
+        // keeps the surfaceless display below.  Colab needs an egl_vendor.d
+        // JSON for libEGL_nvidia.so.0 or glvnd will hide the device.
+        if (sw_flag("EGL_PLATFORM_DEVICE")) {
+                auto query_devices = (PFNEGLQUERYDEVICESEXTPROC)eglGetProcAddress("eglQueryDevicesEXT");
+                auto query_device_string = (PFNEGLQUERYDEVICESTRINGEXTPROC)eglGetProcAddress("eglQueryDeviceStringEXT");
+                EGLint n_dev = 0;
+                if (query_devices && query_device_string &&
+                    query_devices(0, nullptr, &n_dev) && n_dev > 0) {
+                        vector<EGLDeviceEXT> devices((size_t)n_dev);
+                        if (query_devices(n_dev, devices.data(), &n_dev)) {
+                                for (EGLint i = 0; i < n_dev; ++i) {
+                                        const char* dev_ext = query_device_string(devices[(size_t)i], EGL_EXTENSIONS);
+                                        if (!egl_extension_listed(dev_ext, "EGL_NV_device_cuda")) continue;
+                                        EGLDisplay d = get_platform_display(EGL_PLATFORM_DEVICE_EXT, devices[(size_t)i], nullptr);
+                                        if (d == EGL_NO_DISPLAY) continue;
+                                        EGLint major = 0, minor = 0;
+                                        if (eglInitialize(d, &major, &minor)) {
+                                                dpy_ = d;
+                                                egl_initialized = true;
+                                                break;
+                                        }
+                                }
+                        }
+                }
+        }
+        if (dpy_ == EGL_NO_DISPLAY)
+                dpy_ = get_platform_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
         EGLint major = 0, minor = 0;
-        if (!eglInitialize(dpy_, &major, &minor)) { cerr << "eglInitialize failed\n"; exit(1); }
+        if (!egl_initialized && !eglInitialize(dpy_, &major, &minor)) { cerr << "eglInitialize failed\n"; exit(1); }
         eglBindAPI(EGL_OPENGL_ES_API);
         // Ask for an ES 3.0 context first, and fall back to 2.0.
         //
