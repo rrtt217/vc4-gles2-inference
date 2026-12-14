@@ -82,6 +82,18 @@ static bool take_pending_cancel() {
     return true;
 }
 
+// The server speaks bits (`KV_PACK=16`), so this field stays numeric: the
+// packed width, 0 for the one-value-a-texel encodings.  The axis itself is
+// `KV=i24|q8|q16|bf16|f32` since 2026-11-17; KV_PACK is a legacy spelling
+// kRenames understands.  One definition: the startup `ready` event and the
+// `stats` op have to report the same number.
+static long long kv_bits() {
+    const char* kv = sw_str("KV");
+    if (kv && !strcmp(kv, "q16")) return 16LL;
+    if (kv && !strcmp(kv, "q8")) return 8LL;
+    return 0LL;
+}
+
 int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
 
     // Every worker event is a JSON object; common_json decides the spelling
@@ -116,7 +128,14 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         {"template", string(effective_template)},
         {"chat_template", app.chat_tmpl != nullptr},
         {"cma_free_kb", (long long) proc_meminfo_kb("CmaFree:")},
-        {"programs", (long long) app.gpu.program_count()}}));
+        {"programs", (long long) app.gpu.program_count()},
+        // The plan this process runs, reported at startup and not only after a
+        // `load`: a client that has to know whether it is talking to the
+        // protocol it thinks (the eval bridge compares both against the
+        // container's own window and the batteries' KV packing) cannot ask for
+        // a `stats` op over HTTP, and a single-model server never loads.
+        {"seq", app.model.seq},
+        {"kv_pack", (long long) kv_bits()}}));
     string line;
     while (stdin_line(line, -1)) {
         if (g_stop) break;
@@ -137,16 +156,6 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                                           {"idle", true}}));
                 continue;
             }
-            // The server speaks bits (`KV_PACK=16`), so this field stays
-            // numeric: the packed width, 0 for the one-value-a-texel
-            // encodings.  The axis itself is `KV=i24|q8|q16|bf16|f32` since
-            // 2026-11-17; KV_PACK is a legacy spelling kRenames understands.
-            const auto kv_bits = [] {
-                const char* kv = sw_str("KV");
-                if (kv && !strcmp(kv, "q16")) return 16LL;
-                if (kv && !strcmp(kv, "q8")) return 8LL;
-                return 0LL;
-            };
             if (kind == "stats") {
                 // What only the engine can answer: the CMA left on the board
                 // (the number that decides whether another model fits), the
