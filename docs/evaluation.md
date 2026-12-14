@@ -149,7 +149,14 @@ CJK character counting once, so a Chinese character budget is expressible.
 
 Two numbers: **pass rate** over all attempts, and **hard pass** = the fraction
 of cases that passed on every seed.  A case whose good answer needs luck shows
-up as a gap between them.
+up as a gap between them.  Attempts are clustered in cases -- one prompt, several
+seeds -- so the pass rate's interval resamples *cases*, not attempts.  Hard pass
+is a function of the seed count (one more seed can only lower it), so it compares
+only between rows that used the same seeds, which the 2-seed and 3-seed rows in
+the table below do not.  Two runs over the same cases are a paired question:
+`eval_ifeval.py --compare A.attempts.jsonl B.attempts.jsonl` reports the
+difference with a case-level bootstrap interval and an exact sign test on the
+cases that moved.
 
 `--selftest` runs no model: it checks the case file itself -- every
 `good_example` must pass and every `bad_example` must fail -- so a wrong regex

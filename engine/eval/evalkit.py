@@ -106,6 +106,17 @@ def read_ints(path):
     return list(struct.unpack("<%di" % (len(raw) // 4), raw[:len(raw) // 4 * 4]))
 
 
+def percentile(sorted_vals, q):
+    """Linear-interpolated quantile of an already sorted list (0.0 for empty)."""
+    if not sorted_vals:
+        return 0.0
+    idx = (len(sorted_vals) - 1) * q
+    lo = int(idx // 1)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
 def load_jsonl(path, limit=None):
     """The case files: one JSON object per line, blank lines and `//` ignored."""
     import json

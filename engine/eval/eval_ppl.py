@@ -27,6 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from evalkit import percentile  # the one quantile, shared with the other batteries
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 DEFAULT_DATA_DIR = HERE / "data" / "ppl"
@@ -93,16 +95,6 @@ def load_dump(path: Path):
 
 def _has_window(rows):
     return all(len(r) >= 5 and r[3] is not None and r[4] is not None for r in rows)
-
-
-def percentile(sorted_vals, q: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    idx = (len(sorted_vals) - 1) * q
-    lo = int(math.floor(idx))
-    hi = min(lo + 1, len(sorted_vals) - 1)
-    frac = idx - lo
-    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
 def block_bootstrap_ci(deltas, block_size=64, n_boot=1000, seed=42):
