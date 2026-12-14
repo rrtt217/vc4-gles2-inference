@@ -316,6 +316,41 @@ Chance is 0.25.  Reading the table:
   improves on "easy" items, and RWKV-7's is inverted (0.167 / 0.200 / 0.300) --
   at 100 items that is noise, and it is recorded here as noise.
 
+#### The same items, scored as cloze
+
+`--mode cloze` (method above) replaces the letter with each option's own
+likelihood: five engine runs per item, 0 windowed, 0 boundary and 0 errors in
+every row.  `acc_norm` divides by the option's UTF-8 byte length, the column
+lm-evaluation-harness reports for small models; `acc_pmi` (`--pmi`, ten runs per
+item) is not reported here.
+
+| Model | acc_raw | acc_norm | zh raw / norm | en raw / norm |
+|---|---:|---:|---:|---:|
+| MiniMind3 dense q8 (64M) | 0.340 | 0.410 | 0.36 / 0.42 | 0.32 / 0.40 |
+| MiniMind3-MoE q8 (198M-A64M) | 0.420 | 0.460 | 0.42 / 0.50 | 0.42 / 0.42 |
+| LFM2.5-230M QAD q4 | 0.470 | 0.550 | 0.36 / 0.38 | 0.58 / 0.72 |
+| RWKV-7 0.1B q8r | 0.460 | 0.540 | 0.40 / 0.46 | 0.52 / 0.62 |
+| MNN-Pocket qat | 0.420 | 0.460 | 0.32 / 0.34 | 0.52 / 0.58 |
+| BitCPM-CANN t3 | **0.660** | **0.730** | 0.68 / 0.72 | 0.64 / 0.74 |
+
+Reading it against the letter table:
+
+* **The two batteries disagree about which models know things, and that is the
+  measurement**: RWKV-7 goes from 0.210 under letters to 0.460 / 0.540 here, the
+  MiniMind pair from 0.220 / 0.260 to 0.340 / 0.410 and 0.420 / 0.460.  Their
+  knowledge is there and the letter binding is what the letter table loses.  A
+  model with a good `fmt` gains least: LFM2.5 0.430 -> 0.470 / 0.550.
+* **Pocket is the counter-example in the other direction**: 0.420 / 0.460
+  against 0.500 under letters, so its option likelihoods are *worse* than its
+  letter choice, and byte-length normalisation does not fix it.  Cloze is a
+  binding probe, not a better battery.
+* **The language axis is not the letter table's**: LFM2.5 (0.58 / 0.72 English
+  against 0.36 / 0.38 Chinese) and pocket (0.52 / 0.58 against 0.32 / 0.34) are
+  far stronger in English here, while their letter rows read 0.34 / 0.52 and
+  0.50 / 0.50.  BitCPM is balanced in both batteries (0.68 / 0.72 against
+  0.64 / 0.74), and it is the row to trust most: the one model that reads the
+  options the same way the letter table does.
+
 Per-item probabilities are in `<out>/<model>.items.jsonl`, and the per-model JSON
 summary carries the per-category, per-language and per-difficulty splits.
 
@@ -459,13 +494,14 @@ summaries.
 * **The letter battery measures binding as much as knowledge.**  `acc` is the
   argmax over four letter logits after a zero-shot prompt, so a model that
   cannot map option rows to letters scores at chance however much it knows.
-  Measured with this tree's own battery on RWKV-7 0.1B q8r over all 100 items
-  (Iris Xe, 2026-12-14): the letter protocol reads acc 0.210 with fmt 0.990
-  against a null of 0.249 ± 0.042, and `--mode cloze` reads acc_raw 0.460 /
-  acc_norm 0.540 on the same items.  The gap is binding, not knowledge, and the
-  letter columns stay the format test they were built as.  Cloze is not a
-  general win: on MiniMind3 q8's first 20 English items it read 0.150 / 0.250
-  against the letter protocol's 0.300, which 20 items cannot resolve either way.
+  Measured with this tree's own battery over all 100 items (Iris Xe, 2026-12-14):
+  RWKV-7 q8r reads 0.210 with `fmt` 0.990 against a null of 0.249 ± 0.042 and
+  0.460 / 0.540 under `--mode cloze`, the MiniMind pair goes 0.220 / 0.260 to
+  0.340 / 0.420 (0.410 / 0.460 normalised).  The gap is binding, not knowledge,
+  and the letter columns stay the format test they were built as.  Cloze is not
+  a general win in either direction: pocket reads 0.420 / 0.460 against its
+  letter 0.500, so a model that binds well loses by having its options scored
+  instead of its letter.
 * **The calibration baseline carries the option slots.**  It used to be the
   instruction and the answer marker alone, which measures the prior of a model
   that was never shown options; the four lettered slots are filled with one
