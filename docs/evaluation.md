@@ -54,7 +54,12 @@ engine's own fidelity against a float32 forward is in
 
 Two things are common to every row and are not repeated per table: one engine
 run per item with the prompt prefilled, and the reply scored exactly as it comes
-out -- no fence stripping, no case folding.
+out -- no fence stripping, no case folding.  Every run also writes what produced
+it next to its rows -- the binary's and the container's SHA-256, the environment
+and the protocol knobs -- and `--resume` refuses to reuse rows whose record
+differs: a resumed battery reuses rows it did not measure, so a resume that
+silently mixed two containers or two protocols would produce a number that
+describes neither.
 
 **Per-model overrides**, and there are only four:
 

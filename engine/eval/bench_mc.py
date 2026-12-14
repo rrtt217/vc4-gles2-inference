@@ -57,7 +57,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from evalkit import Engine, container_seq, read_floats, read_ints  # the one engine client
+from evalkit import (Engine, container_seq, guard_resume, provenance, read_floats,
+                     read_ints)  # the one engine client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LETTERS = "ABCD"
@@ -349,6 +350,13 @@ def run_cloze(args, models, items, env):
                   "item cannot be detected" % name)
         eng = Engine(args.engine, path, env, None, {"greedy": 1})
         out_path = os.path.join(args.out, name + ".cloze.items.jsonl")
+        prov = provenance(args.engine, path, env, {
+            "mode": "cloze",
+            "pmi": bool(args.pmi),
+            "data": [os.path.basename(d) for d in args.data],
+        })
+        guard_resume(os.path.join(args.out, name + ".cloze.provenance.json"),
+                     prov, name, args.resume and os.path.exists(out_path))
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
         f = open(out_path, "a" if done else "w", encoding="utf-8")
@@ -369,6 +377,7 @@ def run_cloze(args, models, items, env):
                        ok / len(rows), row.get("ms", 0)), flush=True)
         f.close()
         s = summarize_cloze(name, rows)
+        s["provenance"] = prov
         with open(os.path.join(args.out, name + ".cloze.summary.json"), "w") as fh:
             json.dump(s, fh, ensure_ascii=False, indent=1)
         summaries.append(s)
@@ -875,6 +884,16 @@ def main(argv=None):
                 base[lang] = [lg[letter_ids[L]] for L in LETTERS]
         suffix = (".shots%d" % args.shots) if args.shots else ""
         out_path = os.path.join(args.out, name + suffix + ".items.jsonl")
+        prov = provenance(args.engine, path, env, {
+            "mode": "mcf",
+            "shots": args.shots,
+            "system": None if args.completion else args.system,
+            "completion": bool(args.completion),
+            "calibrate": not args.no_calibrate,
+            "data": [os.path.basename(d) for d in args.data],
+        })
+        guard_resume(os.path.join(args.out, name + suffix + ".provenance.json"),
+                     prov, name, args.resume and os.path.exists(out_path))
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
         f = open(out_path, "a" if done else "w", encoding="utf-8")
@@ -895,6 +914,7 @@ def main(argv=None):
         f.close()
         s = summarize(name, rows)
         s["shots"] = args.shots
+        s["provenance"] = prov
         seq = container_seq(path)
         if seq:
             s["over_window"] = sum(1 for r in rows

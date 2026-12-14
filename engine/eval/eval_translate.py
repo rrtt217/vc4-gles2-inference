@@ -64,7 +64,8 @@ import subprocess
 from worker_engine import WorkerEngine
 import sys
 import time
-from evalkit import Engine, load_jsonl, is_rwkv_container, RWKV_SAMPLING  # the one engine client and JSONL loader
+from evalkit import (Engine, guard_resume, load_jsonl, is_rwkv_container,
+                     provenance, RWKV_SAMPLING)  # the one engine client and JSONL loader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NL = chr(10)
@@ -319,6 +320,18 @@ def main(argv=None):
         else:
             eng = Engine(args.engine, path, env, args.system, sampling)
         out_path = os.path.join(args.out, name + ".items.jsonl")
+        prov = provenance(args.engine, path, env, {
+            "battery": "translate",
+            "preset": args.preset,
+            "sampling": {k: sampling[k] for k in sorted(sampling)},
+            "gen": args.gen,
+            "seed": args.seed,
+            "system": args.system,
+            "reuse_worker": bool(args.reuse_worker),
+            "data": os.path.basename(args.data),
+        })
+        guard_resume(os.path.join(args.out, name + ".provenance.json"), prov, name,
+                     args.resume and os.path.exists(out_path))
         done = {}
         if args.resume and os.path.exists(out_path):
             with open(out_path, "r", encoding="utf-8") as f:
@@ -349,6 +362,7 @@ def main(argv=None):
                        "OK" if row.get("chrf", 0) > 0 else "  "), flush=True)
         fh.close()
         s = summarize(name, rows)
+        s["provenance"] = prov
         with open(os.path.join(args.out, name + ".summary.json"), "w") as fh2:
             json.dump(s, fh2, ensure_ascii=False, indent=1)
         summaries.append(s)

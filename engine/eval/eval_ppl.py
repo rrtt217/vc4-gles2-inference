@@ -27,7 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from evalkit import percentile  # the one quantile, shared with the other batteries
+from evalkit import (percentile, provenance,
+                     provenance_diff)  # the one quantile and the one provenance record
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -364,11 +365,25 @@ def format_compare(label_a: str, label_b: str, st: dict) -> str:
     return "\n".join(lines)
 
 
-def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, env_extra: dict):
+def resolve_env(env_extra):
+    """The values a run will use for the keys this battery controls.
+
+    Precedence is the run's own: an explicit `--env` wins, then a value inherited
+    from the caller's shell, then the battery default.  The provenance record and
+    the run have to resolve it the same way, or a resume check compares two
+    different environments and refuses a resume that is in fact the same run.
+    """
+    out = {}
+    for key, default in (("GPU_LAYER", "1"), ("KV", "q16")):
+        out[key] = os.environ.get(key, default)
+    out.update(env_extra)
+    return out
+
+
+def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, env_extra: dict,
+            prov=None):
     env = os.environ.copy()
-    env.setdefault("GPU_LAYER", "1")
-    env.setdefault("KV", "q16")
-    env.update(env_extra)
+    env.update(resolve_env(env_extra))
     env["MODEL"] = model_path
     env["PPL_DUMP"] = str(dump_path)
     t0 = time.monotonic()
@@ -392,6 +407,8 @@ def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, en
     res["model"] = model_path
     res["split"] = split_path.name
     res["dump"] = str(dump_path)
+    if prov is not None:
+        res["provenance"] = prov
     return res
 
 
@@ -469,13 +486,30 @@ def main():
     for lbl, mpath in models:
         env_m = dict(global_env)
         env_m.update(per_model_env.get(lbl, {}))
+        # One hash of the container and the binary per model, not per split.
+        prov_m = provenance(str(args.engine), mpath, resolve_env(env_m),
+                             {"battery": "ppl"})
         for sp in splits:
             sname = sp["name"]
             spath = args.data_dir / sp["file"]
             jpath = args.out / f"{lbl}.{sname}.json"
             dpath = args.out / f"{lbl}.{sname}.dump"
+            prov = json.loads(json.dumps(prov_m))
+            prov["protocol"]["split"] = sname
             if args.resume and jpath.is_file() and dpath.is_file():
                 cached = json.loads(jpath.read_text(encoding="utf-8"))
+                old = cached.get("provenance")
+                if old is None:
+                    raise SystemExit(
+                        f"refusing to resume {lbl}/{sname}: {jpath} has no provenance "
+                        "record (written before this check existed); drop --resume "
+                        "or use another --out")
+                diffs = provenance_diff(old, prov)
+                if diffs:
+                    raise SystemExit(
+                        f"refusing to resume {lbl}/{sname}: the run that wrote "
+                        f"{jpath} differs ({'; '.join(diffs[:4])}).  A resume has to "
+                        "be the same measurement; drop --resume or use another --out.")
                 results[(lbl, sname)] = cached
                 print(
                     f"[cached] {lbl:20s} {sname:10s} PPL={cached['ppl']:9.4f} "
@@ -484,7 +518,7 @@ def main():
                 )
                 continue
             print(f"[run]    {lbl:20s} {sname:10s} ...", end=" ", flush=True)
-            res = run_one(args.engine, mpath, spath, dpath, env_m)
+            res = run_one(args.engine, mpath, spath, dpath, env_m, prov)
             jpath.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
             results[(lbl, sname)] = res
             print(
@@ -516,7 +550,9 @@ def main():
         wnll = tot_nll / tot_tok
         wppl = math.exp(wnll)
         print(f"{lbl:22s} {tot_tok:7d} {wnll:8.4f} {wppl:10.4f} | " + " | ".join(cells))
-        summary["models"][lbl] = {"tokens": tot_tok, "weighted_nll": wnll, "weighted_ppl": wppl, "splits": per_sp}
+        summary["models"][lbl] = {"tokens": tot_tok, "weighted_nll": wnll,
+                                   "weighted_ppl": wppl, "splits": per_sp,
+                                   "provenance": prov_m}
 
     if len(models) >= 2:
         base_lbl = models[0][0]

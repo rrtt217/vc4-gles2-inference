@@ -143,6 +143,86 @@ def percentile(sorted_vals, q):
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def provenance(binary, model, env, protocol=None):
+    """What produced a run: enough to tell two runs apart.
+
+    A resumed battery reuses rows it did not measure, so a resume that silently
+    mixes two containers, two binaries or two protocols produces a number that
+    describes neither.  The identity of the binary and the container, and the
+    environment and protocol knobs that move the answer, are the minimum that
+    makes a resume checkable -- and they are also what a reader needs before
+    quoting a JSON in a document.
+    """
+    out = {
+        "engine": {"path": os.path.abspath(binary)},
+        "model": {"path": os.path.abspath(model)},
+        "env": {k: env[k] for k in sorted(env)},
+        "protocol": dict(protocol or {}),
+    }
+    for key, path in (("engine", binary), ("model", model)):
+        try:
+            out[key]["sha256"] = file_sha256(path)
+            out[key]["bytes"] = os.path.getsize(path)
+        except OSError as e:
+            out[key]["sha256"] = "unreadable: %s" % e
+    return out
+
+
+def provenance_diff(old, new):
+    """The sub-keys whose value differs, as "key.sub: old -> new" strings."""
+    diffs = []
+    for key in sorted(set(old) | set(new)):
+        a, b = old.get(key), new.get(key)
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            if a != b:
+                diffs.append("%s: %r -> %r" % (key, a, b))
+            continue
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) != b.get(k):
+                diffs.append("%s.%s: %r -> %r" % (key, k, a.get(k), b.get(k)))
+    return diffs
+
+
+def guard_resume(side, prov, what, check):
+    """Record this run's provenance next to its rows, and refuse a stale resume.
+
+    `check` is the caller saying "there are rows on disk I am about to reuse".
+    With no sidecar those rows were written before this record existed and
+    cannot be checked, so the resume is refused rather than assumed; without
+    `check` the rows are about to be rewritten and the sidecar is replaced.
+    """
+    import json
+    if check:
+        if not os.path.exists(side):
+            raise SystemExit("refusing to resume %s: its rows have no provenance "
+                             "record (written before this check existed); drop "
+                             "--resume or use another --out" % what)
+        try:
+            with open(side, "r", encoding="utf-8") as f:
+                old = json.load(f)
+        except ValueError:
+            raise SystemExit("refusing to resume %s: %s is not readable JSON"
+                             % (what, side))
+        diffs = provenance_diff(old, prov)
+        if diffs:
+            raise SystemExit("refusing to resume %s: the run that wrote these rows "
+                             "differs (%s).  A resume has to be the same "
+                             "measurement; drop --resume or use another --out."
+                             % (what, "; ".join(diffs[:4])))
+    with open(side, "w", encoding="utf-8") as f:
+        json.dump(prov, f, ensure_ascii=False, indent=1, sort_keys=True)
+    return side
+
+
 def load_jsonl(path, limit=None):
     """The case files: one JSON object per line, blank lines and `//` ignored."""
     import json

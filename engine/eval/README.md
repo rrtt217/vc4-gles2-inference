@@ -6,8 +6,14 @@ when a model or a quantisation changes, and their numbers go to
 `docs/evaluation.md`.
 
 `evalkit.py` is the shared half (one engine process per call, `--chat`/`--gen 0`
-with `LOGITS_OUT`, the sampling table, the case loader); a battery that carries
-its own copy of that is the bug this file exists to prevent.
+with `LOGITS_OUT`, the sampling table, the case loader, the provenance record);
+a battery that carries its own copy of that is the bug this file exists to
+prevent.
+
+Every battery writes `<model>.provenance.json` next to its rows -- the binary's
+and the container's SHA-256, the environment and the protocol knobs -- and
+refuses a `--resume` whose record differs, because a resume reuses rows it did
+not measure.
 
 | File | Answers | Needs | Wired into |
 |---|---|---|---|
