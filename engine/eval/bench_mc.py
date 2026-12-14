@@ -382,10 +382,103 @@ def selftest(paths):
     if s.get("top1_not_letter") != {999: 1}:
         bad.append("summarize does not aggregate the non-letter argmax ids")
 
+    # The paired instrument.  20 items where only B is right and none the other
+    # way is a real difference; 12 against 10 is +0.020 and nothing.
+    ids = ["i%03d" % i for i in range(100)]
+    ra = [{"id": i, "correct": k < 80} for k, i in enumerate(ids)]
+    rb = [{"id": i, "correct": True} for i in ids]
+    n, x, y, d, b_, c_, p, lo, hi = paired_delta(ra, rb, "correct")
+    if (n, b_, c_, round(d, 6)) != (100, 20, 0, 0.2) or p > 1e-4:
+        bad.append("paired_delta on 20/0 discordant pairs is wrong: "
+                   "b=%d c=%d d=%.3f p=%.6f" % (b_, c_, d, p))
+    # 50 shared right, 12 only B right, 10 only A right: +0.020, not significant.
+    ra = [{"id": i, "correct": (k < 50) or (62 <= k < 72)} for k, i in enumerate(ids)]
+    rb = [{"id": i, "correct": (k < 50) or (50 <= k < 62)} for k, i in enumerate(ids)]
+    n, x, y, d, b_, c_, p, lo, hi = paired_delta(ra, rb, "correct")
+    if (b_, c_) != (12, 10) or abs(d - 0.02) > 1e-9 or p < 0.5:
+        bad.append("paired_delta on a balanced 12/10 split is wrong: "
+                   "b=%d c=%d d=%.3f p=%.3f" % (b_, c_, d, p))
+    if mcnemar_exact(0, 0) != 1.0:
+        bad.append("an empty discordant set is not p=1.0")
+
     for line in bad:
         print("FAIL  %s" % line)
     print("selftest: %d items in %d file(s), %d problems" % (n_items, len(paths), len(bad)))
     return 1 if bad else 0
+
+
+def mcnemar_exact(b, c):
+    """Two-sided exact McNemar p-value from the two discordant counts."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(b, c) + 1)) / (2.0 ** n)
+    return min(1.0, 2.0 * tail)
+
+
+def paired_delta(rows_a, rows_b, key):
+    """(n, rate_a, rate_b, delta, b, c, p, ci_lo, ci_hi) over the same items.
+
+    `b` is "A wrong, B right" and `c` the reverse, so the difference is
+    (b - c) / n and the exact McNemar test on (b, c) is the paired instrument:
+    two containers answering the *same* 100 questions are not two independent
+    samples, and the unpaired standard error the tables quote is the wrong one
+    for that comparison.
+    """
+    n = len(rows_a)
+    ra = sum(1 for r in rows_a if r[key]) / n
+    rb = sum(1 for r in rows_b if r[key]) / n
+    b = sum(1 for x, y in zip(rows_a, rows_b) if not x[key] and y[key])
+    c = sum(1 for x, y in zip(rows_a, rows_b) if x[key] and not y[key])
+    delta = (b - c) / n
+    var = (b + c - (b - c) ** 2 / n) / (n * n)
+    half = 1.96 * math.sqrt(max(0.0, var))
+    return n, ra, rb, delta, b, c, mcnemar_exact(b, c), delta - half, delta + half
+
+
+def compare_items(path_a, path_b, label_a=None, label_b=None):
+    """Two `<model>.items.jsonl` files over the same items, judged pairwise."""
+    a, b = load_done(path_a), load_done(path_b)
+    label_a = label_a or os.path.basename(path_a).replace(".items.jsonl", "")
+    label_b = label_b or os.path.basename(path_b).replace(".items.jsonl", "")
+    only_a = sorted(set(a) - set(b))
+    only_b = sorted(set(b) - set(a))
+    if only_a or only_b:
+        print("FAIL  the two runs do not cover the same items: %d only in %s "
+              "(%s), %d only in %s (%s)" % (
+                  len(only_a), label_a, ", ".join(only_a[:3]),
+                  len(only_b), label_b, ", ".join(only_b[:3])))
+        return 1
+    ids = list(a)
+    moved = [i for i in ids if a[i]["gold"] != b[i]["gold"]]
+    if moved:
+        print("FAIL  the two runs disagree on the gold answer of %d items (%s): "
+              "they are not the same case file" % (len(moved), ", ".join(moved[:3])))
+        return 1
+    ra = [a[i] for i in ids]
+    rb = [b[i] for i in ids]
+    print("== %s vs %s: %d shared items" % (label_b, label_a, len(ids)))
+    for key, name in (("correct", "acc"), ("correct_cal", "acc_cal")):
+        if not all(key in r for r in ra + rb):
+            continue
+        n, x, y, d, b_, c_, p, lo, hi = paired_delta(ra, rb, key)
+        print("  %-8s %s %.3f  %s %.3f  delta %+.3f  (only %s right %d, only %s "
+              "right %d)  McNemar p=%.3f  95%% CI [%+.3f, %+.3f]" % (
+                  name, label_a, x, label_b, y, d, label_b, b_, label_a, c_,
+                  p, lo, hi))
+        if b_ + c_ < 25:
+            print("           (%d discordant pairs: the interval is a Wald "
+                  "approximation, read the exact p)" % (b_ + c_))
+    disc = [i for i in ids if a[i]["correct"] != b[i]["correct"]]
+    if disc:
+        print("  %d discordant items (showing %d):" % (len(disc), min(20, len(disc))))
+        for i in disc[:20]:
+            print("    %-8s gold=%s  %s=%s  %s=%s  top1 %s=%s %s=%s" % (
+                i, a[i]["gold"], label_a, a[i]["pred"], label_b, b[i]["pred"],
+                label_a, a[i].get("top1_id", "?"), label_b, b[i].get("top1_id", "?")))
+    else:
+        print("  no discordant item: the two runs agree on every answer")
+    return 0
 
 
 def main(argv=None):
@@ -413,8 +506,16 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="check the case files and the scorer (no engine, no model)")
+    ap.add_argument("--compare", nargs=2, metavar=("A.items.jsonl", "B.items.jsonl"),
+                    help="judge two runs over the same items pairwise (McNemar), "
+                         "no engine and no model")
+    ap.add_argument("--label-a", default=None)
+    ap.add_argument("--label-b", default=None)
     args = ap.parse_args(argv)
 
+    if args.compare:
+        return compare_items(args.compare[0], args.compare[1],
+                             args.label_a, args.label_b)
     if not args.data:
         args.data = DEFAULT_DATA
     if args.selftest:

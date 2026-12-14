@@ -455,7 +455,11 @@ summaries.
 * **100 items is a coarse instrument.**  With 100 questions the standard error
   of an accuracy near 0.25 is about 0.043, so differences under ~0.09 between
   two models are not resolved.  Read the per-category columns as leads and the
-  totals as ±0.05.
+  totals as ±0.05.  Two runs over the *same* items are a different question, and
+  `bench_mc.py --compare A.items.jsonl B.items.jsonl` answers it with the paired
+  McNemar test on the discordant answers, which is what a container A/B on these
+  100 items should be judged with -- the unpaired standard error above is the
+  wrong instrument for it.
 * **Chance is 0.25, and the letter prior is real.**  The 64M model answers "C"
   65 times out of 100, the MoE "A" 94 times, pocket "A" 57 times; against
   balanced gold those constants alone score ~0.25.  `acc_cal` subtracts the
