@@ -484,6 +484,15 @@ Reading it:
   untuned 230M base, and 0.675 for the vendor GGUF through llama.cpp.  Build
   steps and packing traps in
   [lfm2.5-230m.md](lfm2.5-230m.md#a-translation-fine-tune-of-the-same-architecture-lfm2-350m-enjp-mt).
+* **The loss is not boilerplate.**  Keeping only the first line -- or the first
+  sentence after an instruction preamble -- and rescoring moves chrF by -0.013
+  to +0.001 across the six rows, and the reference appears verbatim inside the
+  output in 0 to 3 of 30.  A preamble ("翻译成中文：", "Here is the translation
+  of...") is present in 0-9 of 30 outputs, so it is worth a few items, not the
+  gap: what the weak rows get wrong is the translation itself.  That is also why
+  a few-shot prompt can only be expected to move the rows that *copy the
+  source* (11 / 7 / 16 of 30 for MiniMind3, the MoE and RWKV-7) rather than the
+  ones that translate badly.
 
 The raw per-attempt replies (ifeval), per-item probabilities (multiple choice)
 and hypotheses (translation) are in each run's `--out` directory next to the
