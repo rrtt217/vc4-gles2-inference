@@ -104,7 +104,10 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             for (float v : lg) se += exp((double)v - mx);
             double logp = ((double)lg[tokens[t]] - mx) - log(se);
             nll += -logp;
-            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, tokens[t], -logp);
+            // One continuous pass, so the window-local position *is* the
+            // document position here (window 0, no reset).
+            if (FILE* pf = ppl_dump.get())
+                fprintf(pf, "%ld %d %.6f 0 %ld\n", t, tokens[t], -logp, j);
             ++cnt;
             g_progress.set((size_t)cnt);
         }
@@ -192,7 +195,15 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             // PPL_DUMP=path writes one line per scored token.  The mean is
             // not enough to see what a gap is made of: a handful of
             // catastrophic positions and a uniform 2% error both raise PPL.
-            if (FILE* pf = ppl_dump.get()) fprintf(pf, "%ld %d %.6f\n", t, target, -logp);
+            // The last two columns are the window index and the position inside
+            // it, which is the context length the model actually had.  `t` is
+            // the document index and keeps counting across windows whose
+            // session was rebuilt, so only the window-local column is a
+            // position the model saw -- and two runs with a different span or
+            // stride score the same tokens at different context lengths, which
+            // the dump can now say instead of leaving to the reader.
+            if (FILE* pf = ppl_dump.get())
+                fprintf(pf, "%ld %d %.6f %d %ld\n", t, target, -logp, windows, j);
             ++cnt;
             next = t + 1;
         }

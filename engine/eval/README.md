@@ -6,16 +6,23 @@ when a model or a quantisation changes, and their numbers go to
 `docs/evaluation.md`.
 
 `evalkit.py` is the shared half (one engine process per call, `--chat`/`--gen 0`
-with `LOGITS_OUT`, the sampling table, the case loader); a battery that carries
-its own copy of that is the bug this file exists to prevent.
+with `LOGITS_OUT`, the sampling table, the case loader, the provenance record);
+a battery that carries its own copy of that is the bug this file exists to
+prevent.
+
+Every battery writes `<model>.provenance.json` next to its rows -- the binary's
+and the container's SHA-256, the environment and the protocol knobs -- and
+refuses a `--resume` whose record differs, because a resume reuses rows it did
+not measure.
 
 | File | Answers | Needs | Wired into |
 |---|---|---|---|
 | `evalkit.py` | the shared client and case loader | engine + container | imported by the three batteries |
-| `bench_mc.py` | letter-logit accuracy, calibrated accuracy and format compliance | engine + container | manual |
-| `eval_ifeval.py` | does the reply obey the instruction (`--selftest` checks the case file) | engine + container | manual, `--selftest` in CI |
-| `eval_translate.py` | does it translate, or talk about translating (chrF, script leakage) | engine + container | manual |
-| `eval_ppl.py` | stratified long-text PPL and paired `PPL_DUMP` statistics (`--selftest` checks manifest & math) | engine + container | manual |
+| `bench_mc.py` | letter-logit accuracy, calibrated accuracy (with its own shuffled-gold null) and format compliance, each option's own likelihood with `--mode cloze`, few-shot with `--shots` (`--selftest` checks the case files and the scorer; `--compare` judges two runs pairwise) | engine + container | manual, `--selftest` in `make check` |
+| `eval_ifeval.py` | does the reply obey the instruction (`--selftest` checks the case file and the rates; `--compare` judges two runs pairwise) | engine + container | manual, `--selftest` in `make check` |
+| `eval_translate.py` | does it translate, or talk about translating (chrF, the usable / half-right / copies-source counts, script leakage); `--selftest` checks the metric and the case file | engine + container | manual, `--selftest` in `make check` |
+| `eval_ppl.py` | stratified long-text PPL and paired `PPL_DUMP` statistics (`--selftest` checks manifest & math) | engine + container | manual, `--selftest` in `make check` |
 | `worker_engine.py` | one engine process for a whole battery (a Pi Zero start is ~15 s) | engine + container | imported by the batteries |
 | `data/ifeval.jsonl`, `data/mc_*.jsonl`, `data/translate.jsonl` | the cases | — | read by the batteries |
 | `data/ppl/manifest.json`, `data/ppl/zh_prose.txt`, `data/ppl/en_prose.txt`, `data/ppl/code_tech.txt`, `data/ppl/long_doc.txt` | stratified long-text PPL splits (zh/en prose, repo code, unbroken long doc) | — | read by `eval_ppl.py` |
+| `data/protocol.json` | the per-container protocol the batteries apply (completion mode, presets, seeds, the env a container needs) | — | read by every battery; `--no-protocol` ignores it |

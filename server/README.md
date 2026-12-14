@@ -470,18 +470,28 @@ being a coin flip.
 ```bash
 python3 server/selftest.py            # routing, SSE and sampling; no engine needed
 python3 server/eval_suite.py --base http://127.0.0.1:8000 --out eval.json
+python3 server/eval_suite.py --base http://127.0.0.1:8000 --ifeval \
+  --container models/minimind3/minimind3.q8.mmcf                      # + instruction cases
 python3 server/build_prefix_cache.py build  --tools system_status --out server/pfx.kv
 python3 server/build_prefix_cache.py verify --tools system_status --cache server/pfx.kv
 ```
 
 `selftest.py` substitutes a stub worker, so it checks routing, validation and
-SSE framing in ~1 s without a GPU.  `eval_suite.py` runs a fixed case set
-(identity, arithmetic, tool routing, multi-turn, long prompt, streaming,
-malformed body) against a live server and writes JSON for diffing.  The
-engine writes a sidecar `.json` next to the cache (container size and mtime, the
-shape, `seq`, KV packing, prompt and tool hashes, token count); the builder only
-triggers the build and then `verify` refuses a cache whose sidecar no longer
-matches.
+SSE framing in ~1 s without a GPU.  `eval_suite.py` scores the **HTTP surface**
+of a live server — the deterministic routes, tool routing, multi-turn plumbing,
+a long prompt, SSE framing and a malformed body — and writes JSON for diffing.
+Model quality is not its job: `--ifeval` runs the shipped instruction cases
+(`engine/eval/data/ifeval.jsonl`) over HTTP and scores them with `engine/eval`'s
+own checks, presets, protocol manifest and summary, so the server path and the
+per-process batteries are judged by one vocabulary; it needs the checkout, it
+needs `--container PATH` (a server model id is not a path) and it is slow on the
+board.  It writes its attempts in the battery's format, so
+`eval_ifeval.py --compare` judges the two paths against each other.  The two
+verdicts are printed separately, because a failed instruction case is a model
+result and not a broken route, but the exit code still counts every case.  The engine writes a sidecar `.json` next to the cache
+(container size and mtime, the shape, `seq`, KV packing, prompt and tool hashes,
+token count); the builder only triggers the build and then `verify` refuses a
+cache whose sidecar no longer matches.
 
 Three more files in this directory have no other home:
 
@@ -493,9 +503,12 @@ Three more files in this directory have no other home:
   `现在几点了？`, greedy, 16 tokens) and records `wall=` next to the reply.  Run it
   against a server started *without* `--prefix-cache` and compare with the warm
   arm.
-- **`eval_baseline.json`** — a recorded `eval_suite.py` run against
+- **`eval_baseline.json`** — a recorded `eval_suite.py` run on the board against
   `http://127.0.0.1:8014`: 15/15 passed, `cma_free_kb` 72956 → 63272, with each
-  case's detail and seconds.  It is the diff target for a fresh `eval.json`.
+  case's detail and seconds.  It is the diff target for a fresh `eval.json`;
+  `--baseline` matches cases by name, so the two model-impression cases it
+  recorded (identity, arithmetic) drop out of the comparison now that the suite
+  has 13 surface cases.  Its seconds are the board's.
 
 ## Limitations
 

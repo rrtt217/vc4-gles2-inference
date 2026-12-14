@@ -23,8 +23,12 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+from evalkit import (load_protocol, percentile, protocol_for, provenance,
+                     provenance_diff)  # the one quantile and the one provenance record
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -67,27 +71,31 @@ def parse_ppl_line(stdout: str):
 
 
 def load_dump(path: Path):
-    """Load PPL_DUMP file -> list of (pos, token_id, nll)."""
+    """Load a PPL_DUMP file -> list of (pos, token_id, nll, window, window_pos).
+
+    The last two columns are what a current binary writes: the window index and
+    the position inside it, which is the context length the model had.  A
+    3-column dump from an older binary is still read, with both as None, and the
+    buckets then fall back to the document position.
+    """
     rows = []
     with open(path, "r", encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
             parts = line.split()
             if not parts:
                 continue
-            if len(parts) != 3:
-                raise ValueError(f"{path}:{lineno}: expected 3 columns, got {len(parts)}")
-            rows.append((int(parts[0]), int(parts[1]), float(parts[2])))
+            if len(parts) == 3:
+                rows.append((int(parts[0]), int(parts[1]), float(parts[2]), None, None))
+            elif len(parts) == 5:
+                rows.append((int(parts[0]), int(parts[1]), float(parts[2]),
+                             int(parts[3]), int(parts[4])))
+            else:
+                raise ValueError(f"{path}:{lineno}: expected 3 or 5 columns, got {len(parts)}")
     return rows
 
 
-def percentile(sorted_vals, q: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    idx = (len(sorted_vals) - 1) * q
-    lo = int(math.floor(idx))
-    hi = min(lo + 1, len(sorted_vals) - 1)
-    frac = idx - lo
-    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+def _has_window(rows):
+    return all(len(r) >= 5 and r[3] is not None and r[4] is not None for r in rows)
 
 
 def block_bootstrap_ci(deltas, block_size=64, n_boot=1000, seed=42):
@@ -120,8 +128,13 @@ def block_bootstrap_ci(deltas, block_size=64, n_boot=1000, seed=42):
     return (percentile(means, 0.025), percentile(means, 0.975))
 
 
-def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42):
-    """Compute paired token-level comparison between two PPL_DUMP sequences."""
+def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42, aggregate=False):
+    """Compute paired token-level comparison between two PPL_DUMP sequences.
+
+    `aggregate=True` is the pooled call across splits: the mean and the CI pool
+    fine, but a bucket axis that restarts per split (the document position) must
+    not be pooled, so it is dropped there and said so.
+    """
     if len(rows_a) != len(rows_b):
         return {"comparable": False, "reason": f"token count mismatch ({len(rows_a)} vs {len(rows_b)})"}
     n = len(rows_a)
@@ -131,17 +144,35 @@ def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42):
     deltas = []
     nll_a_sum = 0.0
     nll_b_sum = 0.0
-    for (pa, ta, la), (pb, tb, lb) in zip(rows_a, rows_b):
-        if pa != pb or ta != tb:
+    for ra, rb in zip(rows_a, rows_b):
+        if ra[0] != rb[0] or ra[1] != rb[1]:
             tok_mismatch += 1
-        nll_a_sum += la
-        nll_b_sum += lb
-        deltas.append(lb - la)
+        nll_a_sum += ra[2]
+        nll_b_sum += rb[2]
+        deltas.append(rb[2] - ra[2])
     if tok_mismatch > 0:
         return {
             "comparable": False,
             "reason": f"tokenizer/position mismatch on {tok_mismatch}/{n} tokens",
         }
+    # The window columns say whether the two runs measured the same thing.  Two
+    # runs with a different span or stride score the *same* tokens at different
+    # context lengths, so the (pos, token) check above cannot see it -- and
+    # "PPL is not comparable across SEQ" is the rule this battery is built on.
+    axis = "document"
+    if _has_window(rows_a) and _has_window(rows_b):
+        for ra, rb in zip(rows_a, rows_b):
+            if ra[3] != rb[3] or ra[4] != rb[4]:
+                return {
+                    "comparable": False,
+                    "reason": (
+                        f"window layout differs (at pos {ra[0]}: run A window {ra[3]} "
+                        f"position {ra[4]}, run B window {rb[3]} position {rb[4]}) -- "
+                        "the two runs scored the same tokens at different context "
+                        "lengths, which is not one measurement"
+                    ),
+                }
+        axis = "context"
     mean_a = nll_a_sum / n
     mean_b = nll_b_sum / n
     mean_d = mean_b - mean_a
@@ -157,28 +188,35 @@ def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42):
         reverse=True,
     )[:5]
 
+    key = 4 if axis == "context" else 0
     buckets = []
-    for name, lo, hi in BUCKETS:
-        idx = [i for i, r in enumerate(rows_a) if lo <= r[0] < hi]
-        if not idx:
-            continue
-        ba = sum(rows_a[i][2] for i in idx) / len(idx)
-        bb = sum(rows_b[i][2] for i in idx) / len(idx)
-        bd = bb - ba
-        buckets.append({
-            "bucket": name,
-            "tokens": len(idx),
-            "nll_a": ba,
-            "nll_b": bb,
-            "delta_nll": bd,
-            "ppl_a": math.exp(ba),
-            "ppl_b": math.exp(bb),
-            "rel_ppl_pct": (math.exp(bd) - 1.0) * 100.0,
-        })
+    note = None
+    if aggregate and axis == "document":
+        note = ("not pooled across splits: the axis is the document position, which "
+                "restarts at 1 in every split")
+    else:
+        for name, lo, hi in BUCKETS:
+            idx = [i for i, r in enumerate(rows_a) if lo <= r[key] < hi]
+            if not idx:
+                continue
+            ba = sum(rows_a[i][2] for i in idx) / len(idx)
+            bb = sum(rows_b[i][2] for i in idx) / len(idx)
+            bd = bb - ba
+            buckets.append({
+                "bucket": name,
+                "tokens": len(idx),
+                "nll_a": ba,
+                "nll_b": bb,
+                "delta_nll": bd,
+                "ppl_a": math.exp(ba),
+                "ppl_b": math.exp(bb),
+                "rel_ppl_pct": (math.exp(bd) - 1.0) * 100.0,
+            })
 
-    return {
+    out = {
         "comparable": True,
         "tokens": n,
+        "bucket_axis": axis,
         "nll_a": mean_a,
         "nll_b": mean_b,
         "ppl_a": math.exp(mean_a),
@@ -206,6 +244,9 @@ def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42):
         ],
         "buckets": buckets,
     }
+    if note:
+        out["buckets_note"] = note
+    return out
 
 
 def load_manifest(data_dir: Path):
@@ -260,6 +301,34 @@ def run_selftest(data_dir: Path) -> int:
     st_bad = paired_stats(a, b_bad)
     assert not st_bad["comparable"]
 
+    # A current binary's dump carries the window index and the position inside
+    # it, so the buckets bin on the context length the model actually had.
+    w = [(i + 1, (i * 7) % 1000, 2.0, 0, i) for i in range(600)]
+    w2 = [(p, t, l + 0.05, win, wp) for (p, t, l, win, wp) in w]
+    st_w = paired_stats(w, w2, block_size=32, n_boot=200, seed=1)
+    assert st_w["comparable"] and st_w["bucket_axis"] == "context"
+    assert len(st_w["buckets"]) == 3
+
+    # The same tokens scored at a different context length is not one
+    # measurement.  The (pos, token) check cannot see it; the window columns can.
+    w_shifted = [(p, t, l, win, wp + 1) for (p, t, l, win, wp) in w]
+    st_x = paired_stats(w, w_shifted)
+    assert not st_x["comparable"] and "window layout differs" in st_x["reason"]
+
+    # An older 3-column dump still reads, and the pooled call must not bin on
+    # the document position, which restarts at 1 in every split.
+    st_old = paired_stats(a, b, aggregate=True)
+    assert st_old["comparable"] and st_old["bucket_axis"] == "document"
+    assert not st_old["buckets"] and "restarts" in st_old["buckets_note"]
+
+    with tempfile.TemporaryDirectory() as td:
+        p3 = Path(td) / "old.dump"
+        p3.write_text("1 2 3.5\n2 3 4.5\n", encoding="utf-8")
+        p5 = Path(td) / "new.dump"
+        p5.write_text("1 2 3.5 0 0\n2 3 4.5 0 1\n", encoding="utf-8")
+        assert load_dump(p3) == [(1, 2, 3.5, None, None), (2, 3, 4.5, None, None)]
+        assert load_dump(p5) == [(1, 2, 3.5, 0, 0), (2, 3, 4.5, 0, 1)]
+
     print(f"eval_ppl selftest: ok ({len(splits)} splits verified, stats/parser tests passed)")
     return 0
 
@@ -282,7 +351,11 @@ def format_compare(label_a: str, label_b: str, st: dict) -> str:
             f"{bk['bucket']}:{bk['delta_nll']:+.4f}({bk['tokens']})"
             for bk in st["buckets"]
         )
-        lines.append(f"    pos buckets (dNLL): {bstr}")
+        axis = ("context-length" if st.get("bucket_axis") == "context"
+                else "document-position")
+        lines.append(f"    {axis} buckets (dNLL): {bstr}")
+    elif st.get("buckets_note"):
+        lines.append(f"    buckets: {st['buckets_note']}")
     if st["worst_5"]:
         wstr = ", ".join(
             f"pos={w['pos']}(tok={w['tok']},{w['delta']:+.3f})"
@@ -292,11 +365,25 @@ def format_compare(label_a: str, label_b: str, st: dict) -> str:
     return "\n".join(lines)
 
 
-def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, env_extra: dict):
+def resolve_env(env_extra):
+    """The values a run will use for the keys this battery controls.
+
+    Precedence is the run's own: an explicit `--env` wins, then a value inherited
+    from the caller's shell, then the battery default.  The provenance record and
+    the run have to resolve it the same way, or a resume check compares two
+    different environments and refuses a resume that is in fact the same run.
+    """
+    out = {}
+    for key, default in (("GPU_LAYER", "1"), ("KV", "q16")):
+        out[key] = os.environ.get(key, default)
+    out.update(env_extra)
+    return out
+
+
+def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, env_extra: dict,
+            prov=None):
     env = os.environ.copy()
-    env.setdefault("GPU_LAYER", "1")
-    env.setdefault("KV", "q16")
-    env.update(env_extra)
+    env.update(resolve_env(env_extra))
     env["MODEL"] = model_path
     env["PPL_DUMP"] = str(dump_path)
     t0 = time.monotonic()
@@ -320,6 +407,8 @@ def run_one(engine: Path, model_path: str, split_path: Path, dump_path: Path, en
     res["model"] = model_path
     res["split"] = split_path.name
     res["dump"] = str(dump_path)
+    if prov is not None:
+        res["provenance"] = prov
     return res
 
 
@@ -338,6 +427,11 @@ def main():
     ap.add_argument("--stream", action="store_true", help="Set PPL_STREAM=1 (for RWKV continuous streaming)")
     ap.add_argument("--out", type=Path, default=Path("/tmp/eval_ppl"), help="Output directory for dumps and JSON")
     ap.add_argument("--resume", action="store_true", help="Reuse existing JSON + dump files in --out")
+    ap.add_argument("--protocol", default=None,
+                    help="per-container protocol manifest (default: "
+                         "engine/eval/data/protocol.json)")
+    ap.add_argument("--no-protocol", action="store_true",
+                    help="ignore the manifest and run this battery's defaults")
     args = ap.parse_args()
 
     if args.selftest:
@@ -394,16 +488,39 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     results = {}  # (label, split_name) -> dict
 
+    proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
     for lbl, mpath in models:
-        env_m = dict(global_env)
+        row, pattern = protocol_for(proto_rows, mpath)
+        env_m = dict(row.get("env") or {})
+        env_m.update(row.get("ppl", {}).get("env") or {})
+        env_m.update(global_env)
         env_m.update(per_model_env.get(lbl, {}))
+        if pattern:
+            print(f"[protocol] {lbl}: {pattern}", flush=True)
+        # One hash of the container and the binary per model, not per split.
+        prov_m = provenance(str(args.engine), mpath, resolve_env(env_m),
+                             {"battery": "ppl", "protocol_row": pattern})
         for sp in splits:
             sname = sp["name"]
             spath = args.data_dir / sp["file"]
             jpath = args.out / f"{lbl}.{sname}.json"
             dpath = args.out / f"{lbl}.{sname}.dump"
+            prov = json.loads(json.dumps(prov_m))
+            prov["protocol"]["split"] = sname
             if args.resume and jpath.is_file() and dpath.is_file():
                 cached = json.loads(jpath.read_text(encoding="utf-8"))
+                old = cached.get("provenance")
+                if old is None:
+                    raise SystemExit(
+                        f"refusing to resume {lbl}/{sname}: {jpath} has no provenance "
+                        "record (written before this check existed); drop --resume "
+                        "or use another --out")
+                diffs = provenance_diff(old, prov)
+                if diffs:
+                    raise SystemExit(
+                        f"refusing to resume {lbl}/{sname}: the run that wrote "
+                        f"{jpath} differs ({'; '.join(diffs[:4])}).  A resume has to "
+                        "be the same measurement; drop --resume or use another --out.")
                 results[(lbl, sname)] = cached
                 print(
                     f"[cached] {lbl:20s} {sname:10s} PPL={cached['ppl']:9.4f} "
@@ -412,7 +529,7 @@ def main():
                 )
                 continue
             print(f"[run]    {lbl:20s} {sname:10s} ...", end=" ", flush=True)
-            res = run_one(args.engine, mpath, spath, dpath, env_m)
+            res = run_one(args.engine, mpath, spath, dpath, env_m, prov)
             jpath.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
             results[(lbl, sname)] = res
             print(
@@ -444,7 +561,9 @@ def main():
         wnll = tot_nll / tot_tok
         wppl = math.exp(wnll)
         print(f"{lbl:22s} {tot_tok:7d} {wnll:8.4f} {wppl:10.4f} | " + " | ".join(cells))
-        summary["models"][lbl] = {"tokens": tot_tok, "weighted_nll": wnll, "weighted_ppl": wppl, "splits": per_sp}
+        summary["models"][lbl] = {"tokens": tot_tok, "weighted_nll": wnll,
+                                   "weighted_ppl": wppl, "splits": per_sp,
+                                   "provenance": prov_m}
 
     if len(models) >= 2:
         base_lbl = models[0][0]
@@ -465,7 +584,7 @@ def main():
                     all_a.extend(ra)
                     all_b.extend(rb)
             if all_a and len(all_a) == len(all_b):
-                st_all = paired_stats(all_a, all_b)
+                st_all = paired_stats(all_a, all_b, aggregate=True)
                 comp_entry["aggregate"] = st_all
                 print("[ALL SPLITS COMBINED]")
                 print(format_compare(base_lbl, lbl, st_all))

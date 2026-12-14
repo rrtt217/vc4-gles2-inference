@@ -194,7 +194,7 @@ same table with what *this* environment resolved to).
 | `MOE_FIXED` | value | pin every MoE layer to one expert and skip the router (a different model) |
 | `PASS_DUP` | value | replay one fixed per-token pass (embed, rms_att, rms_ffn, logits); dup_env() |
 | `PLAN_DUMP` | `=1` | print the compiled ExecPlan op list and Tier 1/2 lowering at session setup |
-| `PPL_DUMP` | value | one `position token nll` line per scored token |
+| `PPL_DUMP` | value | one `pos token nll window window_pos` line per scored token (window_pos is the position inside the window, i.e. the context length; a 3-column dump from an older binary is still read) |
 | `QKV_DUMP` | value | hash every qkv matvec row; 2 also prints the first two |
 | `RMS_DUMP` | value | prints the 32 rms partial sums as the shader wrote them (RMS_DUMP=<layer> for one layer) |
 | `RWKV_DUMP` | `=1` | the RWKV block's per-layer peaks (state/residual/sqrelu rails) |

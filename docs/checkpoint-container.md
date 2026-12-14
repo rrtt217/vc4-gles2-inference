@@ -607,6 +607,19 @@ stated by the file:
   `<|endoftext|>`, and with a chatml template it would also prepend a duplicated
   `<|im_start|>` as BOS.  tinybrainbot is where it shows: the legacy build stops
   on its first token and prints an empty answer, the container keeps going.
+- **the no-template path's first token** is key 8's `bos`, or nothing when it is
+  `-1`: `--prompt` and `--ppl` feed raw text, so this one field decides whether
+  a completion run starts on a marker.  A chat container whose rendering opens
+  with `<|im_start|>` records that id here, with key 10 `add_bos = 0` so chat
+  does not prepend it a second time.  Recording `-1` instead starts the two
+  paths on different tokens, and nothing says so.  Measured 2026-12-14 on Iris Xe
+  (`engine/data/ppl_test.txt`, container seq): MiniMind3 q8 PPL 278.2794 ->
+  24.0730, MiniMind2-small q8 14999.1892 -> 24.4800, MiniMind3-MoE q8 364.6646
+  -> 22.5513.  It is a property of the model's training, not of the template:
+  MNN-Pocket's raw text is better with no marker at all (+0.4176 nats with
+  `<|im_start|>`, +0.0959 with `<|endoftext|>`, over the same scored tokens), so
+  `mmcf_pack.py` refuses to write the choice silently -- a `--chat` container
+  whose vocabulary has `<|im_start|>` must be packed with an explicit `--bos`.
 - **rope**: the container's theta/half are authoritative.  Because a
   `Q8M1`/`I16M1` header carries no rope at all, the packer **refuses to guess**:
   it wants `--theta` plus `--rope-half`, or `--rope-plain` for a llama2 model,

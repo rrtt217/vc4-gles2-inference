@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "note": "The per-container protocol the batteries read. docs/evaluation.md states the same overrides in prose; this file is what the tools apply, so a re-run cannot silently use a different protocol. An explicit command-line flag always wins over a row here, and a container that matches no row runs the batteries' defaults -- the run prints which of the two happened.",
+  "rows": [
+    {
+      "match": ["minimind3*.mmcf"],
+      "what": "MiniMind3 dense and MoE, the default chat pair",
+      "ifeval": {"preset": "minimind", "seeds": 2},
+      "ppl": {"env": {"SEQ": "768"}}
+    },
+    {
+      "match": ["lfm2.5*.mmcf"],
+      "what": "LFM2.5-230M (hybrid conv + attention)",
+      "ifeval": {"preset": "lfm", "seeds": 2}
+    },
+    {
+      "match": ["rwkv7*.mmcf"],
+      "what": "RWKV-7 and RWKV-7a DeepEmbed",
+      "mc": {"completion": true},
+      "ifeval": {"preset": "rwkv", "seeds": 2},
+      "translate": {"preset": "rwkv"},
+      "ppl": {"env": {"SEQ": "512", "PPL_STREAM": "1"}}
+    },
+    {
+      "match": ["pocket*.mmcf"],
+      "what": "MNN-Pocket 0.3B, on the fixed grid its fidelity campaign chose",
+      "env": {"SEQ": "512", "KV_GRID": "512", "RES": "f32", "ACT": "f32"},
+      "ifeval": {"preset": "greedy", "seeds": 3},
+      "translate": {"preset": "greedy"},
+      "ppl": {"env": {"SEQ": "512"}}
+    },
+    {
+      "match": ["bitcpm*.mmcf"],
+      "what": "BitCPM-CANN-0.5B: its residual lane sums need the f32 rms store",
+      "env": {"RMS_STORE": "f32"},
+      "ifeval": {"preset": "greedy", "seeds": 3},
+      "translate": {"preset": "greedy"}
+    }
+  ]
+}

@@ -43,7 +43,7 @@ static const SwitchDef kSwitches[] = {
     {"TOKENS_OUT", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
      "prompt and generated token ids (int32)"},
     {"PPL_DUMP", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Dump,
-     "one `position token nll` line per scored token"},
+     "one `pos token nll window window_pos` line per scored token (window_pos is the position inside the window, i.e. the context length; a 3-column dump from an older binary is still read)"},
     {"PPL_STRIDE", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Dump,
      "window stride for --ppl (0 restores the cold pre-2026-11-12 windows)"},
     {"PPL_STREAM", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,

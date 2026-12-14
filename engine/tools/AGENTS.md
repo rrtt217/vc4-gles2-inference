@@ -32,6 +32,7 @@ Rules and tool inventory for MMCF packing, inspection, tokenizers, and numpy ref
 - **Never quantize Q4 from q8**: always quantize from F16/BF16 safetensors or I16.
 - **BitCPM pack constant**: `k = 1/scale_emb` keeps the tied head in range (`k = 1` destroys it).
 - **Rail calibration**: `mmcf_pack.py` defaults `--res auto` (key 12) and `--rms-store auto` (key 19), writes FFN hidden scale key 15, and refuses residuals `> 4x` the rail (`--allow-over-rail` overrides, pointing to `models/README.md` for `supra2-100M`).
+- **The completion BOS is stated, never guessed**: a `--chat` container whose vocabulary has `<|im_start|>` is refused unless `--bos` says what `--prompt` / `--ppl` start on (`--bos <im_start> --add-bos 0` when the model was trained with the marker, `--bos -1` when raw text is right — MNN-Pocket measured both and keeps `-1`).  The `--template minimind3` derivation (`bos = <|im_start|>`) still counts as stated.
 
 Canonical dense & MoE pack commands:
 

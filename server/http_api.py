@@ -343,7 +343,11 @@ class Handler(BaseHTTPRequestHandler):
             top_k = int(body.get("top_k", 0) or 0)
             if top_k < 0:
                 top_k = 0
-            seed = int(body.get("seed", 1234) or 1234)
+            # An explicit seed of 0 is a seed.  `or 1234` silently replaced it
+            # with the default, and the eval batteries' first seed is 0, so a
+            # server run and a battery run were sampling different streams.
+            raw_seed = body.get("seed", 1234)
+            seed = 1234 if raw_seed in (None, "") else int(raw_seed)
             stream = bool(body.get("stream", False))
             if int(body.get("n", 1) or 1) != 1:
                 raise ValueError("only n=1 is supported")

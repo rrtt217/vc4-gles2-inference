@@ -153,7 +153,7 @@ class EngineWorker:
         are cached here and `/health` reports those.
         """
         stats = dict(getattr(self, "engine_stats", {}) or {})
-        for key in ("cma_free_kb", "mem_available_kb", "programs", "seq"):
+        for key in ("cma_free_kb", "mem_available_kb", "programs", "seq", "kv_pack"):
             value = ev.get(key)
             if value is not None:          # a `done` event carries no seq
                 stats[key] = value

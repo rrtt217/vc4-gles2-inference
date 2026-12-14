@@ -59,35 +59,61 @@ def sampling_args(sampling):
 RWKV_SAMPLING = {"temp": 1.0, "top-p": 0.3, "repeat-penalty": 1.2}
 
 
-def is_rwkv_container(path):
-    """True when the MMCF file declares the RWKV-7 block (metadata key 16).
+def read_meta(path):
+    """(container version, {metadata key: payload}), or (0, {}) on any failure.
 
-    Header and metadata TLVs only, never the tensors -- the same cheap probe
-    the REPL's /model does.  The version alone is not the answer (a future
-    block could share v4); key 16's first payload byte is the arch (1=rwkv7,
-    engine/tools/mmcf_format.py RWKV_META_FMT).  A non-container or a read
-    error is False: the batteries then keep their historical defaults.
+    Header and metadata only, never the tensors -- the same cheap probe the
+    REPL's /model does.  One walk, so the batteries that ask two different
+    questions of the metadata cannot disagree about what the file says.
     """
     import struct
     try:
         with open(path, "rb") as f:
             head = f.read(40)
             if len(head) < 40 or head[:4] != b"MMCF":
-                return False
+                return 0, {}
             ver, hsz, n, caps, mo, ms, doff, fsz = struct.unpack("<HHIIIIQQ", head[4:40])
-            if ver < 4 or ms <= 0:
-                return False
+            if ms <= 0:
+                return ver, {}
             f.seek(mo)
             meta = f.read(ms)
     except OSError:
-        return False
+        return 0, {}
+    out = {}
     i = 0
     while i + 8 <= len(meta):
         key, typ, ln = struct.unpack("<HHI", meta[i:i + 8])
-        if key == 16:
-            return ln >= 1 and meta[i + 8] == 1
+        out[key] = meta[i + 8:i + 8 + ln]
         i += 8 + ln
-    return False
+    return ver, out
+
+
+def is_rwkv_container(path):
+    """True when the MMCF file declares the RWKV-7 block (metadata key 16).
+
+    The version alone is not the answer (a future block could share v4); key
+    16's first payload byte is the arch (1=rwkv7, engine/tools/mmcf_format.py
+    RWKV_META_FMT).  A non-container or a read error is False: the batteries
+    then keep their historical defaults.
+    """
+    ver, meta = read_meta(path)
+    payload = meta.get(16)
+    return ver >= 4 and bool(payload) and payload[0] == 1
+
+
+def container_seq(path):
+    """The container's own sequence length (metadata key 1's seventh int), or None.
+
+    This is what `--ppl` uses as its window span and what the engine's context
+    check compares against, so it is the budget a prompt has to fit in.
+    """
+    import struct
+    ver, meta = read_meta(path)
+    payload = meta.get(1)
+    if not payload or len(payload) < 28:
+        return None
+    dim, hidden, layers, heads, kv, vocab, seq = struct.unpack_from("<7i", payload, 0)
+    return seq if seq > 0 else None
 
 
 def read_floats(path):
@@ -104,6 +130,145 @@ def read_ints(path):
         raw = f.read()
     import struct
     return list(struct.unpack("<%di" % (len(raw) // 4), raw[:len(raw) // 4 * 4]))
+
+
+def percentile(sorted_vals, q):
+    """Linear-interpolated quantile of an already sorted list (0.0 for empty)."""
+    if not sorted_vals:
+        return 0.0
+    idx = (len(sorted_vals) - 1) * q
+    lo = int(idx // 1)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+DEFAULT_PROTOCOL = os.path.join(ROOT, "engine", "eval", "data", "protocol.json")
+
+
+def load_protocol(path=None):
+    """The per-container protocol rows, or [] when there is no manifest.
+
+    A row names the containers it applies to (`match`, filename patterns), a
+    shared `env` for every battery, and one section per battery.  A malformed
+    manifest is refused here rather than half-applied: a protocol that is
+    silently wrong is the failure this file exists to prevent.
+    """
+    import json
+    path = path or DEFAULT_PROTOCOL
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except ValueError as e:
+        raise SystemExit("protocol manifest %s is not JSON: %s" % (path, e))
+    rows = doc.get("rows") if isinstance(doc, dict) else None
+    if not isinstance(rows, list):
+        raise SystemExit("protocol manifest %s has no `rows` list" % path)
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("match"):
+            raise SystemExit("protocol manifest %s: every row needs a non-empty "
+                             "`match` list" % path)
+        for key, val in row.items():
+            if key in ("match", "what"):
+                continue
+            if not isinstance(val, dict):
+                raise SystemExit("protocol manifest %s: %s must be an object"
+                                 % (path, key))
+    return rows
+
+
+def protocol_for(rows, model_path):
+    """(row, pattern): the first row whose pattern matches the container's file
+    name, or ({}, None) when none does."""
+    import fnmatch
+    name = os.path.basename(model_path)
+    for row in rows:
+        for pattern in row["match"]:
+            if fnmatch.fnmatch(name, pattern):
+                return row, pattern
+    return {}, None
+
+
+def file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def provenance(binary, model, env, protocol=None):
+    """What produced a run: enough to tell two runs apart.
+
+    A resumed battery reuses rows it did not measure, so a resume that silently
+    mixes two containers, two binaries or two protocols produces a number that
+    describes neither.  The identity of the binary and the container, and the
+    environment and protocol knobs that move the answer, are the minimum that
+    makes a resume checkable -- and they are also what a reader needs before
+    quoting a JSON in a document.
+    """
+    out = {
+        "engine": {"path": os.path.abspath(binary)},
+        "model": {"path": os.path.abspath(model)},
+        "env": {k: env[k] for k in sorted(env)},
+        "protocol": dict(protocol or {}),
+    }
+    for key, path in (("engine", binary), ("model", model)):
+        try:
+            out[key]["sha256"] = file_sha256(path)
+            out[key]["bytes"] = os.path.getsize(path)
+        except OSError as e:
+            out[key]["sha256"] = "unreadable: %s" % e
+    return out
+
+
+def provenance_diff(old, new):
+    """The sub-keys whose value differs, as "key.sub: old -> new" strings."""
+    diffs = []
+    for key in sorted(set(old) | set(new)):
+        a, b = old.get(key), new.get(key)
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            if a != b:
+                diffs.append("%s: %r -> %r" % (key, a, b))
+            continue
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) != b.get(k):
+                diffs.append("%s.%s: %r -> %r" % (key, k, a.get(k), b.get(k)))
+    return diffs
+
+
+def guard_resume(side, prov, what, check):
+    """Record this run's provenance next to its rows, and refuse a stale resume.
+
+    `check` is the caller saying "there are rows on disk I am about to reuse".
+    With no sidecar those rows were written before this record existed and
+    cannot be checked, so the resume is refused rather than assumed; without
+    `check` the rows are about to be rewritten and the sidecar is replaced.
+    """
+    import json
+    if check:
+        if not os.path.exists(side):
+            raise SystemExit("refusing to resume %s: its rows have no provenance "
+                             "record (written before this check existed); drop "
+                             "--resume or use another --out" % what)
+        try:
+            with open(side, "r", encoding="utf-8") as f:
+                old = json.load(f)
+        except ValueError:
+            raise SystemExit("refusing to resume %s: %s is not readable JSON"
+                             % (what, side))
+        diffs = provenance_diff(old, prov)
+        if diffs:
+            raise SystemExit("refusing to resume %s: the run that wrote these rows "
+                             "differs (%s).  A resume has to be the same "
+                             "measurement; drop --resume or use another --out."
+                             % (what, "; ".join(diffs[:4])))
+    with open(side, "w", encoding="utf-8") as f:
+        json.dump(prov, f, ensure_ascii=False, indent=1, sort_keys=True)
+    return side
 
 
 def load_jsonl(path, limit=None):
@@ -161,6 +326,40 @@ class Engine:
                 (time.time() - t0) * 1000.0
         # the engine prints one newline of its own after the reply
         return out.split("Assistant: ", 1)[1].rstrip("\n"), err, (time.time() - t0) * 1000.0
+
+    def ppl(self, path, dump=None):
+        """Score a text file with `--ppl`: (rows, stderr, wall ms, rc).
+
+        `rows` are the PPL_DUMP tuples -- (pos, token, nll) from an older
+        binary, (pos, token, nll, window, window_pos) from a current one -- or
+        None when no dump was written.  This is the engine's own scoring path,
+        the one the gate pins, so a likelihood computed from these rows is the
+        same quantity as a PPL row and not a second implementation of it.
+        """
+        extra = {}
+        if dump:
+            extra["PPL_DUMP"] = dump
+            if os.path.exists(dump):
+                os.remove(dump)      # a stale dump must not be read as this run's
+        cmd = [self.binary, "--model", self.model, "--ppl", path]
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, env=self._env(extra), cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            return None, str(e), (time.time() - t0) * 1000.0, 127
+        rows = None
+        if dump and os.path.exists(dump):
+            rows = []
+            with open(dump, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        rows.append((int(parts[0]), int(parts[1]), float(parts[2]))
+                                    + tuple(int(x) for x in parts[3:5]))
+            os.remove(dump)
+        return rows, p.stderr.decode("utf-8", "replace"), \
+            (time.time() - t0) * 1000.0, p.returncode
 
     def run(self, prompt, want_logits=True):
         """One prefill (`--gen 0`): (logits, ids, err, ms, rc).
