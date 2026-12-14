@@ -39,12 +39,15 @@ Usage
         --data engine/eval/data/mc_en.jsonl \
         --out /tmp/bench_mc
 
-The per-item dump (<out>/<model>.items.jsonl) keeps the raw probabilities so a
-surprising number can be re-checked without re-running the GPU.  --resume
-appends to it and skips items already there, which is what a long battery
-interrupted by the harness timeout needs.
+The per-item dump (<out>/<model>.items.jsonl) keeps the raw probabilities *and*
+the full-vocabulary top ids, so a surprising number -- including a low `fmt`,
+which is a boolean and says nothing about what the model wanted to say -- can be
+re-checked without re-running the GPU.  --resume appends to it and skips items
+already there, which is what a long battery interrupted by the harness timeout
+needs.
 """
 import argparse
+import heapq
 import json
 import math
 import os
@@ -190,6 +193,7 @@ def score_item(engine, item, letter_ids, base):
     p = softmax(lv)
     gold = int(item["answer"])
     pred = argmax(lv)
+    top1 = argmax(logits)
     row = {
         "id": item["id"],
         "lang": item.get("lang", "en"),
@@ -201,7 +205,13 @@ def score_item(engine, item, letter_ids, base):
         "p": [round(x, 6) for x in p],
         "p_gold": round(p[gold], 6),
         "letter_logits": [round(x, 4) for x in lv],
-        "top1_letter": argmax(logits) in letter_ids.values(),
+        "top1_letter": top1 in letter_ids.values(),
+        # What the model actually wanted to say.  `fmt` is a boolean, so
+        # without these a low value cannot be told apart from a letter in
+        # another spelling (" A" against "A"): the ids are the evidence, and
+        # they cost nothing to keep.
+        "top1_id": top1,
+        "top5_ids": heapq.nlargest(5, range(len(logits)), key=logits.__getitem__),
         "ms": round(ms, 1),
     }
     if base is not None:
@@ -244,6 +254,16 @@ def summarize(name, rows):
         hist[LETTERS[r["pred"]]] += 1
     s["pred_hist"] = hist
     s["fmt"] = sum(1 for r in good if r["top1_letter"]) / n
+    # The ids behind a low `fmt`, so the summary decomposes it without the
+    # per-item file: a letter in a spelling the probe did not take is a scoring
+    # artefact, prose is the model.  Capped, most frequent first, ties by id.
+    other = {}
+    for r in good:
+        if not r["top1_letter"] and "top1_id" in r:
+            other[r["top1_id"]] = other.get(r["top1_id"], 0) + 1
+    if other:
+        s["top1_not_letter"] = dict(sorted(other.items(),
+                                           key=lambda kv: (-kv[1], kv[0]))[:10])
     s["p_gold"] = sum(r["p_gold"] for r in good) / n
     s["ms"] = sum(r["ms"] for r in good) / n
     if "correct_cal" in good[0]:
@@ -364,6 +384,9 @@ def main(argv=None):
         if "pred_hist" in s:
             print("  predicted letters: %s" % "  ".join(
                 "%s %d" % (k, v) for k, v in sorted(s["pred_hist"].items())))
+        if s.get("top1_not_letter"):
+            print("  non-letter argmax ids: %s" % "  ".join(
+                "%d x%d" % (k, v) for k, v in s["top1_not_letter"].items()))
     return 0
 
 
