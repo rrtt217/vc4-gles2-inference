@@ -46,11 +46,13 @@ import subprocess
 from worker_engine import WorkerEngine
 import sys
 import time
-from evalkit import (Engine, guard_resume, load_jsonl, is_rwkv_container,
-                     percentile, provenance, RWKV_SAMPLING)  # the one engine client and JSONL loader
+from evalkit import (Engine, guard_resume, load_jsonl, load_protocol,
+                     is_rwkv_container, percentile, protocol_for, provenance,
+                     RWKV_SAMPLING)  # the one engine client and JSONL loader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NL = chr(10)
+DEFAULT_SYSTEM = "You are a helpful assistant."
 WORD_RE = re.compile(r"([A-Za-z0-9']+|[\u4e00-\u9fff])")
 
 # Each model's own recommended sampling settings, not one shared greedy run:
@@ -364,16 +366,24 @@ def main(argv=None):
     ap.add_argument("--data", default=os.path.join(ROOT, "engine", "eval", "data", "ifeval.jsonl"),
                     help="case file (default: engine/eval/data/ifeval.jsonl)")
     ap.add_argument("--out", default="/tmp/eval_ifeval")
-    ap.add_argument("--preset", default="auto", choices=["auto"] + sorted(PRESETS),
-                    help="auto: rwkv for an RWKV-7 container, minimind otherwise "
-                         "(the historical default); an explicit preset wins")
+    ap.add_argument("--preset", default=None, choices=["auto"] + sorted(PRESETS),
+                    help="default: the protocol row's, else auto (rwkv for an RWKV-7 "
+                         "container, minimind otherwise); an explicit preset wins")
     ap.add_argument("--temp", type=float, default=None)
     ap.add_argument("--top-k", type=int, default=None)
     ap.add_argument("--top-p", type=float, default=None)
     ap.add_argument("--repeat-penalty", type=float, default=None)
-    ap.add_argument("--seeds", type=int, default=3)
+    ap.add_argument("--seeds", type=int, default=None,
+                    help="default: the protocol row's, else 3")
     ap.add_argument("--gen", type=int, default=0, help="override every case's gen")
-    ap.add_argument("--system", default="You are a helpful assistant.")
+    ap.add_argument("--system", default=None,
+                    help="default: the protocol row's, else 'You are a helpful "
+                         "assistant.'")
+    ap.add_argument("--protocol", default=None,
+                    help="per-container protocol manifest (default: "
+                         "engine/eval/data/protocol.json)")
+    ap.add_argument("--no-protocol", action="store_true",
+                    help="ignore the manifest and run this battery's defaults")
     ap.add_argument("--engine", default=os.path.join(ROOT, "engine", "engine_mm3"))
     ap.add_argument("--reuse-worker", action="store_true",
                     help="EXPERIMENTAL: one engine process for the whole battery (the "
@@ -411,10 +421,11 @@ def main(argv=None):
                  ("top-p", args.top_p), ("repeat-penalty", args.repeat_penalty)):
         if v is not None:
             overrides[k] = v
-    env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+    proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
+    cli_env = {}
     for kv in args.env:
         k, _, v = kv.partition("=")
-        env[k] = v
+        cli_env[k] = v
     os.makedirs(args.out, exist_ok=True)
     print("engine   %s" % args.engine)
     print("cases    %d from %s" % (len(cases), args.data))
@@ -424,27 +435,40 @@ def main(argv=None):
             raise SystemExit("no such model: %s" % path)
         # auto is per container: an RWKV-7 file gets the model card's sampling,
         # everything else keeps the minimind default the old rows were run with.
-        preset = args.preset
+        row, pattern = protocol_for(proto_rows, path)
+        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env.update(row.get("env") or {})
+        env.update(cli_env)
+        if_row = row.get("ifeval") or {}
+        preset = args.preset or if_row.get("preset") or "auto"
         if preset == "auto":
             preset = "rwkv" if is_rwkv_container(path) else "minimind"
+        if preset not in PRESETS:
+            raise SystemExit("protocol row %s names preset %r, which this battery "
+                             "does not have (known: %s)"
+                             % (pattern, preset, ", ".join(sorted(PRESETS))))
+        seeds = args.seeds if args.seeds is not None else int(if_row.get("seeds", 3))
+        system = args.system or if_row.get("system") or DEFAULT_SYSTEM
         sampling = dict(PRESETS[preset])
         sampling.update(overrides)
-        print("%s== %s (%s)" % (NL, name, path), flush=True)
-        print("sampling %s  seeds %d" % (sampling, args.seeds), flush=True)
+        print("%s== %s (%s)  protocol %s" %
+              (NL, name, path, pattern or "none (battery defaults)"), flush=True)
+        print("sampling %s  seeds %d" % (sampling, seeds), flush=True)
         if args.reuse_worker:
-            eng = WorkerEngine(args.engine, path, env, args.system, sampling)
+            eng = WorkerEngine(args.engine, path, env, system, sampling)
         else:
-            eng = Engine(args.engine, path, env, args.system, sampling)
+            eng = Engine(args.engine, path, env, system, sampling)
         out_path = os.path.join(args.out, name + ".attempts.jsonl")
         prov = provenance(args.engine, path, env, {
             "battery": "ifeval",
             "preset": preset,
             "sampling": {k: sampling[k] for k in sorted(sampling)},
-            "seeds": args.seeds,
+            "seeds": seeds,
             "gen": args.gen,
-            "system": args.system,
+            "system": system,
             "reuse_worker": bool(args.reuse_worker),
             "data": os.path.basename(args.data),
+            "protocol_row": pattern,
         })
         guard_resume(os.path.join(args.out, name + ".provenance.json"), prov, name,
                      args.resume and os.path.exists(out_path))
@@ -464,7 +488,7 @@ def main(argv=None):
         fh = open(out_path, "a" if done else "w", encoding="utf-8")
         for case in cases:
             gen = args.gen or int(case.get("gen", 160))
-            for seed in range(args.seeds):
+            for seed in range(seeds):
                 if (case["id"], seed) in done:
                     continue
                 text, err, ms = eng.chat(case["prompt"], gen, seed)

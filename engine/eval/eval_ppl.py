@@ -27,7 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from evalkit import (percentile, provenance,
+from evalkit import (load_protocol, percentile, protocol_for, provenance,
                      provenance_diff)  # the one quantile and the one provenance record
 
 HERE = Path(__file__).resolve().parent
@@ -427,6 +427,11 @@ def main():
     ap.add_argument("--stream", action="store_true", help="Set PPL_STREAM=1 (for RWKV continuous streaming)")
     ap.add_argument("--out", type=Path, default=Path("/tmp/eval_ppl"), help="Output directory for dumps and JSON")
     ap.add_argument("--resume", action="store_true", help="Reuse existing JSON + dump files in --out")
+    ap.add_argument("--protocol", default=None,
+                    help="per-container protocol manifest (default: "
+                         "engine/eval/data/protocol.json)")
+    ap.add_argument("--no-protocol", action="store_true",
+                    help="ignore the manifest and run this battery's defaults")
     args = ap.parse_args()
 
     if args.selftest:
@@ -483,12 +488,18 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     results = {}  # (label, split_name) -> dict
 
+    proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
     for lbl, mpath in models:
-        env_m = dict(global_env)
+        row, pattern = protocol_for(proto_rows, mpath)
+        env_m = dict(row.get("env") or {})
+        env_m.update(row.get("ppl", {}).get("env") or {})
+        env_m.update(global_env)
         env_m.update(per_model_env.get(lbl, {}))
+        if pattern:
+            print(f"[protocol] {lbl}: {pattern}", flush=True)
         # One hash of the container and the binary per model, not per split.
         prov_m = provenance(str(args.engine), mpath, resolve_env(env_m),
-                             {"battery": "ppl"})
+                             {"battery": "ppl", "protocol_row": pattern})
         for sp in splits:
             sname = sp["name"]
             spath = args.data_dir / sp["file"]

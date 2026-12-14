@@ -143,6 +143,54 @@ def percentile(sorted_vals, q):
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+DEFAULT_PROTOCOL = os.path.join(ROOT, "engine", "eval", "data", "protocol.json")
+
+
+def load_protocol(path=None):
+    """The per-container protocol rows, or [] when there is no manifest.
+
+    A row names the containers it applies to (`match`, filename patterns), a
+    shared `env` for every battery, and one section per battery.  A malformed
+    manifest is refused here rather than half-applied: a protocol that is
+    silently wrong is the failure this file exists to prevent.
+    """
+    import json
+    path = path or DEFAULT_PROTOCOL
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except ValueError as e:
+        raise SystemExit("protocol manifest %s is not JSON: %s" % (path, e))
+    rows = doc.get("rows") if isinstance(doc, dict) else None
+    if not isinstance(rows, list):
+        raise SystemExit("protocol manifest %s has no `rows` list" % path)
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("match"):
+            raise SystemExit("protocol manifest %s: every row needs a non-empty "
+                             "`match` list" % path)
+        for key, val in row.items():
+            if key in ("match", "what"):
+                continue
+            if not isinstance(val, dict):
+                raise SystemExit("protocol manifest %s: %s must be an object"
+                                 % (path, key))
+    return rows
+
+
+def protocol_for(rows, model_path):
+    """(row, pattern): the first row whose pattern matches the container's file
+    name, or ({}, None) when none does."""
+    import fnmatch
+    name = os.path.basename(model_path)
+    for row in rows:
+        for pattern in row["match"]:
+            if fnmatch.fnmatch(name, pattern):
+                return row, pattern
+    return {}, None
+
+
 def file_sha256(path):
     import hashlib
     h = hashlib.sha256()

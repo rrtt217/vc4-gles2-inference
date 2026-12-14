@@ -25,3 +25,4 @@ not measure.
 | `worker_engine.py` | one engine process for a whole battery (a Pi Zero start is ~15 s) | engine + container | imported by the batteries |
 | `data/ifeval.jsonl`, `data/mc_*.jsonl`, `data/translate.jsonl` | the cases | — | read by the batteries |
 | `data/ppl/manifest.json`, `data/ppl/zh_prose.txt`, `data/ppl/en_prose.txt`, `data/ppl/code_tech.txt`, `data/ppl/long_doc.txt` | stratified long-text PPL splits (zh/en prose, repo code, unbroken long doc) | — | read by `eval_ppl.py` |
+| `data/protocol.json` | the per-container protocol the batteries apply (completion mode, presets, seeds, the env a container needs) | — | read by every battery; `--no-protocol` ignores it |

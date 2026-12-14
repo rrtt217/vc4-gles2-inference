@@ -64,11 +64,13 @@ import subprocess
 from worker_engine import WorkerEngine
 import sys
 import time
-from evalkit import (Engine, guard_resume, load_jsonl, is_rwkv_container,
-                     provenance, RWKV_SAMPLING)  # the one engine client and JSONL loader
+from evalkit import (Engine, guard_resume, load_jsonl, load_protocol,
+                     is_rwkv_container, protocol_for, provenance,
+                     RWKV_SAMPLING)  # the one engine client and JSONL loader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NL = chr(10)
+DEFAULT_SYSTEM = "You are a helpful assistant."
 CJK_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
@@ -249,13 +251,20 @@ def main(argv=None):
                                                    "data", "translate.jsonl"))
     ap.add_argument("--out", default="/tmp/eval_translate")
     ap.add_argument("--gen", type=int, default=96)
-    ap.add_argument("--preset", default="auto", choices=["auto", "greedy", "rwkv"],
+    ap.add_argument("--preset", default=None, choices=["auto", "greedy", "rwkv"],
                     help="auto: greedy for the transformer containers (the "
                          "historical protocol), the RWKV-7 model card's sampling "
                          "(evalkit.RWKV_SAMPLING) for an RWKV container; explicit "
                          "--temp/--top-p/... still override for sensitivity runs")
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--system", default="You are a helpful assistant.")
+    ap.add_argument("--system", default=None,
+                    help="default: the protocol row's, else 'You are a helpful "
+                         "assistant.'")
+    ap.add_argument("--protocol", default=None,
+                    help="per-container protocol manifest (default: "
+                         "engine/eval/data/protocol.json)")
+    ap.add_argument("--no-protocol", action="store_true",
+                    help="ignore the manifest and run this battery's defaults")
     ap.add_argument("--engine", default=os.path.join(ROOT, "engine", "engine_mm3"))
     ap.add_argument("--reuse-worker", action="store_true",
                     help="EXPERIMENTAL: one engine process for the whole battery (the "
@@ -291,10 +300,11 @@ def main(argv=None):
         return selftest(items)
     if not args.model:
         raise SystemExit("--model NAME=PATH is required (or use --selftest)")
-    env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+    proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
+    cli_env = {}
     for kv in args.env:
         k, _, v = kv.partition("=")
-        env[k] = v
+        cli_env[k] = v
     os.makedirs(args.out, exist_ok=True)
     print("engine  %s" % args.engine)
     print("items   %d from %s" % (len(items), args.data))
@@ -307,28 +317,41 @@ def main(argv=None):
         # deterministic task for them and the 2026-11-12 table was run that
         # way); RWKV-7 is scored with its model card's recommended sampling,
         # the same preset eval_ifeval uses -- greedy is not its protocol.
+        row, pattern = protocol_for(proto_rows, path)
+        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env.update(row.get("env") or {})
+        env.update(cli_env)
+        tr_row = row.get("translate") or {}
+        preset = args.preset or tr_row.get("preset") or "auto"
+        if preset not in ("auto", "greedy", "rwkv"):
+            raise SystemExit("protocol row %s names preset %r, which this battery "
+                             "does not have (known: auto, greedy, rwkv)"
+                             % (pattern, preset))
+        system = args.system or tr_row.get("system") or DEFAULT_SYSTEM
         if overrides is not None:
             sampling = dict(overrides)
-        elif args.preset == "rwkv" or (args.preset == "auto" and is_rwkv_container(path)):
+        elif preset == "rwkv" or (preset == "auto" and is_rwkv_container(path)):
             sampling = dict(RWKV_SAMPLING)
         else:
             sampling = {"greedy": 1}
-        print("%s== %s (%s)" % (NL, name, path), flush=True)
+        print("%s== %s (%s)  protocol %s" %
+              (NL, name, path, pattern or "none (battery defaults)"), flush=True)
         print("sampling %s  seed %d" % (sampling, args.seed), flush=True)
         if args.reuse_worker:
-            eng = WorkerEngine(args.engine, path, env, args.system, sampling)
+            eng = WorkerEngine(args.engine, path, env, system, sampling)
         else:
-            eng = Engine(args.engine, path, env, args.system, sampling)
+            eng = Engine(args.engine, path, env, system, sampling)
         out_path = os.path.join(args.out, name + ".items.jsonl")
         prov = provenance(args.engine, path, env, {
             "battery": "translate",
-            "preset": args.preset,
+            "preset": preset,
             "sampling": {k: sampling[k] for k in sorted(sampling)},
             "gen": args.gen,
             "seed": args.seed,
-            "system": args.system,
+            "system": system,
             "reuse_worker": bool(args.reuse_worker),
             "data": os.path.basename(args.data),
+            "protocol_row": pattern,
         })
         guard_resume(os.path.join(args.out, name + ".provenance.json"), prov, name,
                      args.resume and os.path.exists(out_path))

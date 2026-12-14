@@ -57,7 +57,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from evalkit import (Engine, container_seq, guard_resume, provenance, read_floats,
+from evalkit import (Engine, container_seq, guard_resume, load_protocol,
+                     protocol_for, provenance, read_floats,
                      read_ints)  # the one engine client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -74,6 +75,7 @@ NL = chr(10)
 # per-language instruction would have measured instruction-language preference
 # instead of knowledge; the report's "fmt" column still shows how often the
 # reply's first token is a letter.
+DEFAULT_SYSTEM = "You are a helpful assistant."
 SUFFIX = NL + "只回答选项字母。" + NL + "答案："
 EN_PREFIX = "Question: "
 DEFAULT_DATA = [os.path.join(ROOT, "engine", "eval", "data", "mc_zh.jsonl"),
@@ -340,27 +342,33 @@ def summarize_cloze(name, rows):
     return s
 
 
-def run_cloze(args, models, items, env):
+def run_cloze(args, models, items, cli_env, proto_rows):
     os.makedirs(args.out, exist_ok=True)
     summaries = []
     for name, path in models:
+        row, pattern = protocol_for(proto_rows, path)
+        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env.update(row.get("env") or {})
+        env.update(cli_env)
         seq = container_seq(path)
         if seq is None:
             print("  %s: the container declares no sequence length; a windowed "
                   "item cannot be detected" % name)
         eng = Engine(args.engine, path, env, None, {"greedy": 1})
+        print("%s== %s (%s)  cloze, seq %s, protocol %s" %
+              (NL, name, path, seq, pattern or "none (battery defaults)"), flush=True)
         out_path = os.path.join(args.out, name + ".cloze.items.jsonl")
         prov = provenance(args.engine, path, env, {
             "mode": "cloze",
             "pmi": bool(args.pmi),
             "data": [os.path.basename(d) for d in args.data],
+            "protocol_row": pattern,
         })
         guard_resume(os.path.join(args.out, name + ".cloze.provenance.json"),
                      prov, name, args.resume and os.path.exists(out_path))
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
         f = open(out_path, "a" if done else "w", encoding="utf-8")
-        print("%s== %s (%s)  cloze, seq %s" % (NL, name, path, seq), flush=True)
         for it in items:
             if it["id"] in done:
                 continue
@@ -635,6 +643,20 @@ def selftest(paths):
     if argmax(ll) != 1 or argmax([l / n for l, n in zip(ll, nb)]) != 0:
         bad.append("acc_raw and acc_norm do not disagree where they should")
 
+    # The shipped protocol manifest must load, and the row the tables depend on
+    # -- RWKV-7 in completion mode -- must still be there.
+    try:
+        rows = load_protocol()
+    except SystemExit as e:
+        bad.append("the protocol manifest is refused: %s" % e)
+        rows = []
+    if rows:
+        row, pattern = protocol_for(rows, "models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf")
+        if not pattern or not (row.get("mc") or {}).get("completion"):
+            bad.append("the manifest has no RWKV row that selects completion mode")
+        if protocol_for(rows, "models/unknown-model.q8.mmcf")[1] is not None:
+            bad.append("an unknown container matched a protocol row")
+
     for line in bad:
         print("FAIL  %s" % line)
     print("selftest: %d items in %d file(s), %d problems" % (n_items, len(paths), len(bad)))
@@ -723,7 +745,9 @@ def main(argv=None):
                     help="repeatable (default: the two shipped case files)")
     ap.add_argument("--out", default="/tmp/bench_mc")
     ap.add_argument("--limit", type=int, default=0, help="score at most N items in total")
-    ap.add_argument("--system", default="You are a helpful assistant.")
+    ap.add_argument("--system", default=None,
+                    help="system prompt (default: the protocol row's, else "
+                         "'You are a helpful assistant.')")
     ap.add_argument("--completion", action="store_true",
                     help="feed the prompts raw, without --chat/--system.  RWKV "
                          "needs this: its chat template opens a think marker at "
@@ -757,6 +781,11 @@ def main(argv=None):
                          "no engine and no model")
     ap.add_argument("--label-a", default=None)
     ap.add_argument("--label-b", default=None)
+    ap.add_argument("--protocol", default=None,
+                    help="per-container protocol manifest (default: "
+                         "engine/eval/data/protocol.json)")
+    ap.add_argument("--no-protocol", action="store_true",
+                    help="ignore the manifest and run this battery's defaults")
     args = ap.parse_args(argv)
 
     if args.compare:
@@ -769,10 +798,11 @@ def main(argv=None):
     if not args.model:
         raise SystemExit("--model NAME=PATH is required (or use --selftest)")
 
-    env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+    proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
+    cli_env = {}
     for kv in args.env:
         k, _, v = kv.partition("=")
-        env[k] = v
+        cli_env[k] = v
     models = []
     for spec in args.model:
         name, _, path = spec.partition("=")
@@ -803,7 +833,7 @@ def main(argv=None):
         print("shots %d: %d exemplars held out, %d items scored" %
               (args.shots, len(held), len(items)))
     if args.mode == "cloze":
-        return run_cloze(args, models, items, env)
+        return run_cloze(args, models, items, cli_env, proto_rows)
     os.makedirs(args.out, exist_ok=True)
     print("engine  %s" % args.engine)
     print("items   %d from %d file(s)" % (len(items), len(args.data)))
@@ -811,9 +841,17 @@ def main(argv=None):
     for name, path in models:
         if not os.path.exists(path):
             raise SystemExit("no such model: %s" % path)
-        print("%s== %s (%s)" % (NL, name, path), flush=True)
+        row, pattern = protocol_for(proto_rows, path)
+        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env.update(row.get("env") or {})
+        env.update(cli_env)
+        mc_row = row.get("mc") or {}
+        completion = bool(args.completion) or bool(mc_row.get("completion"))
+        system = args.system or mc_row.get("system") or DEFAULT_SYSTEM
+        print("%s== %s (%s)  protocol %s" %
+              (NL, name, path, pattern or "none (battery defaults)"), flush=True)
         # system=None is evalkit's "no --chat": the completion-mode switch.
-        eng = Engine(args.engine, path, env, None if args.completion else args.system)
+        eng = Engine(args.engine, path, env, None if completion else system)
         cache = os.path.join(args.out, name + ".letters.json")
         letter_ids = None
         if os.path.exists(cache):
@@ -887,10 +925,11 @@ def main(argv=None):
         prov = provenance(args.engine, path, env, {
             "mode": "mcf",
             "shots": args.shots,
-            "system": None if args.completion else args.system,
-            "completion": bool(args.completion),
+            "system": None if completion else system,
+            "completion": completion,
             "calibrate": not args.no_calibrate,
             "data": [os.path.basename(d) for d in args.data],
+            "protocol_row": pattern,
         })
         guard_resume(os.path.join(args.out, name + suffix + ".provenance.json"),
                      prov, name, args.resume and os.path.exists(out_path))

@@ -61,7 +61,10 @@ differs: a resumed battery reuses rows it did not measure, so a resume that
 silently mixed two containers or two protocols would produce a number that
 describes neither.
 
-**Per-model overrides**, and there are only four:
+**Per-model overrides**, and there are only four.  The batteries read them from
+[`engine/eval/data/protocol.json`](../engine/eval/data/protocol.json) -- an
+explicit command-line flag wins over a row, `--no-protocol` ignores the manifest,
+and a container that matches no row prints that it is running the defaults:
 
 | Model | Multiple choice | Instruction following | Translation |
 |---|---|---|---|
