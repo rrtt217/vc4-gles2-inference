@@ -26,7 +26,11 @@ The data lives next to the tools, so a re-run needs no download:
 
 Every row below is one of these containers, on the same machine: laptop, Intel
 Iris Xe (ADL GT2), `GPU_LAYER=1 KV=q16`.  The rows were measured 2026-11-12 to
-2026-11-19, on the Mesa 26.2.5 the laptop ran then.
+2026-11-19, on the Mesa 26.2.5 the laptop ran then, against the tree between
+`f8b3fb8` (2026-11-12) and `a07b01b` (2026-11-19).  The engine's numerics have
+moved since -- the 2026-12-01 PPL re-baseline is one instance -- so a row is a
+measurement of that tree, not of this one; re-measure before quoting it as
+current.
 
 | Model | Container | What it is |
 |---|---|---|
@@ -424,6 +428,30 @@ summaries.
 
 ## What these numbers mean, and what they do not
 
+* **The letter battery measures binding as much as knowledge.**  `acc` is the
+  argmax over four letter logits after a zero-shot prompt, so a model that
+  cannot map option rows to letters scores at chance however much it knows.  A
+  host f32 oracle scored the same 100 items 0.200 under this protocol and 0.570
+  under cloze (byte-normalised option likelihood) for RWKV-7 0.1B on 2026-12-13,
+  with `fmt` 0.990 in the letter run: the gap is binding, not knowledge.  That
+  oracle is not in this tree; `bench_mc.py --mode cloze` is the reproducible
+  instrument, and the letter columns stay the format test they were built as.
+* **The calibration baseline has no option slots.**  `content_free()` feeds the
+  instruction and the answer marker with no `A.`-`D.` rows, so the prior it
+  subtracts is the one a model has with no options listed, not the one it has
+  with four slots.  On the oracle run above it moved RWKV-7's predictions from
+  A-heavy (57 of 100) to 77% D.  Read `acc_cal` as a lead until the baseline
+  carries the slots.
+* **One table, two protocols.**  The transformer rows run `--chat` and the RWKV
+  row `--completion`, because its template opens a think marker at the answer
+  position.  The columns are computed the same way, but they are not the same
+  measurement, and a comparison across that boundary is not like for like.
+* **The letter probe takes one spelling.**  It refuses a model whose letter is
+  not a single token after the separator, but a model that answers `" A"`
+  instead of `"A"` is scored as not answering in format.  `top1_id` and
+  `top5_ids` in `<out>/<model>.items.jsonl` are what tells the two apart
+  without the GPU; on pocket-qat's first 20 English items no item's argmax was a
+  space-prefixed letter, so this is a hazard rather than a measured bias.
 * **100 items is a coarse instrument.**  With 100 questions the standard error
   of an accuracy near 0.25 is about 0.043, so differences under ~0.09 between
   two models are not resolved.  Read the per-category columns as leads and the
