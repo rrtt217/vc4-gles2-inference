@@ -562,7 +562,14 @@ splits under `engine/eval/data/ppl/` (`manifest.json` pins SHA-256 checksums;
 Every run captures `PPL_DUMP` per `(model, split)` so same-tokenizer A/B pairs
 report paired $\Delta\text{NLL}$, moving-block bootstrap 95% CIs (block size 64),
 tail quantiles (`p50`/`p90`/`p95`/`p99`/`max`), worst degraded positions, and
-position buckets (`0-127` through `2048+`).
+**context-length** buckets (`0-127` through `2048+`, binned on the window-local
+position the dump carries).  The document position is a different axis: it keeps
+counting across windows whose session was rebuilt, so in the windowed protocol
+it says nothing about how much context the model had, and it restarts at 1 in
+every split, so the pooled comparison does not bin on it.  A pair whose window
+layouts differ is refused -- two runs with a different `SEQ` or `PPL_STRIDE`
+score the same tokens at different context lengths, which is not one
+measurement.
 
 Reference Iris Xe quantization-loss pairs (2026-12-12, `GPU_LAYER=1 KV=q16`;
 Pocket adds `KV_GRID=512 RES=f32 ACT=f32`):
