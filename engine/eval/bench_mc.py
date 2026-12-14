@@ -86,6 +86,8 @@ DEFAULT_DATA = [os.path.join(ROOT, "engine", "eval", "data", "mc_zh.jsonl"),
 CLOZE_STEM = {"en": ("Question: ", NL + "Answer:"), "zh": ("", NL + "答案：")}
 CLOZE_JOIN = {"en": " ", "zh": ""}
 CLOZE_FREE = {"en": "Answer:", "zh": "答案："}
+# The content-free filler of the calibration baseline, per prompt language.
+CONTENT_FREE = {"en": "N/A", "zh": "无"}
 
 
 def render(item):
@@ -95,9 +97,33 @@ def render(item):
     return EN_PREFIX + item["question"] + NL + body + SUFFIX
 
 
-def content_free():
-    """The same suffix with no question, for the calibration baseline."""
-    return SUFFIX.lstrip(chr(10))
+def content_free(item=None):
+    """The calibration baseline: the same rendering with no question in it.
+
+    Contextual calibration subtracts the letter logits of a content-free input
+    that keeps everything else the prompt has -- the four option slots included.
+    A baseline with no slots measures the prior of a model that was never shown
+    options, which is a different distribution, and subtracting it
+    over-corrects.  The slots are filled with the same filler, so the only thing
+    left to tell the letters apart is the prior itself.
+    """
+    lang = (item or {}).get("lang", "zh")
+    filler = CONTENT_FREE.get(lang, CONTENT_FREE["zh"])
+    return render({"lang": lang, "question": filler,
+                   "options": [filler] * len(LETTERS), "answer": 0})
+
+
+def render_shot(item):
+    """A demonstration: the item's own prompt with its answer letter appended."""
+    return render(item) + LETTERS[int(item["answer"])]
+
+
+def shot_block(items, lang, n, skip_id=None):
+    """The fixed exemplar prefix for `lang`: the first `n` items, never the item
+    being scored.  Deterministic, so a re-run reproduces the same prompts."""
+    picked = [it for it in items
+              if it.get("lang", "en") == lang and it["id"] != skip_id][:n]
+    return NL.join(render_shot(it) for it in picked)
 
 
 def argmax(xs):
@@ -360,8 +386,8 @@ def run_cloze(args, models, items, env):
     return 0
 
 
-def score_item(engine, item, letter_ids, base):
-    logits, _, err, ms, rc = engine.run(render(item))
+def score_item(engine, item, letter_ids, base, prefix=""):
+    logits, ids, err, ms, rc = engine.run(prefix + render(item))
     if not logits:
         return {"id": item["id"], "error": "rc %s: %s" % (rc, err.strip()[-200:])}
     lv = [logits[letter_ids[L]] for L in LETTERS]
@@ -387,6 +413,7 @@ def score_item(engine, item, letter_ids, base):
         # they cost nothing to keep.
         "top1_id": top1,
         "top5_ids": heapq.nlargest(5, range(len(logits)), key=logits.__getitem__),
+        "prompt_tokens": len(ids) if ids else None,
         "ms": round(ms, 1),
     }
     if base is not None:
@@ -538,8 +565,17 @@ def selftest(paths):
     r = render(item)
     if not r.endswith(SUFFIX) or "A. a" not in r or "D. d" not in r:
         bad.append("render does not put the four lettered options before the suffix")
-    if not content_free().endswith(SUFFIX.lstrip(NL)):
-        bad.append("the calibration baseline does not end with the item's suffix")
+    cf = content_free()
+    if not (cf.endswith(SUFFIX) and "A. " in cf and "D. " in cf):
+        bad.append("the calibration baseline does not carry the four option slots")
+    if not content_free({"lang": "en"}).startswith(EN_PREFIX):
+        bad.append("the English calibration baseline is not rendered as English")
+    if render_shot(item) != r + LETTERS[item["answer"]]:
+        bad.append("a demonstration does not append its own answer letter")
+    if shot_block([item], "zh", 1) != render_shot(item):
+        bad.append("the shot block is not the first exemplar of that language")
+    if shot_block([item], "zh", 1, skip_id=item["id"]) != "":
+        bad.append("the shot block can contain the item being scored")
 
     rows = [{"id": "x", "lang": "en", "category": "c", "difficulty": "easy",
              "gold": 0, "pred": 0, "correct": True, "correct_cal": False,
@@ -702,6 +738,11 @@ def main(argv=None):
     ap.add_argument("--pmi", action="store_true",
                     help="cloze only: also score the option under the answer marker "
                          "alone and report acc_pmi (doubles the runs per item)")
+    ap.add_argument("--shots", type=int, default=0,
+                    help="prepend N fixed exemplars of the same language before "
+                         "every item; refused when the rendered prompt does not fit "
+                         "the container's own window (the rows in "
+                         "docs/evaluation.md are zero-shot at that window)")
     ap.add_argument("--compare", nargs=2, metavar=("A.items.jsonl", "B.items.jsonl"),
                     help="judge two runs over the same items pairwise (McNemar), "
                          "no engine and no model")
@@ -735,6 +776,23 @@ def main(argv=None):
     for name, path in models:
         if not os.path.exists(path):
             raise SystemExit("no such model: %s" % path)
+    if args.shots and args.mode == "cloze":
+        raise SystemExit("--shots is a letter-protocol option; cloze scores the "
+                         "option text itself and has no letter to demonstrate")
+    all_items = items
+    if args.shots:
+        # The exemplars are a fixed prefix, so they cannot also be scored: the
+        # first N items of each language are held out of the run.
+        held = set()
+        for lang in sorted({it.get("lang", "en") for it in all_items}):
+            same = [it for it in all_items if it.get("lang", "en") == lang]
+            held.update(it["id"] for it in same[:args.shots])
+        items = [it for it in all_items if it["id"] not in held]
+        if not items:
+            raise SystemExit("--shots %d holds out every item; use fewer shots"
+                             % args.shots)
+        print("shots %d: %d exemplars held out, %d items scored" %
+              (args.shots, len(held), len(items)))
     if args.mode == "cloze":
         return run_cloze(args, models, items, env)
     os.makedirs(args.out, exist_ok=True)
@@ -757,21 +815,74 @@ def main(argv=None):
             print("  letters %s" % letter_ids, flush=True)
             with open(cache, "w") as f:
                 json.dump(letter_ids, f)
-        base = None
+        base = {}
+        prefix = {}
+        if args.shots:
+            seq = container_seq(path)
+            for lang in sorted({it.get("lang", "en") for it in all_items}):
+                shots = [it for it in all_items
+                         if it.get("lang", "en") == lang][:args.shots]
+                prefix[lang] = NL.join(render_shot(it) for it in shots) + NL
+                if seq is None:
+                    print("  %s: the container declares no sequence length, so the "
+                          "few-shot budget cannot be checked" % name)
+                    continue
+                _, block_ids, _, _, _ = eng.run(prefix[lang].rstrip(NL),
+                                                want_logits=False)
+                exact = bool(block_ids)
+                if exact:
+                    block_n = len(block_ids)
+                else:
+                    # The block alone is already longer than the window, so the
+                    # engine refused to render it; measure the exemplars one by
+                    # one (each fits) and add the joins.
+                    block_n = len(shots)
+                    for it in shots:
+                        _, ids, _, _, _ = eng.run(render_shot(it), want_logits=False)
+                        if not ids:
+                            raise SystemExit("cannot measure the few-shot budget: "
+                                             "the engine refused a single exemplar "
+                                             "(%s)" % it["id"])
+                        block_n += len(ids)
+                scored = [it for it in items if it.get("lang", "en") == lang]
+                longest = max(scored, key=lambda it: len(render(it)))
+                _, item_ids, err2, _, rc2 = eng.run(render(longest),
+                                                    want_logits=False)
+                if not item_ids:
+                    raise SystemExit("cannot measure the few-shot budget: the "
+                                     "engine refused the longest %s item (%s, rc %s)"
+                                     % (lang, longest["id"], rc2))
+                need = block_n + len(item_ids)
+                print("  shots %d (%s): block %d%s + longest item %d = %d of %d tokens"
+                      % (args.shots, lang, block_n, "" if exact else " (estimated)",
+                         len(item_ids), need, seq), flush=True)
+                if need > seq:
+                    raise SystemExit(
+                        "--shots %d does not fit %s: the container's window is %d "
+                        "tokens, the %d-shot block is %d%s and the longest %s item "
+                        "adds %d (%d total).  Use fewer shots or raise SEQ -- and a "
+                        "run at another SEQ is not comparable with the rows in "
+                        "docs/evaluation.md, which were measured at the container's "
+                        "own window." % (args.shots, name, seq, args.shots, block_n,
+                                         "" if exact else " (estimated)", lang,
+                                         len(item_ids), need))
         if not args.no_calibrate:
-            lg, _, err, _, rc = eng.run(content_free())
-            if not lg:
-                raise SystemExit("calibration baseline failed (rc %s): %s"
-                                 % (rc, err[-400:]))
-            base = [lg[letter_ids[L]] for L in LETTERS]
-        out_path = os.path.join(args.out, name + ".items.jsonl")
+            for lang in sorted({it.get("lang", "en") for it in items}):
+                lg, _, err, _, rc = eng.run(prefix.get(lang, "") + content_free({"lang": lang}))
+                if not lg:
+                    raise SystemExit("calibration baseline failed (rc %s): %s"
+                                     % (rc, err[-400:]))
+                base[lang] = [lg[letter_ids[L]] for L in LETTERS]
+        suffix = (".shots%d" % args.shots) if args.shots else ""
+        out_path = os.path.join(args.out, name + suffix + ".items.jsonl")
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
         f = open(out_path, "a" if done else "w", encoding="utf-8")
         for k, it in enumerate(items):
             if it["id"] in done:
                 continue
-            row = score_item(eng, it, letter_ids, base)
+            row = score_item(eng, it, letter_ids, base.get(it.get("lang", "en")),
+                             prefix.get(it.get("lang", "en"), ""))
             rows.append(row)
             f.write(json.dumps(row, ensure_ascii=False) + NL)
             f.flush()
@@ -783,7 +894,12 @@ def main(argv=None):
                        ok / len(rows), row.get("ms", 0)), flush=True)
         f.close()
         s = summarize(name, rows)
-        with open(os.path.join(args.out, name + ".summary.json"), "w") as fh:
+        s["shots"] = args.shots
+        seq = container_seq(path)
+        if seq:
+            s["over_window"] = sum(1 for r in rows
+                                   if r.get("prompt_tokens") and r["prompt_tokens"] > seq)
+        with open(os.path.join(args.out, name + suffix + ".summary.json"), "w") as fh:
             json.dump(s, fh, ensure_ascii=False, indent=1)
         summaries.append(s)
         for key in ("lang", "category", "difficulty"):

@@ -118,11 +118,14 @@ Score of option L is the softmax over the four letter logits.  Three columns
 matter:
 
 * **acc** -- the argmax is the correct option.  Chance is 0.25.
-* **acc_cal** -- the argmax after subtracting the letter logits of the same
-  suffix with no question (`只回答选项字母。 答案：`), i.e. contextual
-  calibration.  A model with a letter prior ("always answer A") scores 0.25
-  here where `acc` can be much higher; a model that knows the answer scores
-  the same or better.
+* **acc_cal** -- the argmax after subtracting the letter logits of a
+  content-free rendering of the same prompt: the same instruction, the same
+  four lettered slots filled with one filler (`N/A`, `无`), and the same answer
+  marker.  A model with a letter prior ("always answer A") scores 0.25 here
+  where `acc` can be much higher; a model that knows the answer scores the same
+  or better.  The rows below predate this baseline -- they were calibrated
+  against the suffix with no slots at all -- so their `acc_cal` is not
+  comparable with a new run's.
 * **fmt** -- the full-vocabulary argmax *is* one of A-D, i.e. the model was
   going to answer a letter at all.  When `fmt` is low, `acc` measures
   instruction following, not knowledge -- read both.  `<out>/<model>.items.jsonl`
@@ -142,6 +145,13 @@ likelihood under the answer marker alone subtracted; `--pmi`).  An item whose
 text does not fit the container's own window is left out of the rates and
 counted, and an option whose tokenisation is not a prefix of the stem's is
 counted as a boundary.
+
+`--shots N` prepends N fixed exemplars of the same language (the first N items,
+which are then held out of the scored set) and refuses to run when the rendered
+prompt does not fit the container's own window, printing the arithmetic: on
+MiniMind3 q8 the window is 256 tokens and a 5-shot block plus the longest item
+is 560.  The rows below are zero-shot at that window, so a few-shot run belongs
+in its own column and never mixed into this table.
 
 ### The instruction-following battery
 
@@ -461,12 +471,11 @@ summaries.
   letter columns stay the format test they were built as.  Cloze is not a
   general win: on MiniMind3 q8's first 20 English items it read 0.150 / 0.250
   against the letter protocol's 0.300, which 20 items cannot resolve either way.
-* **The calibration baseline has no option slots.**  `content_free()` feeds the
-  instruction and the answer marker with no `A.`-`D.` rows, so the prior it
-  subtracts is the one a model has with no options listed, not the one it has
-  with four slots.  On the oracle run above it moved RWKV-7's predictions from
-  A-heavy (57 of 100) to 77% D.  Read `acc_cal` as a lead until the baseline
-  carries the slots.
+* **The calibration baseline now carries the option slots.**  It used to be the
+  instruction and the answer marker alone, which measures the prior of a model
+  that was never shown options; the four lettered slots are filled with one
+  filler now.  The `acc_cal` column of the tables below was measured with the
+  old baseline, so re-measure before comparing it with anything.
 * **One table, two protocols.**  The transformer rows run `--chat` and the RWKV
   row `--completion`, because its template opens a think marker at the answer
   position.  The columns are computed the same way, but they are not the same
