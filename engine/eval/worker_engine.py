@@ -7,18 +7,20 @@ in one worker the container is read once and the programs compile once.
 
 `chat()` mirrors the interface the batteries already use (text, error, ms), so
 `--reuse-worker` in eval_ifeval.py and eval_translate.py is a two-line switch.
-
-**Experimental (2026-11-14), and the `--reuse-worker` flag says so.**  The texts
-it produces are *not* yet interchangeable with the per-process path: on a
-translation item whose prompt contains a newline, the CLI's `--greedy` and a
-worker request with `temperature=0` answered differently from the same rendered
-prompt (`今天天气很好，阳光明媚。` against `今天天气很好，我打算去公园散步。`),
-and inside the CLI `--greedy` and `--temp 0` are not equivalent either (the
-latter degenerates into `场景场景…`).  The prompts were confirmed byte-identical
-with `CHAT_DUMP=1`, so the divergence is in the sampling/decoding path, not in
-rendering; it is unfound.  Use the flag to measure *time*, not to score.
 Prompts are sent as *messages* and rendered by the container's own template, which
 is what the server and the REPL do -- a second renderer here would drift.
+
+**Verified against the per-process path (2026-12-14, Iris Xe).**  Three containers
+(MiniMind3 q8, MNN-Pocket qat, RWKV-7 q8r) x three presets (greedy, minimind,
+rwkv) x three prompts, `--gen 24`, seed 7: 27 of 27 replies are byte-identical,
+including the translation prompt with a newline that an earlier note recorded as
+diverging.  Two real differences had to be fixed first, and both are in this file:
+the worker forced `SEQ=512` while the per-process path uses the container's own
+window (on MiniMind3 q8, whose window is 256, the same greedy prompt emits two
+more tokens at 512), and it returned the reply as generated while the
+per-process client strips the trailing newlines the engine prints after it.
+**Not verified on the board**, so the flag stays opt-in: run the same matrix
+there before making it the default.
 
 The control lines are the same ones the server uses: `{"op":"load"}` to replace
 the container, `{"op":"stats"}` for the numbers only the engine can see, and
@@ -58,7 +60,10 @@ class WorkerEngine:
         e = dict(os.environ)
         e.update(env or {})
         e["MODEL"] = model
-        e.setdefault("SEQ", "512")
+        # No SEQ default: the container's own window is what the per-process path
+        # uses, and a forced SEQ is a different measurement.  Measured on Xe with
+        # MiniMind3 q8 (window 256): the same greedy prompt at SEQ=512 emits two
+        # more tokens than at 256, so the two paths disagreed until this line went.
         self.proc = subprocess.Popen([binary, "--worker"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1, env=e, cwd=ROOT)
@@ -130,7 +135,13 @@ class WorkerEngine:
                 return None, str(ev.get("message", "error")), (time.time() - t0) * 1000.0
             elif kind == "done":
                 text = ev.get("text", text)
-                return text, "", (time.time() - t0) * 1000.0
+                # The per-process client strips the trailing newlines the engine
+                # prints after the reply, and every published row was scored that
+                # way.  The worker's event carries the reply as generated, so the
+                # same normalisation here is what makes the two paths
+                # interchangeable -- including for a reply that really ends in
+                # newlines, which neither path lets a check see.
+                return text.rstrip("\n"), "", (time.time() - t0) * 1000.0
 
     def stats(self):
         self._send(json.dumps({"op": "stats"}) + "\n")

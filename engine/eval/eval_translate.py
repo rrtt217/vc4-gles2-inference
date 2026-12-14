@@ -267,11 +267,11 @@ def main(argv=None):
                     help="ignore the manifest and run this battery's defaults")
     ap.add_argument("--engine", default=os.path.join(ROOT, "engine", "engine_mm3"))
     ap.add_argument("--reuse-worker", action="store_true",
-                    help="EXPERIMENTAL: one engine process for the whole battery (the "
-                         "container is read and the programs link once instead of per "
-                         "prompt).  Faster, but its texts do not yet match the "
-                         "per-process path on every prompt -- measure time with it, "
-                         "do not score with it")
+                    help="one engine process for the whole battery (the container "
+                         "is read and the programs link once instead of per prompt).  "
+                         "Verified byte-identical to the per-process path on Xe for 27 "
+                         "replies across three containers and three presets; not yet "
+                         "on the board, so it stays opt-in")
     ap.add_argument("--env", action="append", default=[], metavar="K=V")
     ap.add_argument("--temp", type=float, default=None,
                     help="sample instead of greedy (sensitivity run)")
