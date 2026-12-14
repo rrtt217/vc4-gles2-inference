@@ -279,17 +279,23 @@ Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一
   `q8-g32` pack per-token group scales inline (`scale_off == 0`), cutting a
   `q4-g32` tail from 608 MiB (2 `pread`s/miss) to **512 MiB** (`8,192 B/token`,
   1 `pread`/miss).
-- **Pi Zero VC4 GPU-DE verification (2026-12-13):** `rwkv_q8_h2` (`act=4`)
-  derives the H=2 `M` texture coordinate from integer `r` (`mx=r/2`) rather than
-  raw `gl_FragCoord`, because VC4 mis-sampled raw `gl_FragCoord` after the dot
-  loop (PPL **287.6092** before vs **7.3491** after, 0 QPU register spills and 0
-  GL/FBO errors).  GPU DE drops Pi Zero syncs from `34.75/tok` (`RWKV_DE_GPU=0`)
-  to `11.25/tok` (`RWKV_DE=0`: `10.75/tok`, P0+P1 counters) and cuts Layer 0
-  `RWKV_PROFILE=1` `de=` from `17.56 ms` (`cm=46.31 ms`) to `3.72 ms`
-  (`cm=27.00 ms`).  End-to-end `--gen 48` decode speed on the board is not yet
-  quotable: both pre-P0/P1 (`3912fed`: **1114.8 ms/tok** table on / **788.4**
-  `RWKV_DE=0` / **763.1** plain) and P0+P1 runs swapped heavily (`pswpin`
-  deltas `3,752–17,846` pages).
+- **Pi Zero VC4 GPU-DE verification (2026-12-13, `7ef3549`):** `rwkv_q8_h2`
+  (`act=4`) derives the H=2 `M` texture coordinate from integer `r` (`mx=r/2`)
+  rather than raw `gl_FragCoord`, because VC4 mis-sampled raw `gl_FragCoord`
+  after the dot loop (PPL **287.6092** before vs **7.3491** after, 0 QPU
+  register spills and 0 GL/FBO errors).  Fixing `GPU::upload()`'s early
+  `return;` on `prebiased`/`T3`/`INT6` (reclaiming **28.3 MB** of `w2a`/`w2b`
+  column-slice copies on 2048-capped VC4) plus `malloc_trim(0)` cuts `--gen 8`
+  process `max_VmSwap` from `51,116 kB` to `10,392 kB` (`pswpout` `20,136 ->
+  5,475` pages) while keeping PPL bit-exact (**7.3491**).  Warm `--gen 48` (no
+  `drop_caches`) reads **855.32 ms/tok** on `RWKV_DE_GPU=1` (`max_VmSwap=0 kB`)
+  vs **970.67** on `RWKV_DE_GPU=0` (`15,552 kB`) vs **761.42** on `RWKV_DE=0`
+  (`0 kB`) vs **799.22** on plain 0.1B (`9,468 kB`).  Under `RWKV_PROFILE=1`
+  (`--gen 6`), the true net DE cost on VC4 is ~50 ms/tok (`gpu layers`:
+  `756.39 ms` vs `707.65 ms`, driven by 48 FBO passes in `de=` ~`46.4 ms` plus
+  `2.39 ms` average cold 12 KB `pread`; `key_a`/`key_b` remain identical to
+  `RWKV_DE=0`); system-wide OS swap activity (`pswpin` `1,042–9,916` pages)
+  still keeps end-to-end board decode speeds non-quotable.
 
 
 | # | what | status |
