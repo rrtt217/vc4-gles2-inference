@@ -6,10 +6,13 @@
 # engine (warncheck), runs the compiled tests, the documentation and source
 # gates, the shader digests, the container constants and the server self-test.
 #
-# What is left here is what `make check` does not do: the eval case file's
-# self-check, shell and Python syntax, and the tool CLIs.  The model-dependent
-# half (golden strings, PPL, swap_matrix.py) needs the containers in models/
-# and a GL driver, so it stays on the machines that have them.
+# What is left here is what `make check` does not do: shell and Python syntax,
+# and the tool CLIs.  The eval batteries' self-checks (case files, corpus
+# checksums, scorers) moved into the `check` target on 2026-12-14 -- they need
+# no GPU either, and a second list is how the gate drifted before.  The
+# model-dependent half (golden strings, PPL, swap_matrix.py) needs the
+# containers in models/ and a GL driver, so it stays on the machines that have
+# them.
 
 name: gate
 
@@ -36,9 +39,6 @@ jobs:
       # this replaced was a second copy of the gate, and it drifted.
       - name: the no-GPU gate (engine/Makefile check target)
         run: make -C engine check
-
-      - name: eval case file self-check
-        run: python3 engine/eval/eval_ifeval.py --selftest
 
       - name: shell syntax
         run: |

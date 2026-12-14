@@ -536,6 +536,15 @@ check: test warncheck
 	sh gate/check_target_reset.sh
 	python3 gate/check_weight_formats.py
 	python3 gate/test_mmcf_format.py
+	# The eval batteries' self-checks: the case files, the corpus checksums and
+	# the scorers, no GPU and no model (engine/eval/README.md).  A wrong regex, a
+	# corrupted corpus or a broken metric scores a model down silently otherwise.
+	# They were a separate CI step until 2026-12-14; a second list is how this
+	# gate drifted before (see the header above).
+	python3 eval/eval_ifeval.py --selftest
+	python3 eval/eval_translate.py --selftest
+	python3 eval/bench_mc.py --selftest
+	python3 eval/eval_ppl.py --selftest
 	# The `passed 126  failed 0` (or N/N) count in server/selftest.py is whatever
 	# the server test suite currently asserts -- not a pinned criterion, so do
 	# not chase it.  The pinned gate numbers are the digest count and byte total

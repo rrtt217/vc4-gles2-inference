@@ -74,6 +74,8 @@ NL = chr(10)
 # reply's first token is a letter.
 SUFFIX = NL + "只回答选项字母。" + NL + "答案："
 EN_PREFIX = "Question: "
+DEFAULT_DATA = [os.path.join(ROOT, "engine", "eval", "data", "mc_zh.jsonl"),
+                os.path.join(ROOT, "engine", "eval", "data", "mc_en.jsonl")]
 
 
 def render(item):
@@ -284,12 +286,114 @@ def pct(x):
     return "%.3f" % x if x is not None else "  -  "
 
 
+def selftest(paths):
+    """No model: the case files' contract and the scorer's arithmetic.
+
+    The case-file half is the rules `docs/evaluation.md` states under "Adding
+    items" -- exactly four distinct options, a 0-based `answer` in range, no
+    "all of the above", unique ids, and a gold distribution a letter-prior
+    model cannot score for free.  Nothing enforced them before, so a typo in a
+    new item would have been scored rather than refused.  The arithmetic half
+    pins what the columns claim: `softmax` is normalised and stable, and the
+    null column is chance rather than the model's skill (a perfect predictor
+    and a constant one both null at 0.25 against balanced gold).
+    """
+    bad = []
+    n_items = 0
+    for path in paths:
+        name = os.path.basename(path)
+        try:
+            items = load_items([path])
+        except (OSError, ValueError) as e:
+            bad.append("%s: cannot read (%s)" % (name, e))
+            continue
+        if not items:
+            bad.append("%s: no items" % name)
+            continue
+        n_items += len(items)
+        seen = set()
+        gold = [0, 0, 0, 0]
+        for it in items:
+            iid = it.get("id")
+            if not iid:
+                bad.append("%s: an item has no id" % name)
+                continue
+            if iid in seen:
+                bad.append("%s: duplicate id %s" % (name, iid))
+            seen.add(iid)
+            opts = it.get("options") or []
+            if len(opts) != 4:
+                bad.append("%s: %s has %d options, not 4" % (name, iid, len(opts)))
+            elif len(set(opts)) != 4:
+                bad.append("%s: %s repeats an option" % (name, iid))
+            for o in opts:
+                if "all of the above" in str(o).lower() or "以上" in str(o):
+                    bad.append("%s: %s has an 'all of the above' option" % (name, iid))
+            ans = it.get("answer")
+            if not isinstance(ans, int) or isinstance(ans, bool) or not 0 <= ans < 4:
+                bad.append("%s: %s answer %r is not 0..3" % (name, iid, ans))
+            else:
+                gold[ans] += 1
+            for key in ("question", "lang"):
+                if not str(it.get(key, "")).strip():
+                    bad.append("%s: %s has no %s" % (name, iid, key))
+        n = len(items)
+        if n >= 8:
+            for k, c in enumerate(gold):
+                if c == 0:
+                    bad.append("%s: no item's answer is %s, so a model that always "
+                               "says it is never wrong" % (name, LETTERS[k]))
+                elif c > 0.4 * n:
+                    bad.append("%s: %s is the answer %d times of %d (>40%%), which a "
+                               "letter prior scores for free" % (name, LETTERS[k], c, n))
+
+    p = softmax([1000.0, 999.0, 998.0, 997.0])
+    if abs(sum(p) - 1.0) > 1e-9 or argmax(p) != 0:
+        bad.append("softmax is not normalised and stable on large logits")
+    if argmax([1.0, 3.0, 2.0]) != 1:
+        bad.append("argmax does not pick the largest value")
+    golds = [i % 4 for i in range(100)]
+    m_perfect, _ = null_accuracy(golds, golds)
+    if abs(m_perfect - 0.25) > 0.03:
+        bad.append("a perfect predictor nulls at %.3f, not at chance" % m_perfect)
+    m_const, _ = null_accuracy([0] * 100, golds)
+    if abs(m_const - 0.25) > 0.03:
+        bad.append("a constant predictor nulls at %.3f, not at chance" % m_const)
+
+    item = {"id": "t", "lang": "zh", "question": "Q",
+            "options": ["a", "b", "c", "d"], "answer": 0}
+    r = render(item)
+    if not r.endswith(SUFFIX) or "A. a" not in r or "D. d" not in r:
+        bad.append("render does not put the four lettered options before the suffix")
+    if not content_free().endswith(SUFFIX.lstrip(NL)):
+        bad.append("the calibration baseline does not end with the item's suffix")
+
+    rows = [{"id": "x", "lang": "en", "category": "c", "difficulty": "easy",
+             "gold": 0, "pred": 0, "correct": True, "correct_cal": False,
+             "p": [1, 0, 0, 0], "p_gold": 1.0, "letter_logits": [1, 0, 0, 0],
+             "top1_letter": False, "top1_id": 999, "top5_ids": [999], "ms": 1.0},
+            {"id": "y", "lang": "en", "category": "c", "difficulty": "easy",
+             "gold": 1, "pred": 1, "correct": True, "correct_cal": True,
+             "p": [0, 1, 0, 0], "p_gold": 1.0, "letter_logits": [0, 1, 0, 0],
+             "top1_letter": True, "top1_id": 70, "top5_ids": [70], "ms": 1.0}]
+    s = summarize("selftest", rows)
+    if (s["acc"], s["acc_cal"], s["fmt"]) != (1.0, 0.5, 0.5):
+        bad.append("summarize's rates are wrong: %r" % ((s["acc"], s["acc_cal"], s["fmt"]),))
+    if s.get("top1_not_letter") != {999: 1}:
+        bad.append("summarize does not aggregate the non-letter argmax ids")
+
+    for line in bad:
+        print("FAIL  %s" % line)
+    print("selftest: %d items in %d file(s), %d problems" % (n_items, len(paths), len(bad)))
+    return 1 if bad else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", action="append", required=True,
-                    metavar="NAME=PATH", help="repeatable")
-    ap.add_argument("--data", action="append", required=True,
-                    metavar="FILE.jsonl", help="repeatable")
+    ap.add_argument("--model", action="append", default=[], metavar="NAME=PATH",
+                    help="repeatable")
+    ap.add_argument("--data", action="append", default=[], metavar="FILE.jsonl",
+                    help="repeatable (default: the two shipped case files)")
     ap.add_argument("--out", default="/tmp/bench_mc")
     ap.add_argument("--limit", type=int, default=0, help="score at most N items in total")
     ap.add_argument("--system", default="You are a helpful assistant.")
@@ -307,7 +411,16 @@ def main(argv=None):
     ap.add_argument("--no-calibrate", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="check the case files and the scorer (no engine, no model)")
     args = ap.parse_args(argv)
+
+    if not args.data:
+        args.data = DEFAULT_DATA
+    if args.selftest:
+        return selftest(args.data)
+    if not args.model:
+        raise SystemExit("--model NAME=PATH is required (or use --selftest)")
 
     env = {"GPU_LAYER": "1", "KV_PACK": "16"}
     for kv in args.env:
