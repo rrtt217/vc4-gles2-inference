@@ -55,8 +55,9 @@ import random
 import struct
 import subprocess
 import sys
+import tempfile
 import time
-from evalkit import Engine, read_floats, read_ints  # the one engine client
+from evalkit import Engine, container_seq, read_floats, read_ints  # the one engine client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LETTERS = "ABCD"
@@ -76,6 +77,15 @@ SUFFIX = NL + "只回答选项字母。" + NL + "答案："
 EN_PREFIX = "Question: "
 DEFAULT_DATA = [os.path.join(ROOT, "engine", "eval", "data", "mc_zh.jsonl"),
                 os.path.join(ROOT, "engine", "eval", "data", "mc_en.jsonl")]
+
+# `--mode cloze`: the option's own likelihood instead of a letter.  The stems are
+# language-matched and un-templated -- the base-model protocol small models are
+# normally scored with -- because the letter protocol measures whether the model
+# can bind an option row to a letter at all, which is a different skill from
+# knowing the answer.
+CLOZE_STEM = {"en": ("Question: ", NL + "Answer:"), "zh": ("", NL + "答案：")}
+CLOZE_JOIN = {"en": " ", "zh": ""}
+CLOZE_FREE = {"en": "Answer:", "zh": "答案："}
 
 
 def render(item):
@@ -185,6 +195,169 @@ def load_done(path):
                 if "error" not in r:
                     done[r["id"]] = r
     return done
+
+
+def cloze_stem(item):
+    lang = item.get("lang", "en")
+    prefix, marker = CLOZE_STEM.get(lang, CLOZE_STEM["en"])
+    return prefix + item["question"] + marker
+
+
+def cloze_text(item, option):
+    lang = item.get("lang", "en")
+    return cloze_stem(item) + CLOZE_JOIN.get(lang, " ") + option
+
+
+def score_text(engine, text):
+    """(rows, err): the engine's own `--ppl` dump for `text`."""
+    fd, path = tempfile.mkstemp(prefix="cloze_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        rows, err, ms, rc = engine.ppl(path, path + ".dump")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    if not rows:
+        return None, "rc %s: %s" % (rc, err.strip()[-200:])
+    return rows, ""
+
+
+def score_cloze(engine, item, seq, pmi=False):
+    """One item: the four option likelihoods, and what they predict.
+
+    logP(option | stem) is the total NLL of `stem+option` minus that of `stem`
+    alone, both scored by the engine's `--ppl` path with the same BOS, so it is
+    the conditional the metric is defined on and not a second scorer.  The
+    subtraction assumes the stem tokenises as a prefix of the longer text;
+    `boundary` counts the options where it does not, and `windowed` marks an item
+    whose text did not fit the container's own window, which is not the same
+    measurement and is left out of the rates.
+    """
+    t0 = time.time()
+    base, err = score_text(engine, cloze_stem(item))
+    if base is None:
+        return {"id": item["id"], "error": err}
+    base_nll = sum(r[2] for r in base)
+    base_toks = [(r[0], r[1]) for r in base]
+    windowed = bool(seq) and len(base) + 1 > seq
+    ll, nbytes, boundary = [], [], 0
+    for opt in item["options"]:
+        rows, err = score_text(engine, cloze_text(item, opt))
+        if rows is None:
+            return {"id": item["id"], "error": err}
+        if [(r[0], r[1]) for r in rows][:len(base_toks)] != base_toks:
+            boundary += 1
+        if seq and len(rows) + 1 > seq:
+            windowed = True
+        ll.append(-(sum(r[2] for r in rows) - base_nll))
+        nbytes.append(len(opt.encode("utf-8")))
+    gold = int(item["answer"])
+    row = {
+        "id": item["id"],
+        "lang": item.get("lang", "en"),
+        "category": item.get("category", "?"),
+        "difficulty": item.get("difficulty", "?"),
+        "gold": gold,
+        "ll": [round(x, 4) for x in ll],
+        "nbytes": nbytes,
+        "pred_raw": argmax(ll),
+        "correct_raw": argmax(ll) == gold,
+        "pred_norm": argmax([l / max(1, n) for l, n in zip(ll, nbytes)]),
+        "boundary": boundary,
+        "windowed": windowed,
+        "ms": round((time.time() - t0) * 1000.0, 1),
+    }
+    row["correct_norm"] = row["pred_norm"] == gold
+    if pmi:
+        lang = item.get("lang", "en")
+        free = CLOZE_FREE.get(lang, CLOZE_FREE["en"])
+        join = CLOZE_JOIN.get(lang, " ")
+        fbase, err = score_text(engine, free)
+        if fbase is None:
+            return {"id": item["id"], "error": err}
+        fbase_nll = sum(r[2] for r in fbase)
+        ll_free = []
+        for opt in item["options"]:
+            rows, err = score_text(engine, free + join + opt)
+            if rows is None:
+                return {"id": item["id"], "error": err}
+            ll_free.append(-(sum(r[2] for r in rows) - fbase_nll))
+        row["ll_free"] = [round(x, 4) for x in ll_free]
+        row["pred_pmi"] = argmax([a - b for a, b in zip(ll, ll_free)])
+        row["correct_pmi"] = row["pred_pmi"] == gold
+    return row
+
+
+def summarize_cloze(name, rows):
+    """Rates over the items that were measured as the metric defines them."""
+    good = [r for r in rows if "error" not in r and not r.get("windowed")]
+    s = {"model": name, "n": len(good), "errors": len(rows) - len(good),
+         "windowed": sum(1 for r in rows if r.get("windowed")),
+         "boundary_options": sum(r.get("boundary", 0) for r in good)}
+    if not good:
+        return s
+    for k in ("raw", "norm", "pmi"):
+        col = "correct_" + k
+        if all(col in r for r in good):
+            s["acc_" + k] = sum(1 for r in good if r[col]) / len(good)
+    by = {}
+    for key in ("lang", "category", "difficulty"):
+        d = {}
+        for r in good:
+            a = d.setdefault(r[key], [0, 0])
+            a[0] += 1
+            a[1] += 1 if r["correct_norm"] else 0
+        by[key] = {k: (v[1] / v[0], v[0]) for k, v in sorted(d.items())}
+    s["by_norm"] = by
+    return s
+
+
+def run_cloze(args, models, items, env):
+    os.makedirs(args.out, exist_ok=True)
+    summaries = []
+    for name, path in models:
+        seq = container_seq(path)
+        if seq is None:
+            print("  %s: the container declares no sequence length; a windowed "
+                  "item cannot be detected" % name)
+        eng = Engine(args.engine, path, env, None, {"greedy": 1})
+        out_path = os.path.join(args.out, name + ".cloze.items.jsonl")
+        done = load_done(out_path) if args.resume else {}
+        rows = list(done.values())
+        f = open(out_path, "a" if done else "w", encoding="utf-8")
+        print("%s== %s (%s)  cloze, seq %s" % (NL, name, path, seq), flush=True)
+        for it in items:
+            if it["id"] in done:
+                continue
+            row = score_cloze(eng, it, seq, args.pmi)
+            rows.append(row)
+            f.write(json.dumps(row, ensure_ascii=False) + NL)
+            f.flush()
+            if not args.quiet:
+                ok = sum(1 for r in rows if r.get("correct_norm"))
+                print("  [%3d/%3d] %-7s %-11s %6s  acc_norm %.3f  %5.0f ms" %
+                      (len(rows), len(items), it["id"], it.get("category", "?"),
+                       "OK" if row.get("correct_norm") else
+                       ("ERR" if "error" in row else "-"),
+                       ok / len(rows), row.get("ms", 0)), flush=True)
+        f.close()
+        s = summarize_cloze(name, rows)
+        with open(os.path.join(args.out, name + ".cloze.summary.json"), "w") as fh:
+            json.dump(s, fh, ensure_ascii=False, indent=1)
+        summaries.append(s)
+        print("  n %d  acc_raw %.3f  acc_norm %.3f  acc_pmi %s  (windowed %d, "
+              "boundary options %d, errors %d)" %
+              (s["n"], s.get("acc_raw", float("nan")), s.get("acc_norm", float("nan")),
+               ("%.3f" % s["acc_pmi"]) if "acc_pmi" in s else "-",
+               s["windowed"], s["boundary_options"], s["errors"]))
+    print("%s%-18s %4s %8s %9s %8s %8s" %
+          (NL, "model", "n", "acc_raw", "acc_norm", "acc_pmi", "windowed"))
+    for s in summaries:
+        print("%-18s %4d %8s %9s %8s %8d" %
+              (s["model"], s["n"], pct(s.get("acc_raw")), pct(s.get("acc_norm")),
+               pct(s.get("acc_pmi")), s["windowed"]))
+    return 0
 
 
 def score_item(engine, item, letter_ids, base):
@@ -401,6 +574,22 @@ def selftest(paths):
     if mcnemar_exact(0, 0) != 1.0:
         bad.append("an empty discordant set is not p=1.0")
 
+    # The cloze stems are language-matched and carry no option slots, and
+    # acc_norm divides by the continuation's bytes where acc_raw does not.
+    en = {"id": "e", "lang": "en", "question": "Q",
+          "options": ["a", "b", "c", "d"], "answer": 0}
+    zh = {"id": "z", "lang": "zh", "question": "问",
+          "options": ["甲", "乙", "丙", "丁"], "answer": 0}
+    if (cloze_stem(en), cloze_text(en, "a")) != ("Question: Q" + NL + "Answer:",
+                                                 "Question: Q" + NL + "Answer: a"):
+        bad.append("the English cloze stem is not Question:/Answer: plus a space")
+    if (cloze_stem(zh), cloze_text(zh, "甲")) != ("问" + NL + "答案：",
+                                                  "问" + NL + "答案：甲"):
+        bad.append("the Chinese cloze stem is not 答案： with no space")
+    ll, nb = [-10.0, -4.0, -6.0, -8.0], [10, 2, 4, 8]
+    if argmax(ll) != 1 or argmax([l / n for l, n in zip(ll, nb)]) != 0:
+        bad.append("acc_raw and acc_norm do not disagree where they should")
+
     for line in bad:
         print("FAIL  %s" % line)
     print("selftest: %d items in %d file(s), %d problems" % (n_items, len(paths), len(bad)))
@@ -506,6 +695,13 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="check the case files and the scorer (no engine, no model)")
+    ap.add_argument("--mode", default="mcf", choices=["mcf", "cloze"],
+                    help="mcf: the letter logits of the zero-shot prompt (the "
+                         "format test the tables report); cloze: each option's own "
+                         "likelihood, scored through the engine's --ppl path")
+    ap.add_argument("--pmi", action="store_true",
+                    help="cloze only: also score the option under the answer marker "
+                         "alone and report acc_pmi (doubles the runs per item)")
     ap.add_argument("--compare", nargs=2, metavar=("A.items.jsonl", "B.items.jsonl"),
                     help="judge two runs over the same items pairwise (McNemar), "
                          "no engine and no model")
@@ -536,6 +732,11 @@ def main(argv=None):
     items = load_items(args.data, args.limit or None)
     if not items:
         raise SystemExit("no items")
+    for name, path in models:
+        if not os.path.exists(path):
+            raise SystemExit("no such model: %s" % path)
+    if args.mode == "cloze":
+        return run_cloze(args, models, items, env)
     os.makedirs(args.out, exist_ok=True)
     print("engine  %s" % args.engine)
     print("items   %d from %d file(s)" % (len(items), len(args.data)))

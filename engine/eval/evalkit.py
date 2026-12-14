@@ -59,35 +59,61 @@ def sampling_args(sampling):
 RWKV_SAMPLING = {"temp": 1.0, "top-p": 0.3, "repeat-penalty": 1.2}
 
 
-def is_rwkv_container(path):
-    """True when the MMCF file declares the RWKV-7 block (metadata key 16).
+def read_meta(path):
+    """(container version, {metadata key: payload}), or (0, {}) on any failure.
 
-    Header and metadata TLVs only, never the tensors -- the same cheap probe
-    the REPL's /model does.  The version alone is not the answer (a future
-    block could share v4); key 16's first payload byte is the arch (1=rwkv7,
-    engine/tools/mmcf_format.py RWKV_META_FMT).  A non-container or a read
-    error is False: the batteries then keep their historical defaults.
+    Header and metadata only, never the tensors -- the same cheap probe the
+    REPL's /model does.  One walk, so the batteries that ask two different
+    questions of the metadata cannot disagree about what the file says.
     """
     import struct
     try:
         with open(path, "rb") as f:
             head = f.read(40)
             if len(head) < 40 or head[:4] != b"MMCF":
-                return False
+                return 0, {}
             ver, hsz, n, caps, mo, ms, doff, fsz = struct.unpack("<HHIIIIQQ", head[4:40])
-            if ver < 4 or ms <= 0:
-                return False
+            if ms <= 0:
+                return ver, {}
             f.seek(mo)
             meta = f.read(ms)
     except OSError:
-        return False
+        return 0, {}
+    out = {}
     i = 0
     while i + 8 <= len(meta):
         key, typ, ln = struct.unpack("<HHI", meta[i:i + 8])
-        if key == 16:
-            return ln >= 1 and meta[i + 8] == 1
+        out[key] = meta[i + 8:i + 8 + ln]
         i += 8 + ln
-    return False
+    return ver, out
+
+
+def is_rwkv_container(path):
+    """True when the MMCF file declares the RWKV-7 block (metadata key 16).
+
+    The version alone is not the answer (a future block could share v4); key
+    16's first payload byte is the arch (1=rwkv7, engine/tools/mmcf_format.py
+    RWKV_META_FMT).  A non-container or a read error is False: the batteries
+    then keep their historical defaults.
+    """
+    ver, meta = read_meta(path)
+    payload = meta.get(16)
+    return ver >= 4 and bool(payload) and payload[0] == 1
+
+
+def container_seq(path):
+    """The container's own sequence length (metadata key 1's seventh int), or None.
+
+    This is what `--ppl` uses as its window span and what the engine's context
+    check compares against, so it is the budget a prompt has to fit in.
+    """
+    import struct
+    ver, meta = read_meta(path)
+    payload = meta.get(1)
+    if not payload or len(payload) < 28:
+        return None
+    dim, hidden, layers, heads, kv, vocab, seq = struct.unpack_from("<7i", payload, 0)
+    return seq if seq > 0 else None
 
 
 def read_floats(path):
@@ -172,6 +198,40 @@ class Engine:
                 (time.time() - t0) * 1000.0
         # the engine prints one newline of its own after the reply
         return out.split("Assistant: ", 1)[1].rstrip("\n"), err, (time.time() - t0) * 1000.0
+
+    def ppl(self, path, dump=None):
+        """Score a text file with `--ppl`: (rows, stderr, wall ms, rc).
+
+        `rows` are the PPL_DUMP tuples -- (pos, token, nll) from an older
+        binary, (pos, token, nll, window, window_pos) from a current one -- or
+        None when no dump was written.  This is the engine's own scoring path,
+        the one the gate pins, so a likelihood computed from these rows is the
+        same quantity as a PPL row and not a second implementation of it.
+        """
+        extra = {}
+        if dump:
+            extra["PPL_DUMP"] = dump
+            if os.path.exists(dump):
+                os.remove(dump)      # a stale dump must not be read as this run's
+        cmd = [self.binary, "--model", self.model, "--ppl", path]
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, env=self._env(extra), cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            return None, str(e), (time.time() - t0) * 1000.0, 127
+        rows = None
+        if dump and os.path.exists(dump):
+            rows = []
+            with open(dump, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        rows.append((int(parts[0]), int(parts[1]), float(parts[2]))
+                                    + tuple(int(x) for x in parts[3:5]))
+            os.remove(dump)
+        return rows, p.stderr.decode("utf-8", "replace"), \
+            (time.time() - t0) * 1000.0, p.returncode
 
     def run(self, prompt, want_logits=True):
         """One prefill (`--gen 0`): (logits, ids, err, ms, rc).

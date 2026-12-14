@@ -125,7 +125,23 @@ matter:
   the same or better.
 * **fmt** -- the full-vocabulary argmax *is* one of A-D, i.e. the model was
   going to answer a letter at all.  When `fmt` is low, `acc` measures
-  instruction following, not knowledge -- read both.
+  instruction following, not knowledge -- read both.  `<out>/<model>.items.jsonl`
+  keeps the argmax id and the five ids above the rest, so a low `fmt` can be
+  told apart from a letter in another spelling without the GPU.
+
+`--mode cloze` scores the same items the other way round: each option's own
+likelihood instead of a letter's.  The stem is language-matched and
+un-templated (`Question: <q>` + a newline + `Answer: ` + the option for English,
+`<q>` + a newline + `答案：` + the option for Chinese), and logP(option | stem)
+is the total NLL of `stem+option` minus that of `stem` alone, both scored by the
+engine's own `--ppl` path with the same BOS -- five runs per item, ten with
+`--pmi`.  Three columns: **acc_raw** (the argmax of the likelihood), **acc_norm**
+(the same divided by the continuation's UTF-8 byte length, which is what
+lm-evaluation-harness reports for small models) and **acc_pmi** (the option's
+likelihood under the answer marker alone subtracted; `--pmi`).  An item whose
+text does not fit the container's own window is left out of the rates and
+counted, and an option whose tokenisation is not a prefix of the stem's is
+counted as a boundary.
 
 ### The instruction-following battery
 
@@ -437,12 +453,14 @@ summaries.
 
 * **The letter battery measures binding as much as knowledge.**  `acc` is the
   argmax over four letter logits after a zero-shot prompt, so a model that
-  cannot map option rows to letters scores at chance however much it knows.  A
-  host f32 oracle scored the same 100 items 0.200 under this protocol and 0.570
-  under cloze (byte-normalised option likelihood) for RWKV-7 0.1B on 2026-12-13,
-  with `fmt` 0.990 in the letter run: the gap is binding, not knowledge.  That
-  oracle is not in this tree; `bench_mc.py --mode cloze` is the reproducible
-  instrument, and the letter columns stay the format test they were built as.
+  cannot map option rows to letters scores at chance however much it knows.
+  Measured with this tree's own battery on RWKV-7 0.1B q8r over all 100 items
+  (Iris Xe, 2026-12-14): the letter protocol reads acc 0.210 with fmt 0.990
+  against a null of 0.249 ± 0.042, and `--mode cloze` reads acc_raw 0.460 /
+  acc_norm 0.540 on the same items.  The gap is binding, not knowledge, and the
+  letter columns stay the format test they were built as.  Cloze is not a
+  general win: on MiniMind3 q8's first 20 English items it read 0.150 / 0.250
+  against the letter protocol's 0.300, which 20 items cannot resolve either way.
 * **The calibration baseline has no option slots.**  `content_free()` feeds the
   instruction and the answer marker with no `A.`-`D.` rows, so the prior it
   subtracts is the one a model has with no options listed, not the one it has
