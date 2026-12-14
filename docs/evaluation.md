@@ -165,8 +165,9 @@ other direction).  The instruction is Chinese in both directions ("把下面这�
 multiple-choice battery uses a Chinese answer instruction.
 
 The score is **chrF** (character n-gram F-score, n = 1..6, beta = 2, precision
-and recall averaged over n before combining, whitespace removed -- sacrebleu's
-default recipe).  It needs no tokenizer, so a Chinese and an English reference
+and recall averaged over the orders *both* sides can produce before combining,
+whitespace removed -- sacrebleu's default recipe, which excludes an order
+neither side has, so a short exact match scores 1.0).  It needs no tokenizer, so a Chinese and an English reference
 are scored the same way; a model that copies the source scores 0.0 because the
 scripts differ, and a model that paraphrases gets partial credit instead of
 zero.  Alongside it the dump records:

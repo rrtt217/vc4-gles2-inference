@@ -14,7 +14,7 @@ its own copy of that is the bug this file exists to prevent.
 | `evalkit.py` | the shared client and case loader | engine + container | imported by the three batteries |
 | `bench_mc.py` | letter-logit accuracy, calibrated accuracy and format compliance | engine + container | manual |
 | `eval_ifeval.py` | does the reply obey the instruction (`--selftest` checks the case file) | engine + container | manual, `--selftest` in CI |
-| `eval_translate.py` | does it translate, or talk about translating (chrF, script leakage) | engine + container | manual |
+| `eval_translate.py` | does it translate, or talk about translating (chrF, script leakage); `--selftest` checks the metric and the case file | engine + container | manual |
 | `eval_ppl.py` | stratified long-text PPL and paired `PPL_DUMP` statistics (`--selftest` checks manifest & math) | engine + container | manual |
 | `worker_engine.py` | one engine process for a whole battery (a Pi Zero start is ~15 s) | engine + container | imported by the batteries |
 | `data/ifeval.jsonl`, `data/mc_*.jsonl`, `data/translate.jsonl` | the cases | — | read by the batteries |

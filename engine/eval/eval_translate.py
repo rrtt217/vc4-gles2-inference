@@ -83,14 +83,19 @@ def norm(text):
 def chrf(hyp, ref, max_n=6, beta=2.0):
     """chrF: averaged char n-gram precision/recall, then F_beta.
 
-    sacrebleu computes the precision and recall for each n, averages them over
-    n, and only then combines them into one F score; doing it per n and
-    averaging F instead is a different (slightly higher) number.
+    sacrebleu's default (`eps_smoothing=False`) averages precision and recall
+    over the *effective* orders -- the ones where both the hypothesis and the
+    reference have at least one n-gram -- and only then combines them into one F
+    score (`sacrebleu/metrics/chrf.py`, `_compute_f_score`).  Dividing by `max_n`
+    instead counts an order neither side can produce as a zero, which caps a
+    short exact match: `chrf("abc", "abc")` is 0.5 there, 1.0 here.  Doing it
+    per n and averaging F instead is a third, slightly higher number.
     """
     hyp, ref = norm(hyp), norm(ref)
     if not hyp or not ref:
         return 0.0
     prec_sum = rec_sum = 0.0
+    effective = 0
     for n in range(1, max_n + 1):
         h = [hyp[i:i + n] for i in range(max(0, len(hyp) - n + 1))]
         r = [ref[i:i + n] for i in range(max(0, len(ref) - n + 1))]
@@ -106,8 +111,11 @@ def chrf(hyp, ref, max_n=6, beta=2.0):
                 match += 1
         prec_sum += match / len(h)
         rec_sum += match / len(r)
-    prec = prec_sum / max_n
-    rec = rec_sum / max_n
+        effective += 1
+    if not effective:
+        return 0.0
+    prec = prec_sum / effective
+    rec = rec_sum / effective
     if prec + rec == 0:
         return 0.0
     b2 = beta * beta
@@ -169,9 +177,73 @@ def summarize(name, rows):
     return s
 
 
+def selftest(items):
+    """No model: the metric's own identities and the corpus contract.
+
+    The metric half pins what the docstring claims -- an exact match is 1.0
+    whatever its length, the documented human paraphrase is 0.6507, an empty or
+    disjoint pair is 0.0, and a hypothesis shorter than the max order is scored
+    over the orders it can produce (0.437262 for "abc" against "abcdef", where
+    dividing by the order would have read 0.2187).  The corpus half pins the
+    contract the protocol depends on: every sentence exists in both directions
+    and each direction's reference is the other direction's source, so a
+    half-edited pair cannot score one direction against nothing.
+    """
+    bad = []
+    checks = [
+        ("an exact match shorter than the max order is not 1.0",
+         abs(chrf("abc", "abc") - 1.0) < 1e-12, chrf("abc", "abc")),
+        ("an exact match at the max order is not 1.0",
+         abs(chrf("abcdef", "abcdef") - 1.0) < 1e-12, chrf("abcdef", "abcdef")),
+        ("the documented human paraphrase moved",
+         abs(chrf("The weather is lovely today.",
+                  "The weather is nice today.") - 0.6507) < 5e-4,
+         chrf("The weather is lovely today.", "The weather is nice today.")),
+        ("an empty hypothesis is not 0.0", chrf("", "abc") == 0.0, chrf("", "abc")),
+        ("an empty reference is not 0.0", chrf("abc", "") == 0.0, chrf("abc", "")),
+        ("two disjoint scripts are not 0.0",
+         chrf("今天天气很好。", "The weather is nice today.") == 0.0,
+         chrf("今天天气很好。", "The weather is nice today.")),
+        ("a short hypothesis is not scored over its effective orders",
+         abs(chrf("abc", "abcdef") - 0.437262) < 1e-6, chrf("abc", "abcdef")),
+    ]
+    for what, ok, got in checks:
+        if not ok:
+            bad.append("%s (got %.6f)" % (what, got))
+
+    by_id = {}
+    for it in items:
+        if it["id"] in by_id:
+            bad.append("duplicate id %s" % it["id"])
+        by_id[it["id"]] = it
+    for it in items:
+        if it["src_lang"] == it["tgt_lang"]:
+            bad.append("%s translates %s to itself" % (it["id"], it["src_lang"]))
+        for key in ("source", "reference"):
+            if not str(it.get(key, "")).strip():
+                bad.append("%s has an empty %s" % (it["id"], key))
+        parts = it["id"].split("-")
+        if len(parts) < 3:
+            bad.append("%s: an id is <src>-<tgt>-<n>" % it["id"])
+            continue
+        rev = "-".join([parts[1], parts[0]] + parts[2:])
+        other = by_id.get(rev)
+        if other is None:
+            bad.append("%s has no reverse direction %s" % (it["id"], rev))
+            continue
+        if other["source"] != it["reference"] or other["reference"] != it["source"]:
+            bad.append("%s and %s are not each other's source and reference"
+                       % (it["id"], rev))
+    for line in bad:
+        print("FAIL  %s" % line)
+    print("selftest: %d items, %d metric checks, %d problems" %
+          (len(items), len(checks), len(bad)))
+    return 1 if bad else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", action="append", required=True, metavar="NAME=PATH")
+    ap.add_argument("--model", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--data", default=os.path.join(ROOT, "engine", "eval",
                                                    "data", "translate.jsonl"))
     ap.add_argument("--out", default="/tmp/eval_translate")
@@ -199,6 +271,8 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="check the metric and the case file (no engine, no model)")
     args = ap.parse_args(argv)
     overrides = None
     if args.temp is not None:
@@ -208,9 +282,14 @@ def main(argv=None):
             if v is not None:
                 overrides[k] = v
 
-    items = load_jsonl(args.data, args.limit or None)
+    # A selftest is about the whole file: `--limit` must not hide a broken pair.
+    items = load_jsonl(args.data, None if args.selftest else (args.limit or None))
     if not items:
         raise SystemExit("no items in %s" % args.data)
+    if args.selftest:
+        return selftest(items)
+    if not args.model:
+        raise SystemExit("--model NAME=PATH is required (or use --selftest)")
     env = {"GPU_LAYER": "1", "KV_PACK": "16"}
     for kv in args.env:
         k, _, v = kv.partition("=")
