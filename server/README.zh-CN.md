@@ -286,7 +286,8 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application
 ```bash
 python3 server/selftest.py            # 路由、SSE 与采样，不需要 GPU
 python3 server/eval_suite.py --base http://127.0.0.1:8000 --out eval.json
-python3 server/eval_suite.py --base http://127.0.0.1:8000 --ifeval   # 加上指令用例
+python3 server/eval_suite.py --base http://127.0.0.1:8000 --ifeval \
+  --container models/minimind3/minimind3.q8.mmcf                      # 加上指令用例
 python3 server/build_prefix_cache.py build  --tools system_status --out server/pfx.kv
 python3 server/build_prefix_cache.py verify --tools system_status --cache server/pfx.kv
 ```
@@ -294,10 +295,11 @@ python3 server/build_prefix_cache.py verify --tools system_status --cache server
 `selftest.py` 用 stub worker 替换引擎，1 秒内验证路由、参数校验和 SSE 分帧；
 `eval_suite.py` 只评活服务的 **HTTP 表面**（确定性路由、工具路由、多轮管道、长 prompt、
 SSE 分帧、畸形请求）并写 JSON 便于对比。模型质量不是它的事：`--ifeval` 把随仓库的指令用例
-（`engine/eval/data/ifeval.jsonl`）走 HTTP 跑一遍（greedy、单 seed），用 `engine/eval` 自己的
-检查项打分，于是服务路径和逐进程电池用的是同一套词汇；它需要检出目录，在板子上很慢。两个结论
-分开打印——指令用例失败是模型结果，不是路由坏了，但退出码仍然把每个用例都算进去。逐容器的
-预设仍归 `eval_ifeval.py` 管。引擎会在缓存旁边写 sidecar `.json`（容器大小与 mtime、
+（`engine/eval/data/ifeval.jsonl`）走 HTTP 跑一遍，检查项、预设、协议清单和汇总全部用
+`engine/eval` 自己的，于是服务路径和逐进程电池用的是同一套词汇；它需要检出目录，需要
+`--container PATH`（服务的 model id 不是路径），在板子上很慢。它写出的 attempts 是电池的格式，
+所以 `eval_ifeval.py --compare` 可以直接判定两条路径。两个结论分开打印——指令用例失败是模型
+结果，不是路由坏了，但退出码仍然把每个用例都算进去。引擎会在缓存旁边写 sidecar `.json`（容器大小与 mtime、
 形状、`seq`、KV 打包、prompt 与工具哈希、token 数）；脚本只负责触发构建，`verify` 在元数据
 不匹配时拒绝加载。
 
