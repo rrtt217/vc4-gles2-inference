@@ -169,6 +169,12 @@ def summarize(name, rows):
     s["tgt"] = sum(r["tgt_ratio"] for r in good) / len(good)
     s["leak"] = sum(r["leak_ratio"] for r in good) / len(good)
     s["empty"] = sum(1 for r in good if r["empty"]) / len(good)
+    # The counts the results table quotes, so they come from the same rows and
+    # not from a side script: chrF >= 0.5 is usable, >= 0.3 half-right, and an
+    # output that is more than half source script copied the source.
+    s["usable"] = sum(1 for r in good if r["chrf"] >= 0.5)
+    s["half_right"] = sum(1 for r in good if r["chrf"] >= 0.3)
+    s["copies_source"] = sum(1 for r in good if r["leak_ratio"] > 0.5)
     s["ms"] = sum(r.get("ms", 0) for r in good) / len(good)
     by = {}
     for key in ("src_lang", "category"):
@@ -393,6 +399,9 @@ def main(argv=None):
               (s["chrf"], s["exact"], s["len"], s["tgt"], s["leak"], s["ms"]))
         print("  by direction: %s" % "  ".join(
             "%s %.3f(%d)" % (k, v[0], v[1]) for k, v in s["by"]["src_lang"].items()))
+        print("  usable %d/%d  half-right %d/%d  copies source %d/%d" %
+              (s["usable"], s["n"], s["half_right"], s["n"],
+               s["copies_source"], s["n"]))
     print("%s%-18s %4s %6s %6s %6s %6s %6s %7s" %
           (NL, "model", "n", "chrF", "exact", "len", "tgt", "leak", "ms"))
     for s in summaries:

@@ -18,9 +18,9 @@ not measure.
 | File | Answers | Needs | Wired into |
 |---|---|---|---|
 | `evalkit.py` | the shared client and case loader | engine + container | imported by the three batteries |
-| `bench_mc.py` | letter-logit accuracy, calibrated accuracy and format compliance, each option's own likelihood with `--mode cloze`, few-shot with `--shots` (`--selftest` checks the case files and the scorer; `--compare` judges two runs pairwise) | engine + container | manual, `--selftest` in `make check` |
+| `bench_mc.py` | letter-logit accuracy, calibrated accuracy (with its own shuffled-gold null) and format compliance, each option's own likelihood with `--mode cloze`, few-shot with `--shots` (`--selftest` checks the case files and the scorer; `--compare` judges two runs pairwise) | engine + container | manual, `--selftest` in `make check` |
 | `eval_ifeval.py` | does the reply obey the instruction (`--selftest` checks the case file and the rates; `--compare` judges two runs pairwise) | engine + container | manual, `--selftest` in `make check` |
-| `eval_translate.py` | does it translate, or talk about translating (chrF, script leakage); `--selftest` checks the metric and the case file | engine + container | manual, `--selftest` in `make check` |
+| `eval_translate.py` | does it translate, or talk about translating (chrF, the usable / half-right / copies-source counts, script leakage); `--selftest` checks the metric and the case file | engine + container | manual, `--selftest` in `make check` |
 | `eval_ppl.py` | stratified long-text PPL and paired `PPL_DUMP` statistics (`--selftest` checks manifest & math) | engine + container | manual, `--selftest` in `make check` |
 | `worker_engine.py` | one engine process for a whole battery (a Pi Zero start is ~15 s) | engine + container | imported by the batteries |
 | `data/ifeval.jsonl`, `data/mc_*.jsonl`, `data/translate.jsonl` | the cases | — | read by the batteries |

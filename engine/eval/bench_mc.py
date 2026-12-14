@@ -487,6 +487,11 @@ def summarize(name, rows):
     s["ms"] = sum(r["ms"] for r in good) / n
     if "correct_cal" in good[0]:
         s["acc_cal"] = sum(1 for r in good if r["correct_cal"]) / n
+        # The calibrated predictions get their own null.  "acc_cal is k sigma
+        # over its own null" is a claim the reading notes make, and it needs the
+        # same shuffled-gold instrument the raw column has.
+        s["null_acc_cal"], s["null_sd_cal"] = null_accuracy(
+            [r["pred_cal"] for r in good], [r["gold"] for r in good])
     by = {}
     for key in ("lang", "category", "difficulty"):
         d = {}
@@ -596,15 +601,20 @@ def selftest(paths):
 
     rows = [{"id": "x", "lang": "en", "category": "c", "difficulty": "easy",
              "gold": 0, "pred": 0, "correct": True, "correct_cal": False,
+             "pred_cal": 1,
              "p": [1, 0, 0, 0], "p_gold": 1.0, "letter_logits": [1, 0, 0, 0],
              "top1_letter": False, "top1_id": 999, "top5_ids": [999], "ms": 1.0},
             {"id": "y", "lang": "en", "category": "c", "difficulty": "easy",
              "gold": 1, "pred": 1, "correct": True, "correct_cal": True,
+             "pred_cal": 1,
              "p": [0, 1, 0, 0], "p_gold": 1.0, "letter_logits": [0, 1, 0, 0],
              "top1_letter": True, "top1_id": 70, "top5_ids": [70], "ms": 1.0}]
     s = summarize("selftest", rows)
     if (s["acc"], s["acc_cal"], s["fmt"]) != (1.0, 0.5, 0.5):
         bad.append("summarize's rates are wrong: %r" % ((s["acc"], s["acc_cal"], s["fmt"]),))
+    if not 0.0 <= s.get("null_acc_cal", -1.0) <= 1.0 or "null_sd_cal" not in s:
+        bad.append("summarize gives the calibrated predictions no null of their "
+                   "own: %r" % (s.get("null_acc_cal"),))
     if s.get("top1_not_letter") != {999: 1}:
         bad.append("summarize does not aggregate the non-letter argmax ids")
 
@@ -977,6 +987,9 @@ def main(argv=None):
         if s.get("top1_not_letter"):
             print("  non-letter argmax ids: %s" % "  ".join(
                 "%d x%d" % (k, v) for k, v in s["top1_not_letter"].items()))
+        if "null_acc_cal" in s:
+            print("  null(acc_cal+/-sd): %.3f+/-%.3f" %
+                  (s["null_acc_cal"], s["null_sd_cal"]))
     return 0
 
 
