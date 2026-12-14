@@ -32,6 +32,12 @@ Two rules that came from getting them wrong:
 - **Never compare across machines, `SEQ`, or tokenizers.**  PPL is comparable
   only within one model and one `SEQ`; a byte-level BPE and a 64402-entry
   SentencePiece vocabulary turn the same corpus into different token counts.
+- **A PPL is only comparable within its completion-BOS regime.**  `--ppl` prepends
+  key 8's `bos` when the container records one, and nothing when it is `-1`.  The
+  MiniMind-family containers recorded `-1` until 2026-12-14, so every MiniMind3 /
+  MiniMind2-small / MiniMind3-MoE / feng PPL in this file predates the marker and
+  reads far too high (MiniMind3 q8 at `SEQ=768`: 272.5036 -> 24.1419).  Decode
+  timings are not affected: the chat path never read that field.
 
 ## Pi Zero decode
 
@@ -1274,9 +1280,9 @@ regression baseline.  Each points at the document that owns the explanation.
 
 | model | must be set / known | PPL | read |
 |---|---|---|---|
-| MiniMind3 q8 | — | **272.5036** Xe (`SEQ=768`, 2026-12-02 `ATTN_FUSE` + `MV_LEAN`) / **276.1908** Pi (`SEQ=256`, 2026-12-02) | `AGENTS.md` |
-| MiniMind3 q4 | — | **326.2876** Xe (`SEQ=768`, 2026-12-02; a *format* pin, expect ~1% drift when the q4 path is rearranged) / **326.7886** Pi (`SEQ=512`, 2026-12-02) | `AGENTS.md` |
-| MiniMind3 i16 | — | 280.2156 (2026-11-14; not a regression pin — `regression.sh` pins q8 and q4) | `docs/checkpoint-container.md` |
+| MiniMind3 q8 | — | **24.1419** Xe (`SEQ=768`, 2026-12-14, containers carrying their completion BOS) / **276.1908** Pi (`SEQ=256`, 2026-12-02, board container without it) | `AGENTS.md` |
+| MiniMind3 q4 | — | **30.7687** Xe (`SEQ=768`, 2026-12-14; a *format* pin, expect ~1% drift when the q4 path is rearranged) / **326.7886** Pi (`SEQ=512`, 2026-12-02, board container without the BOS) | `AGENTS.md` |
+| MiniMind3 i16 | — | 280.2156 (2026-11-14, before the container carried its completion BOS; not a regression pin — `regression.sh` pins q8 and q4) | `docs/checkpoint-container.md` |
 | SmolLM2-135M | `RMS_STORE=f32`; `--res q24` at pack time | **7.7157** Xe / **14.2941** Pi (SEQ=512) | `docs/smollm2-135m.md` |
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |

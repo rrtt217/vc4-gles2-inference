@@ -25,12 +25,16 @@ The data lives next to the tools, so a re-run needs no download:
 ## The models in the tables
 
 Every row below is one of these containers, on the same machine: laptop, Intel
-Iris Xe (ADL GT2), `GPU_LAYER=1 KV=q16`.  The rows were measured 2026-11-12 to
-2026-11-19, on the Mesa 26.2.5 the laptop ran then, against the tree between
-`f8b3fb8` (2026-11-12) and `a07b01b` (2026-11-19).  The engine's numerics have
-moved since -- the 2026-12-01 PPL re-baseline is one instance -- so a row is a
-measurement of that tree, not of this one; re-measure before quoting it as
-current.
+Iris Xe (ADL GT2), `GPU_LAYER=1 KV=q16`.  The rows were re-measured on
+2026-12-14, Mesa 26.2.7, against the tree at `12109e4`, with the instruments
+this document describes: the slot-filled calibration baseline, `--mode cloze`,
+the case-level interval, the effective-order chrF, the per-container protocol
+manifest and the provenance record.  Two containers are not on this machine --
+MNN-Pocket **bf16** and BitCPM-CANN-0.5B **q8** -- so their rows are the
+2026-11-17 / 2026-11-19 measurements taken against `f8b3fb8`..`a07b01b` and are
+marked *not re-measured*: they are not comparable with the rest of the table,
+because the engine's numerics have moved since (the 2026-12-01 PPL re-baseline
+is one instance).  A row is a measurement of its tree, not of this one.
 
 | Model | Container | What it is |
 |---|---|---|
@@ -131,9 +135,8 @@ matter:
   four lettered slots filled with one filler (`N/A`, `无`), and the same answer
   marker.  A model with a letter prior ("always answer A") scores 0.25 here
   where `acc` can be much higher; a model that knows the answer scores the same
-  or better.  The rows below predate this baseline -- they were calibrated
-  against the suffix with no slots at all -- so their `acc_cal` is not
-  comparable with a new run's.
+  or better.  The calibrated predictions get their own shuffled-gold null
+  (`null acc_cal`), because the prior that was subtracted is a different one.
 * **fmt** -- the full-vocabulary argmax *is* one of A-D, i.e. the model was
   going to answer a letter at all.  When `fmt` is low, `acc` measures
   instruction following, not knowledge -- read both.  `<out>/<model>.items.jsonl`
@@ -196,6 +199,16 @@ cases that moved.
 `good_example` must pass and every `bad_example` must fail -- so a wrong regex
 cannot silently score a model down.
 
+The same cases can be scored over the HTTP path instead:
+`server/eval_suite.py --ifeval --container <path>` resolves the same protocol
+row, sends the same system prompt, `gen` and seeds, scores with the same
+checks and writes its attempts in this battery's format, so `--compare` judges
+the two paths against each other.  It refuses a server whose window or KV
+packing is not the protocol's, and a row whose env the server has no switch
+for (pocket's grid, BitCPM's `RMS_STORE`).  Measured 2026-12-14 on MiniMind3 q8
+(`minimind` preset, 2 seeds, `--seq 256 --kv-pack 16`): 48/48 replies
+byte-identical, pass 0.188 on both sides, case-bootstrap CI `[+0.000, +0.000]`.
+
 ### The translation battery
 
 This is the one capability the chat comparison got wrong in both directions: one
@@ -232,93 +245,76 @@ The short version, before the tables:
 
 | Battery | Best | Then |
 |---|---|---|
-| Multiple choice, 100 items | **BitCPM t3 0.710** (q8 0.690) | pocket qat 0.480, LFM2.5 0.380 |
-| Instruction following, 24 cases | **pocket qat 0.792** | LFM2.5 0.562, BitCPM q8 0.500 |
-| Translation, 30 items (chrF) | **BitCPM q8 0.495** (t3 0.479) | pocket bf16 0.383, LFM2.5 0.328 |
+| Multiple choice, 100 items | **BitCPM t3 0.690** (acc_cal 0.710) | pocket qat 0.500, LFM2.5 0.430 |
+| Instruction following, 24 cases | **pocket qat 0.792** | LFM2.5 0.521, BitCPM t3 0.500 |
+| Translation, 30 items (chrF) | **BitCPM t3 0.498** | pocket qat 0.369, LFM2.5 0.225 |
 
 No model wins all three, and the two leaders are two different architectures at
 two different sizes: a 0.5B ternary MiniCPM4 that knows things and translates but
 only half-follows an instruction, and a 0.36B Qwen3 dense model that follows
-instructions best and is beaten by 0.1-0.2 on the other two.  Every row below is
-one container, all on the same machine; the translation table adds a
-sampled row where that was measured, because for three of these models greedy
-and sampled decoding disagree.  The dates in the captions are the run dates: the
-four transformer/RWKV rows were measured 2026-11-12 and 2026-11-16, pocket's
-2026-11-17, and BitCPM's 2026-11-19 (both containers, after the t3 kernel work
-moved it -- the 2026-11-18 readings are in `docs/bitcpm.md`).
+instructions best and is beaten by 0.13-0.19 on the other two.  Every row below
+is one container, all on the same machine; the translation table adds the two
+not-re-measured containers as rows of their own, marked.
 
 ### Multiple choice
 
-100 items (50 zh + 50 en), one deterministic run each, 2026-11-12 (chat mode),
-2026-11-16 (RWKV, completion mode), 2026-11-17 (pocket) and 2026-11-19 (BitCPM,
-both containers, re-measured after the t3 kernel work moved it).  "Null" is the
-accuracy the same prediction letters would score against shuffled gold labels
-(200 permutations, fixed seed): an accuracy at the null means the letter choice
-carries no information about the question.
+100 items (50 zh + 50 en), one deterministic run each, 2026-12-14, chat mode
+except RWKV-7, which the protocol manifest runs in completion mode.  "Null" is
+the accuracy the same prediction letters would score against shuffled gold
+labels (200 permutations, fixed seed): an accuracy at the null means the letter
+choice carries no information about the question.  The calibrated predictions
+get their own null, because the prior that was subtracted is a different one.
+Rows marked \* are the 2026-11-17 / 2026-11-19 measurements of the two
+containers that are not on this machine; they are not comparable with the rest.
 
 | Model | mode | acc | acc_cal | fmt | p_gold | null acc | null acc_cal | zh | en |
 |---|---|---:|---:|---:|---:|---|---|---:|---:|
-| MiniMind3 dense q8 (64M) | chat | 0.220 | 0.320 | 0.880 | 0.255 | 0.253 ± 0.032 | 0.260 ± 0.033 | 0.16 | 0.28 |
-| MiniMind3-MoE q8 (198M-A64M) | chat | 0.250 | 0.250 | 0.620 | 0.254 | 0.251 ± 0.017 | 0.244 ± 0.035 | 0.24 | 0.26 |
-| LFM2.5-230M QAD q4 | chat | 0.380 | 0.400 | 0.880 | 0.404 | 0.250 ± 0.038 | 0.254 ± 0.033 | 0.28 | 0.48 |
-| RWKV-7 0.1B q8r | **completion** | 0.240 | 0.310 | 0.740 | 0.262 | 0.251 ± 0.040 | 0.255 ± 0.039 | 0.16 | 0.32 |
-| MNN-Pocket qat | chat | **0.480** | **0.480** | 0.710 | 0.479 | 0.255 ± 0.037 | — | 0.46 | 0.50 |
-| MNN-Pocket bf16 | chat | 0.450 | 0.400 | 0.740 | 0.443 | 0.254 ± 0.034 | — | 0.44 | 0.46 |
-| BitCPM-CANN q8 | chat | 0.690 | 0.660 | 0.690 | 0.637 | 0.254 ± 0.040 | — | 0.62 | 0.78 |
-| BitCPM-CANN t3 | chat | **0.710** | 0.700 | 0.700 | 0.653 | 0.253 ± 0.040 | — | 0.64 | 0.78 |
+| MiniMind3 dense q8 (64M) | chat | 0.220 | 0.220 | 0.880 | 0.255 | 0.254 ± 0.035 | 0.257 ± 0.028 | 0.16 | 0.28 |
+| MiniMind3-MoE q8 (198M-A64M) | chat | 0.260 | 0.270 | 0.650 | 0.253 | 0.250 ± 0.018 | 0.253 ± 0.038 | 0.26 | 0.26 |
+| LFM2.5-230M QAD q4 | chat | 0.430 | 0.450 | 0.950 | 0.422 | 0.254 ± 0.038 | 0.253 ± 0.040 | 0.34 | 0.52 |
+| RWKV-7 0.1B q8r | **completion** | 0.210 | 0.300 | 0.990 | 0.249 | 0.249 ± 0.042 | 0.249 ± 0.045 | 0.14 | 0.28 |
+| MNN-Pocket qat | chat | 0.500 | 0.540 | 0.700 | 0.482 | 0.259 ± 0.037 | 0.256 ± 0.042 | 0.50 | 0.50 |
+| MNN-Pocket bf16 \* | chat | 0.450 | 0.400 | 0.740 | 0.443 | 0.254 ± 0.034 | — | 0.44 | 0.46 |
+| BitCPM-CANN q8 \* | chat | 0.690 | 0.660 | 0.690 | 0.637 | 0.254 ± 0.040 | — | 0.62 | 0.78 |
+| BitCPM-CANN t3 | chat | **0.690** | **0.710** | 0.670 | 0.641 | 0.255 ± 0.040 | 0.251 ± 0.040 | 0.62 | 0.76 |
 
 Chance is 0.25.  Reading the table:
 
 * **BitCPM has the strongest signal in the table by a wide margin**: 0.690
-  against a null of 0.254 ± 0.040 is 10.9 sigma (t3: 0.710 against 0.253 ± 0.040,
-  11.4), and unlike every other row its predicted letters are flat (A 32, B 24,
-  C 19, D 25), so there is no positional prior to remove and `acc_cal` lands on
-  `acc`.  It is a 0.5B model with 168 ternary matrices against a 0.36B pocket --
-  and the ternary body is not what limits it: t3 is 2 points *ahead* of q8 in
-  raw accuracy on the same weights.
-* **Pocket is next**: 0.480 against a null of 0.255 ± 0.037 is 6.0 sigma.  Its
-  prior (A 57, B 1, C 20, D 22) costs it nothing either, so `acc_cal` does not
-  move.  LFM2.5 is next: 0.380 against 0.250 ± 0.038 is 3.4 sigma, 4.4 on
-  `acc_cal`.
-* **The QAT container is the better checkpoint**, 3 points raw and 8 calibrated
-  over bf16 (0.480 against 0.400 once the prior is removed).  That settles what
-  the packaging campaign could not: the QAT upload is not a differently-produced
-  file, it is the better model.
-* **MiniMind3 dense sits at the null**: 0.220 against 0.253 ± 0.032.  It picks
-  "C" 65 times out of 100 (A 30, B 4, D 1), so the letter is a positional
-  prior, not a decision.  `acc_cal` 0.320 is 1.8 sigma over its own null -- a
-  lead, not a result.
-* **The MoE answers "A" 94 times out of 100**, is at the null exactly, and only
-  puts a letter first 62% of the time (`fmt`): one fifth of the items it starts
-  the reply with something else, which the 8-host-sync route does not explain --
-  this is a model property.  It is also the slowest of the three (2.7 s/item
-  against 0.9 s).
-* **RWKV-7 is at the null raw** (0.240 against 0.251 ± 0.040, `acc_cal` 1.4
-  sigma -- the dense MiniMind's kind of lead) but **answers in the asked
-  format** (`fmt` 0.740), and the split is language-shaped: zh 0.92, en 0.56.
-  Its knowledge is English-centric (en 0.32 against zh 0.16), the opposite
-  weighting of the Chinese-tuned MiniMind pair.
-* **Pocket is balanced across languages** (0.46 / 0.50), the only row that is;
-  BitCPM is English-heavy (0.62 / 0.78), LFM2.5 0.28 / 0.48, MiniMind3 0.16 /
-  0.28.  By category pocket is science
-  0.652 (n=23), common_sense 0.647 (17), geography 0.500 (12), history 0.500
-  (12), language 0.500 (6), **math 0.263 (19)**, chinese 0.250 (8), logic 0.000
-  (3, too small to read).  Math is *identical* in both pocket containers, so the
-  arithmetic weakness is the model and not the quantisation -- and it is the same
-  weakness the board shows in a hand probe (`84 * 3 = ` gives `54.` on the Pi and
-  `252.` on the Xe: two independent paths, one wrong answer).
-* **`fmt` is a ceiling, not a footnote.**  Pocket's 0.710 means 29 items had a
-  non-letter full-vocabulary argmax and are scored wrong, so 0.48 is a floor
-  (0.48/0.71 among the formatted items); BitCPM's 0.690 is the same story
-  (0.69 is 0.69/0.69 among the formatted ones, i.e. its floor and its rate
-  coincide).  LFM2.5 follows the letter format far more often (0.88) and is less
-  accurate: its weak half is knowledge, pocket's and BitCPM's is instruction
-  following.
-* **Difficulty orders BitCPM and LFM, and nothing else.**  BitCPM q8 goes
-  0.80 / 0.68 / 0.55 on easy/medium/hard (30/50/20 items) and t3 0.80 / 0.70 /
-  0.60; LFM2.5 goes 0.43 / 0.40 / 0.25 the same way.  Neither MiniMind improves
-  on "easy" items, and RWKV-7's is inverted (0.17 / 0.22 / 0.40) -- at 100 items
-  that is noise, and it is recorded here as noise.
+  against a null of 0.255 ± 0.040 is 10.9 sigma, and its predicted letters are
+  flat (A 32, B 24, C 19, D 25), so there is no positional prior to remove and
+  `acc_cal` lands above `acc` (11.6 sigma against its own null).
+* **Pocket is next**: 0.500 against 0.259 ± 0.037 is 6.5 sigma, 6.7 on
+  `acc_cal`.  LFM2.5 follows at 4.7 and 4.9 sigma.
+* **MiniMind3 dense sits at the null both ways**: 0.220 against 0.254 ± 0.035,
+  and `acc_cal` 0.220 against 0.257 ± 0.028.  It picks "C" 65 times out of 100
+  (A 30, B 4, D 1), so the letter is a positional prior, not a decision.
+* **The MoE answers "A" 93 times out of 100**, is at the null (0.6 sigma, 0.4
+  calibrated), and puts a letter first on only 65% of the items: a third of them
+  start the reply with something else.  That is a model property, and it costs
+  twice the dense model's time per item (1.8 s against 0.9 s).
+* **RWKV-7 is at the null raw** (-0.9 sigma; 1.2 sigma on `acc_cal`) but
+  **answers in the asked format** (`fmt` 0.990).  Its knowledge is
+  English-centric (en 0.28 against zh 0.14), the opposite weighting of the
+  Chinese-tuned MiniMind pair.
+* **Pocket is balanced across languages** (0.50 / 0.50), the only row that is;
+  BitCPM is English-heavy (0.62 / 0.76), LFM2.5 0.34 / 0.52, MiniMind3 0.16 /
+  0.28.  By category pocket is science 0.739 (n=23), common_sense 0.647 (17),
+  history 0.583 (12), geography 0.500 (12), language 0.333 (6), **math 0.263
+  (19)**, chinese 0.250 (8), logic 0.000 (3, too small to read).  The arithmetic
+  weakness is the model and not the quantisation: the board reads `84 * 3 = ` as
+  `54.` and this machine as `252.`, two independent paths and one wrong answer.
+* **`fmt` is a ceiling, not a footnote.**  Pocket's 0.700 means 30 items had a
+  non-letter full-vocabulary argmax and are scored wrong, so 0.500 is a floor
+  (0.586 among the formatted items); BitCPM's 0.670 is the same story at 0.836.
+  LFM2.5 follows the letter format on 95% of the items and is less accurate
+  (0.442 among them): its weak half is knowledge, pocket's and BitCPM's is
+  instruction following.
+* **Difficulty orders BitCPM and pocket, and nothing else.**  BitCPM t3 goes
+  0.833 / 0.660 / 0.550 on easy/medium/hard (30/50/20 items) and pocket
+  0.600 / 0.500 / 0.350; LFM2.5 is flat (0.433 / 0.440 / 0.400), neither MiniMind
+  improves on "easy" items, and RWKV-7's is inverted (0.167 / 0.200 / 0.300) --
+  at 100 items that is noise, and it is recorded here as noise.
 
 Per-item probabilities are in `<out>/<model>.items.jsonl`, and the per-model JSON
 summary carries the per-category, per-language and per-difficulty splits.
@@ -326,53 +322,56 @@ summary carries the per-category, per-language and per-difficulty splits.
 ### Instruction following
 
 24 cases, 2 or 3 seeds each (48 or 72 attempts, see the protocol table), scored
-as it comes out of the engine: 2026-11-12 (MiniMind pair, LFM, 2 seeds),
-2026-11-16 (RWKV, 2 seeds), 2026-11-17 (pocket, 3 seeds).
+as it comes out of the engine: 2026-12-14, seeds and sampling preset from the
+protocol manifest.  Rows marked \* are the 2026-11-17 / 2026-11-19 measurements
+of the two containers that are not on this machine.
 
 | Model | preset | seeds | pass | hard pass | zh | en | most-failed checks |
 |---|---|---:|---:|---:|---:|---:|---|
-| MiniMind3 dense q8 (64M) | minimind | 2 | 0.188 | 0.167 | 0.25 | 0.14 | max_words 8, json_valid+json_keys 6+6, bullets 4, starts_with 4, ends_with 4, max_chars 4 |
-| MiniMind3-MoE q8 (198M-A64M) | minimind | 2 | 0.188 | 0.167 | 0.25 | 0.14 | identical pattern to the dense model (json 6+6, max_words 8, bullet/prefix/suffix/char 4 each) |
-| LFM2.5-230M QAD q4 | lfm | 2 | 0.562 | 0.542 | 0.45 | 0.64 | json_valid+json_keys 6+6, max_words 6, max_chars 4, bullets 2, absent_regex 2 |
-| RWKV-7 0.1B q8r | rwkv | 2 | 0.250 | 0.208 | **0.40** | 0.14 | max_words 8, json_valid+json_keys 6+6, ends_with 4, max_chars 4, max_lines 3, six checks at 2, bullets/numbered_list 1 each |
-| MNN-Pocket qat | greedy | 3 | **0.792** | **0.792** | 0.700 | 0.857 | bullets 3, cjk_ratio_min 3, max_words 3, min_words 3, regex 3 |
-| MNN-Pocket bf16 | greedy | 3 | 0.708 | 0.708 | 0.600 | 0.786 | max_words 9, bullets 3, contains_any 3, max_chars 3, min_words 3, regex 3 |
-| BitCPM-CANN q8 | greedy | 3 | 0.500 | 0.500 | 0.500 | 0.500 | json_valid+json_keys 6+6, bullets 6, max_words 9, max_chars 6, max_lines/absent_regex/contains_none/regex 3 each |
-| BitCPM-CANN t3 | greedy | 3 | 0.500 | 0.500 | 0.500 | 0.500 | identical to the q8 row, cell for cell |
+| MiniMind3 dense q8 (64M) | minimind | 2 | 0.188 | 0.167 | 0.25 | 0.14 | max_words 8, json_valid+json_keys 6+6, bullets 4, ends_with 4, max_chars 4, starts_with 4 |
+| MiniMind3-MoE q8 (198M-A64M) | minimind | 2 | 0.188 | 0.167 | 0.25 | 0.14 | identical pattern to the dense model (json 6+6, max_words 8, the same four at 4) |
+| LFM2.5-230M QAD q4 | lfm | 2 | 0.521 | 0.500 | 0.45 | 0.57 | json_valid+json_keys 6+6, max_words 6, max_chars 4, absent_regex 2, bullets 2, min_words 2, regex 2 |
+| RWKV-7 0.1B q8r | rwkv | 2 | 0.271 | 0.250 | 0.35 | 0.21 | max_words 8, bullets 4, ends_with 4, json_valid+json_keys 4+4, max_chars 4, max_lines 4, starts_with 3 |
+| MNN-Pocket qat | greedy | 3 | **0.792** | **0.792** | 0.80 | 0.79 | bullets 3, ends_with 3, max_words 3, min_words 3, regex 3 |
+| MNN-Pocket bf16 \* | greedy | 3 | 0.708 | 0.708 | 0.600 | 0.786 | max_words 9, bullets 3, contains_any 3, max_chars 3, min_words 3, regex 3 |
+| BitCPM-CANN q8 \* | greedy | 3 | 0.500 | 0.500 | 0.500 | 0.500 | json_valid+json_keys 6+6, bullets 6, max_words 9, max_chars 6, max_lines/absent_regex/contains_none/regex 3 each |
+| BitCPM-CANN t3 | greedy | 3 | 0.500 | 0.500 | 0.50 | 0.50 | max_words 9, bullets 6, json_valid+json_keys 6+6, max_chars 6, contains_none 3, max_lines 3, regex 3 |
 
 The per-case pattern is more informative than the totals:
 
-* **JSON is the universal failure -- except for pocket.**  Six of the eight
-  rows (everything except pocket) lose `json_valid` + `json_keys` on all 6
-  attempts: they wrap the object in a fenced block or answer with prose.  Pocket's failure list has no `json_*` at
-  all, and `hard pass == pass` in both of its containers: an attempt either
-  satisfies the instruction completely or not at all.
-* **LFM2.5 passes exactly the cases a chat user would notice**: everything
-  except the three JSON cases and the one-word/character-budget ones, where it
-  answers with a full sentence ("天空是蓝色的。" for "用一个词回答").  ALL CAPS,
-  exact prefix/suffix, numbered lists, bullets, two-line answers and the
-  date-arithmetic regex pass on both seeds.
+* **JSON is the universal failure -- except for pocket.**  Five of the six
+  re-measured rows (everything except pocket) lose `json_valid` + `json_keys` on
+  all 6 attempts: they wrap the object in a fenced block or answer with prose.
+  Pocket's failure list has no `json_*` at all, and `hard pass == pass` in both
+  of its containers: an attempt either satisfies the instruction completely or
+  not at all.
+* **LFM2.5 passes exactly the cases a chat user would notice**: 12 of 24 hard
+  (if-03, 06, 07, 08, 10, 11, 13, 15, 16, 19, 21, 22) and it loses every case
+  with an exact format or a length budget -- the JSON ones, the one-word and
+  character-budget ones ("天空是蓝色的。" for "用一个词回答"), ALL CAPS.  ALL CAPS,
+  bullets, numbered lists, two-line answers and the date-arithmetic regex pass
+  on both seeds.
 * **The MiniMind pair passes only the "write something long" cases** -- if-07,
   if-08, if-13, if-15, the length/language checks any verbose answer passes -- and
   every case with an exact format fails.  Their per-case patterns are
-  *identical*, which is what an instruction battery looks like when neither model
-  has learned the meta-skill: the failure mode is the tuning, not the parameter
-  count (the MoE has 3x the parameters and scores the same).
-* **RWKV-7 sits between the two** (0.250 against 0.188 / 0.562).  Its hard-pass
-  cases are the MiniMind pattern plus if-21 (a steps answer); if-04 and if-16
-  pass on one seed only, which is the 0.250 against 0.208 gap.
-* **BitCPM sits between the MiniMind pair and LFM2.5, and is the one row whose
-  two languages agree**: 0.500 in Chinese and 0.500 in English, identically in
-  the q8 and the t3 container (36 of 72 attempts, `hard pass` the same 0.500).
-  Its failure profile is the MiniMind pair's -- length and JSON -- not LFM2.5's.
+  *identical* (if-16 splits on one seed in both), which is what an instruction
+  battery looks like when neither model has learned the meta-skill: the failure
+  mode is the tuning, not the parameter count (the MoE has 3x the parameters and
+  scores the same).
+* **RWKV-7 sits between the two** (0.271 against 0.188 / 0.521).  Its hard-pass
+  cases are the MiniMind pattern plus if-16 and if-18; if-21 passes on one seed
+  only, which is the 0.271 against 0.250 gap.
+* **BitCPM is the one row whose two languages agree exactly**: 0.500 in Chinese
+  and 0.500 in English (36 of 72 attempts, `hard pass` the same 0.500).  Its
+  failure profile is the MiniMind pair's -- length and JSON -- not LFM2.5's.
 * **Which language a model follows instructions in better is not its knowledge
-  language**: the MiniMind pair (zh 0.25 against en 0.14) and RWKV-7 (0.40 against
-  0.14) do better in Chinese, though RWKV-7's *knowledge* is English-centric;
-  LFM2.5 (0.45 against 0.64) and pocket (0.700 against 0.857) do better in
-  English; BitCPM is equal.  The instruction-format axis and the knowledge axis
+  language**: the MiniMind pair (zh 0.25 against en 0.14) and RWKV-7 (0.35 against
+  0.21) do better in Chinese, though RWKV-7's *knowledge* is English-centric;
+  LFM2.5 (0.45 against 0.57) does better in English; pocket (0.80 against 0.79)
+  and BitCPM are balanced.  The instruction-format axis and the knowledge axis
   are independent, and only pocket is strong on both.
-* **The spread is the product**: 0.19 (MiniMind pair), 0.25 (RWKV), 0.50
-  (BitCPM), 0.56 (LFM), 0.71-0.79 (pocket) on the same 24 cases.
+* **The spread is the product**: 0.19 (MiniMind pair), 0.27 (RWKV), 0.50
+  (BitCPM), 0.52 (LFM), 0.71-0.79 (pocket) on the same 24 cases.
 
 Two more things about reading a pass rate:
 
@@ -388,80 +387,68 @@ Two more things about reading a pass rate:
 
 ### Translation
 
-30 items (15 sentences x 2 directions), 2026-11-12 and 2026-11-17, chrF against
-the reference.  "tgt/leak" are the target/source script fractions; see the method
-section.  `chrF ≥ 0.5` / `≥ 0.3` (`—` where the run did not report the
-distribution) are the usable / half-right counts, and `copies source` is a count
-out of 30 except for pocket, whose dump reports a fraction.
+30 items (15 sentences x 2 directions), 2026-12-14, chrF against the reference.
+"tgt/leak" are the target/source script fractions, `copies source` counts the
+outputs that are more than half source script, and `>= 0.5` / `>= 0.3` are the
+usable / half-right counts; all four come from the battery's own summary, so a
+re-run rebuilds the table.
 
-| Model | decode | chrF | zh→en | en→zh | ≥ 0.5 | ≥ 0.3 | len |
-|---|---|---:|---:|---:|---:|---:|---:|
-| MiniMind3 dense q8 (64M) | greedy | 0.130 | 0.203 | 0.058 | 2/30 | 2/30 | 3.0 |
-| MiniMind3 dense q8, sampled | minimind | 0.085 | — | 0.017 | — | — | — |
-| MiniMind3-MoE q8 (198M-A64M) | greedy | 0.133 | 0.172 | 0.094 | 1/30 | 2/30 | 2.1 |
-| MiniMind3-MoE q8, sampled | minimind | 0.130 | — | — | — | — | — |
-| LFM2.5-230M QAD q4 | greedy | 0.328 | 0.368 | 0.287 | 8/30 | 13/30 | 1.0 |
-| LFM2.5-230M QAD q4, sampled | lfm | 0.335 | — | — | — | — | — |
-| RWKV-7 0.1B q8r | rwkv | 0.099 | 0.139 | 0.059 | 0/30 | 4/30 | 3.43 |
-| MNN-Pocket qat | greedy | 0.366 | 0.504 | 0.228 | — | — | 1.12 |
-| MNN-Pocket bf16 | greedy | 0.383 | 0.480 | 0.286 | — | — | 1.12 |
-| BitCPM-CANN q8 | greedy | **0.495** | 0.511 | 0.479 | — | — | 1.11 |
-| BitCPM-CANN t3 | greedy | 0.468 | **0.521** | 0.415 | — | — | 1.08 |
+| Model | decode | chrF | zh->en | en->zh | >= 0.5 | >= 0.3 | len | tgt | leak | copies source |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| MiniMind3 dense q8 (64M) | greedy | 0.120 | 0.201 | 0.038 | 1/30 | 2/30 | 3.70 | 0.52 | 0.41 | 11/30 |
+| MiniMind3-MoE q8 (198M-A64M) | greedy | 0.142 | 0.186 | 0.098 | 1/30 | 4/30 | 3.10 | 0.73 | 0.20 | 7/30 |
+| LFM2.5-230M QAD q4 | greedy | 0.225 | 0.233 | 0.218 | 3/30 | 11/30 | 1.07 | 0.71 | 0.20 | 6/30 |
+| RWKV-7 0.1B q8r | rwkv | 0.138 | 0.130 | 0.147 | 2/30 | 6/30 | 4.03 | 0.35 | 0.48 | 16/30 |
+| MNN-Pocket qat | greedy | 0.369 | **0.515** | 0.223 | 10/30 | 17/30 | 1.19 | 0.80 | 0.13 | 3/30 |
+| MNN-Pocket bf16 | greedy | 0.383 | 0.480 | 0.286 | - | - | 1.12 | - | - | - |
+| BitCPM-CANN q8 | greedy | 0.495 | 0.511 | 0.479 | - | - | 1.11 | - | - | - |
+| BitCPM-CANN t3 | greedy | **0.498** | 0.508 | **0.488** | 13/30 | 22/30 | 1.10 | 0.88 | 0.03 | 1/30 |
+
+The two rows with `-` are *not re-measured*: those containers are not on this
+machine, so their chrF is the 2026-11-17 / 2026-11-19 measurement of an older
+tree and their counts were never reported.
 
 Reading it:
 
-* **BitCPM translates best, then pocket, then LFM2.5** -- 0.495 / 0.468 for the
-  two BitCPM containers, 0.383 for pocket's bf16 file, 0.328 for LFM2.5 (8 of its
-  30 outputs usable, 13 half-right, mean length 1.0x the reference, and it almost
-  never talks about translating: 2/30).  LFM's translation is stable across
-  decoding (0.328 greedy, 0.335 sampled), where the dense MiniMind's is not
-  (0.130 -> 0.085).
-* **The ternary body costs the en→zh direction, not the total**: q8 is balanced
-  (0.511 zh→en / 0.479 en→zh) while t3 keeps the zh→en side (0.521) and drops
-  en→zh to 0.415, with exact 3/30 against 2/30 and the same near-zero source
-  leakage (0.035 / 0.007 of characters).  That is the shape of a rounding
-  difference, not a broken container -- and it is the one battery where the
-  167 MB file is measurably behind its 435 MB sibling.
-* **A real MT fine-tune on the same engine is a different league**: the official
-  LFM2-350M-ENJP-MT (EN<->JA) packed into a q4 container scores 0.559 on a
-  9-sentence probe against 0.419 for the untuned 230M base, and 0.675 for the
-  vendor GGUF through llama.cpp.  Build steps and packing traps in
-  [lfm2.5-230m.md](lfm2.5-230m.md#a-translation-fine-tune-of-the-same-architecture-lfm2-350m-enjp-mt).
+* **BitCPM t3 leads, and it is now balanced.**  0.498 with zh->en 0.508 and
+  en->zh 0.488, 13 of 30 usable and 22 half-right, and three outputs exactly
+  equal to the reference (en-zh-01, -02, -08).  The 2026-11-19 row had the
+  ternary body costing the en->zh direction (0.521 / 0.415); on this tree it
+  does not, so that reading is retired.
+* **Pocket qat is second and unchanged** (0.369 against 0.366 on 2026-11-17),
+  with the same shape as its other batteries: it reads Chinese better than it
+  writes it (zh->en 0.515, en->zh 0.223), never preambles, and copies the
+  source in 3 of 30.
+* **LFM2.5 fell**: 0.328 (2026-11-12) to 0.225, usable 8/30 to 3/30 and
+  half-right 13/30 to 11/30, at the same length (1.07 against 1.0).  Its short
+  simple sentences still come out well (0.735, 0.732, 0.714) and it still
+  almost never talks about translating (2 of 30); what moved is the middle of
+  the distribution.  The engine's numerics moved between the two runs (the
+  2026-11-25 codec change and the 2026-12-01 PPL re-baseline are the known
+  instances) and this battery does not isolate which one: a lead for
+  [lfm2.5-230m.md](lfm2.5-230m.md), not a result.
+* **RWKV-7 rose**: 0.099 (2026-11-16) to 0.138, half-right 4/30 to 6/30, on
+  the tree that carries the 2026-12-10 F32 precision upgrade.  It still
+  rambles -- mean length 4.0x the reference, 19 of 30 answers opening with a
+  translation preamble, 16 of 30 more than half source script -- and its best
+  cells are a correct sentence behind that preamble (en-zh-11 at 0.741).
+* **The MiniMind pair still describes the request instead of translating it**:
+  0.120 and 0.142, 11 and 7 outputs more than half source script (the dense
+  model's are all en->zh: asked for Chinese, it repeats the English), 8 and 10
+  preambles.  The one cell that works is the one the 2026-11-12 chat comparison
+  saw: zh-en-01 at 0.829, which is also the dense model's single usable output.
+  One sentence per prompt decides nothing.
 * **A human paraphrase scores ~0.65, not 1.0, on this corpus** ("The weather is
-  lovely today." against "The weather is nice today." gives 0.651).  So 0.33
-  means "half the content is wrong", not "almost right" -- and BitCPM's 0.495 is
-  the best this corpus has produced outside the 350M MT fine-tune (0.559):
-  short simple sentences
-  come out well (0.71, 0.76, 0.84 are real), numbers do not ("ten million" ->
-  "a million", "twenty minutes late" -> "two hours late"), idioms and complex
-  clauses do not.  0.13 means "the sentence is not there".
-* **The MiniMind pair does not translate; it describes the request.**  The dense
-  model emits "Here is the translation of the sentence \"…\" into English:" in
-  half the cases (15/30, 12 of them zh→en), and for en→zh it repeats the English
-  source: 9 of its 15 en→zh outputs are more than half source script, and that
-  direction scores 0.058 (0.017 sampled), the worst cell in the battery.  The
-  MoE mixes both languages inside a sentence ("请关闭 window; it is very cold
-  outside."), loops, and preambles in 12/30.
-* **RWKV-7 is in the MiniMind pair's league, not the LFM's**: 0 of 30 usable, 4
-  half-right, 18 of 30 more than half source script, mean length 3.4x -- it
-  rambles.  en→zh is its worst cell (0.059, 10/15 copies): asked for Chinese it
-  repeats the English source, sometimes behind a "Translation:" preamble.  Its
-  best cell is en-zh-08 (0.448): "Learning a new language requires time and
-  patience." expanded into a paragraph of Chinese advice.  zh-en-01 has the right
-  sentence ("Today is a great day.") quote-wrapped and repeated twice, which chrF
-  prices at 0.191 -- the right sentence in the wrong behaviour, which is what the
-  0.099 mean says.
-* **Pocket's shape is consistent with its other batteries**: it reads Chinese
-  well (zh→en 0.50 against LFM's 0.37) and writes it worse (en→zh 0.23 against
-  0.29).  Chinese *input* is its strength, Chinese *output* its weakness -- the
-  same direction as its MC (zh 0.46) and ifeval (zh 0.700) rows, which are
-  comprehension-heavy.  The bf16 container edges ahead here (0.383 against
-  0.366), the one battery where it does, and it gets there by writing longer (its
-  top ifeval failure is `max_words 9`), not by translating better.
-* **The chat comparison's "the dense model translates" was one sentence**: 今天
-  天气很好 is one of the 2/30 this battery scores above 0.5, and the other 28 were
-  never in that test.  Same lesson as the multiple-choice battery: one sampled
-  reply per prompt decides nothing.
+  lovely today." against "The weather is nice today." gives 0.651, pinned by
+  `--selftest`).  So 0.22 means "half the content is wrong", not "almost
+  right", and 0.50 is the best this corpus has produced outside the MT
+  fine-tune below.
+* **A real MT fine-tune on the same engine is a different league** (*not
+  re-measured*, 2026-11): the official LFM2-350M-ENJP-MT (EN<->JA) packed into
+  a q4 container scores 0.559 on a 9-sentence probe against 0.419 for the
+  untuned 230M base, and 0.675 for the vendor GGUF through llama.cpp.  Build
+  steps and packing traps in
+  [lfm2.5-230m.md](lfm2.5-230m.md#a-translation-fine-tune-of-the-same-architecture-lfm2-350m-enjp-mt).
 
 The raw per-attempt replies (ifeval), per-item probabilities (multiple choice)
 and hypotheses (translation) are in each run's `--out` directory next to the
@@ -479,11 +466,12 @@ summaries.
   letter columns stay the format test they were built as.  Cloze is not a
   general win: on MiniMind3 q8's first 20 English items it read 0.150 / 0.250
   against the letter protocol's 0.300, which 20 items cannot resolve either way.
-* **The calibration baseline now carries the option slots.**  It used to be the
+* **The calibration baseline carries the option slots.**  It used to be the
   instruction and the answer marker alone, which measures the prior of a model
   that was never shown options; the four lettered slots are filled with one
-  filler now.  The `acc_cal` column of the tables below was measured with the
-  old baseline, so re-measure before comparing it with anything.
+  filler now, and the rows below were measured with that baseline.  Read
+  `acc_cal` against `null acc_cal`, not against `null acc`: removing a prior
+  the model does not have moves the column without moving the model.
 * **One table, two protocols.**  The transformer rows run `--chat` and the RWKV
   row `--completion`, because its template opens a think marker at the answer
   position.  The columns are computed the same way, but they are not the same
@@ -533,7 +521,8 @@ summaries.
 
 ## Reproducing every row
 
-The three batteries, one command each for the 2026-11-12 baseline rows:
+The three batteries, one command each (the protocol manifest supplies the preset
+and seed count per container; an explicit flag here overrides it):
 
 ```bash
 python3 engine/eval/bench_mc.py \
@@ -645,68 +634,72 @@ layouts differ is refused -- two runs with a different `SEQ` or `PPL_STRIDE`
 score the same tokens at different context lengths, which is not one
 measurement.
 
-Reference Iris Xe quantization-loss pairs (2026-12-12, `GPU_LAYER=1 KV=q16`;
-Pocket adds `KV_GRID=512 RES=f32 ACT=f32`):
+Reference Iris Xe quantization-loss pairs (2026-12-14, `GPU_LAYER=1 KV=q16`;
+Pocket adds `KV_GRID=512 RES=f32 ACT=f32`).  The MiniMind-family containers carry
+their completion BOS from this date on (key 8 `bos = <|im_start|>`, key 10
+`add_bos = 0`), so a `--ppl` run and a chat run start on the same token:
 
 | Pair | Scope | Tokens | Baseline PPL | Target PPL | Paired $\Delta\text{NLL}$ | Relative PPL (95% block-CI) |
 |---|---|---:|---:|---:|---:|---|
-| MiniMind3 `q4` vs `q8` (`SEQ=768`) | all 4 splits (54 windows) | 21,251 | 99.1964 | 136.1265 | +0.31648 | +37.23% [+34.93%, +39.71%] |
-| MiniMind3 `q4` vs `q8` (`SEQ=768`) | `zh_prose` / `en_prose` / `code_tech` / `long_doc` | 3,550 / 4,734 / 6,979 / 5,988 | 206.2450 / 155.6370 / 43.3548 / 118.1226 | 279.1569 / 227.6988 / 57.3388 / 162.1946 | +0.30271 / +0.38050 / +0.27956 / +0.31707 | +35.35% / +46.30% / +32.25% / +37.31% |
-| MiniMind3 `q8` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 146.5298 | 145.3527 | -0.00807 | -0.80% [-1.40%, -0.17%] |
-| MiniMind3 `q4` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 146.5298 | 198.5201 | +0.30365 | +35.48% [+32.06%, +39.04%] |
-| Feng-30M `q4` vs `q8` (`SEQ=512`) | `zh_prose + long_doc` | 9,369 | 108.3448 | 114.1650 | +0.05233 | +5.37% [+4.67%, +6.12%] |
-| MiniMind3-MoE `q4` vs `q8` (`SEQ=768`) | `zh_prose + long_doc` | 9,538 | 129.8492 | 166.6043 | +0.24925 | +28.31% [+24.56%, +32.03%] |
-| MiniMind2-small `q8` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,575 | 62279.0074 | 60473.6523 | -0.02942 | -2.90% [-6.57%, +0.56%] |
-| MiniMind2-small `q4` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,575 | 62279.0074 | 214367.1175 | +1.23607 | +244.20% [+200.61%, +291.78%] |
+| MiniMind3 `q4` vs `q8` (`SEQ=768`) | all 4 splits (54 windows) | 21,255 | 19.4217 | 24.4760 | +0.23130 | +26.02% [+24.60%, +27.62%] |
+| MiniMind3 `q4` vs `q8` (`SEQ=768`) | `zh_prose` / `en_prose` / `code_tech` / `long_doc` | 3,551 / 4,735 / 6,980 / 5,989 | 34.1974 / 19.3959 / 16.5498 / 16.7515 | 42.1063 / 25.5543 / 20.0539 / 21.6323 | +0.20805 / +0.27574 / +0.19205 / +0.25570 | +23.13% / +31.75% / +21.17% / +29.14% |
+| MiniMind3 `q8` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,540 | 21.7361 | 21.8485 | +0.00515 | +0.52% [+0.15%, +0.87%] |
+| MiniMind3 `q4` vs `i16` (`SEQ=768`) | `zh_prose + long_doc` | 9,540 | 21.7361 | 27.7183 | +0.24312 | +27.52% [+25.44%, +29.59%] |
+| Feng-30M `q4` vs `q8` (`SEQ=512`) | `zh_prose + long_doc` | 9,371 | 105.7376 | 111.0186 | +0.04874 | +4.99% [+4.33%, +5.67%] |
+| MiniMind3-MoE `q4` vs `q8` (`SEQ=768`) | `zh_prose + long_doc` | 9,540 | 26.7995 | 31.4187 | +0.15902 | +17.24% [+14.78%, +19.24%] |
+| MiniMind2-small `q8` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,577 | 44.3560 | 45.0361 | +0.01522 | +1.53% [+0.91%, +2.25%] |
+| MiniMind2-small `q4` vs `i16` (`SEQ=512`) | `zh_prose + long_doc` | 9,577 | 44.3560 | 67.5415 | +0.42050 | +52.27% [+47.03%, +58.00%] |
 | RWKV-7 0.1B `q4` vs `q8r` (`SEQ=512`, `PPL_STREAM=1`) | `long_doc` (1 continuous pass) | 3,321 | 23.7875 | 30.5764 | +0.25107 | +28.54% [+24.43%, +32.10%] |
-| RWKV-7 0.1B `q8r.q4head` vs `q8r` (`[16:]`, `PPL_STREAM=1`) | `long_doc` (pure Q4 head) | 3,304 | 23.7615 | 24.4457 | +0.02839 | +2.88% [+1.91%, +3.90%] |
-| RWKV-7 0.1B `q4.q4head` vs `q4` (`[16:]`, `PPL_STREAM=1`) | `long_doc` (pure Q4 head on Q4) | 3,304 | 30.4502 | 31.1647 | +0.02319 | +2.35% [+0.97%, +3.56%] |
-| RWKV-7 0.1B `q4.q4head` vs `q8r` (aligned, `PPL_STREAM=1`) | `long_doc` (Q4 body + Q4 head) | 3,320 | 23.7400 | 31.3157 | +0.27696 | +31.91% [+26.96%, +35.60%] |
-| LFM2.5-230M `q4.q6` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 102.0150 | 103.4993 | +0.01445 | +1.45% [-1.91%, +5.27%] |
-| LFM2.5-230M `qad.q4` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 102.0150 | 121.2595 | +0.17281 | +18.86% [+11.59%, +26.20%] |
+| RWKV-7 0.1B `q8r.q4head` vs `q8r` (`PPL_STREAM=1`) | `long_doc` (pure Q4 head) | 3,321 | 23.7875 | 24.5281 | +0.03066 | +3.11% [+2.22%, +4.12%] |
+| RWKV-7 0.1B `q4.q4head` vs `q4` (`PPL_STREAM=1`) | `long_doc` (pure Q4 head on Q4) | 3,321 | 30.5764 | 31.4748 | +0.02896 | +2.94% [+1.82%, +3.91%] |
+| RWKV-7 0.1B `q4.q4head` vs `q8r` (`PPL_STREAM=1`) | `long_doc` (Q4 body + Q4 head) | 3,321 | 23.7875 | 31.4748 | +0.28003 | +32.32% [+27.68%, +36.35%] |
+| LFM2.5-230M `q4.q6` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 31.6277 | 29.1365 | -0.08204 | -7.88% [-10.25%, -5.64%] |
+| LFM2.5-230M `qad.q4` vs `q4.dedup` (`SEQ=512`) | `long_doc` (13 windows) | 3,334 | 31.6277 | 30.4433 | -0.03817 | -3.74% [-6.92%, -1.08%] |
 | MNN-Pocket 0.3B `qat.q4q24.q6` vs `q4.dedupq8` (`SEQ=512`) | `long_doc` (12 windows, diff ckpt) | 3,292 | 186.5210 | 155.5466 | -0.18160 | -16.61% [-23.61%, -9.27%] |
 
-Key findings from the 2026-12-12 campaign:
+Reading the pairs:
 
-* **Short-text bias**: on `engine/data/ppl_test.txt` alone, MiniMind3 `q4` vs
-  `q8` looks like +19.74% (272.5036 vs 326.2876, 2026-12-12); across the
-  21,251-token corpus the true quantization gap is +37.23% (worst on `en_prose`
-  at +46.30%, tightest on `code_tech` at +32.25%).
-* **Q8 is lossless against `i16`**: both MiniMind3 (-0.80%) and MiniMind2-small
-  (-2.90%, CI crosses 0) show no degradation from `i16` to `q8`.
-* **Head quantization is cheap compared to body Q4**: on RWKV-7 0.1B, `q4head`
-  saves 38 MB for only +2.88% PPL on `q8r` (+2.35% on `q4`), an order of
-  magnitude smaller than Q4 body (+28.54%).  On LFM2.5-230M, `q6` head vs
-  `dedup` saves 16.5 MB with +1.45% (CI `[-1.91%, +5.27%]`, indistinguishable
-  from zero).  Note that both RWKV-7 `.q4head.` containers lack a BOS metadata
-  entry (`3,320` vs `3,321` tokens on `long_doc`), causing a one-token startup
-  spike at `pos=1`, so pure head deltas are measured on `[16:]`.
-* **Architecture & QAT effects**: Feng-30M tolerates Q4 unusually well (+5.37%),
-  MiniMind3-MoE loses +28.31% with sharp tail spikes (`max |dNLL|=16.5206` from
-  top-1 routing flips), and MiniMind2-small collapses under Q4 (+244.20% in the
-  table above — see BOS note below).  For MNN-Pocket 0.3B, the QAT checkpoint
-  (`pocket-qat.q4q24.dedup.q6.mmcf`, 198.0 MB) beats the non-QAT
-  `pocket-q4.dedupq8.mmcf` (212.7 MB) by -16.61% despite using a 6-bit head.
-* **BOS / attention-sink findings (2026-12-12)**:
-  - `mmcf_pack.py:specials_from()` forces `bos = -1` for `chatml`/`minimind3`
-    templates even when `<|im_start|>` (id 1) is the model's real BOS /
-    attention sink.  Prepending `<|im_start|>` on `ppl_test.txt` drops
-    MiniMind2-small `i16` from 15616.6566 to 23.9148 (and its true `q4` vs `i16`
-    loss is +30.51%, 31.2120 vs 23.9148, rather than the no-BOS collapse),
-    MiniMind3 `q8` from 273.0840 to 24.2405, and MiniMind3-MoE `q8` from
-    345.8316 to 23.2067, while also rescuing all three from repetition loops in
-    raw completion mode.
-  - Before the sliding-window BOS fix in `engine/src/frontend/ppl.cpp`,
-    `windows >= 1` omitted `bos_id` at `j=0`, causing LFM2.5 `q4.dedup` (`bos=1`)
-    on `long_doc` to degrade from `win0` 22.3174 to `win1+` 134.32 (table row
-    above was measured pre-fix).  Pinning `bos_id` at `j=0` of every sliding
-    window brings `win1+` back down to 26.9649 (first 1,270 `win1+` tokens,
-    2026-12-12) while leaving `win0` and all single-window `regression.sh` pins
-    bit-for-bit unchanged.
-  - Both RWKV-7 `.q4head.` containers were packed before `mmcf_pack.py`
-    auto-populated RWKV-7 specials (`bos=0, eos=0, stop=261, add_bos=0`) and
-    refused `--chat` containers with `eos < 0` and `stop < 0`, leaving
-    `specials: -1/-1/-1`.
+* **The short file is no longer a biased sample**: on `engine/data/ppl_test.txt`
+  (`SEQ=768`) MiniMind3 `q4` vs `q8` reads 24.1419 against 30.7687, +27.45%,
+  while the 21,255-token corpus reads +26.02% (worst on `en_prose` at +31.75%,
+  tightest on `code_tech` at +21.17%).  The 2026-12-12 pair read +19.74% short
+  against +37.23% corpus; both were measured without the completion BOS, and
+  with it the two agree.  (`PPL_EXPECT` / `Q4_PPL_EXPECT` are these two numbers.)
+* **Q8 costs about a percent against i16**: MiniMind3 +0.52% [+0.15%, +0.87%]
+  and MiniMind2-small +1.53% [+0.91%, +2.25%], both significant and both under
+  2%.  The 2026-12-12 rows read -0.80% and -2.90% with a CI that crossed zero;
+  q8 reading *better* than i16 was the no-BOS regime, not the quantization.
+* **Head quantization is cheap compared to body Q4, and the LFM 6-bit head is
+  free**: on RWKV-7 0.1B, `q4head` saves 38 MB for +3.11% on `q8r` (+2.94% on
+  `q4`), an order of magnitude smaller than Q4 body (+28.54%).  On LFM2.5-230M
+  the `q6` head reads 7.88% *better* than `dedup` while saving 16.5 MB, and
+  `qad` 3.74% better.  The 2026-12-12 LFM rows (+1.45% / +18.86%) were measured
+  before the `ppl.cpp` window-BOS pin, which left every window after the first
+  cold.
+* **Architecture & QAT effects**: Feng-30M tolerates Q4 well (+4.99%),
+  MiniMind3-MoE loses +17.24% with sharp tail spikes from top-1 routing flips,
+  and MiniMind2-small loses +52.27% under Q4 -- a quarter of the 2026-12-12 row
+  (+244.20%), which compared against a baseline that had collapsed without the
+  BOS.  MNN-Pocket's QAT checkpoint (`pocket-qat.q4q24.dedup.q6.mmcf`, 198.0 MB)
+  beats the non-QAT one (212.7 MB) by -16.61% despite using a 6-bit head.
+* **The completion BOS is in the container, not in the measurement**: every
+  MiniMind-family container records `bos = <|im_start|>` (key 8) with key 10
+  `add_bos = 0`, so `--ppl`, `--prompt` and the chat path all start on the same
+  token.  With `bos = -1` the same containers read MiniMind3 q8 278.2794 on
+  `ppl_test.txt` against 24.0730 with the marker (2026-12-14, each container's
+  own seq), MiniMind2-small q8 14999.1892 against 24.4800, MiniMind3-MoE q8
+  364.6646 against 22.5513.  `mmcf_pack.py` refuses to write that choice
+  silently now; MNN-Pocket is worse with either candidate BOS (+0.4176 nats
+  with `<|im_start|>`, +0.0959 with `<|endoftext|>`, same scored tokens) and
+  keeps `bos = -1`, which is also why the window pin below never touched it.
+  - The two RWKV-7 `.q4head.` containers were packed before the packer derived
+    the RWKV specials; they now carry `bos/eos/stop = 0/261/261` like their
+    siblings, so the three head rows are measured on the same 3,321 tokens as
+    their baselines instead of a hand-trimmed `[16:]`.
+  - `engine/src/frontend/ppl.cpp` pins `bos_id` at `j=0` of every sliding
+    window; that is what keeps a multi-window row comparable to its baseline,
+    and the LFM2.5 numbers above depend on it (its `bos = 1`; a container with
+    no BOS cannot be affected).
 
 ```bash
 python3 engine/eval/eval_ppl.py --selftest
