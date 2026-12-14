@@ -10,7 +10,7 @@ WARN ?= -Wall -Wextra
 # many-core host does not start more compilers than its memory can hold.
 JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); [ $$n -gt 8 ] && n=8; echo $$n)
 CXXFLAGS ?=
-ALL_CXXFLAGS := $(CXXSTD) $(OPT) $(CXXFLAGS) $(WARN)
+ALL_CXXFLAGS := $(CXXSTD) $(OPT) $(CXXFLAGS) $(WARN) -D_FILE_OFFSET_BITS=64
 LDLIBS ?= -lEGL -lGLESv2 -lm
 
 SRC := src
@@ -34,6 +34,7 @@ CORE := $(SRC)/engine.cpp $(SRC)/core/common.cpp $(SRC)/core/xformat.cpp $(SRC)/
         $(wildcard $(SRC)/gpu/gpu*.cpp) \
         $(SRC)/frontend/tokenizer.cpp $(SRC)/core/model.cpp $(SRC)/core/exec_plan.cpp \
         $(SRC)/core/session.cpp $(SRC)/core/session_cpu.cpp $(SRC)/core/session_fused.cpp \
+        $(SRC)/core/deepembed.cpp \
         $(SRC)/core/session_prefill2d.cpp $(SRC)/core/session_rwkv.cpp $(SRC)/core/session_encdec.cpp \
         $(SRC)/core/prefix_cache.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp \
         $(SRC)/frontend/sampling.cpp $(SRC)/constrain/grammar.cpp $(SRC)/constrain/gbnf.cpp $(SRC)/constrain/gbnf_full.cpp $(SRC)/constrain/schema.cpp $(SRC)/constrain/constrain.cpp $(SRC)/frontend/tools.cpp $(SRC)/frontend/ppl.cpp $(SRC)/frontend/cli.cpp $(SRC)/frontend/chat_format.cpp $(SRC)/frontend/prefix_build.cpp $(SRC)/frontend/app.cpp $(SRC)/frontend/worker.cpp $(SRC)/frontend/chat.cpp $(SRC)/frontend/chattmpl.cpp $(JINJA)
@@ -131,7 +132,7 @@ CROSS_CXXFLAGS ?= --sysroot=$(CROSS_SYSROOT) \
                  -B$(CROSS_GCC_DIR)/ -B$(CROSS_TARGETLIB)/ \
                  -I$(CROSS_SYSROOT)/usr/include \
                  -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard \
-                 -ffast-math -std=c++17
+                 -ffast-math -std=c++17 -D_FILE_OFFSET_BITS=64
 CROSS_LDLIBS ?= -L$(CROSS_TARGETLIB) -lEGL -lGLESv2 -lm
 
 .PHONY: pi armv6 armv6-check check-cross clean probes check warncheck test force-stamp
@@ -187,7 +188,7 @@ engine_mm3_pi: $(PI_OBJ) | check-cross
 # Build on the Pi itself: the host compiler already targets ARMv6, so there is
 # no sysroot and no -B.  This target exists so the READMEs stop hand-copying the
 # flag list (they had lost -marm, which the cross target carries).
-ARMV6_CXXFLAGS ?= -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard -ffast-math -std=c++17
+ARMV6_CXXFLAGS ?= -O2 -marm -march=armv6 -mfpu=vfp -mfloat-abi=hard -ffast-math -std=c++17 -D_FILE_OFFSET_BITS=64
 armv6: $(ARMV6_OBJ) | armv6-check
 	$(CXX) $(ARMV6_CXXFLAGS) $(WARN) $(SECTIONS) $(INCS) -o engine_mm3 $(ARMV6_OBJ) $(LDLIBS) $(LDFLAGS)
 	@echo "  built engine_mm3 for this host (a Pi Zero reports ARMv6/VFPv2)"

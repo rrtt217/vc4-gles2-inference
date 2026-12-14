@@ -44,7 +44,7 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 
 ## Global invariants & traps
 
-- **Container-only**: Engine loads MMCF (v2 dense, v3 MoE, v4 RWKV-7, v5 encoder-decoder) only; `.i16`/`.q8`/`.q4`/`.bin` are packer inputs only.
+- **Container-only**: Engine loads MMCF (v2 dense, v3 MoE, v4 RWKV-7, v5 encoder-decoder) only; `.i16`/`.q8`/`.q4`/`.bin` are packer inputs only.  Every model is a single self-contained `.mmcf` file (RWKV-7a DeepEmbed places its per-token table in a 4 KB-aligned non-mmap tail section inside the container rather than mapping it).
 - **Embedded tokenizer override**: `TOKENIZER=` still **overrides** the container's embedded tokenizer silently — leave it unset unless intended. Canonical switch spellings live in [`engine/src/core/switches.cpp`](engine/src/core/switches.cpp) and [`docs/test-hooks.md`](docs/test-hooks.md).
 - **No `CmaFree` capacity heuristic**: `CmaFree` is not a GPU allocation budget; `/model` swaps never pre-check size against it — attempt the upload.
 - **Numerical rails**: rms 24-bit partial sums saturate at `2048` (`RMS_STORE=f32` required when triggered); residual stream rails at ±128 (`--res q24` at pack time).
@@ -75,6 +75,7 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 | BitCPM-CANN-0.5B | Ternary T3 (`--quant t3`), rope table (`key 18`), space-prefix (`key 10` byte 2), `k=1/scale_emb`, `RMS_STORE=f32` | [`docs/bitcpm.md`](docs/bitcpm.md) |
 | MiniYuanYuan | BiCrossGate FFN (`key 23`, `0x3D`/`0x3E`), flat tok (`--tok-greedy`); Pi q8 needs `QKV_PAIR=0` (`BICROSS_FUSE=0` restores 2-pass) | [`docs/miniyuanyuan.md`](docs/miniyuanyuan.md) |
 | RWKV-7 | Recurrent v4 (`key 16`/`17`), no KV cache/RoPE/`pair_ok`, separate CPU vs `RWKV_GPU=1` PPL pins | [`docs/rwkv7.md`](docs/rwkv7.md) |
+| RWKV-7a DeepEmbed | Per-token channel-mix table: `key 24` + kinds `0x2C`–`0x2E` + the embedded non-mmap tail at `tail_off`, and **all three or the file is refused** (never run as a plain channel mix); `RWKV_DE=0` ablates the table, `DE_CACHE_MB` sizes its LRU | [`docs/rwkv7.md`](docs/rwkv7.md) |
 
 ## Session handoff
 

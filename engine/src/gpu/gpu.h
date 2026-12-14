@@ -30,6 +30,7 @@ size_t gpu_scene_bytes();   // textures this scene has uploaded so far
 double gpu_upload_texture_ms();
 
 class Model;
+class DeepEmbedStore;
 
 struct Candidate { float value; int token; };
 struct CandidateResult {
@@ -485,8 +486,18 @@ public:
     // the new residual texel row; the only host read-back is the final residual
     // once per token.  RWKV_GPU=1 selects it (Session::forward_gpu_rwkv).
     void init_rwkv_formats(int dim);
-    void init_rwkv(const Model& m);
-    GLuint rwkv_block(int layer, const Model& m, GLuint residual, float* cpu_wkv_state = nullptr);
+    void init_rwkv(const Model& m, bool de_active = true);
+    bool rwkv_de_gpu_active() const { return rwkv_de_gpu_; }
+    // `semb` has all L layers for one token (`L * rank` rows x `rank` cols);
+    // uploaded once per token before Layer 0 when `rwkv_de_gpu_` is active.
+    void rwkv_upload_de_semb(DeepEmbedStore& de, int token);
+    // `de` is the DeepEmbed table when the container declares one (metadata key
+    // 24) and null otherwise; `token` is the token this layer is running.  With
+    // RWKV_DE_GPU=1 (default), s1/semb/s2/s0 run on GPU textures with zero
+    // mid-layer syncs; RWKV_DE_GPU=0 reads `xn2` back and computes `mod` on host.
+    GLuint rwkv_block(int layer, const Model& m, GLuint residual,
+                      float* cpu_wkv_state = nullptr,
+                      DeepEmbedStore* de = nullptr, int token = 0);
     // One host sync for a group of matvecs: each is drawn into its own row of one
     // scratch target and the block is read back with a single glReadPixels.  The
     // draws, their programs and their uniforms are unchanged, so the result is
@@ -612,7 +623,7 @@ public:
                                XFormat in_fmt, bool gate_wrow = false, bool add_wrow = false);
     void precompile_perm_row_2d(int tw, int H);
     void precompile_logits(const vector<Mat>& tiles);
-    void precompile_rwkv(const class Model& m, bool need_decode, bool need_batch, bool wkv_cpu);
+    void precompile_rwkv(const class Model& m, bool need_decode, bool need_batch, bool wkv_cpu, bool de_active = false);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
     void set_rms_eps(float e, bool stated) { rms_eps_ = e > 0.0f ? e : 1e-5f; rms_eps_stated_ = stated; }
@@ -1105,6 +1116,9 @@ private:  // matvec input (qkv/wo/gate/logits)
         RT_U_H2, RT_U2_H2, RT_U3_H2, RT_G_H2, RT_TW_H2, RT_TA_H2, RT_TV_H2, RT_TG_H2,
         RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
+        RT_DEMOD, RT_DEMOD2,          // the DeepEmbed modulation, H=1 per cm chunk
+        RT_DEPROJ_H2, RT_DESS_H2,     // GPU DeepEmbed proj & ss, H=2 (rank/2 x 2)
+        RT_DEMOD_H2, RT_DEMOD2_H2,    // the DeepEmbed modulation, H=2 per cm chunk
         RT_RES, RT_RES2, RT_COUNT };
     std::vector<Target> rwkv_tmp_;
     std::vector<Target> rwkv_state_;   // [layer*2 + buf], hs x (heads*hs), bit-cast f32
@@ -1122,6 +1136,13 @@ private:  // matvec input (qkv/wo/gate/logits)
     int rwkv_dim_ = 0, rwkv_layers_ = 0, rwkv_heads_ = 0, rwkv_hs_ = 0;
     bool rwkv_have_vfirst_ = false;
     float rwkv_eps_ = 1e-5f;
+    bool rwkv_de_gpu_ = false;
+    int rwkv_de_rank_ = 0;
+    std::vector<Mat> rwkv_de_s1_, rwkv_de_s2a_, rwkv_de_s2b_;
+    std::vector<GLuint> rwkv_de_s0a_, rwkv_de_s0b_;
+    GLuint rwkv_de_semb_ = 0;
+    std::vector<float> rwkv_de_semb_buf_;
+    GLuint rwkv_de_ss(int layer, GLuint proj_h2, Target& out);
     enum RwkvConst { RC_LERP, RC_W0, RC_A0, RC_V0, RC_SCALE, RC_ATTNorm,
         RC_ATTNorm2, RC_LNX, RC_CMLERP, RC_COUNT };
     GLuint rwkv_const(int layer, RwkvConst c) const {
@@ -1130,7 +1151,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     Target& rwkv_tmp(RwkvTmp i) { return rwkv_tmp_[i]; }
     // Granular passes (gpu_rwkv.cpp); each writes a pre-sized scratch target.
     GLuint rwkv_mv(const Mat& m, GLuint x, Target& out);
-    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy = 0.5f);
+    GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy = 0.5f, GLuint mod = 0);
     GLuint rwkv_h2_to_h1(GLuint src, Target& out);
     GLuint rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out);
     GLuint ln_affine(GLuint x, GLuint wb, Target& out);
@@ -1193,6 +1214,10 @@ private:  // matvec input (qkv/wo/gate/logits)
                 logits_b = pos = 0;
         }    } enc_rows_;
     GLuint rwkv_mul(GLuint a, GLuint b, Target& out, int adiv);
+    // The same pass at an explicit width: the DeepEmbed modulation multiplies
+    // the channel-mix hidden, which is the FFN width (or one chunk of it), not
+    // the model's dim.
+    GLuint rwkv_mul_w(GLuint a, GLuint b, Target& out, int width, int adiv = 0);
     GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0, bool gate_h2 = false);
     GLuint rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
                     GLuint decay, Target& out);

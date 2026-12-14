@@ -14,6 +14,7 @@ than a claim: everything the engine reads is printed here from the file alone.
 """
 
 import argparse
+import os
 import struct
 import sys
 import zlib
@@ -25,7 +26,9 @@ import zlib
 from mmcf_format import (KINDS, DTYPES, SCHEMES, CAPS,  # noqa: E402
                          PER_LAYER_KINDS, RWKV_ARCH_NAMES, RWKV_MATS,
                          RWKV_VECTORS, parse_rwkv_meta, KEY_ROPE_FACTORS,
-                         unpack_rope_factors,
+                         unpack_rope_factors, DE_DTYPE_NAMES, DE_HEADER_SIZE,
+                         DE_META_SIZE, K_DE_S0, K_DE_S1, K_DE_S2,
+                         parse_de_meta, parse_de_header,
                          TEMPLATE_KIND_NAMES as TEMPLATE_KINDS)
 
 
@@ -53,17 +56,19 @@ def main():
     if args.template is not None:
         sys.stdout = sys.stderr
 
-    raw = open(args.path, "rb").read()
-    if raw[:4] != b"MMCF":
+    fp = open(args.path, "rb")
+    actual_size = os.path.getsize(args.path)
+    head = fp.read(64)
+    if len(head) < 64 or head[:4] != b"MMCF":
         raise SystemExit("not an MMCF container")
-    ver, hsz, n, caps, mo, ms, doff, fsize = rd(raw, 4, "<HHIIIIQQ")
-    hcrc, = rd(raw, 40, "<I")
-    print(f"file        {args.path}  {len(raw)} B")
+    ver, hsz, n, caps, mo, ms, doff, fsize = rd(head, 4, "<HHIIIIQQ")
+    hcrc, = rd(head, 40, "<I")
+    print(f"file        {args.path}  {actual_size} B")
     print(f"version     {ver}   header {hsz} B   tensors {n}")
     print(f"sections    meta {mo}+{ms}   data {doff}   size field {fsize} "
-          f"({'ok' if fsize == len(raw) else 'MISMATCH'})")
+          f"({'ok' if fsize == actual_size else 'MISMATCH'})")
     if hcrc:
-        ok = (zlib.crc32(raw[:40]) & 0xFFFFFFFF) == hcrc
+        ok = (zlib.crc32(head[:40]) & 0xFFFFFFFF) == hcrc
         print(f"header crc  0x{hcrc:08x} {'ok' if ok else 'MISMATCH'}")
     else:
         print("header crc  absent")
@@ -71,16 +76,23 @@ def main():
     print(f"caps        0x{caps:x} ({', '.join(names) if names else 'none'})")
 
     # metadata
-    p = mo
+    fp.seek(mo)
+    md = fp.read(ms)
+    p = 0
     tok_bytes = 0
     has_moe = False
     have_eps = False
     have_rms_store = False
     has_rwkv = False
+    has_de = False
+    de_meta = None
+    de_tail_hdr = None
+    de_tail_err = None
+    layers = 0
     tmpls = {}
-    while p + 8 <= mo + ms:
-        key, typ, ln = rd(raw, p, "<HHI")
-        payload = raw[p + 8:p + 8 + ln]
+    while p + 8 <= len(md):
+        key, typ, ln = rd(md, p, "<HHI")
+        payload = md[p + 8:p + 8 + ln]
         if key == 1 and ln >= 28:
             dim, hidden, layers, heads, kv, vocab, seq = struct.unpack_from("<7i", payload)
             print(f"model       dim {dim} hidden {hidden} layers {layers} heads {heads} "
@@ -189,6 +201,32 @@ def main():
                   f"  head {rk['head_size']}  eps {rk['norm_eps']:g}"
                   f"  ranks w {rk['r_w']} a {rk['r_a']} v {rk['r_v']} g {rk['r_g']}"
                   f"  gate {rk['gate']}")
+        elif key == 24:
+            # A DeepEmbed channel mix.  The table itself is the embedded
+            # non-mmap tail section at `tail_off` inside this same file.
+            has_de = True
+            if ln < DE_META_SIZE:
+                de_tail_err = f"key 24 is {ln} B, expected {DE_META_SIZE}"
+                print(f"deepembed   INVALID ({de_tail_err})")
+            else:
+                d = parse_de_meta(bytes(payload[:DE_META_SIZE]))
+                de_meta = d
+                tail_off = d["tail_off"]
+                tail_bytes = max(0, actual_size - tail_off)
+                if d["tail"] and tail_off and tail_off + DE_HEADER_SIZE <= actual_size:
+                    fp.seek(tail_off)
+                    try:
+                        de_tail_hdr = parse_de_header(fp.read(DE_HEADER_SIZE))
+                    except ValueError as e:
+                        de_tail_err = str(e)
+                else:
+                    de_tail_err = f"tail missing or truncated at {tail_off}"
+                hdr_note = (f"hdr crc ok, payload 0x{de_tail_hdr['payload_crc']:08x}"
+                            if de_tail_hdr else f"TAIL ERROR: {de_tail_err}")
+                print(f"deepembed   {DE_DTYPE_NAMES.get(d['dtype'], d['dtype'])}"
+                      f"  rank {d['rank']}  dim {d['de_dim']}  group {d['group']}"
+                      f"  vocab {d['vocab']}  merged {d['merged']}"
+                      f"  tail {d['tail']} @{tail_off} ({tail_bytes} B, {hdr_note})")
         elif key == 10 and ln >= 2:
             ab, ae = payload[0], payload[1]
             fmt = lambda v: "unset" if v == 255 else str(v)
@@ -224,9 +262,11 @@ def main():
     rsize, rem = divmod(doff - table, n) if n else (0, 0)
     if n and (rem or rsize not in (48, 64)):
         raise SystemExit(f"not an MMCF tensor table: {doff - table} B for {n} tensors")
+    fp.seek(table)
+    table_bytes = fp.read(doff - table)
     rows = []
     for i in range(n):
-        r = raw[table + i * rsize: table + (i + 1) * rsize]
+        r = table_bytes[i * rsize: (i + 1) * rsize]
         tid, dt, flags, group, _pad = struct.unpack_from("<HBBBB", r, 0)
         rws, cls = struct.unpack_from("<II", r, 6)
         off, blen = struct.unpack_from("<QQ", r, 14)
@@ -264,7 +304,8 @@ def main():
     if has_rwkv:
         # The nine f32 vector groups and the four low-rank pairs are what a
         # v4 file has instead of rms_att/qkv-rms norms and an FFN gate pair.
-        vecs = [t for t in rows if (t[0] & 0xFF) in RWKV_VECTORS]
+        vecs = [t for t in rows if (t[0] & 0xFF) in RWKV_VECTORS
+                or (t[0] & 0xFF) in (K_DE_S0, K_DE_S1, K_DE_S2)]
         print("rwkv vecs   %d f32 record(s): %s"
               % (len(vecs), ", ".join("%s %dx%d" % (KINDS[t[0] & 0xFF], t[2], t[3])
                                        for t in vecs)))
@@ -317,8 +358,11 @@ def main():
             return f"{b / (1024 * 1024):.2f} MiB" if b >= 1024 * 1024 else f"{b / 1024:.1f} KiB"
         parts = [f"{p}: {c} ({_fmt_sz(b)})" for p, (c, b) in sorted(prec_totals.items())]
         print(f"precisions  {', '.join(parts)}")
-    print(f"tensor data {total} B in {n} tensors, {len(raw) - total - table} B of headers/padding"
-          + (f"; {n_alias} record(s) share another's blob" if n_alias else ""))
+    prefix_end = de_meta["tail_off"] if (de_meta and de_meta["tail_off"]) else actual_size
+    tail_bytes = max(0, actual_size - prefix_end)
+    print(f"tensor data {total} B in {n} tensors, {prefix_end - total - table} B of headers/padding"
+          + (f"; {n_alias} record(s) share another's blob" if n_alias else "")
+          + (f"; {tail_bytes} B deepembed tail" if tail_bytes else ""))
     if args.mix and comp_mix:
         print("mix by kind:")
         for kname in sorted(comp_mix):
@@ -353,11 +397,53 @@ def main():
     if args.check:
         bad = 0
         for tid, dt, rws, cls, off, blen, crc, scale, aux in rows:
-            body = raw[doff + off: doff + off + blen]
-            if (zlib.crc32(body) & 0xFFFFFFFF) != crc:
+            if doff + off + blen > prefix_end:
+                bad += 1
+                print(f"  RANGE ERROR tensor id 0x{tid:04x} aux {aux} ({doff + off + blen} > {prefix_end})")
+                continue
+            fp.seek(doff + off)
+            body = fp.read(blen)
+            if len(body) != blen or (zlib.crc32(body) & 0xFFFFFFFF) != crc:
                 bad += 1
                 print(f"  CRC MISMATCH tensor id 0x{tid:04x} aux {aux}")
         print(f"crc check   {'all ' + str(n) + ' tensors ok' if not bad else str(bad) + ' bad'}")
+        if has_de:
+            de_ok = False
+            if de_tail_err or not de_meta or not de_tail_hdr:
+                print(f"deepembed   FAIL ({de_tail_err or 'invalid metadata'})")
+            else:
+                h = de_tail_hdr
+                want = (de_meta["version"], de_meta["dtype"], de_meta["rank"],
+                        de_meta["vocab"], de_meta["de_dim"], de_meta["group"], layers)
+                got = (h["version"], h["dtype"], h["rank"], h["vocab"],
+                       h["de_dim"], h["group"], h["layers"])
+                scale_end = (h["scale_off"] + h["vocab"] * h["scale_bytes"]) if (h["scale_off"] and h["scale_bytes"]) else 0
+                need_end = de_meta["tail_off"] + max(
+                    h["payload_off"] + h["vocab"] * h["record_bytes"], scale_end)
+                if got != want:
+                    print(f"deepembed   FAIL (tail {got} != container {want})")
+                elif need_end != actual_size:
+                    print(f"deepembed   FAIL (tail ends at {need_end} != file size {actual_size})")
+                else:
+                    fp.seek(de_meta["tail_off"] + h["payload_off"])
+                    crc, left = 0, h["vocab"] * h["record_bytes"]
+                    while left > 0:
+                        b = fp.read(min(1 << 22, left))
+                        if not b:
+                            break
+                        crc = zlib.crc32(b, crc)
+                        left -= len(b)
+                    if left or (crc & 0xFFFFFFFF) != h["payload_crc"]:
+                        print("deepembed   FAIL (tail payload crc mismatch)")
+                    else:
+                        de_ok = True
+                        inline = (h["scale_off"] == 0 and h["scale_bytes"] > 0)
+                        bpt = h["record_bytes"] + (h["scale_bytes"] if h["scale_off"] else 0)
+                        sc_note = ", scales inline" if inline else ""
+                        print(f"deepembed crc ok ({h['vocab']} tokens, {bpt} B/token{sc_note})")
+            if not de_ok:
+                bad += 1
+        return 1 if bad else 0
     return 0
 
 

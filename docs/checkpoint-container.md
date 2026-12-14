@@ -138,6 +138,7 @@ Each record is `<HHI>` (key, type, length) followed by the payload; `type` is 1
 | 20 | `<BBHH` v5 encoder-decoder geometry: `enc_layers`, `flags` (bit 0 `post_norm`, bit 1 `scale_embed`, bit 2 `nogate`, bit 3 `no_rope`), `enc_seq`, `enc_ffn` (see "v5" below) |
 | 21 | `<HH` v5 bias tensor row counts: `bias_dim_rows`, `bias_ffn_rows` (see "v5" below) |
 | 23 | `<BB` BiCrossGate FFN activations (`act1`, `act2`: `1` = silu, `2` = gelu); uses tensor kinds `0x3D`/`0x3E` and reuses `w1`/`w2` (see `docs/miniyuanyuan.md`; key 22 is unused) |
+| 24 | `<BBBBHHIIQ` RWKV-7a DeepEmbed: `version`, `dtype` (1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32), `rank`, `flags` (bit 0 `merged`, bit 1 `tail`), `group`, pad, `de_dim`, `vocab`, `tail_off`.  v4 only, and the table it names is not a mapped tensor record: it lives in the container's embedded non-mmap tail at `tail_off` (see "DeepEmbed" under "v4") |
 
 ### Metadata keys 10 (third byte) and 18: the tokenizer's marker, the rope table
 
@@ -318,8 +319,10 @@ wo, `0x12` w1, `0x13` w3, `0x14` w13, `0x15` w2, `0x16` router (MoE),
 `0x17` conv in_proj, `0x18` conv depthwise kernel (f32, dim x k), `0x19` conv
 out_proj (the LFM2 hybrid block; see "Hybrid layers"), `0x20` `logits_tile`,
 `0x30` `tokenizer_blob`, the v5 encoder-decoder kinds
-(`0x31`–`0x3C`, see "v5"), and BiCrossGate (`0x3D` `bicross_q`, `0x3E`
-`bicross_gate`).  Per-layer tensors carry the layer in the
+(`0x31`–`0x3C`, see "v5"), BiCrossGate (`0x3D` `bicross_q`, `0x3E`
+`bicross_gate`), and DeepEmbed's three projections (`0x2C` `de_s1`, `0x2D`
+`de_s2`, `0x2E` `de_s0`; one f32 record each with rows = layers, see
+"DeepEmbed").  Per-layer tensors carry the layer in the
 high byte (`id | layer << 8`).  q4 needs three tensors per matrix (nibbles,
 group scale, group min) sharing one id.
 
@@ -655,7 +658,8 @@ the "borrow straight from the mapping" property that makes the loader free.
 Added 2026-11-16 with the model's first container; the model page is
 [`rwkv7.md`](rwkv7.md).  An
 RWKV-7 container is **version 4**: v3's 64-byte record, one new metadata key
-(16) and 17 new tensor ids.  Dense containers stay version 2 and MoE
+(16) and 17 new tensor ids — plus key 24 and three more ids for the DeepEmbed
+variant ("DeepEmbed" below).  Dense containers stay version 2 and MoE
 containers stay version 3, so every container in `models/` is byte-identical
 to what it was; a v4 file is the only thing this section describes.
 
@@ -778,6 +782,113 @@ want `k = 3`.  It is a bound that needs one channel to carry all the variance,
 the measured peak is what sets `k`, and the printed margin is how far a real
 prompt would have to go before the store clips.
 
+### DeepEmbed (RWKV-7a): key 24, three ids and the embedded non-mmap tail
+
+A second RWKV-7 family (`rwkv7a`) modulates the channel mix with a **per-token
+table**, so the same weights answer differently for every token id:
+
+    xn2 = LayerNorm(x, ffn_norm)
+    xk2 = xn2 + (shift_ffn - xn2) * x_k
+    h   = relu(xk2 @ W_cm_key^T)^2
+    ss  = (xn2 @ s1) @ s_emb[tok, layer].reshape(rank, rank)
+    h   = h * (ss @ s2 + s0)
+    out = h @ W_cm_value^T
+
+`s1`, `s2` and `s0` are small and live in the mapped tensor section.  `s_emb` is
+**816M parameters** (65536 tokens x 12 layers x 1024 values) and is **not**
+mapped: it lives in a 4 KB-aligned non-mmap tail section at `tail_off` inside
+the same `.mmcf` container, which key 24 names (the MMCF header's `file_size`
+still equals total file size, and `Model::load()` maps only `[0, tail_off)`).  A
+packer that finds DeepEmbed tensors in a `.pth` refuses the source unless
+`--de-quant` says how to store the table, and `--de-quant` on a plain RWKV-7
+checkpoint is refused too.
+
+**Metadata key 24 (24 B, `<BBBBHHIIQ>`)**
+
+| offset | size | field | notes |
+|---:|---:|---|---|
+| 0 | 1 | `version` | `1` = the merged table in the embedded non-mmap tail |
+| 1 | 1 | `dtype` | the table's storage: `1` bf16, `2` q8-row, `3` q8-g32, `4` q4-g32 |
+| 2 | 1 | `rank` | 32 at 0.1B; `de_dim` must be `rank * rank` |
+| 3 | 1 | `flags` | bit 0 `merged` (`s_emb_x` was folded into the table at pack time), bit 1 `tail` (the table lives in the embedded non-mmap tail).  Both are required: the engine reads only that form |
+| 4 | 2 | `group` | 0 for a per-row scale (bf16, q8-row); the group width (32) for the two group forms, which must divide `de_dim` |
+| 6 | 2 | pad | 0 |
+| 8 | 4 | `de_dim` | values per layer per token (1024 = 32 x 32) |
+| 12 | 4 | `vocab` | must equal key 1's `vocab` |
+| 16 | 8 | `tail_off` | 4 KB-aligned byte offset where the embedded tail starts inside this `.mmcf` |
+
+**The three tensor ids.**  One f32 record each with `rows = layers`, like every
+other RWKV vector group — not per-layer matrices, so the layer bits are 0:
+
+| id | name | rows x cols | source |
+|---|---|---|---|
+| `0x2C` | `de_s1` | `layers x dim*rank` | `ffn.s1` `(dim, rank)`, the checkpoint's own orientation |
+| `0x2D` | `de_s2` | `layers x hidden*rank` | `ffn.s2` `(rank, hidden)`, **transposed** so a row of the record is one output channel's rank weights — a Mat as the engine reads one |
+| `0x2E` | `de_s0` | `layers x hidden` | `ffn.s0` |
+
+**The embedded tail (`[tail_off, file_size)`).**  The merge `s_emb + ln0(emb) @
+s_emb_x.T` is done at pack time in f32, 4096 rows at a time, so the runtime
+never repeats a matvec per layer per token.  The tail starts at `tail_off` with
+a 64-byte header, followed by the scale table, then the payload (`payload_off`
+and `scale_off` in this header are relative to `tail_off`):
+
+| offset | size | field |
+|---:|---:|---|
+| 0 | 8 | magic `MMCFDE01` |
+| 8 | 2 | `version`; 10 `dtype`; 11 `rank` |
+| 12 | 4 | `vocab`; 16 `layers`; 20 `de_dim`; 24 `group` |
+| 28 | 4 | `record_bytes` — one token's payload (+ inline scales when `scale_off == 0`), rounded up to 4 KB |
+| 32 | 8 | `payload_off`; 40 `scale_off` (`0` = scales stored inline after `layers * row_bytes`); 48 `scale_bytes` (non-zero offsets relative to `tail_off`) |
+| 56 | 4 | `payload_crc` — CRC-32 of the whole payload section, checked by `mmcf_pack.py --verify` and `mmcf_dump.py --check` |
+| 60 | 4 | `header_crc` — CRC-32 of bytes 0..59 |
+
+The payload is **token-major**: record `t` holds layer 0's `de_dim` values,
+then layer 1's, and so on, so one `pread` per token serves every layer.
+`q8-row` keeps a compact 3 MiB separate scale table at `scale_off == 4096`
+(resident in RAM, keeping the payload at 3 pages); `q8-g32` and `q4-g32` store
+each token's `scale_bytes` **inline** at `layers * row_bytes` inside the
+4 KB-aligned record (`scale_off == 0`), so a cache miss still needs only one
+contiguous `pread`.
+
+| dtype | bytes per layer per token | record | scales | 0.1B table |
+|---|---:|---:|---:|---:|
+| bf16 | 2048 | 24,576 B | none | 1.50 GiB |
+| q8-row | 1024 | 12,288 B (3 pages) | 48 B/token, separate 3 MiB | 771 MiB |
+| q8-g32 | 1024 | 16,384 B (4 pages) | 768 B/token inline (`scale_off == 0`) | 1.00 GiB |
+| q4-g32 | 512 | 8,192 B (2 pages) | 1,536 B/token inline (`scale_off == 0`) | 512 MiB |
+
+q8-row and q8-g32 are symmetric int8 (the row's or group's `max/127`); q4-g32
+is asymmetric uint4 (even index in the low nibble, f16 scale **and** f16
+minimum per group); bf16 is the merged row rounded to nearest-even, a reference
+form rather than a shipping one.  The engine decodes all four.
+
+**Reader rules.**  `core/deepembed.cpp` (`DeepEmbedStore`) is the only reader:
+
+- key 24 without the three kinds, the three kinds without key 24, key 24 in a
+  container that is not RWKV-7, an unaligned/overlapping `tail_off`, an old
+  16-byte key 24, or a missing, short or mismatched tail are all **refused by
+  name**.  The modulation is what the checkpoint's answers depend on (PPL 6069
+  without it against 7.34 with it, `docs/rwkv7.md`), so running a plain channel
+  mix over such a file is never a fallback.
+- the tail's header is cross-checked against key 24 field by field (version,
+  dtype, rank, vocab, layers, de_dim, group), the record layout (`layers *
+  row_bytes` plus `scale_bytes` when `scale_off == 0`) is recomputed from the
+  dtype rather than trusted, and a file shorter than `tail_off +
+  max(payload_off + vocab*record_bytes, scale_off ? scale_off + vocab*scale_bytes : 0)`
+  is refused.
+- `Model::load()` maps only `[0, tail_off)`, `Model::probe()` reads only the
+  metadata block, and `DeepEmbedStore` reads token records via a single `pread` +
+  `posix_fadvise(POSIX_FADV_DONTNEED)`, so the page cache never competes with
+  the textures for the Pi's movable pool; the records live in a lazily grown,
+  chunked LRU capped at `DE_CACHE_MB` MiB (default 8, i.e. 682 q8-row or 1,024
+  q4-g32 tokens), a separate scale table up to 16 MiB (`q8-row`) is read whole
+  at open (followed by `POSIX_FADV_DONTNEED`) and kept resident, and
+  `RWKV_DE=0` validates the tail header with zero cache/scale RAM allocated.
+
+`engine/gate/test_mmcf_format.py` checks the container contract on every file in
+the store (`check_deepembed`) plus synthetic negative refusal cases
+(`check_deepembed_refusals`).
+
 ### Reader rules for v4
 
 - version 4 without key 16, key 16 in another version, an unknown `arch`, a
@@ -793,6 +904,9 @@ prompt would have to go before the store clips.
 - Metadata key 17 (the head input's scale) is read into `Model::logit_shift`
   and a value over 5 is refused; the reader does nothing else with it, because
   the *2^k already sits in the logits tiles' scales.
+- Metadata key 24 (DeepEmbed) is v4-only and needs the three `0x2C`–`0x2E`
+  records and a valid embedded non-mmap tail at `tail_off`; every other
+  combination is refused, never run as a plain channel mix ("DeepEmbed" above).
 - Metadata key 11 (`rms_norm_eps`) is **not** written for a v4 container:
   key 16 carries the LayerNorm epsilon, and key 11 keeps its own meaning
   (the RMSNorm shader's uniform, which is not numerically neutral).

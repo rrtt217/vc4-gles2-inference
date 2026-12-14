@@ -2,6 +2,8 @@
 #include "core/logits_grid.h"
 #include "core/weight_format.h"
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -14,6 +16,72 @@
 
 #include <string>
 #include <vector>
+
+namespace {
+bool pread_exact(int fd, uint8_t* dst, size_t n, uint64_t off){
+    while (n > 0) {
+        const ssize_t got = pread(fd, dst, n, (off_t)off);
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            return false;
+        }
+        dst += got;
+        off += (uint64_t)got;
+        n -= (size_t)got;
+    }
+    return true;
+}
+
+uint16_t hdr16(const uint8_t* p){ uint16_t v; memcpy(&v, p, 2); return v; }
+uint32_t hdr32(const uint8_t* p){ uint32_t v; memcpy(&v, p, 4); return v; }
+uint64_t hdr64(const uint8_t* p){ uint64_t v; memcpy(&v, p, 8); return v; }
+
+// Inspect header + metadata before mmap() so a DeepEmbed container's non-mmap
+// tail [tail_off, file_bytes) is never placed in the process's virtual address
+// space (crucial on 32-bit Pi Zero).
+bool scan_mmap_limit(int fd, uint64_t file_bytes, uint64_t* mmap_len, bool* not_mmcf){
+    *mmap_len = file_bytes;
+    *not_mmcf = false;
+    if (file_bytes < 64) return true;
+    uint8_t h[64];
+    if (!pread_exact(fd, h, sizeof h, 0)) return false;
+    if (hdr32(h) != 0x46434D4DU) {
+        *not_mmcf = true;
+        return false;
+    }
+    if (hdr16(h + 6) != 64) return true;
+    const uint32_t meta_off = hdr32(h + 16);
+    const uint32_t meta_size = hdr32(h + 20);
+    const uint64_t data_off = hdr64(h + 24);
+    if ((uint64_t)meta_off + meta_size > file_bytes || meta_size > (64u << 20))
+        return true;
+    std::vector<uint8_t> md(meta_size);
+    if (meta_size && !pread_exact(fd, md.data(), meta_size, meta_off))
+        return false;
+    for (uint64_t p = 0; p + 8 <= meta_size; ) {
+        const uint16_t key = hdr16(md.data() + p);
+        const uint16_t type = hdr16(md.data() + p + 2);
+        const uint32_t len = hdr32(md.data() + p + 4);
+        if (p + 8 + len > meta_size) break;
+        if (key == 24 && type == 1) {
+            if (len < 24) {
+                std::cerr << "mmcf: metadata key 24 (DeepEmbed) is " << len
+                          << " B, expected 24 B (embedded tail layout; repack with mmcf_pack.py)\n";
+                return false;
+            }
+            const uint64_t tail_off = hdr64(md.data() + p + 8 + 16);
+            if (tail_off < data_off || tail_off >= file_bytes || (tail_off % 4096) != 0) {
+                std::cerr << "mmcf: invalid DeepEmbed tail_off " << tail_off
+                          << " (data_off " << data_off << ", file " << file_bytes << ")\n";
+                return false;
+            }
+            *mmap_len = tail_off;
+        }
+        p += 8 + len;
+    }
+    return true;
+}
+}  // namespace
 
 // The checkpoint is mapped once and kept for the process lifetime.  The
 // loaders then point each Mat straight at its bytes in the map instead of
@@ -29,14 +97,32 @@ bool Model::load(const string& path){
     if (fstat(fd, &st) != 0 || st.st_size < 4) {
         close(fd); cerr << "cannot stat model: " << path << "\n"; return false;
     }
+    container_path = path;
     borrow_ = !(getenv("MODEL_BORROW") && !strcmp(getenv("MODEL_BORROW"), "0"));
-    void* base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const uint64_t file_bytes = (uint64_t)st.st_size;
+    uint64_t mmap_len = file_bytes;
+    bool not_mmcf = false;
+    if (!scan_mmap_limit(fd, file_bytes, &mmap_len, &not_mmcf)) {
+        close(fd);
+        if (not_mmcf) {
+            cerr << "not an MMCF container; the legacy Q8M1/Q4M1/I16M1/llama2c readers are gone, "
+                    "convert with engine/tools/mmcf_pack.py\n";
+        }
+        return false;
+    }
+    if (mmap_len > (uint64_t)SIZE_MAX) {
+        close(fd);
+        cerr << "mmcf: mapped prefix " << mmap_len << " exceeds address space\n";
+        return false;
+    }
+    const size_t map_bytes = (size_t)mmap_len;
+    void* base = mmap(nullptr, map_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     if (base != MAP_FAILED && !borrow_) { close(fd); fd = -1; }
     if (base == MAP_FAILED) { close(fd); cerr << "mmap failed: " << path << "\n"; return false; }
-    source_size = (uint64_t)st.st_size;
+    source_size = file_bytes;
     source_mtime = (uint64_t)st.st_mtime;
     fbase_ = (const uint8_t*)base;
-    fsize_ = (size_t)st.st_size;
+    fsize_ = map_bytes;
     // Start the SD read now: it overlaps the EGL/Mesa init that follows.
     // Bounded, not the whole file: on a 200 MB container the full prefetch
     // fills the page cache with the entire model before the upload starts, and
@@ -44,7 +130,7 @@ bool Model::load(const string& path){
     // (measured 2026-11-17, models/pocket-0.3b: 150 MB of page cache inside the
     // CMA area before the first texture).  drop_pages() releases each tensor as
     // it lands in a texture, so what stays resident is one prefetch window.
-    madvise(base, std::min<size_t>((size_t)st.st_size, (size_t)8 << 20), MADV_WILLNEED);
+    madvise(base, std::min<size_t>(map_bytes, (size_t)8 << 20), MADV_WILLNEED);
     fpos_ = 0;
     uint32_t magic = 0; memcpy(&magic, fbase_, 4);
     bool ok = false;
@@ -52,7 +138,7 @@ bool Model::load(const string& path){
             cerr << "not an MMCF container (magic 0x" << std::hex << magic << std::dec
                  << "); the legacy Q8M1/Q4M1/I16M1/llama2c readers are gone, convert with "
                     "engine/tools/mmcf_pack.py\n";
-            munmap(base, (size_t)st.st_size);
+            munmap(base, map_bytes);
             if (fd >= 0) close(fd);
             return false;
     }
@@ -95,10 +181,10 @@ bool Model::load(const string& path){
             cerr << "DUMP rms_att0=" << (rms_att.empty() ? 0.0f : rms_att[0]) << " theta=" << rope_theta << " half=" << rope_half << " qk=" << qk_norm << "\n";
     }
     if (borrow_ && ok) {
-            map_ = base; map_size_ = (size_t)st.st_size;
+            map_ = base; map_size_ = map_bytes;
             fd_ = fd;   // drop_pages() invalidates what the upload has consumed
     } else {
-            munmap(base, (size_t)st.st_size);
+            munmap(base, map_bytes);
             if (fd >= 0) close(fd);
     }
     return ok;
@@ -112,33 +198,59 @@ bool Model::probe(const string& path){
         close(fd);
         return false;
     }
-    void* base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const uint64_t file_bytes = (uint64_t)st.st_size;
+    const size_t hlen = (size_t)std::min<uint64_t>(file_bytes, 64);
+    vector<uint8_t> buf(hlen);
+    if (!pread_exact(fd, buf.data(), hlen, 0)) {
+        close(fd);
+        return false;
+    }
+    uint32_t magic = 0;
+    memcpy(&magic, buf.data(), 4);
+    if (magic != 0x46434D4DU) {
+        close(fd);
+        return false;
+    }
+    if (hlen == 64) {
+        const uint32_t mo = hdr32(buf.data() + 16);
+        const uint32_t ms = hdr32(buf.data() + 20);
+        if ((uint64_t)mo + ms > file_bytes || (uint64_t)mo + ms > (64u << 20)) {
+            close(fd);
+            return false;
+        }
+        if ((size_t)mo + ms > buf.size()) {
+            const size_t need = (size_t)mo + ms;
+            buf.resize(need);
+            if (!pread_exact(fd, buf.data() + 64, need - 64, 64)) {
+                close(fd);
+                return false;
+            }
+        }
+    }
     close(fd);
-    if (base == MAP_FAILED) return false;
-    source_size = (uint64_t)st.st_size;
+    source_size = file_bytes;
     source_mtime = (uint64_t)st.st_mtime;
-    fbase_ = (const uint8_t*)base;
-    fsize_ = (size_t)st.st_size;
+    fbase_ = buf.data();
+    fsize_ = buf.size();
     fpos_ = 0;
     // No MADV_WILLNEED: a probe reads the metadata block, not the tensors, and a
     // container that is about to be refused must not cost an SD card read first.
-    uint32_t magic = 0;
-    memcpy(&magic, fbase_, 4);
-    const bool ok = magic == 0x46434D4DU && parse_header() && parse_metadata();
+    const bool ok = parse_header() && parse_metadata();
     fbase_ = nullptr;
     fsize_ = fpos_ = 0;
-    // parse_metadata() points tok_blob into this mapping.  It is about to go, and
-    // a live Model holding a pointer into an unmapped range is the exact hazard
+    // parse_metadata() points tok_blob into this buffer.  It is about to go, and
+    // a live Model holding a pointer into freed memory is the exact hazard
     // load() documents; nothing a probe is asked for reads the blob.
     tok_blob = nullptr;
     tok_blob_bytes = 0;
-    munmap(base, (size_t)st.st_size);
     return ok;
 }
 
 Model::~Model(){
     if (map_) munmap(map_, map_size_);
     map_ = nullptr; map_size_ = 0;
+    if (de_map_) munmap(de_map_, de_map_size_);
+    de_map_ = nullptr; de_map_size_ = 0;
     if (fd_ >= 0) { close(fd_); fd_ = -1; }
 }
 // After the upload the whole checkpoint is on the GPU.  Unmapping it drops the
@@ -176,6 +288,11 @@ void Model::drop_pages(const void* p, size_t bytes){
                 const char* e0 = (const char*)emb_ext;
                 const char* e1 = e0 + emb_ext_bytes;
                 if (q < e1 && q + bytes > e0) return;
+        }
+        if (de_ext) {
+                const char* d0 = (const char*)de_ext;
+                const char* d1 = d0 + de_ext_bytes;
+                if (q < d1 && q + bytes > d0) return;
         }
         const uint64_t page = 4096;
         uint64_t off = (uint64_t)(q - base) & ~(page - 1);
@@ -224,26 +341,61 @@ void Model::prefetch(const Mat& m){
         });
 }
 
+void Model::advise_de_dontneed() const {
+    if (!de_ext || !de_ext_bytes) return;
+    const uintptr_t page = 4096;
+    const uintptr_t addr = (uintptr_t)de_ext;
+    const uintptr_t a0 = addr & ~(page - 1);
+    const uintptr_t a1 = (addr + de_ext_bytes + page - 1) & ~(page - 1);
+    if (a1 > a0) madvise((void*)a0, (size_t)(a1 - a0), MADV_DONTNEED);
+}
+
 void Model::release_map(){
     if (map_) {
-        if (emb_ext && emb_ext_bytes) {
-            // Keep exactly the borrowed embedding mapped: every other tensor is
-            // in a texture by now, but the host reads one row of the embedding
-            // per token for the rest of the run.  Unmapping the two sides
-            // leaves a range the destructor still owns.
-            const uint64_t page = 4096;
-            const char* base = (const char*)map_;
-            const uint64_t rel = (uint64_t)((const char*)emb_ext - base);
+        const uint64_t page = 4096;
+        const char* base = (const char*)map_;
+        struct KeepRange { uint64_t off, end; bool valid; };
+        auto make_keep = [&](const void* ptr, size_t bytes) -> KeepRange {
+            if (!ptr || !bytes) return {0, 0, false};
+            const char* p = (const char*)ptr;
+            if (p < base || p >= base + map_size_) return {0, 0, false};
+            const uint64_t rel = (uint64_t)(p - base);
             const uint64_t off = rel & ~(page - 1);
-            uint64_t end = (rel + emb_ext_bytes + page - 1) & ~(page - 1);
+            uint64_t end = (rel + bytes + page - 1) & ~(page - 1);
             if (end > (uint64_t)map_size_) end = (uint64_t)map_size_;
-            if (off > 0) munmap(map_, (size_t)off);
-            if (end < (uint64_t)map_size_) munmap((void*)(base + end), (size_t)(map_size_ - end));
-            map_ = (void*)(base + off);
-            map_size_ = (size_t)(end - off);
-        } else {
+            if (end <= off) return {0, 0, false};
+            return {off, end, true};
+        };
+        KeepRange r0 = make_keep(emb_ext, emb_ext_bytes);
+        KeepRange r1 = make_keep(de_ext, de_ext_bytes);
+        if (!r0.valid && !r1.valid) {
             munmap(map_, map_size_);
             map_ = nullptr; map_size_ = 0;
+        } else if (r0.valid != r1.valid) {
+            // Keep the single borrowed range (embedding or DeepEmbed projections).
+            KeepRange k = r0.valid ? r0 : r1;
+            if (k.off > 0) munmap(map_, (size_t)k.off);
+            if (k.end < (uint64_t)map_size_) munmap((void*)(base + k.end), (size_t)(map_size_ - k.end));
+            map_ = (void*)(base + k.off);
+            map_size_ = (size_t)(k.end - k.off);
+        } else {
+            if (r1.off < r0.off) std::swap(r0, r1);
+            if (r1.off <= r0.end) {
+                const uint64_t end = std::max(r0.end, r1.end);
+                if (r0.off > 0) munmap(map_, (size_t)r0.off);
+                if (end < (uint64_t)map_size_) munmap((void*)(base + end), (size_t)(map_size_ - end));
+                map_ = (void*)(base + r0.off);
+                map_size_ = (size_t)(end - r0.off);
+                de_map_ = nullptr; de_map_size_ = 0;
+            } else {
+                if (r0.off > 0) munmap(map_, (size_t)r0.off);
+                if (r1.off > r0.end) munmap((void*)(base + r0.end), (size_t)(r1.off - r0.end));
+                if (r1.end < (uint64_t)map_size_) munmap((void*)(base + r1.end), (size_t)(map_size_ - r1.end));
+                map_ = (void*)(base + r0.off);
+                map_size_ = (size_t)(r0.end - r0.off);
+                de_map_ = (void*)(base + r1.off);
+                de_map_size_ = (size_t)(r1.end - r1.off);
+            }
         }
     }
     if (fd_ >= 0) { close(fd_); fd_ = -1; }
@@ -729,7 +881,7 @@ bool Model::parse_header() {
         caps_ = rd32(h + 12);
         meta_off_ = rd32(h + 16); meta_size_ = rd32(h + 20);
         data_off_ = rd64(h + 24); const uint64_t file_size = rd64(h + 32);
-        if (file_size != (uint64_t)fsize_) { cerr << "mmcf: size field " << file_size << " != file " << fsize_ << "\n"; return false; }
+        if (file_size != source_size) { cerr << "mmcf: size field " << file_size << " != file " << source_size << "\n"; return false; }
         {
                 // crc32 over the first 40 bytes, stored at 40..43
                 static uint32_t table[256];
@@ -748,7 +900,7 @@ bool Model::parse_header() {
                 const uint32_t stored = rd32(h + 40);
                 if (stored && stored != crc) { cerr << "mmcf: header crc mismatch\n"; return false; }
         }
-        if ((uint64_t)meta_off_ + meta_size_ > fsize_ || data_off_ > fsize_ ||
+        if ((uint64_t)meta_off_ + meta_size_ > fsize_ || data_off_ > source_size ||
             data_off_ < (uint64_t)n_tensors_ * rec_size_) { cerr << "mmcf: bad section offsets\n"; return false; }
 
         table_off_ = data_off_ - (uint64_t)n_tensors_ * rec_size_;
@@ -948,6 +1100,27 @@ bool Model::parse_metadata() {
                         rwkv.r_a = (int)rd16(payload + 10);
                         rwkv.r_v = (int)rd16(payload + 12);
                         rwkv.r_g = (int)rd16(payload + 14);
+                } else if (key == 24 && type == 1) {
+                        // RWKV-7a DeepEmbed: version, storage, rank, flags,
+                        // group, pad, de_dim, vocab, tail_off -- <BBBBHHIIQ>.
+                        // The table itself lives at `tail_off` inside this
+                        // same file (never mapped); this key is what says the
+                        // channel mix is modulated at all.
+                        if (len < 24) {
+                                cerr << "mmcf: metadata key 24 (DeepEmbed) is " << len
+                                     << " B, expected 24 B (embedded tail layout)\n";
+                                return false;
+                        }
+                        de.version = (int)payload[0];
+                        de.dtype = (int)payload[1];
+                        de.rank = (int)payload[2];
+                        const int flags = payload[3];
+                        de.merged = (flags & 1) != 0;
+                        de.tail = (flags & 2) != 0;
+                        de.group = (int)rd16(payload + 4);
+                        de.de_dim = (int)rd32(payload + 8);
+                        de.vocab = (int)rd32(payload + 12);
+                        de.tail_off = rd64(payload + 16);
                 }
                 p += 8 + len;
         }
@@ -965,6 +1138,17 @@ bool Model::parse_metadata() {
         if (!rope_factors.empty() && (int)rope_factors.size() * 2 != head_dim) {
                 cerr << "mmcf: " << rope_factors.size() << " rope factors but a "
                      << head_dim << "-wide head needs " << head_dim / 2 << "\n";
+                return false;
+        }
+        // Key 24's modulation exists only in the RWKV-7a channel mix.  In a
+        // dense container the three projections would load into the DeepEmbed
+        // vectors and no block would ever read them, so the file would answer
+        // as if the checkpoint had no modulation at all -- which is the one
+        // failure this whole key exists to prevent.
+        if (de.version != 0 && rwkv.arch == 0) {
+                cerr << "mmcf: metadata key 24 (DeepEmbed) in a container with no RWKV-7 "
+                     << "metadata (key 16); the modulated channel mix is the RWKV-7a "
+                     << "block, so this file would drop it silently\n";
                 return false;
         }
         // RWKV-7: the version and the metadata have to agree, and the head
@@ -1007,6 +1191,62 @@ bool Model::parse_metadata() {
                              "its layers are all one kind\n";
                         return false;
                 }
+                if (!hid_scale.empty()) {
+                        // Key 15 scales the FFN hidden's store by 2^-k and folds
+                        // 2^k into w2.  No RWKV kernel emits the write-side
+                        // scale, so apply_hidden_scale() would multiply the
+                        // channel mix's output by 2^k with nothing dividing it
+                        // out.  The packer does not write the key for v4.
+                        cerr << "mmcf: metadata key 15 (the FFN hidden store scale) in an "
+                             << "RWKV-7 container; its channel mix stores the hidden as f32 "
+                             << "and never divides by 2^k, so the fold would be wrong by 2^k\n";
+                        return false;
+                }
+                if (de.version != 0) {
+                        if (de.version != 1) {
+                                cerr << "mmcf: deepembed version " << de.version
+                                     << " is unknown (1 = the merged table in the embedded tail)\n";
+                                return false;
+                        }
+                        if (de.dtype < 1 || de.dtype > 4) {
+                                cerr << "mmcf: deepembed storage " << de.dtype
+                                     << " is unknown (1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32)\n";
+                                return false;
+                        }
+                        if (de.rank <= 0 || de.de_dim != de.rank * de.rank) {
+                                cerr << "mmcf: deepembed rank " << de.rank << " and de_dim "
+                                     << de.de_dim << " do not agree (de_dim = rank*rank)\n";
+                                return false;
+                        }
+                        if (de.vocab != vocab) {
+                                cerr << "mmcf: the deepembed table has " << de.vocab
+                                     << " rows but the vocabulary is " << vocab << "\n";
+                                return false;
+                        }
+                        if (!de.merged || !de.tail) {
+                                cerr << "mmcf: deepembed flags say merged=" << de.merged
+                                     << " tail=" << de.tail
+                                     << "; this build reads only the merged table in the "
+                                     << "embedded non-mmap tail\n";
+                                return false;
+                        }
+                        if (de.tail_off < data_off_ || de.tail_off >= source_size ||
+                            (de.tail_off % 4096) != 0) {
+                                cerr << "mmcf: deepembed tail_off " << de.tail_off
+                                     << " is invalid (data_off " << data_off_
+                                     << ", file " << source_size << ")\n";
+                                return false;
+                        }
+                        const bool grouped = de.dtype == 3 || de.dtype == 4;
+                        if (grouped ? (de.group <= 0 || de.de_dim % de.group != 0)
+                                    : de.group != 0) {
+                                cerr << "mmcf: deepembed storage " << de.dtype
+                                     << " with group " << de.group
+                                     << (grouped ? " (de_dim must be a multiple of it)"
+                                                 : " (a per-row scale takes 0)") << "\n";
+                                return false;
+                        }
+                }
         } else if (version_ == 4) {
                 cerr << "mmcf: version 4 without the RWKV-7 metadata (key 16)\n";
                 return false;
@@ -1040,6 +1280,10 @@ bool Model::parse_metadata() {
 }
 
 bool Model::read_tables() {
+        if (data_off_ > fsize_) {
+                cerr << "mmcf: tensor data offset overruns mapped section\n";
+                return false;
+        }
         // One pass over the table, creating whatever the model needs.  Unknown
         // ids are ignored: that is what lets a future writer add tensors.
         vector<MmcfRec> recs;
@@ -1190,6 +1434,48 @@ bool Model::read_tables() {
         rwkv_v1.resize(layers); rwkv_v2.resize(layers);
         rwkv_a1.resize(layers); rwkv_a2.resize(layers);
         rwkv_g1.resize(layers); rwkv_g2.resize(layers);
+        // DeepEmbed's three projections (metadata key 24): one f32 record each
+        // with rows = layers, like every other RWKV vector group.  A file that
+        // carries them without the key is refused here rather than read as a
+        // plain channel mix -- the modulation is what the checkpoint's answers
+        // depend on.
+        auto as_de_vec = [&](const MmcfRec& r, vector<float>& dst, const float*& ext_ptr,
+                             size_t& ext_n, size_t cols, const char* name) {
+                if (de.version == 0) {
+                        cerr << "mmcf: deepembed tensor " << name << " (0x" << std::hex
+                             << (r.id & 0xFF) << std::dec << ") in a container with no "
+                             << "metadata key 24; a reader would run a plain RWKV-7 "
+                             << "channel mix over it\n";
+                        return false;
+                }
+                if (r.dtype != 0 || r.rows != (uint32_t)layers || r.cols != cols ||
+                    r.bytes != (uint64_t)r.rows * r.cols * 4) {
+                        cerr << "mmcf: deepembed " << name << " is dtype " << (int)r.dtype
+                             << " " << r.rows << "x" << r.cols << " (" << r.bytes
+                             << " B); the block wants f32 " << layers << "x" << cols << "\n";
+                        return false;
+                }
+                const uint8_t* src = fbase_ + data_off_ + r.off;
+                if (borrow_ && (((uintptr_t)src) & 3u) == 0) {
+                        ext_ptr = (const float*)src;
+                        ext_n = (size_t)r.rows * r.cols;
+                        dst.clear();
+                        if (!de_ext) {
+                                de_ext = src;
+                                de_ext_bytes = (size_t)r.bytes;
+                        } else {
+                                const uint8_t* lo = std::min(de_ext, src);
+                                const uint8_t* hi = std::max(de_ext + de_ext_bytes, src + (size_t)r.bytes);
+                                de_ext = lo;
+                                de_ext_bytes = (size_t)(hi - lo);
+                        }
+                        return true;
+                }
+                ext_ptr = nullptr;
+                ext_n = 0;
+                as_f32(r, dst);
+                return true;
+        };
         auto rwkv_mat = [&](int base, int layer) -> Mat* {
                 if (layer < 0 || layer >= layers) return nullptr;
                 switch (base) {
@@ -1530,6 +1816,9 @@ bool Model::read_tables() {
                 case 0x21: if (!as_rwkv_vec(r, rwkv_cm_lerp, 1, false, "channel_mix_lerp")) return false; break;
                 case 0x22: if (!as_rwkv_vec(r, rwkv_tok_norm, 2, true, "tok_norm")) return false; break;
                 case 0x23: if (!as_rwkv_vec(r, rwkv_out_norm, 2, true, "output_norm")) return false; break;
+                case 0x2C: if (!as_de_vec(r, de_s1, de_s1_ext, de_s1_n, (size_t)dim * de.rank, "s1")) return false; break;
+                case 0x2D: if (!as_de_vec(r, de_s2, de_s2_ext, de_s2_n, (size_t)hidden * de.rank, "s2")) return false; break;
+                case 0x2E: if (!as_de_vec(r, de_s0, de_s0_ext, de_s0_n, (size_t)hidden, "s0")) return false; break;
                 case 0x24: case 0x25: case 0x26: case 0x27:
                 case 0x28: case 0x29: case 0x2A: case 0x2B: {
                         Mat* m = rwkv_mat(base, layer);
@@ -1852,6 +2141,26 @@ bool Model::read_tables() {
                                 return false;
                         }
                 }
+                if (de.version != 0) {
+                        // Key 24 declares the modulation and gives tail_off;
+                        // the three projections are what the block multiplies
+                        // the table's row with, so a container that has one
+                        // without the other cannot be run at all.
+                        struct DeWant { size_t got; size_t n; const char* name; };
+                        const DeWant de_wants[] = {
+                                {de_s1_size(), (size_t)layers * dim * de.rank, "s1"},
+                                {de_s2_size(), (size_t)layers * hidden * de.rank, "s2"},
+                                {de_s0_size(), (size_t)layers * hidden, "s0"},
+                        };
+                        for (const DeWant& w : de_wants) {
+                                if (w.got != w.n) {
+                                        cerr << "mmcf: key 24 declares a DeepEmbed channel mix "
+                                             << "but " << w.name << " has " << w.got
+                                             << " values, the block wants " << w.n << "\n";
+                                        return false;
+                                }
+                        }
+                }
                 // The token norm is optional: a source without a pre_ln has
                 // none, and llama.cpp treats the missing one as absent too.
                 if (!rwkv_tok_norm.empty() && rwkv_tok_norm.size() != (size_t)2 * dim) {
@@ -1975,6 +2284,12 @@ bool Model::read_tables() {
                              << " qkv0=" << qkv[0].rows << "x" << qkv[0].cols
                              << " cm=" << w1[0].rows << "x" << w1[0].cols
                              << " logit_shift=" << logit_shift << "\n";
+                if (is_rwkv() && de.version)
+                        cerr << "MMCF deepembed dtype=" << de.dtype << " rank=" << de.rank
+                             << " de_dim=" << de.de_dim << " group=" << de.group
+                             << " vocab=" << de.vocab << " s1=" << de_s1_size()
+                             << " s2=" << de_s2_size() << " s0=" << de_s0_size()
+                             << (de_ext ? " borrowed" : " owned") << "\n";
         }
         // A container written with --head-dedup has no T_LOGITS tiles: a tied
         // head *is* the embedding matrix, whose rows already carry one scale

@@ -33,7 +33,10 @@ from mmcf_format import (  # noqa: E402
     K_RWKV_A1, K_RWKV_A2, K_RWKV_ATT_NORM, K_RWKV_ATT_NORM_2, K_RWKV_BIAS,
     K_RWKV_CM_LERP, K_RWKV_G1, K_RWKV_G2, K_RWKV_LERP, K_RWKV_LN_X,
     K_RWKV_OUT_NORM, K_RWKV_SCALE, K_RWKV_TOK_NORM, K_RWKV_V1, K_RWKV_V2,
-    K_RWKV_W1, K_RWKV_W2)
+    K_RWKV_W1, K_RWKV_W2,
+    K_DE_S0, K_DE_S1, K_DE_S2, DE_DTYPE_NAMES, DE_DTYPES, DE_FLAG_MERGED,
+    DE_FLAG_TAIL, DE_RECORD_ALIGN, DE_VERSION, de_payload_bytes,
+    de_tail_layout, pack_de_header)
 from mmcf_quant import (  # noqa: E402
     QuantPolicy, allocate_auto_budget, format_auto_rules,
     parse_quant_rules, preset_rules, q4_to_q8r_delta_bytes)
@@ -961,11 +964,31 @@ def load_rwkv7(model_dir, seq=512):
 
 def load_rwkv7_pth(path, seq=512, tok_path=None):
     """Read a BlinkDL RWKV-7 .pth torch zip directly into float arrays without torch."""
-    import pth_reader
-    t, _ = pth_reader.load(path, meta=True)
+    return _load_rwkv7_pth(path, seq=seq, tok_path=tok_path, de_dtype=None)
 
-    # Refuse RWKV-7a / DeepEmbed checkpoints loudly instead of silently dropping
-    # per-token FFN modulation tables.
+
+def load_rwkv7a_pth(path, seq=512, tok_path=None, de_dtype='q8-row'):
+    """The same, for an RWKV-7a (DeepEmbed) checkpoint.
+
+    `de_dtype` is the storage the per-token table is packed into; it is recorded
+    in the model dict and written into the non-mmap tail section by `write_de_tail`,
+    which is the only place the table is quantised.  The raw bf16 rows stay in
+    `m` until then, because the merge (`s_emb + ln0(emb) @ s_emb_x.T`) is done
+    in f32 and the calibration forward needs the exact rows.
+    """
+    return _load_rwkv7_pth(path, seq=seq, tok_path=tok_path, de_dtype=de_dtype)
+
+
+def _load_rwkv7_pth(path, seq=512, tok_path=None, de_dtype=None):
+    """Read a BlinkDL RWKV-7 .pth torch zip directly into float arrays without torch."""
+    import pth_reader
+    # A DeepEmbed table is 65536 x 1024 bf16 a layer: twelve of them widened to
+    # f32 would be 3.2 GB for a table that is merged and quantised in chunks, so
+    # the rows come back as their stored uint16 and are converted one chunk at a
+    # time (see de_merged_rows).
+    t, _ = pth_reader.load(path, meta=True,
+                           raw_bf16=(lambda n: n.endswith('.ffn.s_emb.weight')))
+
     deep_keys = []
     for k in t:
         if '.s_emb' in k or '.deepemb' in k:
@@ -974,12 +997,16 @@ def load_rwkv7_pth(path, seq=512, tok_path=None):
             rest = k.split('.ffn.', 1)[1]
             if rest not in ('x_k', 'key.weight', 'value.weight'):
                 deep_keys.append(k)
-    if deep_keys:
+    if deep_keys and de_dtype is None:
         deep_keys.sort()
         raise SystemExit(
             "%s: detected unsupported RWKV-7a / DeepEmbed FFN tensor(s) (%s%s); "
-            "the MMCF v4 RWKV-7 engine supports standard RWKV-7 only."
+            "the MMCF v4 RWKV-7 engine supports standard RWKV-7 only.  Pack it "
+            "with --de-quant to build a DeepEmbed container."
             % (path, ', '.join(deep_keys[:3]), ', ...' if len(deep_keys) > 3 else ''))
+    if de_dtype is not None and not deep_keys:
+        raise SystemExit("%s: --de-quant was given but the checkpoint has no "
+                         "DeepEmbed tensors" % path)
 
     def get(name, optional=False, pop=False):
         if name not in t:
@@ -988,6 +1015,12 @@ def load_rwkv7_pth(path, seq=512, tok_path=None):
             raise SystemExit("%s: the checkpoint has no %s" % (path, name))
         arr = t.pop(name) if pop else t[name]
         return np.asarray(arr, np.float32)
+
+    def get_raw(name):
+        """A tensor the reader was asked to keep in its stored form (uint16)."""
+        if name not in t:
+            raise SystemExit("%s: the checkpoint has no %s" % (path, name))
+        return t.pop(name)
 
     emb = get('emb.weight', pop=True)
     vocab, dim = emb.shape
@@ -1110,6 +1143,12 @@ def load_rwkv7_pth(path, seq=512, tok_path=None):
         lora[br] = (down, up)
     gate = lora['g'] is not None
     norm_eps = 1e-5
+
+    de = None
+    if de_dtype is not None:
+        de = _load_deepembed(t, path, layers, dim, hidden, vocab, emb, tok_norm,
+                             norm_eps, de_dtype)
+
     t.clear()
 
     return dict(arch='rwkv7', dim=dim, hidden=hidden, layers=layers,
@@ -1124,9 +1163,212 @@ def load_rwkv7_pth(path, seq=512, tok_path=None):
                 cm_lerp=cm_lerp, lerp=lerp, bias=bias, scale=scale,
                 tok_norm=tok_norm, out_norm=out_norm, final_ln_bound=ln_bound,
                 rkv=rkv, wo=wo, cm_key=cm_key, cm_value=cm_value, lora=lora,
-                moe=None, added_ids=[],
+                moe=None, added_ids=[], de=de,
                 rail_tokens=rwkv_rail_tokens(os.path.dirname(os.path.abspath(path)),
                                              tok_path=tok_path))
+
+
+def _load_deepembed(t, path, layers, dim, hidden, vocab, emb, tok_norm, eps,
+                    de_dtype):
+    """The DeepEmbed tensors of an RWKV-7a checkpoint, as the packer holds them.
+
+    Shapes are the checkpoint's own (rwkv_v7a_demo.py): `s1` (dim, rank), `s2`
+    (rank, hidden) -- transposed here to (hidden, rank), which is the orientation
+    a Mat is read in -- `s0` (hidden,), `s_emb_x` (de_dim, dim) and `s_emb`
+    (vocab, de_dim) as its stored bf16.  `emb_ln0` is the token-normed embedding
+    the merge needs, computed once here so the tail writer and the rail
+    calibration share it.
+    """
+    if tok_norm is None:
+        raise SystemExit("%s: a DeepEmbed checkpoint without blocks.0.ln0 cannot be "
+                         "merged (the table is s_emb + ln0(emb) @ s_emb_x.T)" % path)
+    if de_dtype not in DE_DTYPE_NAMES.values():
+        raise SystemExit("%s: unknown DeepEmbed storage %r (known: %s)"
+                         % (path, de_dtype, ', '.join(sorted(DE_DTYPE_NAMES.values()))))
+    s0, s1, s2, sx, semb = [], [], [], [], []
+    rank = de_dim = 0
+    for l in range(layers):
+        p = 'blocks.%d.ffn.' % l
+        a0 = np.asarray(t.pop(p + 's0'), np.float32).reshape(-1)
+        a1 = np.asarray(t.pop(p + 's1'), np.float32)
+        a2 = np.asarray(t.pop(p + 's2'), np.float32)
+        ax = np.asarray(t.pop(p + 's_emb_x.weight'), np.float32)
+        raw = t.pop(p + 's_emb.weight')
+        if a0.size != hidden:
+            raise SystemExit("%s%s0 is %d values, the block wants %d"
+                             % (path, p, a0.size, hidden))
+        if a1.ndim != 2 or a1.shape[0] != dim:
+            raise SystemExit("%s%ss1 is %s, the block wants (%d, rank)"
+                             % (path, p, list(a1.shape), dim))
+        if rank == 0:
+            rank = int(a1.shape[1])
+            de_dim = rank * rank
+        if a1.shape != (dim, rank):
+            raise SystemExit("%s%ss1 is %s, the block wants (%d, %d)"
+                             % (path, p, list(a1.shape), dim, rank))
+        if a2.shape != (rank, hidden):
+            raise SystemExit("%s%ss2 is %s, the block wants (%d, %d)"
+                             % (path, p, list(a2.shape), rank, hidden))
+        if ax.shape != (de_dim, dim):
+            raise SystemExit("%s%ss_emb_x is %s, the block wants (%d, %d)"
+                             % (path, p, list(ax.shape), de_dim, dim))
+        if raw.shape != (vocab, de_dim):
+            raise SystemExit("%s%ss_emb is %s, the block wants (%d, %d)"
+                             % (path, p, list(raw.shape), vocab, de_dim))
+        s0.append(a0)
+        s1.append(a1)
+        s2.append(np.ascontiguousarray(a2.T))     # (hidden, rank)
+        sx.append(ax)
+        semb.append(raw)
+    w, b = tok_norm[:dim], tok_norm[dim:]
+    mu = emb.mean(axis=1, keepdims=True)
+    var = ((emb - mu) ** 2).mean(axis=1, keepdims=True)
+    emb_ln0 = ((emb - mu) / np.sqrt(var + eps) * w + b).astype(np.float32)
+    return dict(rank=rank, de_dim=de_dim, vocab=vocab, dtype=de_dtype,
+                s0=np.stack(s0), s1=np.stack(s1), s2=np.stack(s2),
+                s_emb_x=sx, s_emb=semb, emb_ln0=emb_ln0)
+
+
+def de_merged_rows(m, layer, ids):
+    """The merged DeepEmbed rows for `ids` at `layer`, f32 [len(ids), de_dim].
+
+    `s_emb[tok] + ln0(emb)[tok] @ s_emb_x.T` -- the merge rwkv_v7a_demo.py does
+    once at load, done here per chunk so the 12 bf16 tables never widen at once.
+    """
+    de = m['de']
+    ids = np.asarray(ids, dtype=np.int64)
+    raw = de['s_emb'][layer][ids]
+    base = (raw.astype(np.uint32) << 16).view(np.float32).reshape(raw.shape)
+    return base + de['emb_ln0'][ids] @ de['s_emb_x'][layer].T
+
+
+def de_quantize(w, dtype, group=32):
+    """One layer's merged rows -> (payload array, scale array or None).
+
+    The three quantised forms are the ones `models/rwkv7/deepembed-eval`
+    measured (docs/rwkv7.md): per-row symmetric int8, per-group-32 symmetric
+    int8 and per-group-32 asymmetric uint4, the last two with f16 scales.  The
+    engine decodes exactly these, so a container's PPL is comparable with the
+    oracle's row for that storage.  `bf16` rounds the *merged* row to bfloat16
+    (round-to-nearest-even); it is a reference format, not a shipping one -- the
+    oracle's `bf16` mode keeps the merge in f32, which this cannot.
+    """
+    T, de_dim = w.shape
+    if dtype == 'bf16':
+        u = np.ascontiguousarray(w, np.float32).view(np.uint32)
+        u = u + 0x7FFF + ((u >> 16) & 1)
+        return (u >> 16).astype(np.uint16), None
+    if dtype == 'q8-row':
+        mx = np.abs(w).max(axis=1, keepdims=True)
+        sc = (mx / 127.0).astype(np.float32)
+        inv = np.where(sc > 0.0, 1.0 / sc, 0.0)
+        q = np.clip(np.rint(w * inv), -127, 127).astype(np.int8)
+        return q, sc.reshape(T, 1)
+    if de_dim % group:
+        raise SystemExit("deepembed %s needs de_dim %% %d == 0, but it is %d"
+                         % (dtype, group, de_dim))
+    g = w.reshape(T, de_dim // group, group)
+    if dtype == 'q8-g32':
+        mx = np.abs(g).max(axis=2, keepdims=True)
+        sc = (mx / 127.0).astype(np.float32)
+        inv = np.where(sc > 0.0, 1.0 / sc, 0.0)
+        q = np.clip(np.rint(g * inv), -127, 127).astype(np.int8).reshape(T, de_dim)
+        return q, sc.reshape(T, -1).astype(np.float16)
+    if dtype == 'q4-g32':
+        mn = g.min(axis=2, keepdims=True).astype(np.float32)
+        mx = g.max(axis=2, keepdims=True).astype(np.float32)
+        sc = ((mx - mn) / 15.0).astype(np.float32)
+        inv = np.where(sc > 0.0, 1.0 / sc, 0.0)
+        q = np.clip(np.rint((g - mn) * inv), 0, 15).astype(np.uint8)
+        q2 = q.reshape(T, de_dim // 2, 2)
+        packed = (q2[:, :, 0] | (q2[:, :, 1] << 4)).astype(np.uint8)
+        return packed, np.stack([sc.reshape(T, -1).astype(np.float16),
+                                 mn.reshape(T, -1).astype(np.float16)], axis=2)
+    raise SystemExit("unknown deepembed storage %r" % dtype)
+
+
+def de_group_of(dtype):
+    """The group size metadata key 24 states: 0 for a per-row scale, 32 for the
+    two group forms."""
+    return 32 if dtype in ('q8-g32', 'q4-g32') else 0
+
+
+def de_meta_of(de, tail_off=0):
+    """Metadata key 24's dict for a loaded DeepEmbed model."""
+    return dict(version=DE_VERSION, dtype=DE_DTYPES[de['dtype']],
+                rank=de['rank'], flags=DE_FLAG_MERGED | DE_FLAG_TAIL,
+                group=de_group_of(de['dtype']), de_dim=de['de_dim'],
+                vocab=de['vocab'], tail_off=tail_off)
+
+
+def write_de_tail(m, f, tail_off, group=None, chunk=4096, verbose=True):
+    """Write the DeepEmbed non-mmap tail section for `m` into open file `f` at `tail_off`.
+
+    Token-major, one page-aligned record a token: record t is layer 0's `de_dim`
+    values, then layer 1's, ... -- one contiguous `pread` per token, which is
+    what makes the table usable from a Pi Zero's SD card (docs/rwkv7.md).  The
+    per-token scales are a second, dense table; at 48 B a token for q8-row they
+    are 3 MiB in total and the engine keeps them resident, so a q8-row record is
+    exactly three pages of payload.
+
+    `scale_off` and `payload_off` stored in the `MMCFDE01` tail header are
+    relative to `tail_off`.  The raw bf16 tables are released at the end.
+    """
+    import zlib
+    de = m['de']
+    dtype = de['dtype']
+    if group is None:
+        group = de_group_of(dtype)
+    V, L, de_dim = de['vocab'], m['layers'], de['de_dim']
+    code = DE_DTYPES[dtype]
+    record_bytes, scale_row, scale_off, payload_off, tail_size = \
+        de_tail_layout(code, de_dim, group, L, V)
+    row = de_payload_bytes(code, de_dim)
+    inline = (scale_off == 0 and scale_row > 0)
+    payload = np.zeros((V, record_bytes), np.uint8)
+    scales = np.zeros((V, scale_row), np.uint8) if (scale_row and not inline) else None
+    per_layer = (scale_row // L) if scale_row else 0
+    for l in range(L):
+        for a in range(0, V, chunk):
+            b = min(V, a + chunk)
+            q, s = de_quantize(de_merged_rows(m, l, np.arange(a, b)), dtype, group)
+            payload[a:b, l * row:(l + 1) * row] = \
+                np.ascontiguousarray(q).view(np.uint8).reshape(b - a, row)
+            if inline:
+                payload[a:b, L * row + l * per_layer:L * row + (l + 1) * per_layer] = \
+                    np.ascontiguousarray(s).view(np.uint8).reshape(b - a, per_layer)
+            elif scales is not None:
+                scales[a:b, l * per_layer:(l + 1) * per_layer] = \
+                    np.ascontiguousarray(s).view(np.uint8).reshape(b - a, per_layer)
+        if verbose:
+            print("deepembed: layer %d/%d merged and quantised (%s)"
+                  % (l + 1, L, dtype), flush=True)
+    crc = zlib.crc32(memoryview(payload)) & 0xFFFFFFFF
+    header = pack_de_header(DE_VERSION, code, de['rank'], V, L, de_dim, group,
+                            record_bytes, payload_off, scale_off, scale_row, crc)
+    assert f.tell() == tail_off, "deepembed tail_off %d != %d" % (f.tell(), tail_off)
+    f.write(header)
+    if scales is not None:
+        f.write(b'\0' * (scale_off - len(header)))
+        f.write(scales.tobytes())
+    pad = (tail_off + payload_off) - f.tell()
+    if pad:
+        f.write(b'\0' * pad)
+    for a in range(0, V, 4096):
+        f.write(payload[a:a + 4096].tobytes())
+    assert f.tell() == tail_off + tail_size, "deepembed tail end %d != %d" % (
+        f.tell(), tail_off + tail_size)
+    # The merged rows are the only thing the raw tables are still needed for.
+    de['s_emb'] = None
+    de['s_emb_x'] = None
+    de['emb_ln0'] = None
+    if verbose:
+        sc_desc = ("%d B inline scales" % (V * scale_row) if inline
+                   else "%d B scales" % (V * scale_row))
+        bpt = record_bytes if (inline or scale_row == 0) else (record_bytes + scale_row)
+        print("deepembed: appended tail @%d (%d B payload, %s, %d B/token, "
+              "crc %08x)" % (tail_off, V * record_bytes, sc_desc, bpt, crc))
+    return tail_size
 
 def load_minimind(model_dir, seq=512):
     """Read a HF Llama/Qwen-shaped directory into float arrays."""
@@ -1706,6 +1948,18 @@ def rail_peaks_rwkv7(m, seq=8, collect_act=False):
             if collect_act:
                 _rec_act(T_W1, l, xk2)
             h = np.maximum(xk2 @ m['cm_key'][l].T, 0.0) ** 2
+            if m.get('de') is not None:
+                # DeepEmbed: the hidden is modulated by a per-token, per-layer
+                # vector before the value matvec.  The calibration uses the
+                # *merged f32* rows, not the quantised table: the rails are
+                # about the block's own range, and the table's storage error is
+                # measured separately (docs/rwkv7.md).
+                de = m['de']
+                rank = de['rank']
+                semb = de_merged_rows(m, l, np.asarray(ids)).reshape(T, rank, rank)
+                proj = (fn @ de['s1'][l])[:, None, :]
+                ss = np.matmul(proj, semb)[:, 0, :]
+                h = h * (ss @ de['s2'][l].T + de['s0'][l])
             hid[l] = max(hid[l], float(np.abs(h).max()))
             if collect_act:
                 _rec_act(T_W2, l, h)
@@ -2598,7 +2852,7 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
                 for l in range(m['layers'])]
         if hid_peaks is not None:
             meta['hid_peaks'] = hid_peaks
-            if not m.get('encdec'):
+            if not m.get('encdec') and not rwkv:
                 # A hidden over the q16 activation rail is stored *2^-k (key 15)
                 # instead of being clamped at run time: k is the smallest power
                 # of two whose store fits, and the engine folds 2^k back into w2
@@ -2606,6 +2860,13 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
                 # A v5 block's FFN hidden is the ACT stream and does not read
                 # key 15, so the scale is not written for it -- the peak is,
                 # and mmcf_pack's warning names the fix (ACT=f32/bf16).
+                #
+                # An RWKV channel mix does not read it either: its hidden is
+                # bit-cast f32 (I24_1 without ESSL 3.00) and none of its kernels
+                # emit the write-side scale, so a key 15 here would be folded
+                # into w2 by apply_hidden_scale() and never divided out.  The
+                # loader refuses the key on a v4 container; the packer does not
+                # write it.
                 k = [0 if peak <= ACTIVATION_RAIL
                      else min(5, max(0, int(math.ceil(math.log2(peak / ACTIVATION_RAIL)))))
                      for peak in hid_peaks]
@@ -2773,6 +3034,18 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
                 T.append((tid, DT_F32, 1, int(a.size), 0, f32(a), 0.0))
             else:
                 T.append((tid, DT_F32, layers, int(a.size) // layers, 0, f32(a), 0.0))
+        de = m.get('de')
+        if de is not None:
+            # DeepEmbed's three per-layer projections, one record each (rows =
+            # layers, like every other RWKV vector group).  The table itself is
+            # not a mapped tensor record: it is written into the container's
+            # non-mmap tail section by `write_de_tail`, and metadata key 24
+            # names `tail_off`.
+            for tid, arr in ((K_DE_S1, de['s1']), (K_DE_S2, de['s2']),
+                             (K_DE_S0, de['s0'])):
+                a = np.asarray(arr, np.float32)
+                T.append((tid, DT_F32, layers, int(a.size) // layers, 0, f32(a), 0.0))
+            meta['deepembed'] = de_meta_of(de)
     elif encdec:
         # A post-norm block has no model-wide norm to carry: its LayerNorm
         # weights and biases are rows of the bias tensor, per layer, because

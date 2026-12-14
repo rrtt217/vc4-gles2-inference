@@ -522,6 +522,15 @@ void GPU::reset_targets(){
         rwkv_heads_ = 0;
         rwkv_hs_ = 0;
         rwkv_have_vfirst_ = false;
+        rwkv_de_gpu_ = false;
+        rwkv_de_rank_ = 0;
+        rwkv_de_s1_.clear();
+        rwkv_de_s2a_.clear();
+        rwkv_de_s2b_.clear();
+        rwkv_de_s0a_.clear();
+        rwkv_de_s0b_.clear();
+        rwkv_de_semb_ = 0;
+        rwkv_de_semb_buf_.clear();
         // target_for(rows) caches by row count and is filled lazily *during*
         // generation, so it is the one Target store that only exists after a
         // turn has run: leaving it behind made a model swap reuse deleted

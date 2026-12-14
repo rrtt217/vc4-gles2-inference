@@ -65,6 +65,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | LFM2.5-QAD q4 | **551.0** | 512 | **2026-12-07** | hybrid (conv + attention), `IGNORE_EOS`, `--gen 16`; median of five (536.4 / 551.0 / 560.8 / 831.1 / 547.0), the 831 a board outlier; the 2026-11-16 reading was 566.3 |
 | SmolLM2-135M | **630.7** | 512 | 2026-11-18 | `RMS_STORE=f32` is required; 164 MB in a 320 MB CMA |
 | RWKV-7 0.1B q8r | **1138** GPU / **969** CPU | 512 | 2026-11-17 | the GPU loop is draw-bound on VC4 and slightly slower than the CPU one; the 3.3x GPU win is Xe-only.  **Not re-measured cleanly since** — see the note below the table |
+| **RWKV-7a DeepEmbed q8r** | **855** (`RWKV_DE_GPU=1`) / **971** (`RWKV_DE_GPU=0`) / **761** (`RWKV_DE=0`) / **799** (plain 0.1B) | 512 | **2026-12-13** | `7ef3549` (GPU DE + H=2 CM fusion + `GPU::upload()` 28.3 MB leak fix); warm `--gen 48` (no `drop_caches`), engine `max_VmSwap=0` on GPU DE and `RWKV_DE=0`. True net DE cost on VC4 is ~50 ms/token (48 FBO passes ~46.4 ms + ~2.4 ms cold 12 KB `pread`); background OS `pswpin` (`1,042–9,916` pages) still keeps end-to-end board decode non-quotable |
 | pocket 0.3B | **1168** | — | 2026-11-18 | `RMS_STORE=f32`; the default i24 rms store answers `杭州是中国中国中国…` |
 | BitCPM-CANN-0.5B t3 | **1283.5** | 512 | **2026-12-07** | 2-bit matvec, 167.5 MB file; median of six (1270.9-1335.0), `RMS_STORE=f32`; signbit weight decode (`6fee221`), was 1288 on 2026-11-20 |
 
@@ -1280,6 +1281,7 @@ regression baseline.  Each points at the document that owns the explanation.
 | BitCPM q8 | `RMS_STORE=f32` | **35.5598** (SEQ=768, 247 tokens; 2026-11-19, reproduced from a fresh pack of the recipe) | `docs/bitcpm.md` |
 | BitCPM t3 | `RMS_STORE=f32`; 2-bit matvec path | **35.6726** (SEQ=768, 247 tokens, 2026-11-20 after the gate-row fix `4c5b189`); the same file expanded to q8 levels (`T3_EXPAND=1`) is **35.6132**, so the 2-bit kernel costs 0.0015 nats/token (0.17%) | `docs/bitcpm.md` |
 | RWKV-7 0.1B q8r | two layer loops, two pins; the fused GPU loop is the default since `af09bc7` and `RWKV_GPU=0` restores the CPU one | **9.2605** CPU / **9.1966** GPU (`SEQ=512`, 2026-12-09 on `rwkv7-opt` `5686c8b`; main `89641dc` reads 9.2605 / 9.1482, so only the fused loop moved — +0.53% from the decode reassociation) | `docs/rwkv7.md` |
+| RWKV-7a DeepEmbed q8r | key 24 + kinds `0x2C`–`0x2E` + the embedded non-mmap tail at `tail_off`, all three or the file is refused; `RWKV_DE=0` ablates the table on both layer loops | **7.3483** Xe (`7.3481` `TEX_LIMIT=2048`) / **7.3491** Pi on default `RWKV_DE_GPU=1` (`7.3365` Xe / **7.3369** Pi on host `RWKV_DE_GPU=0`; `6069.0185` Xe / `6089.1725` Pi on `RWKV_DE=0`; `7.5193` Xe on `q4-g32` inline tail; `SEQ=512`, `7ef3549`) | `docs/rwkv7.md` |
 | LFM2.5-230M q4 | serial warm path | 29.1588 (28.6196 with `Q16_DECODE=exact`) | `docs/lfm2.5-230m.md` |
 | MoE (v3) | top-1, host routing | see the container's own rows | `AGENTS.md` |
 
