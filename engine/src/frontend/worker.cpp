@@ -181,7 +181,11 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                 PplResult r = score_ppl(path, app.model, app.gpu,
                                         app.tokenizer, session, dump);
                 cache_tokens.clear();
-                session.reset();
+                // Reset state in place, never Session::reset(): the latter
+                // reconstructs the session without GPU::release_scene() and
+                // leaks the previous scene's textures (severe on DeepEmbed).
+                session.zero_conv_state();
+                session.zero_rwkv_state();
                 if (!r.ok) {
                     emit_error(r.error.empty() ? "ppl failed" : r.error);
                     continue;

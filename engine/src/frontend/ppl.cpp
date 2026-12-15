@@ -74,7 +74,15 @@ static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
 
     auto use_session = [&](std::unique_ptr<Session>& owned) -> Session& {
         if (reuse_session) {
-            reuse_session->reset();
+            // Do NOT Session::reset() here: reset() destroys and reconstructs
+            // the session, and a reconstruct calls GPU::init_rwkv() which
+            // allocates new scene textures without releasing the old ones.
+            // The worker's ppl op repeats this per item/window, so that path
+            // leaked GPU textures (very visibly on a DeepEmbed container).
+            // Clear the running state in place instead; the next window starts
+            // at position 0 and overwrites its KV rows as it goes.
+            reuse_session->zero_conv_state();
+            reuse_session->zero_rwkv_state();
             return *reuse_session;
         }
         owned = std::make_unique<Session>(model, gpu);
