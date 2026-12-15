@@ -35,6 +35,8 @@ MNN-Pocket **bf16** and BitCPM-CANN-0.5B **q8** -- so their rows are the
 marked *not re-measured*: they are not comparable with the rest of the table,
 because the engine's numerics have moved since (the 2026-12-01 PPL re-baseline
 is one instance).  A row is a measurement of its tree, not of this one.
+The RWKV-7a DeepEmbed row was measured on 2026-12-15 with the same protocol
+and instruments.
 
 | Model | Container | What it is |
 |---|---|---|
@@ -42,6 +44,7 @@ is one instance).  A row is a measurement of its tree, not of this one.
 | MiniMind3-MoE q8 (198M-A64M) | `models/minimind3-moe/minimind3-moe.q8.mmcf` | top-1 routing, 8 host syncs a token |
 | LFM2.5-230M QAD q4 | `models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf` | hybrid conv + attention, the vendor's QAD q4 |
 | RWKV-7 0.1B q8r | `models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf` | recurrent, v4 container, World vocab, G1 nothink template |
+| RWKV-7a 0.1B q8r (DeepEmbed) | `models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf` | RWKV-7 0.1B plus the embedded DeepEmbed tail; same protocol row as RWKV-7 |
 | MNN-Pocket-0.3B **qat** | `models/pocket-qat/pocket-qat.q4q24.dedup.q6.mmcf` | the GGUF `Q4_1` QAT upload, dequantized to F16 and repacked |
 | MNN-Pocket-0.3B **bf16** | `models/pocket-0.3b/pocket-0.3b.q4q24.dedup.q6.mmcf` | the BF16 release, quantized here |
 | BitCPM-CANN-0.5B **q8** | `models/bitcpm-0.5b/bitcpm-0.5b.q8.mmcf` | ternary MiniCPM4-0.5B (168 of 169 matrices per-row `{0, ±s}`), 434 MB, `RMS_STORE=f32` |
@@ -266,8 +269,9 @@ not-re-measured containers as rows of their own, marked.
 
 ### Multiple choice
 
-100 items (50 zh + 50 en), one deterministic run each, 2026-12-14, chat mode
-except RWKV-7, which the protocol manifest runs in completion mode.  "Null" is
+100 items (50 zh + 50 en), one deterministic run each, 2026-12-14 (RWKV-7a
+DeepEmbed: 2026-12-15), chat mode except RWKV-7/RWKV-7a, which the protocol
+manifest runs in completion mode.  "Null" is
 the accuracy the same prediction letters would score against shuffled gold
 labels (200 permutations, fixed seed): an accuracy at the null means the letter
 choice carries no information about the question.  The calibrated predictions
@@ -281,6 +285,7 @@ containers that are not on this machine; they are not comparable with the rest.
 | MiniMind3-MoE q8 (198M-A64M) | chat | 0.260 | 0.270 | 0.650 | 0.253 | 0.250 ± 0.018 | 0.253 ± 0.038 | 0.26 | 0.26 |
 | LFM2.5-230M QAD q4 | chat | 0.430 | 0.450 | 0.950 | 0.422 | 0.254 ± 0.038 | 0.253 ± 0.040 | 0.34 | 0.52 |
 | RWKV-7 0.1B q8r | **completion** | 0.210 | 0.300 | 0.990 | 0.249 | 0.249 ± 0.042 | 0.249 ± 0.045 | 0.14 | 0.28 |
+| RWKV-7a 0.1B q8r (DeepEmbed) | **completion** | 0.210 | 0.200 | 0.950 | 0.242 | 0.259 ± 0.044 | 0.254 ± 0.042 | 0.16 | 0.26 |
 | MNN-Pocket qat | chat | 0.500 | 0.540 | 0.700 | 0.482 | 0.259 ± 0.037 | 0.256 ± 0.042 | 0.50 | 0.50 |
 | MNN-Pocket bf16 \* | chat | 0.450 | 0.400 | 0.740 | 0.443 | 0.254 ± 0.034 | — | 0.44 | 0.46 |
 | BitCPM-CANN q8 \* | chat | 0.690 | 0.660 | 0.690 | 0.637 | 0.254 ± 0.040 | — | 0.62 | 0.78 |
@@ -338,6 +343,7 @@ item) is not reported here.
 | MiniMind3-MoE q8 (198M-A64M) | 0.420 | 0.460 | 0.42 / 0.50 | 0.42 / 0.42 |
 | LFM2.5-230M QAD q4 | 0.470 | 0.550 | 0.36 / 0.38 | 0.58 / 0.72 |
 | RWKV-7 0.1B q8r | 0.460 | 0.540 | 0.40 / 0.46 | 0.52 / 0.62 |
+| RWKV-7a 0.1B q8r (DeepEmbed) | 0.540 | 0.570 | 0.50 / 0.54 | 0.58 / 0.60 |
 | MNN-Pocket qat | 0.420 | 0.460 | 0.32 / 0.34 | 0.52 / 0.58 |
 | BitCPM-CANN t3 | **0.660** | **0.730** | 0.68 / 0.72 | 0.64 / 0.74 |
 
@@ -365,8 +371,9 @@ summary carries the per-category, per-language and per-difficulty splits.
 ### Instruction following
 
 24 cases, 2 or 3 seeds each (48 or 72 attempts, see the protocol table), scored
-as it comes out of the engine: 2026-12-14, seeds and sampling preset from the
-protocol manifest.  Rows marked \* are the 2026-11-17 / 2026-11-19 measurements
+as it comes out of the engine: 2026-12-14 (RWKV-7a DeepEmbed: 2026-12-15),
+seeds and sampling preset from the protocol manifest.  Rows marked \* are the
+2026-11-17 / 2026-11-19 measurements
 of the two containers that are not on this machine.
 
 | Model | preset | seeds | pass | hard pass | zh | en | most-failed checks |
@@ -375,6 +382,7 @@ of the two containers that are not on this machine.
 | MiniMind3-MoE q8 (198M-A64M) | minimind | 2 | 0.188 | 0.167 | 0.25 | 0.14 | identical pattern to the dense model (json 6+6, max_words 8, the same four at 4) |
 | LFM2.5-230M QAD q4 | lfm | 2 | 0.521 | 0.500 | 0.45 | 0.57 | json_valid+json_keys 6+6, max_words 6, max_chars 4, absent_regex 2, bullets 2, min_words 2, regex 2 |
 | RWKV-7 0.1B q8r | rwkv | 2 | 0.271 | 0.250 | 0.35 | 0.21 | max_words 8, bullets 4, ends_with 4, json_valid+json_keys 4+4, max_chars 4, max_lines 4, starts_with 3 |
+| RWKV-7a 0.1B q8r (DeepEmbed) | rwkv | 2 | 0.396 | 0.375 | 0.40 | 0.39 | max_words 8, bullets 4, ends_with 4, max_chars 3, max_lines/is_upper/cjk_ratio_min/contains_none 2 each |
 | MNN-Pocket qat | greedy | 3 | **0.792** | **0.792** | 0.80 | 0.79 | bullets 3, ends_with 3, max_words 3, min_words 3, regex 3 |
 | MNN-Pocket bf16 \* | greedy | 3 | 0.708 | 0.708 | 0.600 | 0.786 | max_words 9, bullets 3, contains_any 3, max_chars 3, min_words 3, regex 3 |
 | BitCPM-CANN q8 \* | greedy | 3 | 0.500 | 0.500 | 0.500 | 0.500 | json_valid+json_keys 6+6, bullets 6, max_words 9, max_chars 6, max_lines/absent_regex/contains_none/regex 3 each |
@@ -430,7 +438,8 @@ Two more things about reading a pass rate:
 
 ### Translation
 
-30 items (15 sentences x 2 directions), 2026-12-14, chrF against the reference.
+30 items (15 sentences x 2 directions), 2026-12-14 (RWKV-7a DeepEmbed:
+2026-12-15), chrF against the reference.
 "tgt/leak" are the target/source script fractions, `copies source` counts the
 outputs that are more than half source script, and `>= 0.5` / `>= 0.3` are the
 usable / half-right counts; all four come from the battery's own summary, so a
@@ -442,6 +451,7 @@ re-run rebuilds the table.
 | MiniMind3-MoE q8 (198M-A64M) | greedy | 0.142 | 0.186 | 0.098 | 1/30 | 4/30 | 3.10 | 0.73 | 0.20 | 7/30 |
 | LFM2.5-230M QAD q4 | greedy | 0.225 | 0.233 | 0.218 | 3/30 | 11/30 | 1.07 | 0.71 | 0.20 | 6/30 |
 | RWKV-7 0.1B q8r | rwkv | 0.138 | 0.130 | 0.147 | 2/30 | 6/30 | 4.03 | 0.35 | 0.48 | 16/30 |
+| RWKV-7a 0.1B q8r (DeepEmbed) | rwkv | 0.058 | 0.045 | 0.072 | 1/30 | 2/30 | 1.57 | 0.19 | 0.72 | 23/30 |
 | MNN-Pocket qat | greedy | 0.369 | **0.515** | 0.223 | 10/30 | 17/30 | 1.19 | 0.80 | 0.13 | 3/30 |
 | MNN-Pocket bf16 | greedy | 0.383 | 0.480 | 0.286 | - | - | 1.12 | - | - | - |
 | BitCPM-CANN q8 | greedy | 0.495 | 0.511 | 0.479 | - | - | 1.11 | - | - | - |
@@ -616,6 +626,11 @@ python3 engine/eval/eval_translate.py \
   --preset rwkv --data engine/eval/data/translate.jsonl --out /tmp/eval_translate
 ```
 
+The RWKV-7a DeepEmbed rows use the same three commands with
+`--model rwkv7a-q8r=models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf`; add
+`--mode cloze` to the `bench_mc.py` command for the cloze row, and use the
+`eval_ppl.py` command below for its long-text PPL row.
+
 MNN-Pocket, on its fixed grid and with absolute paths (the batteries spawn a
 tokenizer probe whose cwd is not `engine/`):
 
@@ -644,8 +659,10 @@ default (loaded once; logits/token/PPL dumps are identical to the per-process
 path).  `--no-reuse-worker` restores one process per request when a
 per-request isolation check is needed.
 
-The summaries are the machine-readable record of a run.  To turn them into the
-markdown tables quoted above instead of transcribing the console:
+The summaries are the machine-readable record of a run.  `eval_report.py` turns
+them into a working markdown artifact for inspecting a campaign; it is not a
+replacement for the durable rows in this page.  Refresh those rows here rather
+than keeping a report only under `.bench/`:
 
 ```bash
 python3 engine/eval/eval_report.py --dir /tmp/eval_mc /tmp/eval_ifeval \
@@ -736,6 +753,13 @@ layouts differ is refused -- two runs with a different `SEQ` or `PPL_STRIDE`
 score the same tokens at different context lengths, which is not one
 measurement.
 
+Single-container reference (`GPU_LAYER=1 KV_PACK=16 RWKV_GPU=1`, protocol
+`rwkv7*.mmcf` with `SEQ=512 PPL_STREAM=1`, Iris Xe, 2026-12-15):
+
+| Model | Tokens | Weighted PPL | `zh_prose` | `en_prose` | `code_tech` | `long_doc` |
+|---|---:|---:|---:|---:|---:|---:|
+| RWKV-7a 0.1B q8r (DeepEmbed) | 14,476 | 12.4620 | 10.7498 | 18.6009 | 8.2510 | 19.4464 |
+
 Reference Iris Xe quantization-loss pairs (2026-12-14, `GPU_LAYER=1 KV=q16`;
 Pocket adds `KV_GRID=512 RES=f32 ACT=f32`).  The MiniMind-family containers carry
 their completion BOS from this date on (key 8 `bos = <|im_start|>`, key 10
@@ -813,4 +837,8 @@ python3 engine/eval/eval_ppl.py \
   --model rwkv7-q8r=models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
   --model rwkv7-q4=models/rwkv7/packed/rwkv7-g1d-0.1b.q4.chat.mmcf \
   --seq 512 --stream --splits long_doc --out /tmp/eval_ppl_rwkv --resume
+
+python3 engine/eval/eval_ppl.py \
+  --model rwkv7a-q8r=models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf \
+  --seq 512 --stream --out /tmp/eval_ppl_rwkv7a --resume
 ```
