@@ -568,6 +568,7 @@ def main(argv=None):
         finally:
             eng.close()
         s = summarize(rows)
+        s["model"] = name
         s["provenance"] = prov
         with open(os.path.join(args.out, name + ".summary.json"), "w") as fh2:
             json.dump(s, fh2, ensure_ascii=False, indent=1)

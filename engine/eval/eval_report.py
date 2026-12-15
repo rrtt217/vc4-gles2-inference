@@ -79,6 +79,17 @@ def provenance_battery(doc):
     return None
 
 
+def model_label(doc):
+    if doc.get("model"):
+        return doc["model"]
+    prov = doc.get("provenance") or {}
+    mpath = (prov.get("model") or {}).get("path", "")
+    base = os.path.basename(mpath)
+    if base.endswith(".mmcf"):
+        base = base[:-5]
+    return base or "?"
+
+
 def render(docs, title="Evaluation summary"):
     sections = {
         "mc": {}, "ifeval": [], "translate": [], "ppl": [],
@@ -96,7 +107,7 @@ def render(docs, title="Evaluation summary"):
                 if "aggregate" in entry:
                     ppl_comparisons.append((cname, "all splits", entry["aggregate"]))
             continue
-        if not isinstance(doc, dict) or "model" not in doc:
+        if not isinstance(doc, dict):
             continue
         battery = provenance_battery(doc)
         if battery == "mc":
@@ -117,10 +128,10 @@ def render(docs, title="Evaluation summary"):
         for key in sorted(sections["mc"]):
             rows = []
             cloze = key == "cloze"
-            for d in sorted(sections["mc"][key], key=lambda x: x.get("model", "")):
+            for d in sorted(sections["mc"][key], key=model_label):
                 if cloze:
                     rows.append([
-                        d.get("model", "?"), d.get("n", 0), d.get("errors", 0),
+                        model_label(d), d.get("n", 0), d.get("errors", 0),
                         d.get("windowed", 0), d.get("boundary_items", 0),
                         fmt_ci(d.get("acc_raw"), d.get("acc_raw_ci95")),
                         fmt_ci(d.get("acc_norm"), d.get("acc_norm_ci95")),
@@ -128,7 +139,7 @@ def render(docs, title="Evaluation summary"):
                     ])
                 else:
                     rows.append([
-                        d.get("model", "?"), d.get("n", 0), d.get("errors", 0),
+                        model_label(d), d.get("n", 0), d.get("errors", 0),
                         fmt_ci(d.get("acc"), d.get("acc_ci95")),
                         fmt_ci(d.get("acc_cal"), d.get("acc_cal_ci95")),
                         fmt_ci(d.get("fmt"), d.get("fmt_ci95")),
@@ -146,9 +157,9 @@ def render(docs, title="Evaluation summary"):
     # --- instruction following ----------------------------------------------
     if sections["ifeval"]:
         rows = []
-        for d in sorted(sections["ifeval"], key=lambda x: x.get("model", "")):
+        for d in sorted(sections["ifeval"], key=model_label):
             rows.append([
-                d.get("model", "?"), d.get("cases", 0), d.get("attempts", 0),
+                model_label(d), d.get("cases", 0), d.get("attempts", 0),
                 d.get("errors", 0),
                 fmt_ci(d.get("pass_rate"), d.get("pass_ci95")),
                 fmt(d.get("hard_pass")),
@@ -159,9 +170,9 @@ def render(docs, title="Evaluation summary"):
     # --- translation --------------------------------------------------------
     if sections["translate"]:
         rows = []
-        for d in sorted(sections["translate"], key=lambda x: x.get("model", "")):
+        for d in sorted(sections["translate"], key=model_label):
             rows.append([
-                d.get("model", "?"), d.get("n", 0), d.get("errors", 0),
+                model_label(d), d.get("n", 0), d.get("errors", 0),
                 fmt_ci(d.get("chrf"), d.get("chrf_ci95")),
                 fmt(d.get("exact")), d.get("usable", 0),
             ])
