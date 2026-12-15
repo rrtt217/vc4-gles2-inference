@@ -37,7 +37,9 @@ rwkv-preset chat (with `SEQ=512 PPL_STREAM=1`) are byte-identical between CLI
 and worker.  MiniMind3 q8 prefill returns identical token ids and 6400 logits
 (`maxdiff=0.0`), both paths' PPL dumps have identical 18 rows, and RWKV's
 streaming PPL dumps have identical 23 rows; chat works after the ppl op in both
-cases.
+cases.  RWKV-7a 0.1B q8r (DeepEmbed) was sampled too: with
+`SEQ=512 PPL_STREAM=1 RWKV_GPU=1`, the rwkv-preset chat reply and the 23-row
+streaming PPL dump are identical, and chat still works after the ppl op.
 
 The control lines are the same ones the server uses: `{"op":"load"}` to replace
 the container, `{"op":"stats"}` for the numbers only the engine can see, and
