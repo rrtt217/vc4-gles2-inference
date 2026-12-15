@@ -636,7 +636,8 @@ Request line:
 base64(prompt) \t max_tokens \t temperature \t top_p \t seed
                \t [repetition_penalty \t frequency_penalty \t presence_penalty
                   \t no_repeat_ngram \t min_p]
-               \t [base64(request JSON) \t [top_k \t [request id \t [logprobs \t [response_format]]]]]
+               \t [base64(request JSON) \t [top_k \t [request id \t [logprobs
+                  \t [response_format \t [logits_path \t [tokens_path]]]]]]]
 ```
 
 A line that starts with `{` is a **control line**, not a request: a request's
@@ -648,6 +649,7 @@ confused.  Three operations exist:
 | `{"op":"load","model":PATH}` | `loaded` | replace the container, keeping the EGL context and its compiled programs |
 | `{"op":"cancel","id":ID}` | `cancelled` | stop the request in flight (the engine peeks at stdin between tokens, so this lands within a few tokens); an idle cancel is acknowledged, not an error |
 | `{"op":"stats"}` | `stats` | what only the engine can see: `cma_free_kb`, `mem_available_kb`, `programs` (compiled), `seq`, `kv_pack`, `template`, `uptime_ms` |
+| `{"op":"ppl","path":FILE,"dump":OUT}` | `ppl` or `error` | score a text file with the engine's `--ppl` protocol using the resident session; `dump` is optional and writes the same rows as `PPL_DUMP`; the session is reset and the chat prefix cache dropped afterwards |
 
 The first one replaces the model while keeping the EGL
 context and its compiled programs (on a Pi Zero that is 4.23 s of context and
@@ -666,7 +668,7 @@ the REPL drops its `kv_tokens`: a prefix the new model never computed is not a
 prefix.  `engine/scripts/swap_matrix.py` checks that two loads inside one worker
 answer exactly like two fresh workers, including a quantisation change.
 
-The first five columns are required; columns 6-10 and 12-15 are optional and may be
+The first five columns are required; columns 6-10 and 12-17 are optional and may be
 empty (`\t\t`), which keeps an old server speaking to a new engine.  The engine resets
 `g_sampling` to its process defaults before applying them, so a penalty on one
 request never leaks into the next.
@@ -689,6 +691,13 @@ Column 15 is the constrained-decoding spec: base64 of the OpenAI
 engine masks the vocabulary to the JSON grammar at every step (see
 [Structured output](#structured-output-response_format)).  An unsupported type
 is an `error` event, not a silent no-op.  Empty leaves generation unconstrained.
+
+Columns 16 and 17 are optional output paths used by the eval client: raw
+float32 logits after prefill and the int32 prompt token ids, in the same binary
+formats as `LOGITS_OUT` and `TOKENS_OUT`.  They let a long-lived worker serve
+the multiple-choice battery's prefill requests without changing the scoring
+path.  A request with an empty messages column tokenizes the prompt exactly as
+the CLI completion path does (BOS and dummy prefix on).
 
 Events:
 

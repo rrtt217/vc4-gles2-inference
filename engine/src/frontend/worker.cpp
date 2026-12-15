@@ -30,6 +30,7 @@
 #include "constrain/schema.h"
 #include "frontend/sampling.h"
 #include "frontend/tools.h"
+#include "frontend/ppl.h"
 
 
 
@@ -171,6 +172,33 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                                           {"uptime_ms", (long long) run_time_ms()}}));
                 continue;
             }
+            if (kind == "ppl") {
+                const string path = (op.contains("path") && op.at("path").is_string())
+                                        ? (string) op.at("path") : string();
+                const string dump = (op.contains("dump") && op.at("dump").is_string())
+                                        ? (string) op.at("dump") : string();
+                if (path.empty()) { emit_error("ppl: no path"); continue; }
+                PplResult r = score_ppl(path, app.model, app.gpu,
+                                        app.tokenizer, session, dump);
+                cache_tokens.clear();
+                session.reset();
+                if (!r.ok) {
+                    emit_error(r.error.empty() ? "ppl failed" : r.error);
+                    continue;
+                }
+                common_json ev = common_json::object({
+                    {"event", string("ppl")},
+                    {"ppl", r.ppl},
+                    {"nll", r.nll},
+                    {"tokens", (long long) r.tokens},
+                    {"windows", (long long) r.windows},
+                    {"span", (long long) r.span},
+                    {"stride", (long long) r.stride},
+                    {"stream", r.stream},
+                });
+                emit(ev);
+                continue;
+            }
             if (kind != "load") { emit_error("unknown op \"" + kind + "\""); continue; }
             const string want = (op.contains("model") && op.at("model").is_string())
                                     ? (string) op.at("model") : string();
@@ -248,6 +276,12 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         // token in `done`.
         req_id = f.size() > 12 ? f[12] : string();
         const bool want_logprobs = f.size() > 13 && !f[13].empty() && atoi(f[13].c_str()) != 0;
+        // Columns 16/17: optional raw-output paths for the eval client.  They
+        // are written with the same binary formats as LOGITS_OUT/TOKENS_OUT
+        // so a worker run is interchangeable with a per-process run.
+        const string logits_path = f.size() > 15 ? f[15] : string();
+        const string tokens_path = f.size() > 16 ? f[16] : string();
+        const bool want_logits = !logits_path.empty();
         if (g_sampling.repetition_penalty < 0.5f) g_sampling.repetition_penalty = 0.5f;
         if (g_sampling.repetition_penalty > 2.0f) g_sampling.repetition_penalty = 2.0f;
         if (g_sampling.frequency_penalty < -2.0f) g_sampling.frequency_penalty = -2.0f;
@@ -342,7 +376,10 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                     fprintf(stderr, "PROMPT[%s] %3zu B  %s\n", p.is_input ? "in" : "tmpl",
                         p.text.size(), dump_escape(p.text).c_str());
         }
-        auto tokens = req_parts.empty() ? app.tokenizer.encode(app.opt.prompt, false, false)
+        // Raw-prompt requests mirror the CLI's completion path (`complete()`
+        // tokenizes with BOS and the dummy prefix); message requests mirror
+        // `--chat` and use the container's template.
+        auto tokens = req_parts.empty() ? app.tokenizer.encode(prompt, true, true)
                                         : app.tokenizer.encode_parts(req_parts, enc_bos, enc_bos);
         if (chat_dump) {
             fprintf(stderr, "PROMPT_IDS %zu:", tokens.size());
@@ -356,6 +393,14 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         if ((int)tokens.size() >= app.model.seq) {
             emit_error("context full");
             continue;
+        }
+        if (!tokens_path.empty()) {
+            ofstream tf(tokens_path, ios::binary);
+            if (!tf) {
+                emit_error("cannot write tokens file " + tokens_path);
+                continue;
+            }
+            for (int t : tokens) tf.write((char*)&t, 4);
         }
         int common = 0;
         while (common < (int)cache_tokens.size() && common < (int)tokens.size() &&
@@ -388,13 +433,14 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         // answer "what was the probability of this token" over the whole
         // vocabulary; a request that asks for it uses the full logits.
         bool cand_mode = app.opt.top_k_candidates && req_top_k > 0 && !greedy_req &&
-                         !sampling_penalties_active() && !want_logprobs && !constrained;
+                         !sampling_penalties_active() && !want_logprobs && !constrained &&
+                         !want_logits;
         // Greedy fast path: the argmax runs on the GPU, only the winning id
         // is read back.  Penalties, logprobs and a constraint need the full
         // vector, so they keep the old path (GPU_ARGMAX=0 A/Bs the reduction).
         const bool fast_greedy = greedy_req && !want_logprobs &&
                                  !sampling_penalties_active() && session.greedy_fast_ok() &&
-                                 !constrained;
+                                 !constrained && !want_logits;
         int next_fast = -1;
         vector<float> logits;
         CandidateResult cand;
@@ -425,6 +471,18 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             }
         }
         if (g_stop) break;
+        if (want_logits) {
+            if (logits.empty()) {
+                emit_error("no logits produced for logits path");
+                continue;
+            }
+            ofstream lf(logits_path, ios::binary);
+            if (!lf) {
+                emit_error("cannot write logits file " + logits_path);
+                continue;
+            }
+            lf.write((char*)logits.data(), logits.size() * 4);
+        }
         int pos = (int)tokens.size();
         max_new = min(max_new, app.model.seq - pos);
 // The request's own seed (column 5 of the request line).  It was parsed

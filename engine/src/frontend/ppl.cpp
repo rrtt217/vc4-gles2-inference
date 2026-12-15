@@ -11,6 +11,8 @@
 //     a window that starts mid-text is cold and a cold window is not a perplexity
 //     (docs/benchmarks.md, 2026-11-12).
 
+#include "frontend/ppl.h"
+
 #include "core/common.h"
 #include "core/model.h"
 #include "core/session.h"
@@ -19,18 +21,29 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
 
-int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& tokenizer) {
+// Shared by the CLI and the worker's `ppl` control op.  `reuse_session` is null
+// for the CLI (a fresh Session per window, matching the historical gate); the
+// worker passes its resident Session so a battery of short texts pays neither a
+// process start nor a GL context rebuild, and each window still resets state.
+static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
+                          Tokenizer& tokenizer, Session* reuse_session,
+                          FILE* ppl_dump) {
+    PplResult res;
     if (model.is_encdec()) {
-        cerr << "--ppl is not supported for encoder-decoder models\n";
-        return 1;
+        res.error = "--ppl is not supported for encoder-decoder models";
+        return res;
     }
     string text;
-    if (!read_text_file(ppl_path, text)) { cerr << "cannot read " << ppl_path << "\n"; return 1; }
+    if (!read_text_file(ppl_path, text)) {
+        res.error = "cannot read " + ppl_path;
+        return res;
+    }
     // BOS, because this path feeds raw text to the model and no template is
     // involved.  It used to pass false/false, which is what chat *without*
     // a BOS policy means -- and for LFM2.5 (whose template supplies
@@ -39,25 +52,10 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
     // also what llama.cpp's llama-perplexity does (add_special from the
     // GGUF's add_bos_token).
     auto tokens = tokenizer.encode(text, /*bos=*/true, /*dummy_prefix=*/false);
-    if ((int)tokens.size() < 4) { cerr << "not enough tokens\n"; return 1; }
-    // Score every token of the file, in windows of at most SEQ tokens.
-    //
-    // A window that starts mid-text is cold: it has no left context, and on
-    // a real document that costs ~1.8 nats/token (measured 2026-11-12 on
-    // this file: 3.80 nats with the document before it, 5.61 starting at
-    // token 512 -- f32 numpy, so it is the model and not the engine).  So a
-    // sum of cold windows is not a perplexity anyone else reports, and the
-    // 2026-11-11 note that called it a window-by-window degradation was
-    // reading llama.cpp's warm chunks against our cold ones.
-    //
-    // Each window therefore warms up on the tokens before the ones it
-    // scores: it feeds `span` tokens and scores the last `stride` of them,
-    // which is the sliding-window protocol (`--ppl-stride` in llama.cpp,
-    // `--stride` in HuggingFace's evaluate).  Default stride is SEQ/2 so
-    // every scored token has at least SEQ/2 tokens of context and each
-    // window pays half its passes for context.  PPL_STRIDE=0 restores the
-    // old cold-window behaviour (stride SEQ-1, no warm-up), which is the
-    // only way to reproduce the pre-2026-11-12 long-file numbers.
+    if ((int)tokens.size() < 4) {
+        res.error = "not enough tokens";
+        return res;
+    }
     const int span = model.seq;
     int stride = span / 2 > 0 ? span / 2 : 1;
     if (const char* ps = getenv("PPL_STRIDE")) stride = atoi(ps);
@@ -65,36 +63,40 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
     if (stride == 0) stride = span - 1;             // cold windows
     if (stride > span - 1) stride = span - 1;
     const int warm = span - stride;                 // context tokens per window
-    std::unique_ptr<FILE, int(*)(FILE*)> ppl_dump(nullptr, fclose);
-    if (const char* dp = getenv("PPL_DUMP")) {
-        if (*dp) {
-            FILE* f = fopen(dp, "w");
-            if (!f) {
-                cerr << "ppl: cannot open PPL_DUMP path " << dp << "\n";
-                return 1;
-            }
-            ppl_dump.reset(f);
-        }
-    }
+    res.span = span;
+    res.stride = stride;
+    const long n = (long)tokens.size();
+    res.total_tokens = n - 1;
     double nll = 0.0;
     long cnt = 0;
     int windows = 0;
     bool failed = false;
-    const long n = (long)tokens.size();
+
+    auto use_session = [&](std::unique_ptr<Session>& owned) -> Session& {
+        if (reuse_session) {
+            reuse_session->reset();
+            return *reuse_session;
+        }
+        owned = std::make_unique<Session>(model, gpu);
+        return *owned;
+    };
+
     // RWKV-7 keeps an O(1) recurrent state with no fixed context window:
     // PPL_STREAM=1 scores the whole file in a single continuous pass instead of
     // resetting the state at every SEQ boundary.
     if (model.is_rwkv() && env_flag("PPL_STREAM")) {
-        Session win(model, gpu);
+        res.stream = true;
+        std::unique_ptr<Session> owned;
+        Session& win = use_session(owned);
         g_progress.begin("ppl", (uint64_t)(n - 1));
         for (long j = 0; j + 1 < n; ++j) {
             if (g_stop) break;
             const long t = j + 1;
             vector<float> lg = win.step(tokens[j], (int)j, true);
             if (tokens[t] < 0 || (int)lg.size() <= tokens[t]) {
-                cerr << "ppl: logits size " << lg.size()
-                     << " out of range for token " << tokens[t]
-                     << " at pos " << t << "\n";
+                res.error = "ppl: logits size " + std::to_string(lg.size()) +
+                            " out of range for token " + std::to_string(tokens[t]) +
+                            " at pos " + std::to_string(t);
                 failed = true;
                 break;
             }
@@ -106,29 +108,33 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             nll += -logp;
             // One continuous pass, so the window-local position *is* the
             // document position here (window 0, no reset).
-            if (FILE* pf = ppl_dump.get())
+            if (FILE* pf = ppl_dump)
                 fprintf(pf, "%ld %d %.6f 0 %ld\n", t, tokens[t], -logp, j);
             ++cnt;
             g_progress.set((size_t)cnt);
         }
         g_progress.end();
-        if (failed) return 1;
+        if (failed) return res;
+        res.nll = nll;
+        res.tokens = cnt;
         if (g_stop) {
-            cerr << "ppl: interrupted after " << cnt << "/" << (n - 1) << " tokens\n";
-            return 130;
+            res.interrupted = true;
+            res.error = "ppl: interrupted after " + std::to_string(cnt) + "/" +
+                        std::to_string(n - 1) + " tokens";
+            return res;
         }
-        if (!cnt) { cerr << "no tokens scored\n"; return 1; }
-        printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=1  stream=1\n",
-               exp(nll / cnt), nll / cnt, cnt);
-        return 0;
+        if (!cnt) {
+            res.error = "no tokens scored";
+            return res;
+        }
+        res.ok = true;
+        res.ppl = exp(nll / cnt);
+        res.windows = 1;
+        return res;
     }
+
     const int bos_id = tokenizer.bos_id();
     long next = 1;                                  // first token still to score
-    // One line over the whole run: on the board this is minutes.  Its size is
-    // not stated -- the window count comes from this loop's own warm-up
-    // arithmetic (the first window covers `span` tokens, every later one
-    // `stride`), and re-deriving it here would be a second copy of the protocol
-    // to drift.  So the line is a count and a clock.
     g_progress.begin_open("ppl", "win");
     while (next < n) {
         if (g_stop) break;
@@ -157,7 +163,8 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             t_base = a + 1;                         // j=0 (tokens[a]) predicts tokens[a+1]
         }
         const long wlen = (long)wtoks.size();
-        Session win(model, gpu);
+        std::unique_ptr<Session> owned;
+        Session& win = use_session(owned);
         for (long j = 0; j + 1 < wlen; ++j) {
             if (g_stop) break;
             const long t = t_base + j;              // doc token this position predicts
@@ -180,9 +187,9 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             if (!score) continue;
             const int target = wtoks[j + 1];
             if (target < 0 || (int)lg.size() <= target) {
-                cerr << "ppl: logits size " << lg.size()
-                     << " out of range for token " << target
-                     << " at pos " << t << "\n";
+                res.error = "ppl: logits size " + std::to_string(lg.size()) +
+                            " out of range for token " + std::to_string(target) +
+                            " at pos " + std::to_string(t);
                 failed = true;
                 break;
             }
@@ -196,13 +203,8 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
             // not enough to see what a gap is made of: a handful of
             // catastrophic positions and a uniform 2% error both raise PPL.
             // The last two columns are the window index and the position inside
-            // it, which is the context length the model actually had.  `t` is
-            // the document index and keeps counting across windows whose
-            // session was rebuilt, so only the window-local column is a
-            // position the model saw -- and two runs with a different span or
-            // stride score the same tokens at different context lengths, which
-            // the dump can now say instead of leaving to the reader.
-            if (FILE* pf = ppl_dump.get())
+            // it, which is the context length the model actually had.
+            if (FILE* pf = ppl_dump)
                 fprintf(pf, "%ld %d %.6f %d %ld\n", t, target, -logp, windows, j);
             ++cnt;
             next = t + 1;
@@ -212,13 +214,65 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu, Tokenizer& toke
         g_progress.set((uint64_t)windows);
     }
     g_progress.end();
-    if (failed) return 1;
+    res.nll = nll;
+    res.tokens = cnt;
+    res.windows = windows;
+    if (failed) return res;
     if (g_stop) {
-        cerr << "ppl: interrupted after " << cnt << "/" << (n - 1) << " tokens\n";
-        return 130;
+        res.interrupted = true;
+        res.error = "ppl: interrupted after " + std::to_string(cnt) + "/" +
+                    std::to_string(n - 1) + " tokens";
+        return res;
     }
-    if (!cnt) { cerr << "no tokens scored\n"; return 1; }
-    printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=%d  span=%d  stride=%d\n",
-           exp(nll / cnt), nll / cnt, cnt, windows, span, stride);
+    if (!cnt) {
+        res.error = "no tokens scored";
+        return res;
+    }
+    res.ok = true;
+    res.ppl = exp(nll / cnt);
+    return res;
+}
+
+int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu,
+            Tokenizer& tokenizer) {
+    std::unique_ptr<FILE, int(*)(FILE*)> ppl_dump(nullptr, fclose);
+    if (const char* dp = getenv("PPL_DUMP")) {
+        if (*dp) {
+            FILE* f = fopen(dp, "w");
+            if (!f) {
+                cerr << "ppl: cannot open PPL_DUMP path " << dp << "\n";
+                return 1;
+            }
+            ppl_dump.reset(f);
+        }
+    }
+    PplResult r = ppl_core(ppl_path, model, gpu, tokenizer, nullptr,
+                           ppl_dump.get());
+    if (!r.error.empty()) cerr << r.error << "\n";
+    if (r.interrupted) return 130;
+    if (!r.ok) return 1;
+    if (r.stream) {
+        printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=1  stream=1\n",
+               r.ppl, r.nll, r.tokens);
+    } else {
+        printf("PPL %.4f  nll=%.4f  tokens=%ld  windows=%d  span=%d  stride=%d\n",
+               r.ppl, r.nll, r.tokens, r.windows, r.span, r.stride);
+    }
     return 0;
+}
+
+PplResult score_ppl(const std::string& ppl_path, Model& model, GPU& gpu,
+                    Tokenizer& tokenizer, Session& session,
+                    const std::string& dump_path) {
+    std::unique_ptr<FILE, int(*)(FILE*)> ppl_dump(nullptr, fclose);
+    if (!dump_path.empty()) {
+        FILE* f = fopen(dump_path.c_str(), "w");
+        if (!f) {
+            PplResult r;
+            r.error = "ppl: cannot open PPL_DUMP path " + dump_path;
+            return r;
+        }
+        ppl_dump.reset(f);
+    }
+    return ppl_core(ppl_path, model, gpu, tokenizer, &session, ppl_dump.get());
 }
