@@ -19,7 +19,9 @@ only stop re-deriving the facts.
 is what the multiple-choice battery needs: the answer is the logit row, not text.
 """
 
+import math
 import os
+import platform
 import subprocess
 import time
 
@@ -143,7 +145,89 @@ def percentile(sorted_vals, q):
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def wilson_ci(k, n, z=1.96):
+    """Wilson score 95% interval for a binomial proportion (0, 0 when n=0)."""
+    if not n:
+        return (0.0, 0.0)
+    p = k / n
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    half = z * math.sqrt(max(0.0, p * (1.0 - p) / n + z * z / (4.0 * n * n))) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
 DEFAULT_PROTOCOL = os.path.join(ROOT, "engine", "eval", "data", "protocol.json")
+
+# Environment variables that can change what the engine measures.  The registry
+# in switches.cpp is the source of truth for the engine's own switches; this
+# list also covers aliases and model-specific gates read outside that table.
+# Effective values are snapshotted by provenance(), including values inherited
+# from the caller's shell -- recording only the flags a battery passed used to
+# let `RES=f32` or `SEQ=...` change a resumed run without invalidating it.
+ENGINE_ENV_KEYS = {
+    "ACT", "ACT8", "ACT_FMT", "ARGMAX_DUMP", "ATTN_DUP", "ATT_DUMP", "ATT_SUM",
+    "BICROSS_FUSE", "CHAT_CACHE", "CONV_DEBUG", "CONV_SKIP", "CPU_ADD_GPU",
+    "CPU_FFN", "CPU_RMS_GPU", "DE_CACHE_MB", "DRAWCOUNT", "DUMP_F32",
+    "ENCDEC_DUMP", "FFN_DUMP", "FFN_SW_INLINE", "FORCE_GLFINISH",
+    "FREQUENCY_PENALTY", "GL_AUDIT", "GL_AUDIT_INJECT", "GLSL_OVERRIDE",
+    "GPU_ARGMAX", "GPU_FFN", "GPU_LAYER", "HIDDEN_DUMP", "IGNORE_EOS",
+    "KEEP_CPU_WEIGHTS", "KG_TRACE", "KV", "KV8_SIM_SCALE", "KV8_STATS",
+    "KV_FMT", "KV_GRID", "KV_PACK", "LAYER_PROFILE", "LAYER_SAFE_FINISH",
+    "MATVEC_DUP", "MATVEC_STRIP", "MIN_P", "MMCF_DEBUG", "MOE_DUMP",
+    "MOE_FIXED", "MV_LOOP_STRIP", "NO_REPEAT_NGRAM", "NO_SHADER_SELFTEST",
+    "PASS_DUP", "PC_TMU", "PERFCNT", "PPL_STREAM", "PPL_STRIDE",
+    "PRECOMPILE", "PREFILL_2D", "PREFILL_REPEAT", "PREFIX_CACHE_RESAVE",
+    "PRESENCE_PENALTY", "Q16_DECODE", "Q4_FMT", "Q4_IMPORT_CHECK", "Q4_INLINE",
+    "Q4_SCOPE", "Q4_SHIFT", "Q4_SHIFT_NO_MESA", "Q4_SHIFT_VERBOSE",
+    "Q4_TEX_STATS", "Q4_W2_FLAT", "Q4_WEIGHTS", "Q8AP_INLINE", "Q8_LAYERS",
+    "Q8_PARTS", "QKV_DUMP", "QKV_PAIR", "QKV_R3_STALE", "READBACK_TIME",
+    "REPETITION_PENALTY", "RES", "RES_FMT", "RES_PACK", "RMS_DUMP",
+    "RMS_FUSED", "RMS_SPLIT", "RMS_STORE", "RWKV_CHUNK_TEST", "RWKV_DE",
+    "RWKV_DE_GPU", "RWKV_GPU", "RWKV_PREFILL", "RWKV_PREFILL_CHECK",
+    "RWKV_PREFILL_STRIP", "RWKV_WKV_CPU", "SEQ", "SHADER_SRC", "SHADER_TIME",
+    "STAGE_DUMP", "SYNCCOUNT", "T3_EXPAND", "T3_GEOM", "TARGET_LOG",
+    "TIMING", "TOKENIZER", "TOPK_FAST", "TZ", "UPLOAD_TIME", "UPLOAD_XOR",
+}
+
+# Values a battery injects for one invocation, not configuration: their paths
+# change on every run and must not make an otherwise identical resume differ.
+EPHEMERAL_ENV_KEYS = {"MODEL", "PPL_DUMP", "LOGITS_OUT", "TOKENS_OUT"}
+
+
+def engine_env_snapshot(env):
+    """Every engine-affecting variable the subprocess will actually inherit."""
+    merged = dict(os.environ)
+    merged.update(env or {})
+    keys = (ENGINE_ENV_KEYS | set((env or {}).keys())) - EPHEMERAL_ENV_KEYS
+    return {k: merged[k] for k in sorted(keys) if k in merged}
+
+
+def file_record(path):
+    """Identity of one input file: absolute path, SHA-256 and size."""
+    out = {"path": os.path.abspath(path)}
+    try:
+        out["sha256"] = file_sha256(path)
+        out["bytes"] = os.path.getsize(path)
+    except OSError as e:
+        out["sha256"] = "unreadable: %s" % e
+    return out
+
+
+def data_records(paths):
+    return [file_record(p) for p in sorted({os.path.abspath(p) for p in (paths or [])})]
+
+
+def harness_records(paths):
+    return [file_record(p) for p in sorted({os.path.abspath(p) for p in (paths or [])})]
+
+
+def host_record():
+    return {
+        "node": os.environ.get("EVAL_MACHINE_TAG") or platform.node(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
 
 
 def load_protocol(path=None):
@@ -200,7 +284,8 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def provenance(binary, model, env, protocol=None):
+def provenance(binary, model, env, protocol=None, data_paths=None,
+               harness_files=None):
     """What produced a run: enough to tell two runs apart.
 
     A resumed battery reuses rows it did not measure, so a resume that silently
@@ -211,32 +296,43 @@ def provenance(binary, model, env, protocol=None):
     quoting a JSON in a document.
     """
     out = {
-        "engine": {"path": os.path.abspath(binary)},
-        "model": {"path": os.path.abspath(model)},
-        "env": {k: env[k] for k in sorted(env)},
+        "schema": 2,
+        "engine": file_record(binary),
+        "model": file_record(model),
+        "env": engine_env_snapshot(env),
         "protocol": dict(protocol or {}),
+        "data": data_records(data_paths or []),
+        "harness": harness_records([os.path.abspath(__file__)] +
+                                   list(harness_files or [])),
+        "host": host_record(),
     }
-    for key, path in (("engine", binary), ("model", model)):
-        try:
-            out[key]["sha256"] = file_sha256(path)
-            out[key]["bytes"] = os.path.getsize(path)
-        except OSError as e:
-            out[key]["sha256"] = "unreadable: %s" % e
     return out
+
+
+_MISSING = object()
+
+
+def _short(value):
+    text = "<missing>" if value is _MISSING else repr(value)
+    return text if len(text) <= 160 else text[:157] + "..."
+
+
+def _diff_walk(old, new, prefix, diffs):
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in sorted(set(old) | set(new), key=str):
+            _diff_walk(old.get(key, _MISSING), new.get(key, _MISSING),
+                       "%s.%s" % (prefix, key) if prefix else str(key), diffs)
+        return
+    if old != new:
+        diffs.append("%s: %s -> %s" % (prefix, _short(old), _short(new)))
 
 
 def provenance_diff(old, new):
     """The sub-keys whose value differs, as "key.sub: old -> new" strings."""
     diffs = []
-    for key in sorted(set(old) | set(new)):
-        a, b = old.get(key), new.get(key)
-        if not isinstance(a, dict) or not isinstance(b, dict):
-            if a != b:
-                diffs.append("%s: %r -> %r" % (key, a, b))
-            continue
-        for k in sorted(set(a) | set(b)):
-            if a.get(k) != b.get(k):
-                diffs.append("%s.%s: %r -> %r" % (key, k, a.get(k), b.get(k)))
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return ["provenance: %s -> %s" % (_short(old), _short(new))]
+    _diff_walk(old, new, "", diffs)
     return diffs
 
 
@@ -266,8 +362,10 @@ def guard_resume(side, prov, what, check):
                              "differs (%s).  A resume has to be the same "
                              "measurement; drop --resume or use another --out."
                              % (what, "; ".join(diffs[:4])))
-    with open(side, "w", encoding="utf-8") as f:
+    tmp = "%s.tmp.%d" % (side, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(prov, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, side)
     return side
 
 
@@ -287,12 +385,30 @@ def load_jsonl(path, limit=None):
 class Engine:
     """One `engine_mm3` process per call: the batteries' unit of work."""
 
-    def __init__(self, binary, model, env=None, system=None, sampling=None):
+    def __init__(self, binary, model, env=None, system=None, sampling=None,
+                 timeout=None):
         self.binary = binary
         self.model = model
         self.env = dict(env or {})
         self.system = system
         self.sampling = dict(sampling or {})
+        if timeout is None:
+            try:
+                timeout = float(os.environ.get("EVAL_TIMEOUT", "1800"))
+            except ValueError:
+                timeout = 1800.0
+        try:
+            timeout = float(timeout) if timeout is not None else 0.0
+        except (TypeError, ValueError):
+            timeout = 0.0
+        self.timeout = timeout if timeout > 0 else None
+
+    def close(self):
+        """No persistent child process to release; matches WorkerEngine.close."""
+        return None
+
+    def _timeout(self):
+        return self.timeout
 
     def _env(self, extra=None):
         env = dict(os.environ)
@@ -316,16 +432,23 @@ class Engine:
         t0 = time.time()
         try:
             p = subprocess.run(cmd, env=self._env(), cwd=ROOT,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=self._timeout())
+        except subprocess.TimeoutExpired:
+            return None, "timeout after %ss" % self.timeout, \
+                (time.time() - t0) * 1000.0
         except OSError as e:
             return None, str(e), (time.time() - t0) * 1000.0
+        ms = (time.time() - t0) * 1000.0
         out = p.stdout.decode("utf-8", "replace")
         err = p.stderr.decode("utf-8", "replace")
+        if p.returncode != 0:
+            return None, "rc %s: %s" % (p.returncode, err[-500:]), ms
         if "Assistant: " not in out:
             return None, "no Assistant line; rc %s: %s" % (p.returncode, err[-300:]), \
-                (time.time() - t0) * 1000.0
+                ms
         # the engine prints one newline of its own after the reply
-        return out.split("Assistant: ", 1)[1].rstrip("\n"), err, (time.time() - t0) * 1000.0
+        return out.split("Assistant: ", 1)[1].rstrip("\n"), err, ms
 
     def ppl(self, path, dump=None):
         """Score a text file with `--ppl`: (rows, stderr, wall ms, rc).
@@ -343,23 +466,41 @@ class Engine:
                 os.remove(dump)      # a stale dump must not be read as this run's
         cmd = [self.binary, "--model", self.model, "--ppl", path]
         t0 = time.time()
+        rows = None
+        err = ""
+        rc = 127
         try:
             p = subprocess.run(cmd, env=self._env(extra), cwd=ROOT,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=self._timeout())
+            rc = p.returncode
+            err = p.stderr.decode("utf-8", "replace")
+            if rc == 0 and dump and os.path.exists(dump):
+                rows = []
+                try:
+                    with open(dump, "r", encoding="utf-8") as f:
+                        for line in f:
+                            parts = line.split()
+                            if len(parts) >= 3:
+                                rows.append((int(parts[0]), int(parts[1]),
+                                             float(parts[2])) +
+                                            tuple(int(x) for x in parts[3:5]))
+                except (OSError, ValueError) as e:
+                    rows = None
+                    err = (err + "\n" if err else "") + \
+                        "cannot read PPL_DUMP: %s" % e
+        except subprocess.TimeoutExpired:
+            err = "timeout after %ss" % self.timeout
+            rc = 124
         except OSError as e:
-            return None, str(e), (time.time() - t0) * 1000.0, 127
-        rows = None
-        if dump and os.path.exists(dump):
-            rows = []
-            with open(dump, "r", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 3:
-                        rows.append((int(parts[0]), int(parts[1]), float(parts[2]))
-                                    + tuple(int(x) for x in parts[3:5]))
-            os.remove(dump)
-        return rows, p.stderr.decode("utf-8", "replace"), \
-            (time.time() - t0) * 1000.0, p.returncode
+            err = str(e)
+        finally:
+            if dump and os.path.exists(dump):
+                os.remove(dump)
+        ms = (time.time() - t0) * 1000.0
+        if rc != 0:
+            return None, err, ms, rc
+        return rows, err, ms, rc
 
     def run(self, prompt, want_logits=True):
         """One prefill (`--gen 0`): (logits, ids, err, ms, rc).
@@ -378,13 +519,24 @@ class Engine:
         cmd = self._base_cmd(prompt, 0, None)
         try:
             p = subprocess.run(cmd, env=self._env(extra), cwd=ROOT,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=self._timeout())
             rc, err = p.returncode, p.stderr.decode("utf-8", "replace")
+            ms = (time.time() - t0) * 1000.0
+            if rc != 0:
+                return None, None, "rc %s: %s" % (rc, err[-500:]), ms, rc
+            logits = read_floats(lg) if want_logits and os.path.exists(lg) else None
+            ids = read_ints(tk) if os.path.exists(tk) else None
+            if want_logits and not logits:
+                err = (err + "\n" if err else "") + \
+                    "missing or empty LOGITS_OUT"
+            return logits, ids, err, ms, rc
+        except subprocess.TimeoutExpired:
+            return None, None, "timeout after %ss" % self.timeout, \
+                (time.time() - t0) * 1000.0, 124
         except OSError as e:
             return None, None, str(e), (time.time() - t0) * 1000.0, 127
-        logits = read_floats(lg) if want_logits and os.path.exists(lg) else None
-        ids = read_ints(tk) if os.path.exists(tk) else None
-        for q in (lg, tk):
-            if os.path.exists(q):
-                os.remove(q)
-        return logits, ids, err, (time.time() - t0) * 1000.0, rc
+        finally:
+            for q in (lg, tk):
+                if os.path.exists(q):
+                    os.remove(q)

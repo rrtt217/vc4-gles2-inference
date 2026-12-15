@@ -36,6 +36,8 @@ Metrics
   reference-free copy of the source scores ~0.3-0.5 here, so read the number
   next to the "leak" column rather than alone.
 * exact -- the output equals the reference after whitespace folding.
+* chrf_ci95 -- 95% moving-item bootstrap interval over the per-sentence chrF
+  scores, so a 30-sentence mean carries its own uncertainty.
 * len -- mean output length over reference length (collapse shows as ~0.2, a
   stuck decoder as >2).
 * tgt / leak -- fraction of the output's non-space characters that are in the
@@ -58,6 +60,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import subprocess
 
@@ -66,7 +69,7 @@ import sys
 import time
 from evalkit import (Engine, guard_resume, load_jsonl, load_protocol,
                      is_rwkv_container, protocol_for, provenance,
-                     RWKV_SAMPLING)  # the one engine client and JSONL loader
+                     percentile, RWKV_SAMPLING)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NL = chr(10)
@@ -162,8 +165,16 @@ def summarize(name, rows):
     good = [r for r in rows if "error" not in r]
     s = {"model": name, "n": len(good), "errors": len(rows) - len(good)}
     if not good:
+        s.update({
+            "chrf": 0.0, "exact": 0.0, "len": 0.0, "tgt": 0.0, "leak": 0.0,
+            "empty": 0.0, "usable": 0, "half_right": 0, "copies_source": 0,
+            "chrf_ci95": [0.0, 0.0], "ms": 0.0,
+            "by": {"src_lang": {}, "category": {}},
+        })
         return s
-    s["chrf"] = sum(r["chrf"] for r in good) / len(good)
+    vals = [r["chrf"] for r in good]
+    s["chrf"] = sum(vals) / len(vals)
+    s["chrf_ci95"] = list(bootstrap_ci(vals))
     s["exact"] = sum(1 for r in good if r["exact"]) / len(good)
     s["len"] = sum(r["len_ratio"] for r in good) / len(good)
     s["tgt"] = sum(r["tgt_ratio"] for r in good) / len(good)
@@ -184,6 +195,88 @@ def summarize(name, rows):
         by[key] = {k: (sum(v) / len(v), len(v)) for k, v in sorted(d.items())}
     s["by"] = by
     return s
+
+
+def bootstrap_ci(vals, n_boot=2000, seed=42):
+    """95% bootstrap CI for the mean of item-level scores."""
+    if not vals:
+        return (0.0, 0.0)
+    n = len(vals)
+    rng = random.Random(seed)
+    means = sorted(
+        sum(vals[rng.randrange(n)] for _ in range(n)) / n
+        for _ in range(n_boot)
+    )
+    return (percentile(means, 0.025), percentile(means, 0.975))
+
+
+def load_item_rows(path):
+    rows = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and "id" in r:
+                rows[r["id"]] = r
+    return rows
+
+
+def compare_items(path_a, path_b, label_a=None, label_b=None):
+    """Two `<model>.items.jsonl` runs judged on the same translation items."""
+    a = load_item_rows(path_a)
+    b = load_item_rows(path_b)
+    label_a = label_a or os.path.basename(path_a).replace(".items.jsonl", "")
+    label_b = label_b or os.path.basename(path_b).replace(".items.jsonl", "")
+    only_a = sorted(set(a) - set(b))
+    only_b = sorted(set(b) - set(a))
+    if only_a or only_b:
+        print("FAIL  the two runs do not cover the same items: %d only in %s "
+              "(%s), %d only in %s (%s)" % (
+                  len(only_a), label_a, ", ".join(only_a[:3]),
+                  len(only_b), label_b, ", ".join(only_b[:3])))
+        return 1
+    ids = sorted(a)
+    ref_moved = [i for i in ids
+                 if "error" not in a[i] and "error" not in b[i]
+                 and a[i].get("ref") != b[i].get("ref")]
+    if ref_moved:
+        print("FAIL  the two runs disagree on the reference of %d items (%s): "
+              "they are not the same case file" % (len(ref_moved),
+                                                    ", ".join(ref_moved[:3])))
+        return 1
+    paired = [i for i in ids if "error" not in a[i] and "error" not in b[i]]
+    skipped = len(ids) - len(paired)
+    if not paired:
+        print("FAIL  no non-error items shared by %s and %s" % (label_a, label_b))
+        return 1
+    va = [a[i]["chrf"] for i in paired]
+    vb = [b[i]["chrf"] for i in paired]
+    delta = [y - x for x, y in zip(va, vb)]
+    lo, hi = bootstrap_ci(delta, seed=43)
+    ma, mb = sum(va) / len(va), sum(vb) / len(vb)
+    wins = sum(1 for d in delta if d > 0)
+    losses = sum(1 for d in delta if d < 0)
+    print("== %s vs %s: %d shared items (%d skipped by engine errors)"
+          % (label_b, label_a, len(paired), skipped))
+    print("  chrF %s %.3f  %s %.3f  delta %+.3f  95%% CI [%+.3f, %+.3f]  "
+          "improved %d / worse %d / tied %d" % (
+              label_a, ma, label_b, mb, mb - ma, lo, hi,
+              wins, losses, len(paired) - wins - losses))
+    moved = sorted(paired, key=lambda i: -abs(b[i]["chrf"] - a[i]["chrf"]))
+    shown = [i for i in moved if abs(b[i]["chrf"] - a[i]["chrf"]) > 1e-9][:10]
+    if shown:
+        print("  largest changes:")
+        for i in shown:
+            print("    %-9s %s %.3f -> %s %.3f" % (
+                i, label_a, a[i]["chrf"], label_b, b[i]["chrf"]))
+    else:
+        print("  no item-level chrF change")
+    return 0
 
 
 def selftest(items):
@@ -219,6 +312,10 @@ def selftest(items):
     for what, ok, got in checks:
         if not ok:
             bad.append("%s (got %.6f)" % (what, got))
+    lo, hi = bootstrap_ci([0.0] * 10 + [1.0] * 10, n_boot=200, seed=1)
+    if not (lo <= 0.5 <= hi):
+        bad.append("item bootstrap CI does not contain the mean: (%.3f, %.3f)"
+                   % (lo, hi))
 
     by_id = {}
     for it in items:
@@ -250,6 +347,17 @@ def selftest(items):
     return 1 if bad else 0
 
 
+def sampling_overrides(args):
+    """The explicit CLI sampling override, or None when no flag was passed."""
+    out = {}
+    for key, value in (("temp", args.temp), ("top-k", args.top_k),
+                       ("top-p", args.top_p),
+                       ("repeat-penalty", args.repeat_penalty)):
+        if value is not None:
+            out[key] = value
+    return out or None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", action="append", default=[], metavar="NAME=PATH")
@@ -272,12 +380,13 @@ def main(argv=None):
     ap.add_argument("--no-protocol", action="store_true",
                     help="ignore the manifest and run this battery's defaults")
     ap.add_argument("--engine", default=os.path.join(ROOT, "engine", "engine_mm3"))
-    ap.add_argument("--reuse-worker", action="store_true",
-                    help="one engine process for the whole battery (the container "
-                         "is read and the programs link once instead of per prompt).  "
-                         "Verified byte-identical to the per-process path on Xe for 27 "
-                         "replies across three containers and three presets; not yet "
-                         "on the board, so it stays opt-in")
+    ap.add_argument("--reuse-worker", dest="reuse_worker",
+                    action="store_true", default=True,
+                    help="one engine process for the whole battery (default: on; "
+                         "the container is read and the programs link once instead "
+                         "of per prompt)")
+    ap.add_argument("--no-reuse-worker", dest="reuse_worker", action="store_false",
+                    help="start one engine process per request (the old path)")
     ap.add_argument("--env", action="append", default=[], metavar="K=V")
     ap.add_argument("--temp", type=float, default=None,
                     help="sample instead of greedy (sensitivity run)")
@@ -289,14 +398,15 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--selftest", action="store_true",
                     help="check the metric and the case file (no engine, no model)")
+    ap.add_argument("--compare", nargs=2, metavar=("A.items.jsonl", "B.items.jsonl"),
+                    help="judge two runs pairwise on the same items")
+    ap.add_argument("--label-a", default=None)
+    ap.add_argument("--label-b", default=None)
     args = ap.parse_args(argv)
-    overrides = None
-    if args.temp is not None:
-        overrides = {"temp": args.temp}
-        for k, v in (("top-k", args.top_k), ("top-p", args.top_p),
-                     ("repeat-penalty", args.repeat_penalty)):
-            if v is not None:
-                overrides[k] = v
+    if args.compare:
+        return compare_items(args.compare[0], args.compare[1],
+                             args.label_a, args.label_b)
+    overrides = sampling_overrides(args)
 
     # A selftest is about the whole file: `--limit` must not hide a broken pair.
     items = load_jsonl(args.data, None if args.selftest else (args.limit or None))
@@ -343,10 +453,6 @@ def main(argv=None):
         print("%s== %s (%s)  protocol %s" %
               (NL, name, path, pattern or "none (battery defaults)"), flush=True)
         print("sampling %s  seed %d" % (sampling, args.seed), flush=True)
-        if args.reuse_worker:
-            eng = WorkerEngine(args.engine, path, env, system, sampling)
-        else:
-            eng = Engine(args.engine, path, env, system, sampling)
         out_path = os.path.join(args.out, name + ".items.jsonl")
         prov = provenance(args.engine, path, env, {
             "battery": "translate",
@@ -358,50 +464,75 @@ def main(argv=None):
             "reuse_worker": bool(args.reuse_worker),
             "data": os.path.basename(args.data),
             "protocol_row": pattern,
-        })
+        }, data_paths=[args.data],
+           harness_files=[__file__,
+                          os.path.join(ROOT, "engine", "eval", "evalkit.py"),
+                          os.path.join(ROOT, "engine", "eval", "worker_engine.py")])
         guard_resume(os.path.join(args.out, name + ".provenance.json"), prov, name,
                      args.resume and os.path.exists(out_path))
         done = {}
         if args.resume and os.path.exists(out_path):
+            dropped = False
             with open(out_path, "r", encoding="utf-8") as f:
                 for line in f:
                     try:
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if "error" not in r:
-                        done[r["id"]] = r
-        fh = open(out_path, "a" if done else "w", encoding="utf-8")
+                    if "error" in r or "id" not in r:
+                        dropped = True
+                        continue
+                    done[r["id"]] = r
+            if dropped:
+                tmp = out_path + ".tmp.%d" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as fh2:
+                    for r in done.values():
+                        fh2.write(json.dumps(r, ensure_ascii=False) + NL)
+                os.replace(tmp, out_path)
         rows = list(done.values())
-        for it in items:
-            if it["id"] in done:
-                continue
-            hyp, err, ms = eng.chat(render(it), args.gen, args.seed)
-            if hyp is None:
-                row = {"id": it["id"], "error": err}
-            else:
-                row = score(it, hyp)
-                row["ms"] = round(ms, 1)
-            rows.append(row)
-            fh.write(json.dumps(row, ensure_ascii=False) + NL)
-            fh.flush()
-            if not args.quiet:
-                print("  [%2d/%2d] %-9s chrf %.3f %s" %
-                      (len(rows), len(items), it["id"], row.get("chrf", 0),
-                       "OK" if row.get("chrf", 0) > 0 else "  "), flush=True)
-        fh.close()
+        if args.reuse_worker:
+            eng = WorkerEngine(args.engine, path, env, system, sampling)
+        else:
+            eng = Engine(args.engine, path, env, system, sampling)
+        try:
+            with open(out_path, "a" if rows else "w", encoding="utf-8") as fh:
+                for it in items:
+                    if it["id"] in done:
+                        continue
+                    hyp, err, ms = eng.chat(render(it), args.gen, args.seed)
+                    if hyp is None:
+                        row = {"id": it["id"], "error": err}
+                    else:
+                        row = score(it, hyp)
+                        row["ms"] = round(ms, 1)
+                    rows.append(row)
+                    fh.write(json.dumps(row, ensure_ascii=False) + NL)
+                    fh.flush()
+                    if not args.quiet:
+                        print("  [%2d/%2d] %-9s chrf %.3f %s" %
+                              (len(rows), len(items), it["id"],
+                               row.get("chrf", 0),
+                               "OK" if row.get("chrf", 0) > 0 else "  "),
+                              flush=True)
+        finally:
+            eng.close()
         s = summarize(name, rows)
         s["provenance"] = prov
         with open(os.path.join(args.out, name + ".summary.json"), "w") as fh2:
             json.dump(s, fh2, ensure_ascii=False, indent=1)
         summaries.append(s)
-        print("  chrF %.3f  exact %.3f  len %.2f  tgt %.2f  leak %.2f  %.0f ms" %
-              (s["chrf"], s["exact"], s["len"], s["tgt"], s["leak"], s["ms"]))
+        print("  chrF %.3f [%.3f, %.3f]  exact %.3f  len %.2f  tgt %.2f  "
+              "leak %.2f  %.0f ms" %
+              (s["chrf"], s["chrf_ci95"][0], s["chrf_ci95"][1],
+               s["exact"], s["len"], s["tgt"], s["leak"], s["ms"]))
         print("  by direction: %s" % "  ".join(
             "%s %.3f(%d)" % (k, v[0], v[1]) for k, v in s["by"]["src_lang"].items()))
         print("  usable %d/%d  half-right %d/%d  copies source %d/%d" %
               (s["usable"], s["n"], s["half_right"], s["n"],
                s["copies_source"], s["n"]))
+        if s["errors"]:
+            print("  engine errors: %d (excluded from chrF; resume retries them)"
+                  % s["errors"])
     print("%s%-18s %4s %6s %6s %6s %6s %6s %7s" %
           (NL, "model", "n", "chrF", "exact", "len", "tgt", "leak", "ms"))
     for s in summaries:

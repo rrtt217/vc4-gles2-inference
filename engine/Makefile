@@ -545,6 +545,9 @@ check: test warncheck
 	python3 eval/eval_translate.py --selftest
 	python3 eval/bench_mc.py --selftest
 	python3 eval/eval_ppl.py --selftest
+	python3 eval/test_runner.py
+	python3 eval/eval_report.py --selftest
+	python3 eval/eval_campaign.py --selftest
 	# The `passed 126  failed 0` (or N/N) count in server/selftest.py is whatever
 	# the server test suite currently asserts -- not a pinned criterion, so do
 	# not chase it.  The pinned gate numbers are the digest count and byte total

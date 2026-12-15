@@ -59,11 +59,13 @@ engine's own fidelity against a float32 forward is in
 Two things are common to every row and are not repeated per table: one engine
 run per item with the prompt prefilled, and the reply scored exactly as it comes
 out -- no fence stripping, no case folding.  Every run also writes what produced
-it next to its rows -- the binary's and the container's SHA-256, the environment
-and the protocol knobs -- and `--resume` refuses to reuse rows whose record
+it next to its rows -- the binary, container, data files and eval scripts'
+SHA-256, the effective engine environment (including inherited switches), host
+identity and protocol knobs -- and `--resume` refuses to reuse rows whose record
 differs: a resumed battery reuses rows it did not measure, so a resume that
-silently mixed two containers or two protocols would produce a number that
-describes neither.
+silently mixed two containers, two protocols or two machines would produce a
+number that describes neither.  Per-item engine errors are counted separately
+from model failures and retried on resume.
 
 **Per-model overrides**, and there are only four.  The batteries read them from
 [`engine/eval/data/protocol.json`](../engine/eval/data/protocol.json) -- an
@@ -152,10 +154,12 @@ engine's own `--ppl` path with the same BOS -- five runs per item, ten with
 `--pmi`.  Three columns: **acc_raw** (the argmax of the likelihood), **acc_norm**
 (the same divided by the continuation's UTF-8 byte length, which is what
 lm-evaluation-harness reports for small models) and **acc_pmi** (the option's
-likelihood under the answer marker alone subtracted; `--pmi`).  An item whose
-text does not fit the container's own window is left out of the rates and
-counted, and an option whose tokenisation is not a prefix of the stem's is
-counted as a boundary.
+  likelihood under the answer marker alone subtracted; `--pmi`).  An item whose
+  text does not fit the container's own window is left out of the rates and
+  counted, and an option whose tokenisation is not a prefix of the stem's is
+  counted as a boundary and its item is left out of the rates too.  The summary
+  JSON carries Wilson 95% intervals (`acc_ci95`, `acc_cal_ci95`, `acc_*_ci95`)
+  next to the point estimates.
 
 `--shots N` prepends N fixed exemplars of the same language (the first N items,
 which are then held out of the scored set) and refuses to run when the rendered
@@ -238,6 +242,10 @@ zero.  Alongside it the dump records:
   / source script.  `leak` ~1.0 means "repeated the source"; a low `tgt` with
   a high chrF means the model answered in the wrong language for part of the
   string.
+
+The summary adds `chrf_ci95`, a 95% item-bootstrap interval for the mean chrF;
+`eval_translate.py --compare A.items.jsonl B.items.jsonl` reports the paired
+chrF difference, its bootstrap interval and the item-level win/loss counts.
 
 ## Results
 
@@ -579,7 +587,7 @@ python3 engine/eval/bench_mc.py \
   --out /tmp/eval_mc --resume
 
 python3 engine/eval/eval_ifeval.py \
-  --model minimind3-q8=models/minimind3/minimind3.q8.mmcf --preset minimind --seeds 3 \
+  --model minimind3-q8=models/minimind3/minimind3.q8.mmcf --preset minimind --seeds 2 \
   --data engine/eval/data/ifeval.jsonl --out /tmp/eval_ifeval
 
 python3 engine/eval/eval_translate.py \
@@ -630,6 +638,55 @@ laptop GPU.  The RWKV-7 runs of 2026-11-16 are archived at
 `models/rwkv7/phase4/{eval_mc,eval_ifeval,eval_translate}/`, and the superseded
 rounds next to them (chat-mode MC, greedy ifeval, truncated-template ifeval)
 carry READMEs.
+
+The chat and multiple-choice batteries reuse one engine worker per model by
+default (loaded once; logits/token/PPL dumps are identical to the per-process
+path).  `--no-reuse-worker` restores one process per request when a
+per-request isolation check is needed.
+
+The summaries are the machine-readable record of a run.  To turn them into the
+markdown tables quoted above instead of transcribing the console:
+
+```bash
+python3 engine/eval/eval_report.py --dir /tmp/eval_mc /tmp/eval_ifeval \
+  --dir /tmp/eval_translate --dir /tmp/eval_ppl --out /tmp/eval_tables.md
+```
+
+It groups MC mcf/cloze, IFEval, translation and PPL summaries, keeps the stored
+confidence intervals and error counts, and leaves only the prose narrative to
+be edited by hand.
+
+For a whole campaign, put the shared model list, env and per-battery runs in
+one manifest and let `eval_campaign.py` plan or execute it:
+
+```json
+{
+  "version": 1,
+  "out": "/tmp/eval_campaign",
+  "models": [
+    "minimind3-q8=models/minimind3/minimind3.q8.mmcf",
+    "lfm2.5-qad-q4=models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf"
+  ],
+  "env": {"GPU_LAYER": "1", "KV_PACK": "16"},
+  "runs": [
+    {"name": "mc_mcf", "battery": "mc",
+     "args": ["--data", "engine/eval/data/mc_zh.jsonl",
+              "--data", "engine/eval/data/mc_en.jsonl"]},
+    {"name": "mc_cloze", "battery": "mc",
+     "args": ["--mode", "cloze", "--data", "engine/eval/data/mc_zh.jsonl",
+              "--data", "engine/eval/data/mc_en.jsonl"]},
+    {"name": "ifeval", "battery": "ifeval", "args": ["--seeds", "2"]},
+    {"name": "translate", "battery": "translate", "args": []},
+    {"name": "ppl", "battery": "ppl", "args": ["--seq", "768"]}
+  ]
+}
+```
+
+`--plan` prints the exact commands without touching a GPU; `--resume` is
+forwarded to every battery; each run writes into `<out>/<name>/` and the
+campaign leaves `campaign.json` with the config hash, commands, return codes
+and wall times, plus the combined `report.md`.  `--report-only --out-dir DIR`
+rebuilds the report from existing summaries.
 
 ## Adding items
 
@@ -757,4 +814,3 @@ python3 engine/eval/eval_ppl.py \
   --model rwkv7-q4=models/rwkv7/packed/rwkv7-g1d-0.1b.q4.chat.mmcf \
   --seq 512 --stream --splits long_doc --out /tmp/eval_ppl_rwkv --resume
 ```
-

@@ -57,9 +57,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from evalkit import (Engine, container_seq, guard_resume, load_protocol,
-                     protocol_for, provenance, read_floats,
-                     read_ints)  # the one engine client
+from evalkit import (Engine, container_seq, file_record, file_sha256,
+                     guard_resume, load_protocol, protocol_for, provenance,
+                     read_floats, read_ints, wilson_ci)  # the one engine client
+from worker_engine import WorkerEngine
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LETTERS = "ABCD"
@@ -226,6 +227,35 @@ def load_done(path):
     return done
 
 
+def load_letters_cache(path, model_path):
+    """Cached letter ids only when they belong to this exact container file."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        model = doc.get("model") or {}
+        letters = doc.get("letters")
+        if (doc.get("version") != 1 or
+                model.get("sha256") != file_sha256(model_path) or
+                not isinstance(letters, dict) or
+                sorted(letters) != list(LETTERS) or
+                len({str(letters[L]) for L in LETTERS}) != 4):
+            return None
+        return {L: int(letters[L]) for L in LETTERS}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_letters_cache(path, model_path, letter_ids):
+    doc = {"version": 1, "model": file_record(model_path),
+           "letters": {L: int(letter_ids[L]) for L in LETTERS}}
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def cloze_stem(item):
     lang = item.get("lang", "en")
     prefix, marker = CLOZE_STEM.get(lang, CLOZE_STEM["en"])
@@ -320,16 +350,22 @@ def score_cloze(engine, item, seq, pmi=False):
 
 def summarize_cloze(name, rows):
     """Rates over the items that were measured as the metric defines them."""
-    good = [r for r in rows if "error" not in r and not r.get("windowed")]
-    s = {"model": name, "n": len(good), "errors": len(rows) - len(good),
+    scored = [r for r in rows if "error" not in r and not r.get("windowed")]
+    boundary_items = sum(1 for r in scored if r.get("boundary", 0) > 0)
+    good = [r for r in scored if r.get("boundary", 0) == 0]
+    s = {"model": name, "n": len(good),
+         "errors": sum(1 for r in rows if "error" in r),
          "windowed": sum(1 for r in rows if r.get("windowed")),
-         "boundary_options": sum(r.get("boundary", 0) for r in good)}
+         "boundary_items": boundary_items,
+         "boundary_options": sum(r.get("boundary", 0) for r in scored)}
     if not good:
         return s
     for k in ("raw", "norm", "pmi"):
         col = "correct_" + k
         if all(col in r for r in good):
-            s["acc_" + k] = sum(1 for r in good if r[col]) / len(good)
+            wins = sum(1 for r in good if r[col])
+            s["acc_" + k] = wins / len(good)
+            s["acc_" + k + "_ci95"] = list(wilson_ci(wins, len(good)))
     by = {}
     for key in ("lang", "category", "difficulty"):
         d = {}
@@ -354,46 +390,58 @@ def run_cloze(args, models, items, cli_env, proto_rows):
         if seq is None:
             print("  %s: the container declares no sequence length; a windowed "
                   "item cannot be detected" % name)
-        eng = Engine(args.engine, path, env, None, {"greedy": 1})
+        if args.reuse_worker:
+            eng = WorkerEngine(args.engine, path, env, None, {"greedy": 1})
+        else:
+            eng = Engine(args.engine, path, env, None, {"greedy": 1})
         print("%s== %s (%s)  cloze, seq %s, protocol %s" %
               (NL, name, path, seq, pattern or "none (battery defaults)"), flush=True)
         out_path = os.path.join(args.out, name + ".cloze.items.jsonl")
         prov = provenance(args.engine, path, env, {
+            "battery": "mc",
             "mode": "cloze",
             "pmi": bool(args.pmi),
+            "reuse_worker": bool(args.reuse_worker),
             "data": [os.path.basename(d) for d in args.data],
             "protocol_row": pattern,
-        })
+        }, data_paths=args.data,
+           harness_files=[__file__,
+                          os.path.join(ROOT, "engine", "eval", "evalkit.py"),
+                          os.path.join(ROOT, "engine", "eval", "worker_engine.py")])
         guard_resume(os.path.join(args.out, name + ".cloze.provenance.json"),
                      prov, name, args.resume and os.path.exists(out_path))
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
-        f = open(out_path, "a" if done else "w", encoding="utf-8")
-        for it in items:
-            if it["id"] in done:
-                continue
-            row = score_cloze(eng, it, seq, args.pmi)
-            rows.append(row)
-            f.write(json.dumps(row, ensure_ascii=False) + NL)
-            f.flush()
-            if not args.quiet:
-                ok = sum(1 for r in rows if r.get("correct_norm"))
-                print("  [%3d/%3d] %-7s %-11s %6s  acc_norm %.3f  %5.0f ms" %
-                      (len(rows), len(items), it["id"], it.get("category", "?"),
-                       "OK" if row.get("correct_norm") else
-                       ("ERR" if "error" in row else "-"),
-                       ok / len(rows), row.get("ms", 0)), flush=True)
-        f.close()
+        try:
+            with open(out_path, "a" if done else "w", encoding="utf-8") as f:
+                for it in items:
+                    if it["id"] in done:
+                        continue
+                    row = score_cloze(eng, it, seq, args.pmi)
+                    rows.append(row)
+                    f.write(json.dumps(row, ensure_ascii=False) + NL)
+                    f.flush()
+                    if not args.quiet:
+                        ok = sum(1 for r in rows if r.get("correct_norm"))
+                        print("  [%3d/%3d] %-7s %-11s %6s  acc_norm %.3f  %5.0f ms" %
+                              (len(rows), len(items), it["id"],
+                               it.get("category", "?"),
+                               "OK" if row.get("correct_norm") else
+                               ("ERR" if "error" in row else "-"),
+                               ok / len(rows), row.get("ms", 0)), flush=True)
+        finally:
+            eng.close()
         s = summarize_cloze(name, rows)
         s["provenance"] = prov
         with open(os.path.join(args.out, name + ".cloze.summary.json"), "w") as fh:
             json.dump(s, fh, ensure_ascii=False, indent=1)
         summaries.append(s)
         print("  n %d  acc_raw %.3f  acc_norm %.3f  acc_pmi %s  (windowed %d, "
-              "boundary options %d, errors %d)" %
+              "boundary items %d / options %d, errors %d)" %
               (s["n"], s.get("acc_raw", float("nan")), s.get("acc_norm", float("nan")),
                ("%.3f" % s["acc_pmi"]) if "acc_pmi" in s else "-",
-               s["windowed"], s["boundary_options"], s["errors"]))
+               s["windowed"], s["boundary_items"], s["boundary_options"],
+               s["errors"]))
     print("%s%-18s %4s %8s %9s %8s %8s" %
           (NL, "model", "n", "acc_raw", "acc_norm", "acc_pmi", "windowed"))
     for s in summaries:
@@ -465,14 +513,18 @@ def summarize(name, rows):
     s = {"model": name, "n": n, "errors": len(rows) - n}
     if not n:
         return s
-    s["acc"] = sum(1 for r in good if r["correct"]) / n
+    wins = sum(1 for r in good if r["correct"])
+    s["acc"] = wins / n
+    s["acc_ci95"] = list(wilson_ci(wins, n))
     s["null_acc"], s["null_sd"] = null_accuracy(
         [r["pred"] for r in good], [r["gold"] for r in good])
     hist = {L: 0 for L in LETTERS}
     for r in good:
         hist[LETTERS[r["pred"]]] += 1
     s["pred_hist"] = hist
-    s["fmt"] = sum(1 for r in good if r["top1_letter"]) / n
+    fmt_wins = sum(1 for r in good if r["top1_letter"])
+    s["fmt"] = fmt_wins / n
+    s["fmt_ci95"] = list(wilson_ci(fmt_wins, n))
     # The ids behind a low `fmt`, so the summary decomposes it without the
     # per-item file: a letter in a spelling the probe did not take is a scoring
     # artefact, prose is the model.  Capped, most frequent first, ties by id.
@@ -486,7 +538,9 @@ def summarize(name, rows):
     s["p_gold"] = sum(r["p_gold"] for r in good) / n
     s["ms"] = sum(r["ms"] for r in good) / n
     if "correct_cal" in good[0]:
-        s["acc_cal"] = sum(1 for r in good if r["correct_cal"]) / n
+        cal_wins = sum(1 for r in good if r["correct_cal"])
+        s["acc_cal"] = cal_wins / n
+        s["acc_cal_ci95"] = list(wilson_ci(cal_wins, n))
         # The calibrated predictions get their own null.  "acc_cal is k sigma
         # over its own null" is a claim the reading notes make, and it needs the
         # same shuffled-gold instrument the raw column has.
@@ -652,6 +706,21 @@ def selftest(paths):
     ll, nb = [-10.0, -4.0, -6.0, -8.0], [10, 2, 4, 8]
     if argmax(ll) != 1 or argmax([l / n for l, n in zip(ll, nb)]) != 0:
         bad.append("acc_raw and acc_norm do not disagree where they should")
+    cz = summarize_cloze("t", [
+        {"id": "ok", "correct_raw": True, "correct_norm": True,
+         "boundary": 0, "windowed": False, "lang": "en",
+         "category": "test", "difficulty": "easy"},
+        {"id": "boundary", "correct_raw": True, "correct_norm": True,
+         "boundary": 2, "windowed": False, "lang": "en",
+         "category": "test", "difficulty": "easy"},
+        {"id": "windowed", "correct_raw": True, "correct_norm": True,
+         "boundary": 0, "windowed": True, "lang": "en",
+         "category": "test", "difficulty": "easy"},
+    ])
+    if (cz.get("n") != 1 or cz.get("boundary_items") != 1 or
+            cz.get("windowed") != 1 or abs(cz.get("acc_norm", -1) - 1.0) > 1e-9):
+        bad.append("summarize_cloze does not exclude boundary/windowed items: %r"
+                   % (cz,))
 
     # The shipped protocol manifest must load, and the row the tables depend on
     # -- RWKV-7 in completion mode -- must still be there.
@@ -772,6 +841,13 @@ def main(argv=None):
     ap.add_argument("--no-calibrate", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--reuse-worker", dest="reuse_worker",
+                    action="store_true", default=True,
+                    help="one engine process for the whole battery (default: on; "
+                         "the worker writes the same logits/token/PPL dumps as "
+                         "the per-process path)")
+    ap.add_argument("--no-reuse-worker", dest="reuse_worker", action="store_false",
+                    help="start one engine process per request (the old path)")
     ap.add_argument("--selftest", action="store_true",
                     help="check the case files and the scorer (no engine, no model)")
     ap.add_argument("--mode", default="mcf", choices=["mcf", "cloze"],
@@ -860,18 +936,36 @@ def main(argv=None):
         system = args.system or mc_row.get("system") or DEFAULT_SYSTEM
         print("%s== %s (%s)  protocol %s" %
               (NL, name, path, pattern or "none (battery defaults)"), flush=True)
+        suffix = (".shots%d" % args.shots) if args.shots else ""
+        out_path = os.path.join(args.out, name + suffix + ".items.jsonl")
+        prov = provenance(args.engine, path, env, {
+            "battery": "mc",
+            "mode": "mcf",
+            "shots": args.shots,
+            "system": None if completion else system,
+            "completion": completion,
+            "calibrate": not args.no_calibrate,
+            "reuse_worker": bool(args.reuse_worker),
+            "data": [os.path.basename(d) for d in args.data],
+            "protocol_row": pattern,
+        }, data_paths=args.data,
+           harness_files=[__file__,
+                          os.path.join(ROOT, "engine", "eval", "evalkit.py"),
+                          os.path.join(ROOT, "engine", "eval", "worker_engine.py")])
+        guard_resume(os.path.join(args.out, name + suffix + ".provenance.json"),
+                     prov, name, args.resume and os.path.exists(out_path))
         # system=None is evalkit's "no --chat": the completion-mode switch.
-        eng = Engine(args.engine, path, env, None if completion else system)
+        if args.reuse_worker:
+            eng = WorkerEngine(args.engine, path, env,
+                               None if completion else system, {})
+        else:
+            eng = Engine(args.engine, path, env, None if completion else system)
         cache = os.path.join(args.out, name + ".letters.json")
-        letter_ids = None
-        if os.path.exists(cache):
-            with open(cache) as f:
-                letter_ids = json.load(f)
+        letter_ids = load_letters_cache(cache, path)
         if not letter_ids:
             letter_ids = probe_letter_ids(eng)
             print("  letters %s" % letter_ids, flush=True)
-            with open(cache, "w") as f:
-                json.dump(letter_ids, f)
+            save_letters_cache(cache, path, letter_ids)
         base = {}
         prefix = {}
         if args.shots:
@@ -930,19 +1024,6 @@ def main(argv=None):
                     raise SystemExit("calibration baseline failed (rc %s): %s"
                                      % (rc, err[-400:]))
                 base[lang] = [lg[letter_ids[L]] for L in LETTERS]
-        suffix = (".shots%d" % args.shots) if args.shots else ""
-        out_path = os.path.join(args.out, name + suffix + ".items.jsonl")
-        prov = provenance(args.engine, path, env, {
-            "mode": "mcf",
-            "shots": args.shots,
-            "system": None if completion else system,
-            "completion": completion,
-            "calibrate": not args.no_calibrate,
-            "data": [os.path.basename(d) for d in args.data],
-            "protocol_row": pattern,
-        })
-        guard_resume(os.path.join(args.out, name + suffix + ".provenance.json"),
-                     prov, name, args.resume and os.path.exists(out_path))
         done = load_done(out_path) if args.resume else {}
         rows = list(done.values())
         f = open(out_path, "a" if done else "w", encoding="utf-8")
@@ -974,6 +1055,7 @@ def main(argv=None):
         for key in ("lang", "category", "difficulty"):
             parts = ["%s %.3f(%d)" % (k, v[0], v[1]) for k, v in s["by"][key].items()]
             print("  %-10s %s" % (key, "  ".join(parts)))
+        eng.close()
     print("%s%-18s %4s %6s %8s %6s %7s %-14s %7s" %
           (NL, "model", "n", "acc", "acc_cal", "fmt", "p_gold", "null(acc+/-sd)", "ms"))
     for s in summaries:

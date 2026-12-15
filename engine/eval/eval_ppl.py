@@ -27,8 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from evalkit import (load_protocol, percentile, protocol_for, provenance,
-                     provenance_diff)  # the one quantile and the one provenance record
+from evalkit import (data_records, load_protocol, percentile, protocol_for,
+                     provenance, provenance_diff)
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -98,37 +98,54 @@ def _has_window(rows):
     return all(len(r) >= 5 and r[3] is not None and r[4] is not None for r in rows)
 
 
-def block_bootstrap_ci(deltas, block_size=64, n_boot=1000, seed=42):
-    """95% CI for mean(deltas) via moving-block bootstrap (accounts for token autocorrelation)."""
+def block_bootstrap_ci(deltas, block_size=64, n_boot=1000, seed=42, groups=None):
+    """95% CI for mean(deltas) via moving-block bootstrap.
+
+    `groups` gives the lengths of contiguous strata (e.g. corpus splits).  Blocks
+    are drawn inside one stratum, never across a boundary, while the mean is
+    still token-weighted across the whole sample.
+    """
     n = len(deltas)
     if n == 0:
         return (0.0, 0.0)
     if n <= 2:
         m = sum(deltas) / n
         return (m, m)
-    b = min(block_size, max(1, n // 4))
-    # Prefix sums for O(1) block sum lookup
-    pref = [0.0] * (n + 1)
-    for i, d in enumerate(deltas):
-        pref[i + 1] = pref[i] + d
-    n_starts = n - b + 1
-    n_blocks = (n + b - 1) // b
+    if groups is None:
+        groups = [n]
+    groups = [int(g) for g in groups if int(g) > 0]
+    if not groups or sum(groups) != n:
+        raise ValueError("block bootstrap groups cover %r tokens, not %d"
+                         % (groups, n))
+    strata = []
+    offset = 0
+    for g in groups:
+        b = min(block_size, max(1, g // 4))
+        pref = [0.0] * (g + 1)
+        for i, d in enumerate(deltas[offset:offset + g]):
+            pref[i + 1] = pref[i] + d
+        strata.append((g, b, g - b + 1, (g + b - 1) // b, pref))
+        offset += g
     rng = random.Random(seed)
     means = []
     for _ in range(n_boot):
         s = 0.0
         cnt = 0
-        for k in range(n_blocks):
-            st = rng.randrange(n_starts)
-            take = min(b, n - cnt)
-            s += pref[st + take] - pref[st]
-            cnt += take
+        for g, b, n_starts, n_blocks, pref in strata:
+            gcnt = 0
+            for _k in range(n_blocks):
+                st = rng.randrange(n_starts)
+                take = min(b, g - gcnt)
+                s += pref[st + take] - pref[st]
+                gcnt += take
+            cnt += gcnt
         means.append(s / cnt)
     means.sort()
     return (percentile(means, 0.025), percentile(means, 0.975))
 
 
-def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42, aggregate=False):
+def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42,
+                 aggregate=False, groups=None):
     """Compute paired token-level comparison between two PPL_DUMP sequences.
 
     `aggregate=True` is the pooled call across splits: the mean and the CI pool
@@ -178,7 +195,8 @@ def paired_stats(rows_a, rows_b, block_size=64, n_boot=1000, seed=42, aggregate=
     mean_d = mean_b - mean_a
     var_d = sum((d - mean_d) ** 2 for d in deltas) / max(1, n - 1)
     se_iid = math.sqrt(var_d / n)
-    ci_lo, ci_hi = block_bootstrap_ci(deltas, block_size=block_size, n_boot=n_boot, seed=seed)
+    ci_lo, ci_hi = block_bootstrap_ci(deltas, block_size=block_size,
+                                      n_boot=n_boot, seed=seed, groups=groups)
 
     abs_sorted = sorted(abs(d) for d in deltas)
     signed_sorted = sorted(deltas)
@@ -280,54 +298,79 @@ def run_selftest(data_dir: Path) -> int:
             print(f"FAIL  {sp['file']}: invalid content or too short")
             return 1
 
+    bad = []
+
+    def check(ok, what):
+        if not ok:
+            bad.append(what)
+
     # Parser unit tests
     m1 = parse_ppl_line("PPL 272.5036  nll=5.6077  tokens=293  windows=1  span=768  stride=384\n")
-    assert m1 and abs(m1["ppl"] - 272.5036) < 1e-6 and m1["tokens"] == 293 and m1["stride"] == 384
+    check(m1 and abs(m1["ppl"] - 272.5036) < 1e-6 and m1["tokens"] == 293
+          and m1["stride"] == 384, "parse_ppl_line window form")
     m2 = parse_ppl_line("PPL 8.1255  nll=2.0950  tokens=421  windows=1  stream=1\n")
-    assert m2 and m2["stream"] == 1 and m2["tokens"] == 421
+    check(m2 and m2["stream"] == 1 and m2["tokens"] == 421,
+          "parse_ppl_line stream form")
 
     # Paired stats unit test: uniform +0.05 shift on 600 tokens
     a = [(i + 1, (i * 7) % 1000, 2.0 + 0.1 * ((i % 5) - 2)) for i in range(600)]
     b = [(p, t, l + 0.05) for (p, t, l) in a]
     st = paired_stats(a, b, block_size=32, n_boot=200, seed=1)
-    assert st["comparable"]
-    assert abs(st["delta_nll"] - 0.05) < 1e-9
-    assert abs(st["ci95_delta_nll"][0] - 0.05) < 1e-9
-    assert abs(st["ci95_delta_nll"][1] - 0.05) < 1e-9
-    assert len(st["buckets"]) == 3  # 0-127, 128-511, 512-1023
+    check(st["comparable"], "paired_stats marks the uniform shift comparable")
+    check(abs(st["delta_nll"] - 0.05) < 1e-9, "paired_stats mean delta")
+    check(abs(st["ci95_delta_nll"][0] - 0.05) < 1e-9, "paired_stats CI lower")
+    check(abs(st["ci95_delta_nll"][1] - 0.05) < 1e-9, "paired_stats CI upper")
+    check(len(st["buckets"]) == 3, "paired_stats document buckets")
+    stg = paired_stats(a, b, block_size=32, n_boot=200, seed=1, groups=[300, 300])
+    check(stg["comparable"] and abs(stg["delta_nll"] - 0.05) < 1e-9 and
+          abs(stg["ci95_delta_nll"][0] - 0.05) < 1e-9,
+          "stratified block bootstrap keeps a uniform shift exact")
 
     # Mismatch detection test
     b_bad = [(p, t + 1, l) for (p, t, l) in a]
     st_bad = paired_stats(a, b_bad)
-    assert not st_bad["comparable"]
+    check(not st_bad["comparable"], "paired_stats rejects token mismatches")
 
     # A current binary's dump carries the window index and the position inside
     # it, so the buckets bin on the context length the model actually had.
     w = [(i + 1, (i * 7) % 1000, 2.0, 0, i) for i in range(600)]
     w2 = [(p, t, l + 0.05, win, wp) for (p, t, l, win, wp) in w]
     st_w = paired_stats(w, w2, block_size=32, n_boot=200, seed=1)
-    assert st_w["comparable"] and st_w["bucket_axis"] == "context"
-    assert len(st_w["buckets"]) == 3
+    check(st_w["comparable"] and st_w["bucket_axis"] == "context",
+          "paired_stats uses the context axis when window columns exist")
+    check(len(st_w["buckets"]) == 3, "paired_stats context buckets")
 
     # The same tokens scored at a different context length is not one
     # measurement.  The (pos, token) check cannot see it; the window columns can.
     w_shifted = [(p, t, l, win, wp + 1) for (p, t, l, win, wp) in w]
     st_x = paired_stats(w, w_shifted)
-    assert not st_x["comparable"] and "window layout differs" in st_x["reason"]
+    check(not st_x["comparable"] and "window layout differs" in st_x["reason"],
+          "paired_stats rejects different window layouts")
 
     # An older 3-column dump still reads, and the pooled call must not bin on
     # the document position, which restarts at 1 in every split.
     st_old = paired_stats(a, b, aggregate=True)
-    assert st_old["comparable"] and st_old["bucket_axis"] == "document"
-    assert not st_old["buckets"] and "restarts" in st_old["buckets_note"]
+    check(st_old["comparable"] and st_old["bucket_axis"] == "document",
+          "aggregate paired_stats keeps the document axis")
+    check(not st_old["buckets"] and "restarts" in st_old["buckets_note"],
+          "aggregate paired_stats suppresses pooled document buckets")
 
     with tempfile.TemporaryDirectory() as td:
         p3 = Path(td) / "old.dump"
         p3.write_text("1 2 3.5\n2 3 4.5\n", encoding="utf-8")
         p5 = Path(td) / "new.dump"
         p5.write_text("1 2 3.5 0 0\n2 3 4.5 0 1\n", encoding="utf-8")
-        assert load_dump(p3) == [(1, 2, 3.5, None, None), (2, 3, 4.5, None, None)]
-        assert load_dump(p5) == [(1, 2, 3.5, 0, 0), (2, 3, 4.5, 0, 1)]
+        check(load_dump(p3) == [(1, 2, 3.5, None, None),
+                                (2, 3, 4.5, None, None)],
+              "load_dump reads the old 3-column form")
+        check(load_dump(p5) == [(1, 2, 3.5, 0, 0), (2, 3, 4.5, 0, 1)],
+              "load_dump reads the current 5-column form")
+
+    for line in bad:
+        print("FAIL  %s" % line)
+    if bad:
+        print("eval_ppl selftest: %d problem(s)" % len(bad))
+        return 1
 
     print(f"eval_ppl selftest: ok ({len(splits)} splits verified, stats/parser tests passed)")
     return 0
@@ -489,6 +532,7 @@ def main():
     results = {}  # (label, split_name) -> dict
 
     proto_rows = [] if args.no_protocol else load_protocol(args.protocol)
+    manifest_path = args.data_dir / "manifest.json"
     for lbl, mpath in models:
         row, pattern = protocol_for(proto_rows, mpath)
         env_m = dict(row.get("env") or {})
@@ -499,7 +543,11 @@ def main():
             print(f"[protocol] {lbl}: {pattern}", flush=True)
         # One hash of the container and the binary per model, not per split.
         prov_m = provenance(str(args.engine), mpath, resolve_env(env_m),
-                             {"battery": "ppl", "protocol_row": pattern})
+                             {"battery": "ppl", "protocol_row": pattern},
+                             data_paths=[manifest_path],
+                             harness_files=[__file__,
+                                            str(REPO / "engine" / "eval" /
+                                                "evalkit.py")])
         for sp in splits:
             sname = sp["name"]
             spath = args.data_dir / sp["file"]
@@ -507,6 +555,7 @@ def main():
             dpath = args.out / f"{lbl}.{sname}.dump"
             prov = json.loads(json.dumps(prov_m))
             prov["protocol"]["split"] = sname
+            prov["data"] = data_records([manifest_path, spath])
             if args.resume and jpath.is_file() and dpath.is_file():
                 cached = json.loads(jpath.read_text(encoding="utf-8"))
                 old = cached.get("provenance")
@@ -570,6 +619,7 @@ def main():
         print(f"\n=== Paired Comparisons vs {base_lbl} ===")
         for lbl, _ in models[1:]:
             all_a, all_b = [], []
+            group_lens, bad_splits = [], []
             comp_entry = {"splits": {}}
             for sp in splits:
                 sname = sp["name"]
@@ -580,11 +630,18 @@ def main():
                 print(f"[{sname}]")
                 print(format_compare(base_lbl, lbl, st))
                 if st["comparable"]:
-                    # Shift positions per split only for aggregate; keep original pos for buckets
                     all_a.extend(ra)
                     all_b.extend(rb)
-            if all_a and len(all_a) == len(all_b):
-                st_all = paired_stats(all_a, all_b, aggregate=True)
+                    group_lens.append(len(ra))
+                else:
+                    bad_splits.append(sname)
+            if bad_splits:
+                print("[ALL SPLITS COMBINED] skipped: incomparable split(s): %s"
+                      % ", ".join(bad_splits))
+                comp_entry["aggregate_skipped"] = bad_splits
+            elif all_a and len(all_a) == len(all_b):
+                st_all = paired_stats(all_a, all_b, aggregate=True,
+                                      groups=group_lens)
                 comp_entry["aggregate"] = st_all
                 print("[ALL SPLITS COMBINED]")
                 print(format_compare(base_lbl, lbl, st_all))

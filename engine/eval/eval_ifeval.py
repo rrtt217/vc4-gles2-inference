@@ -198,6 +198,14 @@ def selftest(cases):
     if not sa["pass_ci95"][0] <= 0.5 <= sa["pass_ci95"][1]:
         bad.append("the case-level interval does not contain the pass rate: %r" %
                    (sa["pass_ci95"],))
+    se = summarize(rows_a + [{"id": "engine-fail", "seed": 0, "error": "boom",
+                             "pass": False,
+                             "bad": [{"kind": "engine", "detail": "boom"}]}])
+    if (se.get("errors") != 1 or se.get("attempts") != 40 or
+            abs(se.get("pass_rate", -1) - 0.5) > 1e-9 or
+            se.get("by_kind", {}).get("engine")):
+        bad.append("summarize mixes engine errors into the model's pass rate: %r"
+                   % (se,))
     lo, hi = case_bootstrap_ci(case_groups(rows_a), case_groups(rows_b))
     if not (0.0 < lo <= 0.25 <= hi):
         bad.append("the paired interval for a 0.25 difference is %r" % ((lo, hi),))
@@ -250,18 +258,34 @@ def case_bootstrap_ci(groups_a, groups_b=None, n_boot=1000, seed=42):
 
 
 def summarize(rows):
-    n = len(rows)
+    good = [r for r in rows if "error" not in r and "pass" in r]
+    errors = len(rows) - len(good)
+    n = len(good)
     if not n:
-        return {}
-    passed = sum(1 for r in rows if r["pass"])
+        return {
+            "attempts": 0,
+            "attempts_total": len(rows),
+            "errors": errors,
+            "pass": 0,
+            "pass_rate": 0.0,
+            "pass_ci95": [0.0, 0.0],
+            "cases": 0,
+            "hard_pass": 0.0,
+            "seeds": [],
+            "by_kind": {},
+            "by_lang": {},
+        }
+    passed = sum(1 for r in good if r["pass"])
     by_kind = {}
-    for r in rows:
+    for r in good:
         for b in r["bad"]:
             by_kind[b["kind"]] = by_kind.get(b["kind"], 0) + 1
-    by_case = case_groups(rows)
+    by_case = case_groups(good)
     lo, hi = case_bootstrap_ci(by_case)
     s = {
         "attempts": n,
+        "attempts_total": len(rows),
+        "errors": errors,
         "pass": passed,
         "pass_rate": passed / n,
         "pass_ci95": [lo, hi],
@@ -269,11 +293,11 @@ def summarize(rows):
         # hard pass is a function of the seed count: one more seed can only
         # lower it, so it compares between rows that used the same seeds.
         "hard_pass": sum(1 for v in by_case.values() if v[0] == v[1]) / len(by_case),
-        "seeds": sorted({r["seed"] for r in rows if "seed" in r}),
+        "seeds": sorted({r["seed"] for r in good if "seed" in r}),
         "by_kind": by_kind,
     }
     for lang in ("zh", "en"):
-        sel = [r for r in rows if r.get("lang") == lang]
+        sel = [r for r in good if r.get("lang") == lang]
         if sel:
             s.setdefault("by_lang", {})[lang] = sum(1 for r in sel if r["pass"]) / len(sel)
     return s
@@ -336,6 +360,14 @@ def compare_attempts(path_a, path_b, label_a=None, label_b=None):
     p = min(1.0, 2.0 * sum(math.comb(n, i) for i in range(k + 1)) / (2.0 ** n)) if n else 1.0
     seeds_a = sorted({r["seed"] for r in ra if "seed" in r})
     seeds_b = sorted({r["seed"] for r in rb if "seed" in r})
+    def per_case_seeds(rows):
+        out = {}
+        for r in rows:
+            out.setdefault(r["id"], []).append(r.get("seed"))
+        return {k: sorted(v, key=lambda x: (x is not None,
+                                             "" if x is None else str(x)))
+                for k, v in out.items()}
+    by_seeds_a, by_seeds_b = per_case_seeds(ra), per_case_seeds(rb)
     print("== %s vs %s: %d shared cases" % (label_b, label_a, len(ids)))
     print("  pass rate  %s %.3f  %s %.3f  delta %+.3f  95%% case-bootstrap CI "
           "[%+.3f, %+.3f]" % (label_a, pa, label_b, pb, pb - pa, lo, hi))
@@ -346,6 +378,9 @@ def compare_attempts(path_a, path_b, label_a=None, label_b=None):
         print("  note: different seeds (%s against %s), so hard pass is not "
               "comparable and the per-case counts are not paired by seed" %
               (seeds_a, seeds_b))
+    elif by_seeds_a != by_seeds_b:
+        print("  note: per-case seeds/attempt counts differ, so hard pass is not "
+              "comparable and the per-case counts are not paired by seed")
     else:
         ha = sum(1 for i in ids if ga[i][0] == ga[i][1]) / len(ids)
         hb = sum(1 for i in ids if gb[i][0] == gb[i][1]) / len(ids)
@@ -385,12 +420,13 @@ def main(argv=None):
     ap.add_argument("--no-protocol", action="store_true",
                     help="ignore the manifest and run this battery's defaults")
     ap.add_argument("--engine", default=os.path.join(ROOT, "engine", "engine_mm3"))
-    ap.add_argument("--reuse-worker", action="store_true",
-                    help="one engine process for the whole battery (the container "
-                         "is read and the programs link once instead of per prompt).  "
-                         "Verified byte-identical to the per-process path on Xe for 27 "
-                         "replies across three containers and three presets; not yet "
-                         "on the board, so it stays opt-in")
+    ap.add_argument("--reuse-worker", dest="reuse_worker",
+                    action="store_true", default=True,
+                    help="one engine process for the whole battery (default: on; "
+                         "the container is read and the programs link once instead "
+                         "of per prompt)")
+    ap.add_argument("--no-reuse-worker", dest="reuse_worker", action="store_false",
+                    help="start one engine process per request (the old path)")
     ap.add_argument("--env", action="append", default=[], metavar="K=V")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--selftest", action="store_true")
@@ -454,10 +490,6 @@ def main(argv=None):
         print("%s== %s (%s)  protocol %s" %
               (NL, name, path, pattern or "none (battery defaults)"), flush=True)
         print("sampling %s  seeds %d" % (sampling, seeds), flush=True)
-        if args.reuse_worker:
-            eng = WorkerEngine(args.engine, path, env, system, sampling)
-        else:
-            eng = Engine(args.engine, path, env, system, sampling)
         out_path = os.path.join(args.out, name + ".attempts.jsonl")
         prov = provenance(args.engine, path, env, {
             "battery": "ifeval",
@@ -469,47 +501,72 @@ def main(argv=None):
             "reuse_worker": bool(args.reuse_worker),
             "data": os.path.basename(args.data),
             "protocol_row": pattern,
-        })
+        }, data_paths=[args.data],
+           harness_files=[__file__,
+                          os.path.join(ROOT, "engine", "eval", "evalkit.py"),
+                          os.path.join(ROOT, "engine", "eval", "worker_engine.py")])
         guard_resume(os.path.join(args.out, name + ".provenance.json"), prov, name,
                      args.resume and os.path.exists(out_path))
         done = set()
         rows = []
         if args.resume and os.path.exists(out_path):
+            dropped = False
             with open(out_path, "r", encoding="utf-8") as f:
                 for line in f:
                     try:
                         r = json.loads(line)
                     except ValueError:
                         continue
+                    if ("error" in r or "pass" not in r or
+                            "id" not in r or "seed" not in r):
+                        dropped = True
+                        continue
                     # keep the attempts so a resumed summary still covers the
                     # whole battery instead of only the new runs
                     rows.append(r)
                     done.add((r["id"], r["seed"]))
-        fh = open(out_path, "a" if done else "w", encoding="utf-8")
-        for case in cases:
-            gen = args.gen or int(case.get("gen", 160))
-            for seed in range(seeds):
-                if (case["id"], seed) in done:
-                    continue
-                text, err, ms = eng.chat(case["prompt"], gen, seed)
-                if text is None:
-                    row = {"id": case["id"], "seed": seed, "error": err,
-                           "pass": False, "bad": [{"kind": "engine", "detail": err}]}
-                else:
-                    bad = run_checks(case["checks"], text)
-                    row = {"id": case["id"], "seed": seed, "text": text,
-                           "pass": not bad, "bad": bad,
-                           "ms": round(ms, 1), "lang": case.get("lang", "en")}
-                rows.append(row)
-                fh.write(json.dumps(row, ensure_ascii=False) + NL)
-                fh.flush()
-                if not args.quiet:
-                    ok = sum(1 for r in rows if r["pass"])
-                    print("  [%3d] %-10s seed %d  %s  pass %.2f %5.0f ms" %
-                          (len(rows), case["id"], seed,
-                           "OK" if row["pass"] else "FAIL",
-                           ok / len(rows), row.get("ms", 0)), flush=True)
-        fh.close()
+            if dropped:
+                tmp = out_path + ".tmp.%d" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as fh2:
+                    for r in rows:
+                        fh2.write(json.dumps(r, ensure_ascii=False) + NL)
+                os.replace(tmp, out_path)
+        if args.reuse_worker:
+            eng = WorkerEngine(args.engine, path, env, system, sampling)
+        else:
+            eng = Engine(args.engine, path, env, system, sampling)
+        try:
+            with open(out_path, "a" if rows else "w", encoding="utf-8") as fh:
+                for case in cases:
+                    gen = args.gen or int(case.get("gen", 160))
+                    for seed in range(seeds):
+                        if (case["id"], seed) in done:
+                            continue
+                        text, err, ms = eng.chat(case["prompt"], gen, seed)
+                        if text is None:
+                            row = {"id": case["id"], "seed": seed, "error": err,
+                                   "pass": False,
+                                   "bad": [{"kind": "engine", "detail": err}]}
+                        else:
+                            bad = run_checks(case["checks"], text)
+                            row = {"id": case["id"], "seed": seed, "text": text,
+                                   "pass": not bad, "bad": bad,
+                                   "ms": round(ms, 1), "lang": case.get("lang", "en")}
+                        rows.append(row)
+                        fh.write(json.dumps(row, ensure_ascii=False) + NL)
+                        fh.flush()
+                        if not args.quiet:
+                            ok = sum(1 for r in rows
+                                     if "error" not in r and r["pass"])
+                            good_n = sum(1 for r in rows if "error" not in r)
+                            print("  [%3d] %-10s seed %d  %s  pass %.2f %5.0f ms" %
+                                  (len(rows), case["id"], seed,
+                                   "OK" if row["pass"] else
+                                   ("ERR" if "error" in row else "FAIL"),
+                                   (ok / good_n) if good_n else 0.0,
+                                   row.get("ms", 0)), flush=True)
+        finally:
+            eng.close()
         s = summarize(rows)
         s["provenance"] = prov
         with open(os.path.join(args.out, name + ".summary.json"), "w") as fh2:
@@ -518,6 +575,9 @@ def main(argv=None):
               "hard-pass %.3f  seeds %s" %
               (s["cases"], s["attempts"], s["pass_rate"], s["pass_ci95"][0],
                s["pass_ci95"][1], s["hard_pass"], s["seeds"]))
+        if s["errors"]:
+            print("  engine errors: %d (excluded from pass rate; resume retries them)"
+                  % s["errors"])
         if s["by_kind"]:
             print("  failed checks: %s" % "  ".join(
                 "%s %d" % (k, v) for k, v in sorted(s["by_kind"].items())))
