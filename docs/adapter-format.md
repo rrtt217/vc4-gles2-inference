@@ -122,7 +122,10 @@ disk cache cannot be resumed under a different adapter; version 6 files read
 as hash 0.  For an RWKV-PEFT `.pth` or `.npz` checkpoint, full-array names
 (`wkv`, `wkv_state`, `state_wkv`, `shift`, `state_shift`, `shift_att`,
 `shift_ffn`) and per-layer `blocks.<l>.att...` / `blocks.<l>.ffn...` names are
-accepted.  A source whose last two WKV axes are transposed needs the explicit
+accepted.  RWKV-PEFT `--peft state` checkpoints store one
+`blocks.<l>.att.time_state` tensor of shape `[heads, head_size, head_size]` per
+layer and no shift tensors; the packer combines them into a WKV-only state.
+A source whose last two WKV axes are transposed needs the explicit
 `--transpose-wkv` flag; the shape is square, so the packer cannot infer that
 orientation, and `--verify` checks the chosen layout byte for byte.
 

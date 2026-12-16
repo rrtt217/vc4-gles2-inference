@@ -99,10 +99,11 @@ def extract_rwkv_state(arrays, L, H, hs, D, transpose_wkv=False):
     Accepted full names: wkv / wkv_state / state_wkv (shape [L,H,hs,hs]);
     shift / state_shift (shape [L,2*dim] or [L,2,dim]); separate shift_att and
     shift_ffn (shape [L,dim]).  Per-layer names such as blocks.0.att.wkv_state
-    (shape [H,hs,hs]) are combined in layer order.  A transposed WKV source
-    (last two axes swapped) needs --transpose-wkv; the shape is square, so the
-    packer cannot detect that ambiguity by itself and --verify checks the chosen
-    orientation byte for byte.
+    or RWKV-PEFT's blocks.0.att.time_state (shape [H,hs,hs]) are combined in
+    layer order.  A transposed WKV source (last two axes swapped) needs
+    --transpose-wkv; the shape is square, so the packer cannot detect that
+    ambiguity by itself and --verify checks the chosen orientation byte for
+    byte.
     """
     wkv_full = []
     wkv_layers = {}
@@ -120,7 +121,8 @@ def extract_rwkv_state(arrays, L, H, hs, D, transpose_wkv=False):
         low = name.lower()
         last = _last_seg(low)
         layer = _layer_of(name)
-        if "wkv" in low and last in wkv_names or (layer is not None and "wkv" in low):
+        is_time_state = last == "time_state"
+        if ("wkv" in low and last in wkv_names) or (layer is not None and "wkv" in low) or is_time_state:
             if layer is None and arr.ndim == 4:
                 wkv_full.append((name, arr))
             elif layer is not None and arr.ndim == 3:
@@ -156,7 +158,7 @@ def extract_rwkv_state(arrays, L, H, hs, D, transpose_wkv=False):
             _fail("WKV per-layer tensors missing layer(s) %s" % missing)
         wkv = np.stack([np.asarray(wkv_layers[l]) for l in range(L)], axis=0)
     else:
-        _fail("no WKV state tensor found (expected wkv/wkv_state/state_wkv or per-layer blocks.<l>.att.wkv_state)")
+        _fail("no WKV state tensor found (expected wkv/wkv_state/state_wkv or per-layer blocks.<l>.att.wkv_state / blocks.<l>.att.time_state)")
     if wkv.shape != (L, H, hs, hs):
         _fail("WKV state shape %s, expected [layers=%d, heads=%d, head_size=%d, head_size=%d] "
               "(check transpose/layout; --transpose-wkv swaps the last two axes)" %

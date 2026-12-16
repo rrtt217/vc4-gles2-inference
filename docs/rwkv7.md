@@ -166,6 +166,10 @@ when no adapter is active (including under `ADAPTER_ENABLE=0`).  Loading a
 cache with a different hash is refused with a line naming both hashes; old
 version 6 files are read as hash 0 and therefore only load without an active
 adapter.  `mmad_pack.py state --from-mmkv` accepts both versions.
+`mmad_pack.py state --in` also packs an RWKV-PEFT `--peft state` checkpoint
+directly: its per-layer `blocks.<l>.att.time_state` tensors form the WKV-only
+state (no shift record), and the trained CUDA-kernel orientation matches the
+engine without `--transpose-wkv`.
 
 ## Quality
 
