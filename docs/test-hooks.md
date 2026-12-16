@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-199 switches: 33 permanent, 129 probe, 37 retired; 15 legacy spellings are translated.
+200 switches: 33 permanent, 130 probe, 37 retired; 15 legacy spellings are translated.
 
 ### The activation streams
 
@@ -269,6 +269,7 @@ same table with what *this* environment resolved to).
 | `TOKENIZER` | value | override the container's tokenizer blob; nothing warns, leave it unset |
 | `ADAPTER_ENABLE` | `=1` | apply a mounted MMAD adapter (rwkv_state initial state or dense LoRA deltas; default on); ADAPTER_ENABLE=0 skips it for the base ablation A/B and accepts a base prefix cache |
 | `KEEP_CPU_WEIGHTS` | value | keep the CPU weights after the upload (debugging only) |
+| `LORA_FMT` | `f32\|bf16\|q8` | GPU texture packing for dense LoRA A/B weights (default f32; bf16 packs 2 values/texel for 2x lower CMA/fetches, q8 packs 4 int8 values/texel with per-group scale for 4x lower CMA/fetches) |
 | `Q8_LAYERS` | value | per-layer weight precision mix at load |
 | `Q8_PARTS` | value | per-part weight precision mix at load |
 | `T3_EXPAND` | value | expand a 2-bit body to the q8 values it stands for at load time (4x the RAM); the oracle the t3 kernels are diffed against |

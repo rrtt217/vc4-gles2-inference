@@ -30,52 +30,177 @@ string bsample(const string& row, const string& r, int bw, int bh) {
            "),(float(" + row + ")+0.5)/float(" + to_string(bh) + "))))";
 }
 
-}  // namespace
+int lora_wstep(XFormat wf) {
+    if (wf == XFormat::I8_4) return 4;
+    if (wf == XFormat::BF16) return 2;
+    return 1;
+}
 
-string lora_a_shader(int cols, int total_rank, XFormat xf) {
-    const string C = to_string(cols);
-    const string R = to_string(total_rank);
-    const string XTW = to_string(x_texels(cols, xf)) + ".0";
-    string s = frag_prec() + x_glsl(xf) + x_codec_glsl(XFormat::F32);
-    s += "uniform sampler2D A;\nuniform sampler2D X;\n";
-    s += "void main(){\n int r=int(gl_FragCoord.x);\n float acc=0.0;\n";
-    const int full = (cols / 4) * 4;
-    if (full > 0) {
-        s += " for(int j=0;j<" + to_string(full) + ";j+=4){\n";
-        for (int k = 0; k < 4; ++k) {
-            const string jk = "j+" + to_string(k);
-            s += "  float a" + to_string(k) + "=x_f32(texture2D(A,vec2((float(" + jk +
-                 ")+0.5)/float(" + C + "),(float(r)+0.5)/float(" + R + "))));\n";
+int lora_rpad(int rmax, XFormat wf) {
+    const int st = lora_wstep(wf);
+    return ((rmax + st - 1) / st) * st;
+}
+
+string lora_wcodec(XFormat wf) {
+    if (wf == XFormat::BF16) return x_codec_glsl(XFormat::BF16);
+    if (wf == XFormat::I8_4) return x_scaled_glsl();
+    return "";
+}
+
+// Emit rank dot-product into `acc` (already declared and initialized to 0.0)
+// for packed BF16 (2/texel) or I8_4 (4/texel + uniform BS) B weights.
+string emit_bdot_packed(const string& acc, const string& row_expr, int h_off,
+                        int col_t, int rank, int bt, int bh, XFormat wf) {
+    const string BT = to_string(bt), BH = to_string(bh);
+    const string v = "(float(" + row_expr + ")+0.5)/float(" + BH + ")";
+    string s;
+    if (wf == XFormat::BF16) {
+        const int pairs = rank / 2;
+        if (pairs > 0) {
+            s += "for(int t=0;t<" + to_string(pairs) + ";t++){"
+                 "vec2 bp=x_bf16pair(texture2D(B,vec2((float(" + to_string(col_t) +
+                 "+t)+0.5)/float(" + BT + ")," + v + ")));" +
+                 acc + "+=hv(" + to_string(h_off) + "+2*t)*bp.x+hv(" +
+                 to_string(h_off) + "+2*t+1)*bp.y;}";
         }
-        s += "  vec4 xv=X4(X,j," + XTW + ");\n";
-        s += "  acc+=a0*xv.x+a1*xv.y+a2*xv.z+a3*xv.w;\n }\n";
+        if (rank & 1) {
+            s += "{vec2 bp=x_bf16pair(texture2D(B,vec2((float(" +
+                 to_string(col_t + pairs) + ")+0.5)/float(" + BT + ")," + v + ")));" +
+                 acc + "+=hv(" + to_string(h_off + rank - 1) + ")*bp.x;}";
+        }
+        return s;
     }
-    for (int j = full; j < cols; ++j) {
-        const string jj = to_string(j);
-        s += " acc+=x_f32(texture2D(A,vec2((float(" + jj + ")+0.5)/float(" + C +
-             "),(float(r)+0.5)/float(" + R + "))))*X1(X," + jj + "," + XTW + ");\n";
+    const int quads = rank / 4;
+    if (quads > 0) {
+        s += "for(int t=0;t<" + to_string(quads) + ";t++){"
+             "vec4 bp=texture2D(B,vec2((float(" + to_string(col_t) +
+             "+t)+0.5)/float(" + BT + ")," + v + "));" +
+             acc + "+=hv(" + to_string(h_off) + "+4*t)*x_i8byte_at(bp.r)+"
+             "hv(" + to_string(h_off) + "+4*t+1)*x_i8byte_at(bp.g)+"
+             "hv(" + to_string(h_off) + "+4*t+2)*x_i8byte_at(bp.b)+"
+             "hv(" + to_string(h_off) + "+4*t+3)*x_i8byte_at(bp.a);}";
     }
-    s += " gl_FragColor=x_f32enc(acc);\n}\n";
+    const int rem = rank & 3;
+    if (rem > 0) {
+        static const char* comp[3] = {".r", ".g", ".b"};
+        s += "{vec4 bp=texture2D(B,vec2((float(" + to_string(col_t + quads) +
+             ")+0.5)/float(" + BT + ")," + v + "));";
+        for (int k = 0; k < rem; ++k) {
+            s += acc + "+=hv(" + to_string(h_off + quads * 4 + k) +
+                 ")*x_i8byte_at(bp" + comp[k] + ");";
+        }
+        s += "}";
+    }
+    s += acc + "*=BS;";
     return s;
 }
 
-string lora_res_shader(int rows, int rank, XFormat rf) {
+}  // namespace
+
+string lora_a_shader(int cols, int total_rank, XFormat xf, XFormat wfmt) {
+    const string C = to_string(cols);
+    const string R = to_string(total_rank);
+    const string XTW = to_string(x_texels(cols, xf)) + ".0";
+    if (wfmt == XFormat::F32) {
+        string s = frag_prec() + x_glsl(xf) + x_codec_glsl(XFormat::F32);
+        s += "uniform sampler2D A;\nuniform sampler2D X;\n";
+        s += "void main(){\n int r=int(gl_FragCoord.x);\n float acc=0.0;\n";
+        const int full = (cols / 4) * 4;
+        if (full > 0) {
+            s += " for(int j=0;j<" + to_string(full) + ";j+=4){\n";
+            for (int k = 0; k < 4; ++k) {
+                const string jk = "j+" + to_string(k);
+                s += "  float a" + to_string(k) + "=x_f32(texture2D(A,vec2((float(" + jk +
+                     ")+0.5)/float(" + C + "),(float(r)+0.5)/float(" + R + "))));\n";
+            }
+            s += "  vec4 xv=X4(X,j," + XTW + ");\n";
+            s += "  acc+=a0*xv.x+a1*xv.y+a2*xv.z+a3*xv.w;\n }\n";
+        }
+        for (int j = full; j < cols; ++j) {
+            const string jj = to_string(j);
+            s += " acc+=x_f32(texture2D(A,vec2((float(" + jj + ")+0.5)/float(" + C +
+                 "),(float(r)+0.5)/float(" + R + "))))*X1(X," + jj + "," + XTW + ");\n";
+        }
+        s += " gl_FragColor=x_f32enc(acc);\n}\n";
+        return s;
+    }
+    if (wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_a_shader: unsupported weight format %s\n", x_format_name(wfmt));
+        abort();
+    }
+    const int step = lora_wstep(wfmt);
+    const string ATW = to_string((cols + step - 1) / step);
+    string s = frag_prec() + x_glsl(xf) + x_codec_glsl(XFormat::F32) + lora_wcodec(wfmt);
+    s += "uniform sampler2D A;\nuniform sampler2D X;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float AS;\n";
+    s += "void main(){\n int r=int(gl_FragCoord.x);\n float acc=0.0;\n";
+    const int full = (cols / 4) * 4;
+    if (wfmt == XFormat::BF16) {
+        if (full > 0) {
+            s += " for(int j=0;j<" + to_string(full) + ";j+=4){\n";
+            s += "  vec2 p0=x_bf16pair(texture2D(A,vec2((float(j/2)+0.5)/float(" + ATW +
+                 "),(float(r)+0.5)/float(" + R + "))));\n";
+            s += "  vec2 p1=x_bf16pair(texture2D(A,vec2((float(j/2+1)+0.5)/float(" + ATW +
+                 "),(float(r)+0.5)/float(" + R + "))));\n";
+            s += "  vec4 xv=X4(X,j," + XTW + ");\n";
+            s += "  acc+=p0.x*xv.x+p0.y*xv.y+p1.x*xv.z+p1.y*xv.w;\n }\n";
+        }
+        for (int j = full; j < cols; ++j) {
+            s += " {vec2 p=x_bf16pair(texture2D(A,vec2((float(" + to_string(j / 2) +
+                 ")+0.5)/float(" + ATW + "),(float(r)+0.5)/float(" + R + "))));"
+                 "acc+=" + string((j & 1) ? "p.y" : "p.x") + "*X1(X," + to_string(j) +
+                 "," + XTW + ");}\n";
+        }
+        s += " gl_FragColor=x_f32enc(acc);\n}\n";
+    } else {
+        if (full > 0) {
+            s += " for(int j=0;j<" + to_string(full) + ";j+=4){\n";
+            s += "  vec4 ap=texture2D(A,vec2((float(j/4)+0.5)/float(" + ATW +
+                 "),(float(r)+0.5)/float(" + R + ")));\n";
+            s += "  vec4 xv=X4(X,j," + XTW + ");\n";
+            s += "  acc+=x_i8byte_at(ap.r)*xv.x+x_i8byte_at(ap.g)*xv.y+"
+                 "x_i8byte_at(ap.b)*xv.z+x_i8byte_at(ap.a)*xv.w;\n }\n";
+        }
+        static const char* comp[4] = {".r", ".g", ".b", ".a"};
+        for (int j = full; j < cols; ++j) {
+            s += " {vec4 ap=texture2D(A,vec2((float(" + to_string(j / 4) +
+                 ")+0.5)/float(" + ATW + "),(float(r)+0.5)/float(" + R + ")));"
+                 "acc+=x_i8byte_at(ap" + comp[j & 3] + ")*X1(X," + to_string(j) +
+                 "," + XTW + ");}\n";
+        }
+        s += " gl_FragColor=x_f32enc(acc*AS);\n}\n";
+    }
+    return s;
+}
+
+string lora_res_shader(int rows, int rank, XFormat rf, XFormat wfmt) {
     if (x_per_texel(rf) != 1 && x_per_texel(rf) != 2) {
         fprintf(stderr, "lora_res_shader: residual format %s is not supported\n",
                 x_format_name(rf));
         abort();
     }
+    if (wfmt != XFormat::F32 && wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_res_shader: unsupported weight format %s\n", x_format_name(wfmt));
+        abort();
+    }
     const string RW = to_string(x_texels(rows, rf)) + ".0";
-    const string ROWS = to_string(rows);
     const string RANK = to_string(rank);
-    string s = frag_prec() + x_glsl(rf) + x_codec_glsl(XFormat::F32);
+    string s = frag_prec() + x_glsl(rf) + x_codec_glsl(XFormat::F32) + lora_wcodec(wfmt);
     s += "uniform sampler2D H;\nuniform sampler2D B;\nuniform sampler2D R;\n"
          "uniform float HW;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
     s += "float hv(int r){return " + hsample("r") + ";}\n";
-    s += "float bv(int row,int r){return " +
-         bsample("row", "r", rank, rows) + ";}\n";
-    s += "float dv(int row){float s=0.0;for(int r=0;r<" + RANK +
-         ";r++)s+=hv(r)*bv(row,r);return s;}\n";
+    if (wfmt == XFormat::F32) {
+        s += "float bv(int row,int r){return " +
+             bsample("row", "r", rank, rows) + ";}\n";
+        s += "float dv(int row){float s=0.0;for(int r=0;r<" + RANK +
+             ";r++)s+=hv(r)*bv(row,r);return s;}\n";
+    } else {
+        const int bt = lora_rpad(rank, wfmt) / lora_wstep(wfmt);
+        s += "float dv(int row){float s=0.0;" +
+             emit_bdot_packed("s", "row", 0, 0, rank, bt, rows, wfmt) +
+             "return s;}\n";
+    }
     if (x_per_texel(rf) == 1) {
         s += "void main(){int i=int(gl_FragCoord.x);"
              "float y=X1(R,i," + RW + ")+dv(i);gl_FragColor=XST1(y);}\n";
@@ -89,14 +214,19 @@ string lora_res_shader(int rows, int rank, XFormat rf) {
 }
 
 string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
-                       XFormat out_fmt, int hs, XFormat proj_fmt) {
+                       XFormat out_fmt, int hs, XFormat proj_fmt, XFormat wfmt) {
+    if (wfmt != XFormat::F32 && wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_ffn_shader: unsupported weight format %s\n", x_format_name(wfmt));
+        abort();
+    }
     const int h_g = has_g ? rg : 0;
     const int rmax = std::max(has_g ? rg : 0, has_u ? ru : 0);
     const int nmod = (has_g ? 1 : 0) + (has_u ? 1 : 0);
     // B is laid out horizontally: [gate(rank) | up(rank)] x hidden rows.
     // Stacking gate+up vertically would be 2*hidden tall and exceed VC4's
     // 2048 texel limit at SmolLM2's hidden=1536.
-    const int bw = rmax * nmod;
+    const int rpad = lora_rpad(rmax, wfmt);
+    const int bw = rpad * nmod;
     const int bh = hidden;
     if (rmax <= 0 || nmod <= 0) {
         fprintf(stderr, "lora_ffn_shader: no gate/up module\n");
@@ -106,13 +236,17 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
     const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
     string s = head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) +
                x_proj_glsl(proj_fmt);
-    if (out_fmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
+    if (out_fmt == XFormat::BF16 || wfmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
+    if (wfmt == XFormat::I8_4) s += x_scaled_glsl();
     s += HD;
     s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
          "uniform float HW;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
     s += "float hv(int i){return " + hsample("i") + ";}\n";
-    s += "float bv(int row,int r){return " +
-         bsample("row", "r", bw, bh) + ";}\n";
+    if (wfmt == XFormat::F32) {
+        s += "float bv(int row,int r){return " +
+             bsample("row", "r", bw, bh) + ";}\n";
+    }
     // Fuse gate/up LoRA delta + SwiGLU into one pass writing directly to ffn_h_:
     // both base rows are fetched unconditionally and combined straight-line,
     // avoiding the intermediate 2-row FBO and cutting 5 draws/layer to 1.
@@ -121,15 +255,28 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
          "vec2 u2=vec2((float(i)+0.5)/float(" + H + "),0.75);"
          "float g=x_projdec(texture2D(BASE,u1));"
          "float u=x_projdec(texture2D(BASE,u2));";
+    const int step = lora_wstep(wfmt);
+    const int bt = bw / step;
     if (has_g) {
-        s += "float sg=0.0;for(int r=0;r<" + to_string(rg) +
-             ";r++)sg+=hv(" + to_string(0) + "+r)*bv(i," + to_string(0) +
-             "+r);g+=sg;";
+        if (wfmt == XFormat::F32) {
+            s += "float sg=0.0;for(int r=0;r<" + to_string(rg) +
+                 ";r++)sg+=hv(" + to_string(0) + "+r)*bv(i," + to_string(0) +
+                 "+r);g+=sg;";
+        } else {
+            s += "float sg=0.0;" + emit_bdot_packed("sg", "i", 0, 0, rg, bt, bh, wfmt) +
+                 "g+=sg;";
+        }
     }
     if (has_u) {
-        s += "float su=0.0;for(int r=0;r<" + to_string(ru) +
-             ";r++)su+=hv(" + to_string(h_g) + "+r)*bv(i," +
-             to_string(has_g ? rmax : 0) + "+r);u+=su;";
+        if (wfmt == XFormat::F32) {
+            s += "float su=0.0;for(int r=0;r<" + to_string(ru) +
+                 ";r++)su+=hv(" + to_string(h_g) + "+r)*bv(i," +
+                 to_string(has_g ? rmax : 0) + "+r);u+=su;";
+        } else {
+            const int u_col_t = has_g ? (rpad / step) : 0;
+            s += "float su=0.0;" + emit_bdot_packed("su", "i", h_g, u_col_t, ru, bt, bh, wfmt) +
+                 "u+=su;";
+        }
     }
     s += "return (g/(1.0+" + EXP("-g") + "))*u;}\n";
     switch (out_fmt) {
@@ -161,7 +308,11 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
 }
 
 string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int rk,
-                       bool has_v, int rv, bool pair_layout, XFormat proj_fmt) {
+                       bool has_v, int rv, bool pair_layout, XFormat proj_fmt, XFormat wfmt) {
+    if (wfmt != XFormat::F32 && wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_qkv_shader: unsupported weight format %s\n", x_format_name(wfmt));
+        abort();
+    }
     const int qdim = dim, kdim = kv_dim, vdim = kv_dim;
     const int qkv_rows = qdim + kdim + vdim;
     const int qkv_w = pair_layout ? (qkv_rows + 1) / 2 : qkv_rows;
@@ -177,30 +328,55 @@ string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int 
     const int bq = 0;
     const int bk = has_q ? qdim : 0;
     const int bv = bk + (has_k ? kdim : 0);
+    const int bt = lora_rpad(rmax, wfmt) / lora_wstep(wfmt);
     string s = frag_prec() + x_codec_glsl(XFormat::F32);
     s += pair_layout ? x_scaled_glsl() : x_proj_glsl(proj_fmt);
+    if (wfmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
     s += "uniform sampler2D Q;\nuniform sampler2D H;\nuniform sampler2D B;\n"
          "uniform float HW;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
     s += "float hv(int i){return " + hsample("i") + ";}\n";
-    s += "float bv(int row,int r){return " +
-         bsample("row", "r", rmax, bh) + ";}\n";
+    if (wfmt == XFormat::F32) {
+        s += "float bv(int row,int r){return " +
+             bsample("row", "r", rmax, bh) + ";}\n";
+    }
     s += "float drow(int row){float s=0.0;";
     if (has_q) {
-        s += "if(row<" + to_string(qdim) + "){float t=0.0;for(int r=0;r<" +
-             to_string(rq) + ";r++)t+=hv(" + to_string(hq) + "+r)*bv(" +
-             to_string(bq) + "+row,r);s=t;}";
+        if (wfmt == XFormat::F32) {
+            s += "if(row<" + to_string(qdim) + "){float t=0.0;for(int r=0;r<" +
+                 to_string(rq) + ";r++)t+=hv(" + to_string(hq) + "+r)*bv(" +
+                 to_string(bq) + "+row,r);s=t;}";
+        } else {
+            s += "if(row<" + to_string(qdim) + "){float acc=0.0;" +
+                 emit_bdot_packed("acc", to_string(bq) + "+row", hq, 0, rq, bt, bh, wfmt) +
+                 "s=acc;}";
+        }
     }
     if (has_k) {
-        s += "if(row>=" + to_string(qdim) + " && row<" + to_string(qdim + kdim) +
-             "){int j=row-" + to_string(qdim) + ";float t=0.0;for(int r=0;r<" +
-             to_string(rk) + ";r++)t+=hv(" + to_string(hk) + "+r)*bv(" +
-             to_string(bk) + "+j,r);s=t;}";
+        if (wfmt == XFormat::F32) {
+            s += "if(row>=" + to_string(qdim) + " && row<" + to_string(qdim + kdim) +
+                 "){int j=row-" + to_string(qdim) + ";float t=0.0;for(int r=0;r<" +
+                 to_string(rk) + ";r++)t+=hv(" + to_string(hk) + "+r)*bv(" +
+                 to_string(bk) + "+j,r);s=t;}";
+        } else {
+            s += "if(row>=" + to_string(qdim) + " && row<" + to_string(qdim + kdim) +
+                 "){int j=row-" + to_string(qdim) + ";float acc=0.0;" +
+                 emit_bdot_packed("acc", to_string(bk) + "+j", hk, 0, rk, bt, bh, wfmt) +
+                 "s=acc;}";
+        }
     }
     if (has_v) {
-        s += "if(row>=" + to_string(qdim + kdim) + " && row<" + to_string(qkv_rows) +
-             "){int j=row-" + to_string(qdim + kdim) + ";float t=0.0;for(int r=0;r<" +
-             to_string(rv) + ";r++)t+=hv(" + to_string(hv) + "+r)*bv(" +
-             to_string(bv) + "+j,r);s=t;}";
+        if (wfmt == XFormat::F32) {
+            s += "if(row>=" + to_string(qdim + kdim) + " && row<" + to_string(qkv_rows) +
+                 "){int j=row-" + to_string(qdim + kdim) + ";float t=0.0;for(int r=0;r<" +
+                 to_string(rv) + ";r++)t+=hv(" + to_string(hv) + "+r)*bv(" +
+                 to_string(bv) + "+j,r);s=t;}";
+        } else {
+            s += "if(row>=" + to_string(qdim + kdim) + " && row<" + to_string(qkv_rows) +
+                 "){int j=row-" + to_string(qdim + kdim) + ";float acc=0.0;" +
+                 emit_bdot_packed("acc", to_string(bv) + "+j", hv, 0, rv, bt, bh, wfmt) +
+                 "s=acc;}";
+        }
     }
     s += "return s;}\n";
     if (pair_layout) {

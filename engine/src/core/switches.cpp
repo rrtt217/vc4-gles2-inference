@@ -280,6 +280,8 @@ static const SwitchDef kSwitches[] = {
      "the DeepEmbed channel-mix modulation (default on); RWKV_DE=0 is the ablation that drops the per-token table, which is what proves the table is read at all (the 0.1B container scores PPL 6069 without it against 7.34 with it, docs/rwkv7.md)"},
     {"ADAPTER_ENABLE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Load,
      "apply a mounted MMAD adapter (rwkv_state initial state or dense LoRA deltas; default on); ADAPTER_ENABLE=0 skips it for the base ablation A/B and accepts a base prefix cache"},
+    {"LORA_FMT", "", SwKind::Str, "f32|bf16|q8", SwStatus::Probe, SwAxis::Load,
+     "GPU texture packing for dense LoRA A/B weights (default f32; bf16 packs 2 values/texel for 2x lower CMA/fetches, q8 packs 4 int8 values/texel with per-group scale for 4x lower CMA/fetches)"},
     {"RWKV_DE_GPU", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Rwkv,
      "with RWKV_GPU + DeepEmbed: run s1/semb/s2/s0 modulation on GPU textures (default on, 0 mid-layer host syncs); RWKV_DE_GPU=0 restores host sync + de_modulate + upload for A/B attribution"},
     {"DE_CACHE_MB", "", SwKind::Int, "", SwStatus::Probe, SwAxis::Rwkv,

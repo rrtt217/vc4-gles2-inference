@@ -1057,6 +1057,7 @@ private:
         float scale[3] = {0.0f, 0.0f, 0.0f};
         int cols = 0, total_rank = 0;
         int b_w = 0, b_h = 0;
+        float a_scale = 1.0f, b_scale = 1.0f;
         GLuint a_tex = 0, b_tex = 0;
     };
     struct LoraLayer {
@@ -1065,6 +1066,7 @@ private:
     };
     bool lora_active_ = false;
     bool lora_ffn_serial_ = false;
+    XFormat lora_fmt_ = XFormat::F32;
     int lora_dim_ = 0, lora_hidden_ = 0, lora_kv_ = 0;
     std::vector<LoraLayer> lora_layers_;
     std::vector<GLuint> lora_tex_;

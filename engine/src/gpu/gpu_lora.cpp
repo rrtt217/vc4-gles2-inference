@@ -15,7 +15,9 @@
 #include "core/xformat.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -123,6 +125,7 @@ void GPU::clear_lora_adapter() {
     lora_active_ = false;
     lora_ffn_serial_ = false;
     lora_dim_ = lora_hidden_ = lora_kv_ = 0;
+    lora_fmt_ = XFormat::F32;
 }
 
 bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
@@ -141,6 +144,17 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
         return false;
     }
     if (!supported_lora_formats(res_fmt_, proj_fmt_, err)) return false;
+    XFormat wfmt = XFormat::F32;
+    if (const char* v = getenv("LORA_FMT"); v && *v) {
+        if (!strcmp(v, "f32")) wfmt = XFormat::F32;
+        else if (!strcmp(v, "bf16")) wfmt = XFormat::BF16;
+        else if (!strcmp(v, "q8")) wfmt = XFormat::I8_4;
+        else {
+            if (err) *err = string("unknown LORA_FMT: ") + v + " (expected f32|bf16|q8)";
+            return false;
+        }
+    }
+    lora_fmt_ = wfmt;
     const AdapterGeometry& g = a->geometry();
     const int dim = g.dim, hidden = g.hidden, layers = g.layers;
     const int q_out = g.heads * g.head_size;
@@ -152,13 +166,40 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
     vector<vector<RawLora>> raw;
     if (!build_raw(*a, layers, dim, hidden, q_out, kv_out, raw, err)) return false;
 
-    auto upload_f32 = [&](int w, int h, const vector<float>& vals) -> GLuint {
-        if (w <= 0 || h <= 0 || w > max_target_dim_ || h > max_target_dim_) {
+    const int vpt = (wfmt == XFormat::I8_4) ? 4 : (wfmt == XFormat::BF16) ? 2 : 1;
+    auto upload_lora = [&](int cols, int rows, const vector<float>& vals, float* out_scale) -> GLuint {
+        const int tw = (cols + vpt - 1) / vpt;
+        if (tw <= 0 || rows <= 0 || tw > max_target_dim_ || rows > max_target_dim_) {
             if (err) *err = "LoRA tensor texture dimension exceeds GPU limit";
             return 0;
         }
-        vector<uint8_t> packed = x_pack(vals, XFormat::F32);
-        GLuint t = make_texture(w, h, packed.data());
+        *out_scale = 1.0f;
+        vector<uint8_t> packed;
+        if (wfmt == XFormat::F32) {
+            packed = x_pack(vals, XFormat::F32);
+        } else if (wfmt == XFormat::BF16) {
+            packed.assign((size_t)tw * rows * 4, 0);
+            for (int r = 0; r < rows; ++r) {
+                vector<uint8_t> rowp = x_pack(&vals[(size_t)r * cols], cols, XFormat::BF16);
+                memcpy(packed.data() + (size_t)r * tw * 4, rowp.data(), (size_t)tw * 4);
+            }
+        } else {
+            float amax = 0.0f;
+            for (float v : vals) amax = std::max(amax, std::fabs(v));
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            *out_scale = sc;
+            packed.assign((size_t)tw * rows * 4, 128);
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    int q = (int)lrintf(vals[(size_t)r * cols + (size_t)c] * inv);
+                    q = std::max(-127, std::min(127, q));
+                    packed[((size_t)r * tw + (size_t)(c / 4)) * 4 + (size_t)(c & 3)] =
+                        (uint8_t)(q + 128);
+                }
+            }
+        }
+        GLuint t = make_texture(tw, rows, packed.data());
         lora_tex_.push_back(t);
         return t;
     };
@@ -202,7 +243,8 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
             // [gate rank | up rank] x hidden fits VC4's 2048 texture limit;
             // the qkv group's rows differ and stacks vertically (<= 960 here).
             const bool horiz = (tids.size() == 2 && tids[0] == 4 && tids[1] == 5);
-            grp.b_w = horiz ? rmax * nmod : rmax;
+            const int rpad = ((rmax + vpt - 1) / vpt) * vpt;
+            grp.b_w = horiz ? rpad * nmod : rpad;
             grp.b_h = horiz ? ((tids.empty()) ? 0 : outdim_of(tids[0])) : bh;
             if (!nmod) return true;
             vector<float> adata((size_t)cols * htot, 0.0f);
@@ -215,7 +257,7 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
                             r.a->data[(size_t)row * cols + (size_t)c];
                 ro += r.rank;
             }
-            grp.a_tex = upload_f32(cols, htot, adata);
+            grp.a_tex = upload_lora(cols, htot, adata, &grp.a_scale);
             if (!grp.a_tex) return false;
             vector<float> bdata((size_t)grp.b_w * grp.b_h, 0.0f);
             int bo = 0, col = 0;
@@ -233,9 +275,9 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
                             bdata[(size_t)(bo + row) * grp.b_w + (size_t)rr] = v;
                     }
                 bo += od;
-                col += rmax;
+                col += rpad;
             }
-            grp.b_tex = upload_f32(grp.b_w, grp.b_h, bdata);
+            grp.b_tex = upload_lora(grp.b_w, grp.b_h, bdata, &grp.b_scale);
             if (!grp.b_tex) return false;
             max_h = std::max(max_h, htot);
             return true;
@@ -273,14 +315,15 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
 
 void GPU::precompile_lora(const Model& m) {
     if (!lora_active_) return;
+    const string wsuf = (lora_fmt_ == XFormat::F32) ? "" : (string("_w") + x_format_name(lora_fmt_));
     for (size_t l = 0; l < lora_layers_.size(); ++l) {
         const LoraLayer& gl = lora_layers_[l];
         if (!gl.mask) continue;
         if (gl.qkv.nmod && gl.qkv.a_tex && gl.qkv.b_tex) {
             const LoraGroup& g = gl.qkv;
             const string akey = "loraA_" + std::to_string(g.cols) + "_" +
-                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_);
-            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_));
+                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_) + wsuf;
+            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_, lora_fmt_));
             bool has[3] = {false, false, false};
             int rank[3] = {0, 0, 0};
             for (int i = 0; i < g.nmod; ++i) {
@@ -293,24 +336,24 @@ void GPU::precompile_lora(const Model& m) {
                                 (has[0] ? "_q" + std::to_string(rank[0]) : "") +
                                 (has[1] ? "_k" + std::to_string(rank[1]) : "") +
                                 (has[2] ? "_v" + std::to_string(rank[2]) : "") +
-                                (pair ? "_pair" : "_flat") + "_" + x_format_name(proj_fmt_);
+                                (pair ? "_pair" : "_flat") + "_" + x_format_name(proj_fmt_) + wsuf;
             x_prog(qkey, lora_qkv_shader(att_dim_, att_kv_dim_, has[0], rank[0],
-                                         has[1], rank[1], has[2], rank[2], pair, proj_fmt_));
+                                         has[1], rank[1], has[2], rank[2], pair, proj_fmt_, lora_fmt_));
         }
         if (gl.o.nmod && gl.o.a_tex && gl.o.b_tex) {
             const LoraGroup& g = gl.o;
             const string akey = "loraA_" + std::to_string(g.cols) + "_" +
-                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_);
-            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_));
+                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_) + wsuf;
+            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_, lora_fmt_));
             const string rkey = "loraR_" + std::to_string(lora_dim_) + "_" +
-                                std::to_string(g.rank[0]) + "_" + x_format_name(res_fmt_);
-            x_prog(rkey, lora_res_shader(lora_dim_, g.rank[0], res_fmt_));
+                                std::to_string(g.rank[0]) + "_" + x_format_name(res_fmt_) + wsuf;
+            x_prog(rkey, lora_res_shader(lora_dim_, g.rank[0], res_fmt_, lora_fmt_));
         }
         if (gl.gate_up.nmod && gl.gate_up.a_tex && gl.gate_up.b_tex) {
             const LoraGroup& g = gl.gate_up;
             const string akey = "loraA_" + std::to_string(g.cols) + "_" +
-                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_);
-            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_));
+                                std::to_string(g.total_rank) + "_" + x_format_name(act_fmt_) + wsuf;
+            x_prog(akey, lora_a_shader(g.cols, g.total_rank, act_fmt_, lora_fmt_));
             bool has_g = false, has_u = false;
             int rg = 0, ru = 0;
             for (int i = 0; i < g.nmod; ++i) {
@@ -322,18 +365,18 @@ void GPU::precompile_lora(const Model& m) {
                                 (has_g ? "_g" + std::to_string(rg) : "") +
                                 (has_u ? "_u" + std::to_string(ru) : "") +
                                 "_" + x_format_name(ffn_fmt_) + "_hs" + std::to_string(hs) +
-                                "_" + x_format_name(proj_fmt_);
+                                "_" + x_format_name(proj_fmt_) + wsuf;
             x_prog(fkey, lora_ffn_shader(lora_hidden_, rg, has_g, ru, has_u,
-                                         ffn_fmt_, hs, proj_fmt_));
+                                         ffn_fmt_, hs, proj_fmt_, lora_fmt_));
         }
         if (gl.down.nmod && gl.down.a_tex && gl.down.b_tex) {
             const LoraGroup& g = gl.down;
             const string akey = "loraA_" + std::to_string(g.cols) + "_" +
-                                std::to_string(g.total_rank) + "_" + x_format_name(ffn_fmt_);
-            x_prog(akey, lora_a_shader(g.cols, g.total_rank, ffn_fmt_));
+                                std::to_string(g.total_rank) + "_" + x_format_name(ffn_fmt_) + wsuf;
+            x_prog(akey, lora_a_shader(g.cols, g.total_rank, ffn_fmt_, lora_fmt_));
             const string rkey = "loraR_" + std::to_string(lora_dim_) + "_" +
-                                std::to_string(g.rank[0]) + "_" + x_format_name(res_fmt_);
-            x_prog(rkey, lora_res_shader(lora_dim_, g.rank[0], res_fmt_));
+                                std::to_string(g.rank[0]) + "_" + x_format_name(res_fmt_) + wsuf;
+            x_prog(rkey, lora_res_shader(lora_dim_, g.rank[0], res_fmt_, lora_fmt_));
         }
     }
 }
@@ -342,16 +385,20 @@ void GPU::lora_apply_qkv(int layer, GLuint x) {
     if (!lora_active_ || layer < 0 || (size_t)layer >= lora_layers_.size()) return;
     const LoraGroup& g = lora_layers_[(size_t)layer].qkv;
     if (!g.nmod || !g.a_tex || !g.b_tex) return;
+    const string wsuf = (lora_fmt_ == XFormat::F32) ? "" : (string("_w") + x_format_name(lora_fmt_));
 
     // A pass: stacked [q; k; v] rows share the activation stream x.
     {
         const string key = "loraA_" + std::to_string(g.cols) + "_" + std::to_string(g.total_rank) +
-                           "_" + x_format_name(act_fmt_);
-        const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, act_fmt_));
+                           "_" + x_format_name(act_fmt_) + wsuf;
+        const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, act_fmt_, lora_fmt_));
         bind_fbo(lora_h_.fbo);
         use_program(p);
         bind_tex(0, g.a_tex); set_sampler(p, "A", 0);
         bind_tex(1, x);       set_sampler(p, "X", 1);
+        if (lora_fmt_ == XFormat::I8_4) {
+            GLint loc = uloc(p, "AS"); if (loc >= 0) uniform1f(loc, g.a_scale);
+        }
         setup_attrib(p);
         for (int x0 = 0; x0 < g.total_rank; x0 += kDrawCap) {
             viewport(x0, 0, std::min(kDrawCap, g.total_rank - x0), 1);
@@ -375,10 +422,10 @@ void GPU::lora_apply_qkv(int layer, GLuint x) {
                        (has[0] ? "_q" + std::to_string(rank[0]) : "") +
                        (has[1] ? "_k" + std::to_string(rank[1]) : "") +
                        (has[2] ? "_v" + std::to_string(rank[2]) : "") +
-                       (pair ? "_pair" : "_flat") + "_" + x_format_name(proj_fmt_);
+                       (pair ? "_pair" : "_flat") + "_" + x_format_name(proj_fmt_) + wsuf;
     const GLuint p = x_prog(key, lora_qkv_shader(att_dim_, att_kv_dim_, has[0], rank[0],
                                                  has[1], rank[1], has[2], rank[2],
-                                                 pair, proj_fmt_));
+                                                 pair, proj_fmt_, lora_fmt_));
     if (lora_qkv_.tex == 0 || lora_qkv_.w != qkv_target_.w || lora_qkv_.h != qkv_target_.h)
         lora_qkv_ = make_target(qkv_target_.w, qkv_target_.h);
     bind_fbo(lora_qkv_.fbo);
@@ -387,6 +434,9 @@ void GPU::lora_apply_qkv(int layer, GLuint x) {
     bind_tex(1, lora_h_.tex);     set_sampler(p, "H", 1);
     bind_tex(2, g.b_tex);         set_sampler(p, "B", 2);
     { GLint loc = uloc(p, "HW"); if (loc >= 0) uniform1f(loc, (float)lora_h_.w); }
+    if (lora_fmt_ == XFormat::I8_4) {
+        GLint loc = uloc(p, "BS"); if (loc >= 0) uniform1f(loc, g.b_scale);
+    }
     setup_attrib(p);
     for (int y0 = 0; y0 < qkv_target_.h; ++y0)
         for (int x0 = 0; x0 < qkv_target_.w; x0 += kDrawCap) {
@@ -406,16 +456,20 @@ void GPU::lora_add_residual(int layer, int target, GLuint x, GLuint residual, XF
     if (!g.nmod || !g.a_tex || !g.b_tex) return;
     const int rank = g.rank[0];
     const int rows = lora_dim_;
+    const string wsuf = (lora_fmt_ == XFormat::F32) ? "" : (string("_w") + x_format_name(lora_fmt_));
 
     // A pass over the projection's own activation stream.
     {
         const string key = "loraA_" + std::to_string(g.cols) + "_" + std::to_string(g.total_rank) +
-                           "_" + x_format_name(xf);
-        const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, xf));
+                           "_" + x_format_name(xf) + wsuf;
+        const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, xf, lora_fmt_));
         bind_fbo(lora_h_.fbo);
         use_program(p);
         bind_tex(0, g.a_tex); set_sampler(p, "A", 0);
         bind_tex(1, x);       set_sampler(p, "X", 1);
+        if (lora_fmt_ == XFormat::I8_4) {
+            GLint loc = uloc(p, "AS"); if (loc >= 0) uniform1f(loc, g.a_scale);
+        }
         setup_attrib(p);
         for (int x0 = 0; x0 < g.total_rank; x0 += kDrawCap) {
             viewport(x0, 0, std::min(kDrawCap, g.total_rank - x0), 1);
@@ -429,14 +483,17 @@ void GPU::lora_add_residual(int layer, int target, GLuint x, GLuint residual, XF
     if (lora_res_.tex == 0 || lora_res_.w != rw || lora_res_.h != 1)
         lora_res_ = make_target(rw, 1);
     const string key = "loraR_" + std::to_string(rows) + "_" + std::to_string(rank) +
-                       "_" + x_format_name(res_fmt_);
-    const GLuint p = x_prog(key, lora_res_shader(rows, rank, res_fmt_));
+                       "_" + x_format_name(res_fmt_) + wsuf;
+    const GLuint p = x_prog(key, lora_res_shader(rows, rank, res_fmt_, lora_fmt_));
     bind_fbo(lora_res_.fbo);
     use_program(p);
     bind_tex(0, lora_h_.tex); set_sampler(p, "H", 0);
     bind_tex(1, g.b_tex);     set_sampler(p, "B", 1);
     bind_tex(2, residual);    set_sampler(p, "R", 2);
     { GLint loc = uloc(p, "HW"); if (loc >= 0) uniform1f(loc, (float)lora_h_.w); }
+    if (lora_fmt_ == XFormat::I8_4) {
+        GLint loc = uloc(p, "BS"); if (loc >= 0) uniform1f(loc, g.b_scale);
+    }
     setup_attrib(p);
     for (int x0 = 0; x0 < rw; x0 += kDrawCap) {
         viewport(x0, 0, std::min(kDrawCap, rw - x0), 1);
@@ -456,14 +513,18 @@ void GPU::lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int laye
 
     const LoraGroup& g = lora_layers_[(size_t)layer].gate_up;
     if (g.nmod && g.a_tex && g.b_tex) {
+        const string wsuf = (lora_fmt_ == XFormat::F32) ? "" : (string("_w") + x_format_name(lora_fmt_));
         {
             const string key = "loraA_" + std::to_string(g.cols) + "_" + std::to_string(g.total_rank) +
-                               "_" + x_format_name(act_fmt_);
-            const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, act_fmt_));
+                               "_" + x_format_name(act_fmt_) + wsuf;
+            const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, act_fmt_, lora_fmt_));
             bind_fbo(lora_h_.fbo);
             use_program(p);
             bind_tex(0, g.a_tex); set_sampler(p, "A", 0);
             bind_tex(1, x);       set_sampler(p, "X", 1);
+            if (lora_fmt_ == XFormat::I8_4) {
+                GLint loc = uloc(p, "AS"); if (loc >= 0) uniform1f(loc, g.a_scale);
+            }
             setup_attrib(p);
             for (int x0 = 0; x0 < g.total_rank; x0 += kDrawCap) {
                 viewport(x0, 0, std::min(kDrawCap, g.total_rank - x0), 1);
@@ -484,15 +545,18 @@ void GPU::lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int laye
                            (has_g ? "_g" + std::to_string(rg) : "") +
                            (has_u ? "_u" + std::to_string(ru) : "") +
                            "_" + x_format_name(ffn_fmt_) + "_hs" + std::to_string(hs) +
-                           "_" + x_format_name(proj_fmt_);
+                           "_" + x_format_name(proj_fmt_) + wsuf;
         const GLuint p = x_prog(key, lora_ffn_shader(hidden, rg, has_g, ru, has_u,
-                                                     ffn_fmt_, hs, proj_fmt_));
+                                                     ffn_fmt_, hs, proj_fmt_, lora_fmt_));
         bind_fbo(ffn_h_.fbo);
         use_program(p);
         bind_tex(0, ffn_ab_.tex);    set_sampler(p, "BASE", 0);
         bind_tex(1, lora_h_.tex);    set_sampler(p, "H", 1);
         bind_tex(2, g.b_tex);        set_sampler(p, "B", 2);
         { GLint loc = uloc(p, "HW"); if (loc >= 0) uniform1f(loc, (float)lora_h_.w); }
+        if (lora_fmt_ == XFormat::I8_4) {
+            GLint loc = uloc(p, "BS"); if (loc >= 0) uniform1f(loc, g.b_scale);
+        }
         setup_attrib(p);
         for (int x0 = 0; x0 < aw; x0 += kDrawCap) {
             viewport(x0, 0, std::min(kDrawCap, aw - x0), 1);

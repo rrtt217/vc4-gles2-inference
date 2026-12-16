@@ -379,11 +379,14 @@ std::string mul2(int dim, XFormat out, XFormat af, XFormat bf, bool batched_y = 
 std::string act_sqrelu(int dim, XFormat xf = XFormat::I24_1);
 
 // ---- MMAD LoRA low-rank passes (adapter_type = 2) ---------------------------
-// A is stacked [total_rank, cols] and B [sum(out_rows), max_rank], both F32
-// textures; the passes keep the frozen base projections on their own formats.
-std::string lora_a_shader(int cols, int total_rank, XFormat xf);
-std::string lora_res_shader(int rows, int rank, XFormat rf);
+// A is stacked [total_rank, cols] and B [sum(out_rows), max_rank], packed in
+// wfmt (F32, BF16 2-wide, or I8_4 4-wide q8); the passes keep the frozen base
+// projections on their own formats.
+std::string lora_a_shader(int cols, int total_rank, XFormat xf, XFormat wfmt = XFormat::F32);
+std::string lora_res_shader(int rows, int rank, XFormat rf, XFormat wfmt = XFormat::F32);
 std::string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
-                            XFormat out_fmt, int hs = 0, XFormat proj_fmt = XFormat::I24_1);
+                            XFormat out_fmt, int hs = 0, XFormat proj_fmt = XFormat::I24_1,
+                            XFormat wfmt = XFormat::F32);
 std::string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int rk,
-                            bool has_v, int rv, bool pair_layout, XFormat proj_fmt);
+                            bool has_v, int rv, bool pair_layout, XFormat proj_fmt,
+                            XFormat wfmt = XFormat::F32);

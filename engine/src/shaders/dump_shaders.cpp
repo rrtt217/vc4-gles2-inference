@@ -498,8 +498,12 @@ vector<Case> cases() {
     // the FFN/qkv/residual output keeps the container's projection/residual
     // codec, so the digest covers each builder once in SmolLM2's geometry.
     add(v, "lora_a_576_24_i16_2", [] { return lora_a_shader(576, 24, I16_2); });
+    add(v, "lora_a_576_24_i16_2_bf16", [] { return lora_a_shader(576, 24, I16_2, XFormat::BF16); });
+    add(v, "lora_a_576_24_i16_2_q8", [] { return lora_a_shader(576, 24, I16_2, I8_4); });
     add(v, "lora_res_576_16_i24_1", [] { return lora_res_shader(576, 16, I24_1); });
     add(v, "lora_res_576_16_i16_2", [] { return lora_res_shader(576, 16, I16_2); });
+    add(v, "lora_res_576_16_i24_1_bf16", [] { return lora_res_shader(576, 16, I24_1, XFormat::BF16); });
+    add(v, "lora_res_576_16_i24_1_q8", [] { return lora_res_shader(576, 16, I24_1, I8_4); });
     add(v, "lora_ffn_1536_r8_i16_2", [] { return lora_ffn_shader(1536, 8, true, 8, true, I16_2, 0, I24_1); });
     add(v, "lora_qkv_576_192_r8_pair_i24_1",
         [] { return lora_qkv_shader(576, 192, true, 8, true, 8, true, 8, true, I24_1); });
