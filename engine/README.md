@@ -94,7 +94,7 @@ MiniMind3 q8, GPU layers and packed KV:
 
 ```bash
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "请写一段关于春天的短文。" --gen 64 --greedy
 ```
 
@@ -102,7 +102,7 @@ MiniMind3 offline q4 (45 MB, recommended q4 path):
 
 ```bash
 MODEL=../models/minimind3/minimind3.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -115,7 +115,7 @@ route read-back:
 
 ```bash
 MODEL=../models/minimind3-moe/minimind3-moe.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 24 --greedy
 ```
@@ -132,7 +132,7 @@ for.
 
 ```bash
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat --gen 64 --greedy
+KV=q16 SEQ=512 ./engine_mm3 --chat --gen 64 --greedy
 ```
 
 ```
@@ -274,7 +274,7 @@ environment override is involved:
 
 ```bash
 MODEL=../models/llama2c/minimind2-small.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 24 --greedy
 ```
 
@@ -282,7 +282,7 @@ Q4 is a memory mode and is noticeably weaker on identity questions:
 
 ```bash
 MODEL=../models/llama2c/minimind2-small.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 24 --greedy
 ```
 
@@ -302,7 +302,7 @@ no `--chat`:
 
 ```bash
 MODEL=../models/llama2c/stories42M.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 \
+KV=q16 ./engine_mm3 \
   --prompt "Once upon a time" --gen 64 --greedy
 ```
 
@@ -321,20 +321,17 @@ anymore: the engine has no legacy reader.
 
 The one model with **conv** layers.  Its container carries layer types in
 metadata key 14, and the conv layers are a depthwise causal k=3 convolution
-with two rows of state per layer.  The fused path is `GPU_LAYER=1`:
+with two rows of state per layer.  The fused GPU layer loop is the only path:
 
 ```bash
 MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 \
-GPU_LAYER=1 ./engine_mm3 --chat \
+./engine_mm3 --chat \
   --system "You are a helpful assistant trained by Liquid AI." \
   --prompt "What is the capital of France?" --gen 32 --greedy
 ```
 
-`GPU_LAYER=1` puts the conv block on the GPU, because it selects the fused layer
-loop and a conv layer takes its GPU branch there; the serial `GPU_LAYER=0` loop
-runs the conv on the CPU, which is the reference path (the fused path is 4%
-worse in perplexity and several times faster -- `docs/lfm2.5-230m.md` owns both
-numbers).  `KV=q16` is the hybrid default — the
+The fused layer loop puts the conv block on the GPU and is the only path; the
+serial CPU-conv loop was retired with `GPU_LAYER=0`.  `KV=q16` is the hybrid default — the
 24-bit KV layout is wrong for this model's shape.  Perplexity, timings, the
 template/tool checks and the list of open defects are in
 [docs/lfm2.5-230m.md](../docs/lfm2.5-230m.md).
@@ -517,8 +514,7 @@ tool call turns tool use off for that session.
 |---|---|
 | `MODEL` | checkpoint path.  One MMCF container carries the tokenizer, template, rope and special-token ids, so there is nothing else to set |
 | `SEQ` | KV cache length; tools auto-raise to 768 |
-| `GPU_ATTN=1` | GPU RoPE + KV cache + attention |
-| `GPU_LAYER=1` | hidden state, attention, RMSNorm, FFN on GPU |
+| `GPU_LAYER` | compatibility no-op; the fused GPU layer loop is the only path (`=0` is refused) |
 | `KV=q16` | packed q16 KV (two int16 per texel; the hybrid default) |
 | `KV=q8` | packed q8 KV; quality is not default-safe |
 | `KV_GRID` | the fixed-point KV scale |
@@ -549,7 +545,7 @@ Teacher-forced perplexity is the quality gate for lossy activation formats:
 
 ```bash
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3  --ppl data/ppl_test.txt
+KV=q16 ./engine_mm3  --ppl data/ppl_test.txt
 ```
 
 Use the same corpus when comparing formats; `ACT=i8` and `FFN_HID=i8` are not
@@ -574,16 +570,14 @@ The question decides the tool.  All of these live in this repository.
 | does the file say what I meant? | `tools/mmcf_dump.py <file>` |
 | is the conversion faithful? | `tools/mmcf_pack.py --verify`, or `LOGITS_OUT=` + `scripts/cmp_logits.py` |
 | is the source model sane? | `tools/ref_forward.py <hf-dir> "<prompt>"` |
-| which stage differs CPU vs GPU? | `scripts/diff_paths.sh <file.mmcf>` + `scripts/dump_diff.awk` |
+| which stage differs from the fp32 reference? | `tools/ref_stages.py` + `scripts/dump_diff.awk` |
 | is a row saturating? | `STAGE_DUMP=1` + `scripts/dump_stats.py` |
 | is the attention block self-consistent? | `ATT_DUMP=<pos>` + `scripts/check_att.py` |
 | is one pass the cost? | `ATTN_DUP`, `PASS_DUP`, `DRAWCOUNT`, `LAYER_PROFILE` |
 | did numerics change? | `scripts/regression.sh` (PPL, not one string) |
 
-`GPU_LAYER=0` is not a CPU reference for the matvecs: attention and FFN move to
-the CPU, but every matvec still runs on the GPU.  A per-stage CPU-vs-GPU delta
-therefore names a lead, not a defect — read the header of `scripts/diff_paths.sh`
-before concluding anything from it.
+The fp32 reference from `tools/ref_stages.py` does not reproduce the engine's
+quantised GPU matvecs, so a per-stage delta names a lead, not a defect.
 
 ## Documentation map
 

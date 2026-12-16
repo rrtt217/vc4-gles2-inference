@@ -38,12 +38,9 @@ public:
     // exact_f32: keep the row off the q16 activation grid.  An RWKV container's
     // embedding peaks at 0.08, where the grid's 1/256 step is 5% of the row --
     // and the block's first op is a LayerNorm, which divides by the row's
-    // deviation and amplifies exactly that.  The transformer CPU path has the
-    // same trap behind ACT_F32; the fused path never sees it because its
-    // texture is q16 by construction.
+    // deviation and amplifies exactly that.  The fused transformer path never
+    // sees it because its texture is q16 by construction.
     vector<float> embedding(int token, bool exact_f32 = false);
-
-    vector<float> forward(int token, int pos);
 
     GLuint forward_gpu_hidden(int token, int pos, bool want_logits);
 
@@ -130,12 +127,6 @@ public:
 private:
     Model& m_;
     GPU& gpu_;
-    bool gpu_attn_ = false;
-    bool gpu_layer_ = false;
-    vector<vector<float>> kv_cache_k_, kv_cache_v_;
-    // The conv block's gated history: (k-1) rows of `dim` per conv layer, the
-    // oldest first.  Decode reads it and then shifts in the new row.
-    vector<vector<float>> conv_state_;
     vector<float> rope_cos_, rope_sin_;
     ExecPlan exec_plan_;
 
@@ -225,35 +216,10 @@ private:
     void rwkv_de_modulate(int token, int layer, const vector<float>& xn2,
                           vector<float>& h, int offset);
 
-    vector<float> rms_norm(const vector<float>& x, const float* w);
-    // A/B probe: the GPU rmsnorm (fixed-point partial sums) instead of the
-    // CPU f32 mean, so the only changed variable is the norm's statistics.
-    vector<float> rms_gpu(const vector<float>& x, int layer, bool ffn);
-    vector<float> rms_final_gpu(const vector<float>& x);
     // A/B probe: read a residual-layout target back as floats.
     vector<float> read_hidden(const Target& t);
 
-    vector<float> head_rms_norm(const vector<float>& v, int n_heads, const float* w);
-
-    vector<float> rope(const vector<float>& v, int n_heads, int pos);
-
-    vector<float> attention(const vector<float>& q, int layer, int pos);
-
-    vector<float> add_q16(const vector<float>& a, const vector<float>& b);
-
-    vector<float> swiglu(const vector<float>& h, int n);
-
-    vector<float> swiglu(const vector<float>& h);
-    // The BiCrossGate FFN (metadata key 23), CPU.  The oracle for the fused
-    // path, not a fast path: CPU_FFN=1 has to be able to say whether the three
-    // new kernels agree.
-    vector<float> bicross_ffn(const vector<float>& x, int l);
     bool bicross_fuse_ok(const Mat& up) const;
     GLuint run_bicross_gpu(const Mat& up, int l, GLuint x, bool fused, bool dump);
     GLuint run_bicross_gpu_2d(const Mat& up, int l, GLuint x, int H, int n, bool fused);
-    // The FFN's hidden stream on the fused path, for all three block shapes
-    // (SwiGLU pair, fused W13, BiCrossGate).  Empty Mats mean "this model does
-    // not use that form"; a BiCross model has no w3 at all.
-    GLuint ffn_hidden(const Mat& w1, const Mat& w3, const Mat& w13,
-                      int width, int l, GLuint x, int hs);
 };

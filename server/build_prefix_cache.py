@@ -104,8 +104,7 @@ def cmd_build(a) -> int:
         raise SystemExit("%s exists; pass --force to rebuild" % out)
 
     # `-` means "render the header yourself, with the container's template".
-    header_env = {"MODEL": str(model), "SEQ": str(a.seq), "KV_PACK": str(a.kv_pack),
-                  "GPU_LAYER": "1"}
+    header_env = {"MODEL": str(model), "SEQ": str(a.seq), "KV_PACK": str(a.kv_pack)}
     args = ["--build-prefix-cache", "-", str(out), "--system", a.system]
     text = tools_text(a.tools)
     tmp = None
@@ -170,8 +169,7 @@ def cmd_verify(a) -> int:
     # The header checked out; now prove the engine loads it.  A one-token request
     # is enough: the cache is read before `ready`.
     line = "\t1\t0\t1\t1\t\t\t\t\t\t\n"
-    env = {"MODEL": str(a.model), "SEQ": str(a.seq), "KV_PACK": str(a.kv_pack),
-           "GPU_LAYER": "1"}
+    env = {"MODEL": str(a.model), "SEQ": str(a.seq), "KV_PACK": str(a.kv_pack)}
     r = run_engine(a, ["--worker", "--prefix-cache", str(cache)], env, stdin=line)
     loaded = [l for l in r.stderr.splitlines() if l.startswith("PREFIX_CACHE")]
     if not any("tokens" in l for l in loaded):

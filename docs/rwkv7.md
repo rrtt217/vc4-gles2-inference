@@ -69,17 +69,17 @@ reason 0.4B stays on the desktop.
 cd engine
 # Xe, the pinned path: q8r chat container, fused GPU loop
 MODEL=../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
-RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
+RWKV_GPU=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
   --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 32 --greedy
 
 # the same container on the CPU layer loop — a SEPARATE pin, not comparable
 MODEL=../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
-GPU_LAYER=0 KV=q16 SEQ=512 ./engine_mm3 --chat --prompt "用一句话介绍你自己。" --gen 32
+RWKV_GPU=0 KV=q16 SEQ=512 ./engine_mm3 --chat --prompt "用一句话介绍你自己。" --gen 32
 
 # Pi Zero (runtime dir, no checkout)
 MODEL=models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
-RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
+RWKV_GPU=1 KV=q16 SEQ=512 ./bin/engine_mm3_pi --chat \
   --system "You are a helpful assistant." --prompt "用一句话介绍你自己。" --gen 32 --greedy
 ```
 
@@ -212,7 +212,7 @@ in [`checkpoint-container.md`](checkpoint-container.md) under "DeepEmbed".
 ```bash
 cd engine
 MODEL=../models/rwkv7/packed/rwkv7a-g1d-0.1b.q8r.chat.mmcf \
-RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
+RWKV_GPU=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
   --system "You are a helpful assistant." --prompt "用一句话介绍你自己。" --gen 48 --greedy
 ```
 
@@ -315,7 +315,7 @@ Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一
 cd engine
 # PPL against the pinned container; the two loops are separate pins
 MODEL=../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
-RWKV_GPU=1 GPU_LAYER=1 KV=q16 SEQ=512 ./engine_mm3 --ppl data/ppl_test.txt
+RWKV_GPU=1 KV=q16 SEQ=512 ./engine_mm3 --ppl data/ppl_test.txt
 
 # where a layer diverges: RWKV_DUMP (per layer attn/LN/w-a-g/state checksums)
 MODEL=... RWKV_DUMP=/tmp/rwkv.txt RWKV_GPU=1 ./engine_mm3 --ppl data/ppl_test.txt

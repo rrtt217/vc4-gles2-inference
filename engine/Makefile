@@ -33,7 +33,7 @@ CORE := $(SRC)/engine.cpp $(SRC)/core/common.cpp $(SRC)/core/xformat.cpp $(SRC)/
         $(SRC)/shaders/kernel_gen.cpp $(SHADERLIB) $(SRC)/shaders/dump_shaders.cpp $(SRC)/gpu/glsl_io.cpp \
         $(wildcard $(SRC)/gpu/gpu*.cpp) \
         $(SRC)/frontend/tokenizer.cpp $(SRC)/core/model.cpp $(SRC)/core/exec_plan.cpp \
-        $(SRC)/core/session.cpp $(SRC)/core/session_cpu.cpp $(SRC)/core/session_fused.cpp \
+        $(SRC)/core/session.cpp $(SRC)/core/session_fused.cpp \
         $(SRC)/core/deepembed.cpp \
         $(SRC)/core/session_prefill2d.cpp $(SRC)/core/session_rwkv.cpp $(SRC)/core/session_encdec.cpp \
         $(SRC)/core/prefix_cache.cpp $(SRC)/frontend/lineedit.cpp $(SRC)/frontend/lineedit_layout.cpp \

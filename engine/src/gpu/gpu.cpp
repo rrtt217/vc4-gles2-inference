@@ -55,14 +55,6 @@ GPU::GPU(){
                         max_target_dim_, max_tex > 0 ? max_tex : max_target_dim_, lim);
     }
 
-bool GPU::gpu_attn_enabled() const{
-        return env_flag("GPU_ATTN");
-    }
-
-bool GPU::gpu_layer_enabled() const{
-        return env_flag("GPU_LAYER");
-    }
-
 void GPU::sync(){
         note_sync();
         if (!cpu_prof()) { glFinish(); return; }

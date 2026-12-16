@@ -46,7 +46,6 @@ enum class FfnPath : uint8_t {
     ChunkedFusedGateInt4,
     ChunkedPair,
     ChunkedSerial,
-    BicrossCpu,
     BicrossFused,
     BicrossSplit,
     SplitFusedGateInt8,
@@ -80,7 +79,6 @@ enum class ExecOpKind : uint8_t {
     FfnMergedSwiglu,
     MatvecAddMerged,
     FfnSplitChunked,
-    BicrossCpuOracle,
     BicrossFfn,
     FfnDense,
 };
@@ -95,7 +93,6 @@ struct ExecCaps {
     bool ffn_fuse = true;
     bool bicross_fuse = true;
     bool conv_skip = false;
-    bool cpu_ffn = false;
     bool moe_fixed_set = false;
     int moe_fixed_id = 0;
 };

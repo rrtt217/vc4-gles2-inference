@@ -12,26 +12,24 @@ Prints, for every position and layer, the same stages `STAGE_DUMP=1` prints:
     hid  silu(gate(xbf)) * up(xbf)       (before w2)
     hidA x1 + w2 @ hid                   (the layer output)
 
-Why this exists: `diff_paths.sh` compares the engine's CPU path with its GPU
-path, so it can only say "these two disagree".  Comparing either with a float32
-forward says *which stage* left first, and on which layer — the difference
-between "the attention kernel is wrong" and "the model was loaded wrong".
+Why this exists: comparing the engine's fused GPU path with a float32 forward
+says *which stage* left first, and on which layer — the difference between
+"the attention kernel is wrong" and "the model was loaded wrong".
 
 The output is `dump_diff.awk`-compatible, so:
 
     ref_stages.py models/supra2 "hi" > /tmp/ref.txt
-    MODEL=... GPU_LAYER=0 STAGE_DUMP=1 ./engine_mm3 --prompt "hi" --gen 0   > /tmp/eng.txt
+    MODEL=... STAGE_DUMP=1 ./engine_mm3 --prompt "hi" --gen 0   > /tmp/eng.txt
     awk -f engine/scripts/dump_diff.awk /tmp/ref.txt /tmp/eng.txt
 
-Read the caveat in `diff_paths.sh` first: the engine's CPU path still runs its
-matvecs on the GPU with quantised weights, so a few LSB of difference are
-expected everywhere.  What matters is where the difference stops being a few
-LSB.
+The engine's fused path runs its matvecs on the GPU with quantised weights and
+q16 activation stores, so a few LSB of difference are expected everywhere.  What
+matters is where the difference stops being a few LSB.
 
 Two additions for the MoE (MMCF v3 / `Qwen3MoeForCausalLM`) checkpoints:
 
 * `--f32` prints the stages as raw IEEE bits — the format `STAGE_DUMP=1
-  DUMP_F32=1` produces on the engine's CPU path (`gpu.cpp` `dump_cpu_row`) —
+  DUMP_F32=1` produces on the engine's dump path (`gpu.cpp` `dump_cpu_row`) —
   instead of the q16 texel form.  1/256 is coarser than the drift this model
   shows in its early layers, so a q16 comparison cannot see it.
 * a MoE checkpoint also prints one
@@ -283,7 +281,7 @@ def main():
     if is_moe(hdr):
         # Whole-sequence stages, printed in the engine's order: position-major,
         # then layer 0..n, and inside a layer xb, att, x1, xbf, GATE, hidA —
-        # the order session_cpu.cpp / session_fused.cpp emit STAGE_DUMP, MOE_DUMP and HIDDEN_DUMP in.
+        # the order session_fused.cpp emits STAGE_DUMP, MOE_DUMP and HIDDEN_DUMP in.
         st = moe_stages(get, hdr, cfg, ids, a.layers)
         n = len(st['xb'])
         for t in range(T):

@@ -332,7 +332,7 @@ void test_moe_dynamic_fixed_and_mixed() {
     }
 }
 
-void test_bicross_fused_split_and_cpu_oracle() {
+void test_bicross_fused_and_split() {
     Model m = make_base_model(2, 64, 128);
     m.bicross_acts = 0x0201;
     m.bicross_q.assign(2, make_mat(128, 64, WeightType::INT8));
@@ -382,17 +382,6 @@ void test_bicross_fused_split_and_cpu_oracle() {
         assert_no_slot_hazard(p);
         const ExecOp* bf = find_op(p, 0, ExecOpKind::BicrossFfn);
         CHECK(bf && bf->ffn_path == FfnPath::BicrossSplit && bf->tier == ExecTier::Tier1);
-    }
-    {
-        ExecCaps caps;
-        caps.cpu_ffn = true;
-        ExecPlan p = build_exec_plan(m, caps);
-        assert_no_slot_hazard(p);
-        const ExecOp* cpu0 = find_op(p, 0, ExecOpKind::BicrossCpuOracle);
-        const ExecOp* rms1 = find_op(p, 1, ExecOpKind::RmsNorm);
-        CHECK(cpu0 && cpu0->dst_slot == Slot::HiddenIn);
-        CHECK(rms1 && rms1->in_slot == Slot::HiddenIn);
-        CHECK_LL((int)p.final_hidden, (int)Slot::HiddenIn);
     }
 }
 
@@ -560,7 +549,7 @@ int main() {
     test_t3_chunked_and_lowering();
     test_hybrid_conv_attn();
     test_moe_dynamic_fixed_and_mixed();
-    test_bicross_fused_split_and_cpu_oracle();
+    test_bicross_fused_and_split();
     test_unchunked_split_and_fused_w13();
     test_validate_catches_slot_hazard_and_format_plan();
     test_mixed_precision_plans_and_q4_fmt();

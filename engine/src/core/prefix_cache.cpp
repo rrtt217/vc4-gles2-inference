@@ -99,8 +99,8 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
         // A hybrid model's cache carries the conv history too (version 4, flag
         // bit 32); without it a reload would resume from a state that never
         // existed.  That needs the GPU conv path, which owns the state textures.
-        if (m_.hybrid && (!gpu_layer_ || gpu_.conv_state_row_bytes() == 0)) return false;
-        if (!gpu_attn_ || gpu_.kv_cache_.empty() || toks.empty() || (int)toks.size() > m_.seq) return false;
+        if (m_.hybrid && gpu_.conv_state_row_bytes() == 0) return false;
+        if (gpu_.kv_cache_.empty() || toks.empty() || (int)toks.size() > m_.seq) return false;
         ofstream f(path, ios::binary);
         if (!f) return false;
         const char magic[8] = {'M','M','K','V','1','\0','\0','\0'};
@@ -268,8 +268,8 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             toks = std::move(tmp);
             return true;
         }
-        if (m_.hybrid && (!gpu_layer_ || gpu_.conv_state_row_bytes() == 0)) return false;
-        if (!gpu_attn_ || gpu_.kv_cache_.empty()) return false;
+        if (m_.hybrid && gpu_.conv_state_row_bytes() == 0) return false;
+        if (gpu_.kv_cache_.empty()) return false;
         ifstream f(path, ios::binary);
         if (!f) return false;
         char magic[8] {};

@@ -70,7 +70,7 @@ moves; the code and `AGENTS.md` are the present state.
 ## Working on a numerics question?
 
 `AGENTS.md` has the "Debugging protocol" table that maps a question to the tool
-that answers it — `mmcf_dump.py`, `ref_forward.py`, `diff_paths.sh` /
+that answers it — `mmcf_dump.py`, `ref_forward.py`, `ref_stages.py` /
 `dump_diff.awk`, `check_att.py`, `cmp_logits.py`.
 
 ## Conventions

@@ -73,8 +73,6 @@ python3 server.py --model ../models/minimind3/minimind3.q4.mmcf --seq 768 --kv-p
 system 轮仍是服务器的策略：Chatbox 的运行时元数据会被剥掉、客户端没给时填入中性默认值，
 所以引擎收到的永远是一份具体的 messages。
 
-TinyBrainBot 还需要 `--no-gpu-layer`：它在 VC4 上的整层 GPU 路径目前不正确，
-可部署的是 CPU 路径。
 
 ## logprobs
 
@@ -482,7 +480,6 @@ prefill 可以忽略；真正的开销是模型 prefill、attention 和 KV 缓�
 - 内置工具的**执行**只限 `localtools.py` 里的五个确定性工具（`system_status`、
   `get_current_time`、`calculate_math`、`network_info`、`disk_usage`），且只在客户端
   用 `tool_choice` 点名时；一般情况仍是客户端侧的 `tool_calls` 流程。
-- worker 默认带 `GPU_LAYER=1`；要 CPU attention 路径用 `--no-gpu-layer`。
 - 这不是多租户服务器。排队靠一把 Python 锁，第二个请求等第一个。
 - **同一时刻只能有一个 GPU 客户端。** worker 把模型和 KV 缓存放在 CMA 里；再起一个
   `engine_mm3`（基准测试、另一个服务器）会把它挤死并杀掉 worker。跑基准前先停服务器。

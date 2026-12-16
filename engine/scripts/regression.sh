@@ -207,11 +207,11 @@ fi
 answer_to() {
     dst="$1" model="$2" prompt="$3" gen="$4" system="$5"
     if [ -n "$system" ]; then
-        MODEL="$model" GPU_LAYER=1 KV_PACK=16 \
+        MODEL="$model" KV_PACK=16 \
             "$BIN" --chat --system "$system" \
             --prompt "$prompt" --gen "$gen" --greedy > "$dst" 2>&1
     else
-        MODEL="$model" GPU_LAYER=1 KV_PACK=16 \
+        MODEL="$model" KV_PACK=16 \
             "$BIN" --chat \
             --prompt "$prompt" --gen "$gen" --greedy > "$dst" 2>&1
     fi
@@ -250,7 +250,7 @@ rwkv_text() {
 # rather than grepped out of a pipeline: a pipeline here also hid the engine's
 # own failure (a broken binary simply did not match the string).
 probe=$(mktemp "${TMPDIR:-/tmp}/regression.XXXXXX") || exit 1
-MODEL="$Q8" GPU_LAYER=1 KV_PACK=16 "$BIN" --prompt x --gen 1 >/dev/null 2>"$probe" || true
+MODEL="$Q8" KV_PACK=16 "$BIN" --prompt x --gen 1 >/dev/null 2>"$probe" || true
 if grep -q "software rasteriser" "$probe"; then
     rm -f "$probe"
     echo "FAIL  the renderer is a software rasteriser (no /dev/dri?); pins and PPL" >&2
@@ -407,7 +407,7 @@ if [ -n "$MOE" ]; then
     # q16 gate read-back stripped (the route itself is machine independent in
     # principle, but a driver's rounding can move a tie, so pin per machine):
     #
-    #   MODEL=$MOE GPU_LAYER=1 KV_PACK=16 MOE_DUMP=1 \
+    #   MODEL=$MOE KV_PACK=16 MOE_DUMP=1 \
     #     $BIN --chat --system "$SYS" --prompt "$PROMPT" --gen 8 --greedy \
     #     2>&1 | sed -n 's/^MOE //p' | sed 's/ gate=.*//' > moe_routes.txt
     #
@@ -421,7 +421,7 @@ if [ -n "$MOE" ]; then
             exit 1
         }
         routes_out=$(mktemp "${TMPDIR:-/tmp}/moe_routes.XXXXXX") || exit 1
-        MODEL="$MOE" GPU_LAYER=1 KV_PACK=16 MOE_DUMP=1 "$BIN" --chat --system "$SYS" \
+        MODEL="$MOE" KV_PACK=16 MOE_DUMP=1 "$BIN" --chat --system "$SYS" \
             --prompt "$PROMPT" --gen 8 --greedy > "$routes_out" 2>&1 || {
             echo "moe routes FAIL: the route dump exited nonzero" >&2
             sed 's/^/  /' "$routes_out" >&2
@@ -510,7 +510,7 @@ fi
 # comparison below then reported as a very confusing ValueError.
 ppl() {
     f=$(mktemp "${TMPDIR:-/tmp}/regression.XXXXXX") || return 1
-    MODEL="$1" GPU_LAYER=1 KV_PACK=16 SEQ="$2" \
+    MODEL="$1" KV_PACK=16 SEQ="$2" \
         "$BIN" --ppl "$CORPUS" > "$f" 2>&1
     rc=$?
     if [ "$rc" -ne 0 ]; then

@@ -33,7 +33,6 @@ int Session::prefill_2d_size() const {
 }
 
 bool Session::prefill_2d_ok() const {
-        if (!gpu_layer_ || !gpu_attn_) return false;
         if (prefill_2d_size() < 2) return false;
         if (m_.is_rwkv() || m_.is_encdec())
                 return false;
@@ -41,7 +40,7 @@ bool Session::prefill_2d_ok() const {
         // (`ok_ffn` below checks the per-matrix width/format rules).
         // Serial-only diagnostic hooks and overrides: 2D prefill omits these
         // probes (`MOE_DUMP` is implemented in `ffn_moe_2d`).
-        if (getenv("CPU_FFN") || getenv("STAGE_DUMP") || getenv("HIDDEN_DUMP") ||
+        if (getenv("STAGE_DUMP") || getenv("HIDDEN_DUMP") ||
             getenv("QKV_DUMP") || getenv("ATT_DUMP") || getenv("FFN_DUMP") ||
             getenv("PASS_DUP") || getenv("MATVEC_DUP") || getenv("ATTN_DUP") ||
             env_flag("DUP_PROFILE"))
@@ -384,7 +383,7 @@ void Session::precompile_programs(bool need_decode) {
 #endif
                 return;
         }
-        if (!gpu_layer_ || m_.is_encdec() || !precompile_wanted()) return;
+        if (m_.is_encdec() || !precompile_wanted()) return;
         const auto t0 = Clock::now();
         const size_t n0 = gpu_.program_count();
         ProgressScope prog("shaders", "prg");
@@ -536,7 +535,6 @@ void Session::precompile_programs(bool need_decode) {
                                                         break;
                                                     case FfnPath::None:
                                                     case FfnPath::Merged:
-                                                    case FfnPath::BicrossCpu:
                                                     case FfnPath::BicrossFused:
                                                     case FfnPath::BicrossSplit:
                                                     case FfnPath::SplitFusedGateInt8:
@@ -583,14 +581,12 @@ void Session::precompile_programs(bool need_decode) {
                                             case FfnPath::ChunkedFusedGateInt4:
                                             case FfnPath::ChunkedPair:
                                             case FfnPath::ChunkedSerial:
-                                            case FfnPath::BicrossCpu:
                                             case FfnPath::BicrossFused:
                                             case FfnPath::BicrossSplit:
                                                 break;
                                         }
                                 });
                                 break;
-                            case ExecOpKind::BicrossCpuOracle:
                             case ExecOpKind::BicrossFfn:
                                 for_expert_or_dense([&](int e) {
                                         const FfnMats f = ffn_mats(m_, op.layer, e);
@@ -641,4 +637,3 @@ vector<float> Session::step_group(const vector<int>& toks, int pos0, bool want_l
             lg = step(toks[b], pos0 + b, want_logits && b + 1 == n);
         return lg;
 }
-

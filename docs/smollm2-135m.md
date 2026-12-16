@@ -193,8 +193,8 @@ MiniMind3 shows (0.36%).
 
 ## Known gaps
 
-- **The CPU layer loop degenerates** (`GPU_LAYER=0`) with `ACT_CPU=q16` and with
-  `ACT_CPU=f32` alike.  That is the supra2 defect, not the format axes.
+- **The CPU layer loop** that degenerated with `ACT_CPU=q16|f32` is retired
+  (2026-12-16); the fused GPU layer loop is the only path.
 - **The Pi/Xe divergence above** — no cause yet; the format axes are excluded.
 - **No `--ppl` pin for this model** anywhere.  The house gate does not cover it,
   because its PPL is only comparable against itself and each machine needs its

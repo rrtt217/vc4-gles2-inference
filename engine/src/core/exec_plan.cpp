@@ -234,7 +234,6 @@ const char* ffn_path_name(FfnPath p) {
         case FfnPath::ChunkedFusedGateInt4: return "chunked_fused_i4";
         case FfnPath::ChunkedPair: return "chunked_pair";
         case FfnPath::ChunkedSerial: return "chunked_serial";
-        case FfnPath::BicrossCpu: return "bicross_cpu";
         case FfnPath::BicrossFused: return "bicross_fused";
         case FfnPath::BicrossSplit: return "bicross_split";
         case FfnPath::SplitFusedGateInt8: return "split_fused_i8";
@@ -262,7 +261,6 @@ ExecTier ffn_path_tier(FfnPath p) {
             return ExecTier::Tier2;
         case FfnPath::None:
         case FfnPath::ChunkedSerial:
-        case FfnPath::BicrossCpu:
         case FfnPath::BicrossSplit:
         case FfnPath::SplitSerial:
         case FfnPath::FusedW13Serial:
@@ -301,7 +299,6 @@ const char* exec_op_name(ExecOpKind k) {
         case ExecOpKind::FfnMergedSwiglu: return "FfnMergedSwiglu";
         case ExecOpKind::MatvecAddMerged: return "MatvecAddMerged";
         case ExecOpKind::FfnSplitChunked: return "FfnSplitChunked";
-        case ExecOpKind::BicrossCpuOracle: return "BicrossCpuOracle";
         case ExecOpKind::BicrossFfn: return "BicrossFfn";
         case ExecOpKind::FfnDense: return "FfnDense";
     }
@@ -319,7 +316,6 @@ ExecCaps exec_caps_from_env(XFormat act, XFormat res, XFormat ffn, XFormat proj)
     c.ffn_fuse = !env_zero("FFN_FUSE");
     c.bicross_fuse = !env_zero("BICROSS_FUSE");
     c.conv_skip = getenv("CONV_SKIP") != nullptr;
-    c.cpu_ffn = getenv("CPU_FFN") != nullptr;
     const char* mf = getenv("MOE_FIXED");
     if (mf) {
         c.moe_fixed_set = true;
@@ -616,63 +612,50 @@ ExecPlan build_exec_plan(const Model& m, const ExecCaps& caps, const PlanDiag& d
                 cur_h = d2;
             }
         } else if (m.is_bicross()) {
-            if (caps.cpu_ffn) {
+            if ((size_t)l >= m.bicross_q.size() || (size_t)l >= m.bicross_gate.size() ||
+                !all_views(ffn_views, [](const LayerFfnView& v) { return v.w1 && v.w2; })) {
+                fail_plan(plan, "missing BiCross matrices at layer " + std::to_string(l));
+                return plan;
+            }
+            const bool proj_ok = caps.proj_fmt == XFormat::I24_1 || caps.proj_fmt == XFormat::F32;
+            const bool fused = caps.bicross_fuse &&
+                               proj_ok &&
+                               caps.act_fmt == XFormat::I16_2 &&
+                               caps.ffn_fmt == XFormat::I16_2 &&
+                               all_views(ffn_views, [](const LayerFfnView& v) {
+                                   return v.w1->type == WeightType::INT8 ||
+                                          v.w1->type == WeightType::INT4 ||
+                                          v.w1->type == WeightType::INT16;
+                               });
+            const FfnPath path = fused ? FfnPath::BicrossFused : FfnPath::BicrossSplit;
+            {
                 ExecOp op;
-                op.kind = ExecOpKind::BicrossCpuOracle;
+                op.kind = ExecOpKind::BicrossFfn;
                 op.layer = l;
                 op.in_slot = Slot::Xbf;
-                op.dst_slot = Slot::HiddenIn;
-                op.ffn_path = FfnPath::BicrossCpu;
-                op.tier = ExecTier::Tier1;
+                op.dst_slot = Slot::BicM;
+                op.ffn_path = path;
+                op.tier = ffn_path_tier(path);
                 op.width = width;
+                op.hs = hs;
+                op.mark_after = true;
                 plan.ops.push_back(op);
-                cur_h = Slot::HiddenIn;
-            } else {
-                if ((size_t)l >= m.bicross_q.size() || (size_t)l >= m.bicross_gate.size() ||
-                    !all_views(ffn_views, [](const LayerFfnView& v) { return v.w1 && v.w2; })) {
-                    fail_plan(plan, "missing BiCross matrices at layer " + std::to_string(l));
-                    return plan;
-                }
-                const bool proj_ok = caps.proj_fmt == XFormat::I24_1 || caps.proj_fmt == XFormat::F32;
-                const bool fused = caps.bicross_fuse &&
-                                   proj_ok &&
-                                   caps.act_fmt == XFormat::I16_2 &&
-                                   caps.ffn_fmt == XFormat::I16_2 &&
-                                   all_views(ffn_views, [](const LayerFfnView& v) {
-                                       return v.w1->type == WeightType::INT8 ||
-                                              v.w1->type == WeightType::INT4 ||
-                                              v.w1->type == WeightType::INT16;
-                                   });
-                const FfnPath path = fused ? FfnPath::BicrossFused : FfnPath::BicrossSplit;
-                {
-                    ExecOp op;
-                    op.kind = ExecOpKind::BicrossFfn;
-                    op.layer = l;
-                    op.in_slot = Slot::Xbf;
-                    op.dst_slot = Slot::BicM;
-                    op.ffn_path = path;
-                    op.tier = ffn_path_tier(path);
-                    op.width = width;
-                    op.hs = hs;
-                    op.mark_after = true;
-                    plan.ops.push_back(op);
-                }
-                {
-                    Slot dst = next_hidden(cur_h);
-                    ExecOp op;
-                    op.kind = ExecOpKind::MatvecAdd;
-                    op.layer = l;
-                    op.in_slot = Slot::BicM;
-                    op.res_slot = cur_h;
-                    op.dst_slot = dst;
-                    op.in_fmt = caps.ffn_fmt;
-                    op.mat_role = MatRole::W2;
-                    op.tier = ExecTier::Tier1;
-                    op.mark_after = true;
-                    op.dump_hidden_after = true;
-                    plan.ops.push_back(op);
-                    cur_h = dst;
-                }
+            }
+            {
+                Slot dst = next_hidden(cur_h);
+                ExecOp op;
+                op.kind = ExecOpKind::MatvecAdd;
+                op.layer = l;
+                op.in_slot = Slot::BicM;
+                op.res_slot = cur_h;
+                op.dst_slot = dst;
+                op.in_fmt = caps.ffn_fmt;
+                op.mat_role = MatRole::W2;
+                op.tier = ExecTier::Tier1;
+                op.mark_after = true;
+                op.dump_hidden_after = true;
+                plan.ops.push_back(op);
+                cur_h = dst;
             }
         } else if (all_views(ffn_views, [](const LayerFfnView& v) {
                        return v.w1 != nullptr && v.w1->rows > 0;

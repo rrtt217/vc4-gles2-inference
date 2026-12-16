@@ -67,7 +67,7 @@ AX_KV="q16 bf16"
 : "${EXTRA:=}"
 run() {   # run VAR=VAL... -> the assistant line, or a marker that says why
     local raw line why
-    raw=$(timeout 180 env GPU_LAYER=1 $EXTRA "$@" "$ENGINE" --model "$MODEL" --chat \
+    raw=$(timeout 180 env $EXTRA "$@" "$ENGINE" --model "$MODEL" --chat \
             --prompt "你好，你是谁？" --gen 24 --greedy 2>&1)
     line=$(printf '%s\n' "$raw" | grep -a "^Assistant" | sed 's/\[stopped.*//' | head -1)
     if [ -n "$line" ]; then printf '%s' "$line"; return; fi

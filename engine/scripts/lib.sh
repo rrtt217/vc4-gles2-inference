@@ -3,7 +3,7 @@
 #
 # Five scripts -- bench.sh, bench_ab.sh, bench_plain_ab.sh, longctx.sh,
 # verify_packing.sh -- each worked out the tree root, the default model, the
-# GPU_LAYER/KV_PACK/TIMING environment, the load-average guard, the "last TIMING
+# KV_PACK/TIMING environment, the load-average guard, the "last TIMING
 # line" parse and a min/median summary.  They agree today; they are also six facts
 # in five copies, which is the shape that drifts silently (the dtype table had
 # already drifted when its check was written).
@@ -38,14 +38,13 @@ if [ ! -d ../models/minimind3 ] && [ -d models/minimind3 ]; then
 fi
 
 # --- the environment a measurement needs -------------------------------
-# GPU_LAYER=1 and TIMING=1 are the protocol every number in docs/benchmarks.md
-# was measured under; KV_PACK=16 is the default the gate pins.
+# TIMING=1 is the protocol every number in docs/benchmarks.md was measured
+# under; KV_PACK=16 is the default the gate pins.
 require_bin() {
     [ -x "$1" ] || { echo "missing engine binary: $1" >&2; exit 2; }
 }
 
 measure_env() {
-    export GPU_LAYER="${GPU_LAYER:-1}"
     export TIMING="${TIMING:-1}"
     export KV_PACK="${KV_PACK:-16}"
 }

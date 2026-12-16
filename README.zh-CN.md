@@ -72,7 +72,7 @@ cd engine
 make engine_mm3
 
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -90,7 +90,7 @@ make -B armv6
 ```bash
 cd engine
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -105,7 +105,7 @@ python3 engine/tools/mmcf_pack.py --in models/minimind3 --quant q4 --seq 256 \
 
 cd engine
 MODEL=../models/minimind3/minimind3.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -154,7 +154,7 @@ python3 server/server.py --seq 768 --kv-pack 16 --prefix-cache pfx_tools_pi768.k
 | stories15M q8 | 24 MB | ~116 ms/token | TinyStories 补全，连贯 |
 
 Pi 一列是每个模型最新的一次测量：2026-11-13 在 HEAD `71cb1e0` 上的那轮测试
-（`GPU_LAYER=1 KV=q16`、greedy、`--gen 16`，先丢弃一次预热、再 3 次计时取中位数），
+（`KV=q16`、greedy、`--gen 16`，先丢弃一次预热、再 3 次计时取中位数），
 加上之后单独重测的行（LFM2.5 2026-11-16、MiniMind3 q8 2026-12-02、MiniMind3 q4 2026-12-03）。只含 decode。
 标"板上没有"的行沿用 [benchmarks.md](docs/benchmarks.md) 里带日期的最后数据；
 矩阵由它拥有——本表没有列的容器（MoE、RWKV-7、BitCPM、SmolLM2、MiniYuanYuan、OPUS-MT）、协议、prefill

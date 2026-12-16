@@ -62,20 +62,6 @@ inline int pick_expert(const vector<float>& gate){
     return best;
 }
 
-// ACT_CPU=f32 (was ACT_F32=1) keeps the CPU layer loop's activations in f32
-// instead of storing them on the q16 grid.  The grid is 1/256, which is fine for a residual of
-// order 1 and fatal for one of order 0.01: LFM2.5's embedding row peaks at
-// 0.05, so quantising it left 2-3 significant bits per component and the whole
-// model drifted (probe: xb 8.8% off after the first norm).  The GPU path is
-// unaffected -- its textures are q16 by construction.
-inline bool act_f32() {
-    static const bool on = [] {
-        const char* v = sw_enum("ACT_CPU");
-        return v && !strcmp(v, "f32");
-    }();
-    return on;
-}
-
 // One texture row as floats in format f (defined in session.cpp, next to read_hidden()).
 vector<float> decode_act_row(const vector<uint8_t>& b, int texels, XFormat f);
 

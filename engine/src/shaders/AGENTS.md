@@ -28,5 +28,5 @@ When inspecting or testing GLSL without rebuilding:
 ## Environment switch registry
 
 - [`switches.cpp`](../core/switches.cpp) is the single inventory (canonical name, legacy aliases, type, closed value set, status, axis). Do not call `getenv` twice in one expression; use `env_*` (`common.h`) or `sw_*` helpers.
-- New code and docs use canonical axis spellings (`ACT=i16|i8|f32`, `KV=i24|q8|q16|bf16|f32`, `RES=i16|i16_1|i24|bf16|f32`, `FFN_HID=i16|i8|bf16|f32`, `ACT_CPU=q16|f32`).
+- New code and docs use canonical axis spellings (`ACT=i16|i8|f32`, `KV=i24|q8|q16|bf16|f32`, `RES=i16|i16_1|i24|bf16|f32`, `FFN_HID=i16|i8|bf16|f32`).
 - After editing [`switches.cpp`](../core/switches.cpp), regenerate [`docs/test-hooks.md`](../../../docs/test-hooks.md) with `python3 engine/gate/gen_test_hooks.py --write` and verify with `./engine_mm3 --dump-switches` and `sh engine/gate/docs_check.sh`.

@@ -85,7 +85,7 @@ cd engine
 make engine_mm3
 
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -103,7 +103,7 @@ Run:
 ```bash
 cd engine
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -118,7 +118,7 @@ python3 engine/tools/mmcf_pack.py --in models/minimind3 --quant q4 --seq 256 \
 
 cd engine
 MODEL=../models/minimind3/minimind3.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -171,7 +171,7 @@ selected re-pack sources remain in `models/` (e.g. `minimind3/model.safetensors`
 | stories15M q8 | 24 MB | ~116 ms/token | TinyStories completion; coherent |
 
 The Pi column is the latest measured row per model: the 2026-11-13 campaign on
-HEAD `71cb1e0` (`GPU_LAYER=1 KV=q16`, greedy, `--gen 16`, a discarded warm-up
+HEAD `71cb1e0` (`KV=q16`, greedy, `--gen 16`, a discarded warm-up
 plus three timed runs, median), plus the rows re-measured since (LFM2.5 on
 2026-11-16, MiniMind3 q8 on 2026-12-02, MiniMind3 q4 on 2026-12-03).  Decode
 only.  Rows marked "not on the board" keep their last number in

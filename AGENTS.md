@@ -58,7 +58,7 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 | Does container metadata match expectations? | `python3 engine/tools/mmcf_dump.py <file> --check` |
 | Is weight conversion / logits faithful? | `mmcf_pack.py --verify`, `LOGITS_OUT=` + `engine/scripts/cmp_logits.py` |
 | Is the HF/pth/encdec source model sane? | `uv run engine/tools/ref_forward.py` / `ref_forward_pth.py` / `ref_encdec.py` |
-| Which stage diverges CPU vs GPU? | `engine/scripts/diff_paths.sh` + `engine/scripts/dump_diff.awk` (lead, not defect) |
+| Which stage diverges from the fp32 reference? | `engine/tools/ref_stages.py` + `engine/scripts/dump_diff.awk` (lead, not defect) |
 | Is a tensor saturating / clamping? | `STAGE_DUMP=1` + `engine/scripts/dump_stats.py` |
 | Is attention self-consistent? | `ATT_DUMP=<pos>` + `python3 engine/scripts/check_att.py` |
 | Which pass costs time/draws? | `ATTN_DUP`, `PASS_DUP`, `DRAWCOUNT`, `LAYER_PROFILE` |
@@ -70,7 +70,7 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 
 | Model | Critical constraint | Reference |
 |---|---|---|
-| LFM2.5-230M | Hybrid conv+attn (`key 14`, `0x17`–`0x19`, fused `GPU_LAYER=1`); i16 fused broken | [`docs/lfm2.5-230m.md`](docs/lfm2.5-230m.md) |
+| LFM2.5-230M | Hybrid conv+attn (`key 14`, `0x17`–`0x19`, fused GPU layer loop); i16 fused broken | [`docs/lfm2.5-230m.md`](docs/lfm2.5-230m.md) |
 | SmolLM2-135M | `--res q24`, `RMS_STORE=f32` required (`sum(x^2)` saturates 24-bit rms); Pi-vs-Xe divergence open | [`docs/smollm2-135m.md`](docs/smollm2-135m.md) |
 | BitCPM-CANN-0.5B | Ternary T3 (`--quant t3`), rope table (`key 18`), space-prefix (`key 10` byte 2), `k=1/scale_emb`, `RMS_STORE=f32` | [`docs/bitcpm.md`](docs/bitcpm.md) |
 | MiniYuanYuan | BiCrossGate FFN (`key 23`, `0x3D`/`0x3E`), flat tok (`--tok-greedy`); Pi q8 needs `QKV_PAIR=0` (`BICROSS_FUSE=0` restores 2-pass) | [`docs/miniyuanyuan.md`](docs/miniyuanyuan.md) |

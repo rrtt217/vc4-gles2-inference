@@ -12,9 +12,8 @@ responsibility, not by line count:
 | `src/core/model.h/.cpp` | model metadata, the MMCF reader, q4/q8/i16 conversion, FFN split |
 | `src/core/exec_plan.h/.cpp` | GL-free static execution plan for `Session::forward_gpu_hidden()`: Tier 1/2 FFN lowering, strict residual ping-pong slot allocation, hazard validation, and `PLAN_DUMP` |
 | `src/core/session.h/.cpp` | construction (format axes, RoPE tables, `ExecPlan` build), embedding, `step*` dispatch, residual read-back helpers |
-| `src/core/session_internal.h` | helpers shared by the `session*.cpp` units (`ffn_mats`, `pick_expert`, `act_f32`, `decode_act_row`, `StepProf`); not API |
-| `src/core/session_cpu.cpp` | CPU reference layer loop and ops, `KV8_SIM` |
-| `src/core/session_fused.cpp` | `forward_gpu_hidden()` `ExecPlan` executor, FFN hidden / BiCross GPU dispatch |
+| `src/core/session_internal.h` | helpers shared by the `session*.cpp` units (`ffn_mats`, `pick_expert`, `decode_act_row`, `StepProf`); not API |
+| `src/core/session_fused.cpp` | `forward_gpu_hidden()` `ExecPlan` executor and BiCrossGate GPU dispatch |
 | `src/core/session_prefill2d.cpp` | `PREFILL_2D` batched prefill, MoE 2D routing, program precompile |
 | `src/core/session_rwkv.cpp` | RWKV-7 CPU, batched-prefill, and fused GPU loops |
 | `src/core/session_encdec.cpp` | v5 encoder-decoder encode and decode step |
@@ -29,7 +28,7 @@ responsibility, not by line count:
 | `src/shaders/kernel_gen.h/.cpp` | declarative kernel generator for tile matvec layouts (`kg_matvec_*`) |
 | `src/shaders/dump_shaders.h/.cpp` | the `--dump-shaders` matrix: every builder's emitted GLSL, digested |
 | `src/gpu/glsl_io.h/.cpp` | runtime GLSL text: `GLSL_DUMP` seeds `<dir>/<key>.glsl`, `GLSL_OVERRIDE` compiles a named program's file (the kernel experiment without a rebuild) |
-| `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`gpu_attn_enabled`, `gpu_layer_enabled`, `rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes |
+| `src/gpu/gpu.cpp` | the GL object's own state: the constructor (which reads the three target limits), the capability queries (`rms_fused`, `needs_finish`, `att_cfg`) and the qkv probes |
 | `src/gpu/gpu_gl.cpp` | EGL/GLES2: `init_egl` (surfaceless context; `EGL_PLATFORM_DEVICE=1` takes the `EGL_PLATFORM_DEVICE_EXT`/`EGL_NV_device_cuda` device display via `eglQueryDevicesEXT`; the MESA version overrides for the q4 kernels), `init_gl`, the bind cache accessors and the read-backs |
 | `src/gpu/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
 | `src/gpu/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
@@ -216,5 +215,6 @@ first: it is seconds, it needs no GPU, and it says whether the emitted text move
 at all.  PPL can hide a one-texel change; a digest cannot.
 
 A same-path A/B (one flag, one kernel) is what decides a numerics question; a
-CPU-vs-GPU stage delta from `diff_paths.sh` names a lead, not a defect, because
-the CPU path is f32 that round-trips q16 only at the dump.
+per-stage delta between `engine/tools/ref_stages.py` and an engine `STAGE_DUMP`
+(via `engine/scripts/dump_diff.awk`) names a lead, not a defect, because the
+fp32 reference does not reproduce the engine's quantised GPU matvecs.

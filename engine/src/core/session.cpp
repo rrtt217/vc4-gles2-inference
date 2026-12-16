@@ -46,23 +46,21 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // outlives the session: start from the defaults so a previous model's
         // choices (ACT8, RES_PACK) cannot leak into this one.
         gpu_.reset_format_plan();
-        gpu_layer_ = gpu_.gpu_layer_enabled();
-        gpu_attn_ = gpu_layer_ || gpu_.gpu_attn_enabled();
+        if (env_zero("GPU_LAYER")) {
+                cerr << "GPU_LAYER=0 is retired: the fused GPU layer loop is the "
+                        "only layer loop; unset GPU_LAYER or set GPU_LAYER=1\n";
+                exit(2);
+        }
         // RWKV-7 has no attention block, no FFN gate pair and no KV cache, so
         // none of the fused path's state applies: its layer loop is matvec +
         // host elementwise (docs/rwkv7.md), and everything
         // below -- the conv history, the KV caches, the rope tables, the
         // rmsnorm weight textures, init_attention() -- would be state nothing
-        // reads.  GPU_LAYER=1 is honoured by ignoring it: forward_gpu_hidden()
-        // runs a transformer block.
+        // reads.  RWKV-7 runs its own loop in both cases.
         if (m_.is_rwkv()) {
-                // gpu_attn_ = false and kv_cache_ empty also decide the disk
-                // prefix cache: prefix_cache.cpp refuses to save or load when
-                // either is unset, which is the answer the plan's O30 wants for
-                // P2 -- the state is a WKV snapshot (version 5), and that is a
-                // P6 item, not a cache with a stale shape in it.
-                gpu_layer_ = false;
-                gpu_attn_ = false;
+                // RWKV-7 keeps its recurrence in rwkv_state_ (the disk prefix
+                // cache stores a WKV snapshot, version 6), never in the KV
+                // textures, so init_attention() and the rope tables are skipped.
                 // The recurrence and both token-shift vectors: zero here, and
                 // again through reset() (the REPL's /model reconstructs the
                 // session, which is what drops a previous model's state).
@@ -116,27 +114,16 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // bug in matvec_q8's I16_2 branch) and the i16 residual format was
         // decided from an empty wo.  No fallback is needed.
         if (m_.hybrid) {
-            if (gpu_layer_) {
-                gpu_.init_conv(m_.layers, m_.dim);
-                for (int l = 0; l < m_.layers; ++l)
-                    if (m_.is_conv(l))
-                        gpu_.set_conv_kernel(l, m_.conv_w[l].data(), m_.dim, m_.conv_k);
-            } else {
-                conv_state_.assign(m_.layers, vector<float>());
-                for (int l = 0; l < m_.layers; ++l)
-                    if (m_.is_conv(l))
-                        conv_state_[l].assign((size_t)(m_.conv_k - 1) * m_.dim, 0.0f);
-            }
+            gpu_.init_conv(m_.layers, m_.dim);
+            for (int l = 0; l < m_.layers; ++l)
+                if (m_.is_conv(l))
+                    gpu_.set_conv_kernel(l, m_.conv_w[l].data(), m_.dim, m_.conv_k);
         }
         // RWKV-7 keeps no KV cache and no RoPE: its cross-token state is the
         // fixed-size WKV matrix plus two shift vectors (RwkvState).  Allocating
         // seq*kv_dim KV rows and a seq*half RoPE table for it would waste RAM
         // (and startup time) for buffers no RWKV kernel ever reads.
         if (!m_.is_rwkv()) {
-            if (!gpu_attn_) {
-                kv_cache_k_.resize(m_.layers, vector<float>((size_t)m_.seq * m_.kv_dim, 0));
-                kv_cache_v_.resize(m_.layers, vector<float>((size_t)m_.seq * m_.kv_dim, 0));
-            }
             const int half = m_.head_dim / 2;
             rope_cos_.resize((size_t)m_.seq * half);
             rope_sin_.resize((size_t)m_.seq * half);
@@ -176,200 +163,197 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         }
         if (env_zero("QKV_PAIR")) qkv_pair = false;
         if (!qkv_pair) qkv_triple = false;
-        if (gpu_layer_) {
-            // A stream's format is checked against the weight-format table, not
-            // a hand-written "model family" list: `act_mask` owns which kernels
-            // can read which XFormat, and a value it refuses stops the run with
-            // the matrix's name.  The old rule ("qkv/wo/w2 all q8") also gated
-            // FFN_HID on matrices that read a different stream, and it had no
-            // record for the families it happened to allow or refuse.
-            const auto refuse = [&](XFormat f, const char* stream, const char* label,
-                                    const Mat& m) {
-                if (m.rows <= 0 || wf_accepts(m.type, f)) return;
-                cerr << stream << ": " << label << " is " << wf(m.type).name
-                     << ", which cannot read " << x_format_name(f) << "\n";
-                exit(2);
-            };
-            const auto refusev = [&](XFormat f, const char* stream, const char* label,
-                                     const vector<Mat>& v) {
-                for (const Mat& m : v) refuse(f, stream, label, m);
-            };
-            XFormat act_want = XFormat::I16_2;
-            if (const char* a = sw_enum("ACT")) {
-                if (!strcmp(a, "f32")) act_want = XFormat::F32;
-                else if (!strcmp(a, "bf16")) act_want = XFormat::BF16;
-                else if (!strcmp(a, "i8")) act_want = XFormat::I8_4;
+        // A stream's format is checked against the weight-format table, not
+        // a hand-written "model family" list: `act_mask` owns which kernels
+        // can read which XFormat, and a value it refuses stops the run with
+        // the matrix's name.  The old rule ("qkv/wo/w2 all q8") also gated
+        // FFN_HID on matrices that read a different stream, and it had no
+        // record for the families it happened to allow or refuse.
+        const auto refuse = [&](XFormat f, const char* stream, const char* label,
+                                const Mat& m) {
+            if (m.rows <= 0 || wf_accepts(m.type, f)) return;
+            cerr << stream << ": " << label << " is " << wf(m.type).name
+                 << ", which cannot read " << x_format_name(f) << "\n";
+            exit(2);
+        };
+        const auto refusev = [&](XFormat f, const char* stream, const char* label,
+                                 const vector<Mat>& v) {
+            for (const Mat& m : v) refuse(f, stream, label, m);
+        };
+        XFormat act_want = XFormat::I16_2;
+        if (const char* a = sw_enum("ACT")) {
+            if (!strcmp(a, "f32")) act_want = XFormat::F32;
+            else if (!strcmp(a, "bf16")) act_want = XFormat::BF16;
+            else if (!strcmp(a, "i8")) act_want = XFormat::I8_4;
+        }
+        // Every matrix the ACT stream feeds.  w2 is here only for v5: its
+        // post-norm FFN writes swish(fc1) in ACT and reads it back in ACT;
+        // a dense w2 reads FFN_HID, the other axis.
+        refusev(act_want, "ACT", "qkv", m_.qkv);
+        refusev(act_want, "ACT", "wo", m_.wo);
+        refusev(act_want, "ACT", "w13", m_.w13);
+        refusev(act_want, "ACT", "w1", m_.w1);
+        refusev(act_want, "ACT", "w3", m_.w3);
+        refusev(act_want, "ACT", "w1a", m_.w1a);
+        refusev(act_want, "ACT", "w1b", m_.w1b);
+        refusev(act_want, "ACT", "w3a", m_.w3a);
+        refusev(act_want, "ACT", "w3b", m_.w3b);
+        refusev(act_want, "ACT", "router", m_.router);
+        refusev(act_want, "ACT", "logits_tiles", m_.logits_tiles);
+        refusev(act_want, "ACT", "conv_in", m_.conv_in);
+        refusev(act_want, "ACT", "conv_in_b", m_.conv_in_b);
+        refusev(act_want, "ACT", "conv_in_c", m_.conv_in_c);
+        refusev(act_want, "ACT", "conv_in_x", m_.conv_in_x);
+        refusev(act_want, "ACT", "conv_out", m_.conv_out);
+        refusev(act_want, "ACT", "u_enc_qkv", m_.u_enc_qkv);
+        refusev(act_want, "ACT", "u_enc_wo", m_.u_enc_wo);
+        refusev(act_want, "ACT", "u_enc_w1", m_.u_enc_w1);
+        refusev(act_want, "ACT", "u_enc_w2", m_.u_enc_w2);
+        refusev(act_want, "ACT", "u_cross_q", m_.u_cross_q);
+        refusev(act_want, "ACT", "u_cross_k", m_.u_cross_k);
+        refusev(act_want, "ACT", "u_cross_v", m_.u_cross_v);
+        refusev(act_want, "ACT", "u_cross_o", m_.u_cross_o);
+        if (m_.is_encdec()) {
+            refusev(act_want, "ACT", "w2", m_.w2);
+            refusev(act_want, "ACT", "w2a", m_.w2a);
+            refusev(act_want, "ACT", "w2b", m_.w2b);
+        }
+        for (const auto& layer : m_.moe)
+            for (const auto& e : layer) {
+                refuse(act_want, "ACT", "moe.w1", e.w1);
+                refuse(act_want, "ACT", "moe.w3", e.w3);
+                refuse(act_want, "ACT", "moe.w1a", e.w1a);
+                refuse(act_want, "ACT", "moe.w1b", e.w1b);
+                refuse(act_want, "ACT", "moe.w3a", e.w3a);
+                refuse(act_want, "ACT", "moe.w3b", e.w3b);
             }
-            // Every matrix the ACT stream feeds.  w2 is here only for v5: its
-            // post-norm FFN writes swish(fc1) in ACT and reads it back in ACT;
-            // a dense w2 reads FFN_HID, the other axis.
-            refusev(act_want, "ACT", "qkv", m_.qkv);
-            refusev(act_want, "ACT", "wo", m_.wo);
-            refusev(act_want, "ACT", "w13", m_.w13);
-            refusev(act_want, "ACT", "w1", m_.w1);
-            refusev(act_want, "ACT", "w3", m_.w3);
-            refusev(act_want, "ACT", "w1a", m_.w1a);
-            refusev(act_want, "ACT", "w1b", m_.w1b);
-            refusev(act_want, "ACT", "w3a", m_.w3a);
-            refusev(act_want, "ACT", "w3b", m_.w3b);
-            refusev(act_want, "ACT", "router", m_.router);
-            refusev(act_want, "ACT", "logits_tiles", m_.logits_tiles);
-            refusev(act_want, "ACT", "conv_in", m_.conv_in);
-            refusev(act_want, "ACT", "conv_in_b", m_.conv_in_b);
-            refusev(act_want, "ACT", "conv_in_c", m_.conv_in_c);
-            refusev(act_want, "ACT", "conv_in_x", m_.conv_in_x);
-            refusev(act_want, "ACT", "conv_out", m_.conv_out);
-            refusev(act_want, "ACT", "u_enc_qkv", m_.u_enc_qkv);
-            refusev(act_want, "ACT", "u_enc_wo", m_.u_enc_wo);
-            refusev(act_want, "ACT", "u_enc_w1", m_.u_enc_w1);
-            refusev(act_want, "ACT", "u_enc_w2", m_.u_enc_w2);
-            refusev(act_want, "ACT", "u_cross_q", m_.u_cross_q);
-            refusev(act_want, "ACT", "u_cross_k", m_.u_cross_k);
-            refusev(act_want, "ACT", "u_cross_v", m_.u_cross_v);
-            refusev(act_want, "ACT", "u_cross_o", m_.u_cross_o);
+        gpu_.act_fmt_ = act_want;
+        // FFN_HID: the w2 input.  `f32` exists because the q16 grid rails at
+        // +-128 and a model whose hidden state exceeds it loses the tail of
+        // every FFN output -- MNN-Pocket peaks at 1005 (probe_residuals.py),
+        // 8x the rail, which is why it is the first container to ask for it.
+        // A v5 block's FFN hidden is the ACT stream (swish(fc1) -> fc2), so
+        // the axis does not reach it; say that once rather than accept a
+        // value that changes nothing.
+        if (const char* fh = sw_enum("FFN_HID")) {
+            XFormat want = XFormat::I16_2;
+            if (!strcmp(fh, "i8")) want = XFormat::I8_4;
+            else if (!strcmp(fh, "f32")) want = XFormat::F32;
+            else if (!strcmp(fh, "bf16")) want = XFormat::BF16;
             if (m_.is_encdec()) {
-                refusev(act_want, "ACT", "w2", m_.w2);
-                refusev(act_want, "ACT", "w2a", m_.w2a);
-                refusev(act_want, "ACT", "w2b", m_.w2b);
-            }
-            for (const auto& layer : m_.moe)
-                for (const auto& e : layer) {
-                    refuse(act_want, "ACT", "moe.w1", e.w1);
-                    refuse(act_want, "ACT", "moe.w3", e.w3);
-                    refuse(act_want, "ACT", "moe.w1a", e.w1a);
-                    refuse(act_want, "ACT", "moe.w1b", e.w1b);
-                    refuse(act_want, "ACT", "moe.w3a", e.w3a);
-                    refuse(act_want, "ACT", "moe.w3b", e.w3b);
-                }
-            gpu_.act_fmt_ = act_want;
-            // FFN_HID: the w2 input.  `f32` exists because the q16 grid rails at
-            // +-128 and a model whose hidden state exceeds it loses the tail of
-            // every FFN output -- MNN-Pocket peaks at 1005 (probe_residuals.py),
-            // 8x the rail, which is why it is the first container to ask for it.
-            // A v5 block's FFN hidden is the ACT stream (swish(fc1) -> fc2), so
-            // the axis does not reach it; say that once rather than accept a
-            // value that changes nothing.
-            if (const char* fh = sw_enum("FFN_HID")) {
-                XFormat want = XFormat::I16_2;
-                if (!strcmp(fh, "i8")) want = XFormat::I8_4;
-                else if (!strcmp(fh, "f32")) want = XFormat::F32;
-                else if (!strcmp(fh, "bf16")) want = XFormat::BF16;
-                if (m_.is_encdec()) {
-                    cerr << "FFN_HID=" << fh << " has no effect on a v5 container: "
-                            "its FFN hidden is the ACT stream\n";
-                } else {
-                    refusev(want, "FFN_HID", "w2", m_.w2);
-                    refusev(want, "FFN_HID", "w2a", m_.w2a);
-                    refusev(want, "FFN_HID", "w2b", m_.w2b);
-                    for (const auto& layer : m_.moe)
-                        for (const auto& e : layer) {
-                            refuse(want, "FFN_HID", "moe.w2", e.w2);
-                            refuse(want, "FFN_HID", "moe.w2a", e.w2a);
-                            refuse(want, "FFN_HID", "moe.w2b", e.w2b);
-                        }
-                    gpu_.ffn_fmt_ = want;
-                }
-            }
-            // Residual stream packed two int16 per texel: halves the fetch count in
-            // every rmsnorm pass (stats and norm both read the residual) and lets
-            // matvec_add produce two rows per fragment.  Measured -11% decode on
-            // the q8 model, perplexity unchanged.  RES_PACK=0 opts out.
-            // A hybrid model's layer 0 is a conv layer with no wo, so wo[0] is an
-            // empty Mat whose type defaults to INT8.  Testing it claimed the q8/q4
-            // packed residual for an i16 container, whose add kernels then wrote
-            // one q16 per texel into a target the rmsnorm read as pairs -- the
-            // LFM2 i16 packs answered with 0.996 constants (2026-11-12).  Use the
-            // first attention layer's matrix, like the fused-loop check above.
-            bool wo_packs = false;
-            for (const Mat& w : m_.wo)
-                if (w.rows > 0) {
-                    // A t3 matrix writes the packed pair too (matvec_t3_add_pair),
-                    // so it takes the same two-values-a-texel residual the q8 and
-                    // q4 paths use: half the fetch count in every rmsnorm pass.
-                    wo_packs = w.type == WeightType::INT8 || w.type == WeightType::INT4 ||
-                               w.type == WeightType::T3;
-                    break;
-                }
-            // The residual axis, one value: `i16` keeps the default decision
-            // (two q16 a texel where the wo kernels can pack, which halves the
-            // fetch count in every rmsnorm pass: -11% decode on the q8 model,
-            // perplexity unchanged), `i16_1` the one-a-texel q16 stream (what
-            // RES_PACK=0 used to force), `i24` and `f32` the wide ones.
-            // A container that declares a 24-bit residual gets one value per
-            // texel: packing two values into a texel is a q16-only idea, and
-            // the residual-consuming kernels store q16, so a container's own
-            // declaration wins over the default but not over an explicit RES.
-            const char* res = sw_enum("RES");
-            // bf16: f32's exponent range at q16's two bytes a value -- the rung
-            // between "q16 rails at +-128" and "f32 costs 21% more decode"
-            // (docs/benchmarks.md, 2026-11-18).
-            if (res && !strcmp(res, "bf16")) gpu_.res_fmt_ = XFormat::BF16;
-            else if (res && !strcmp(res, "f32")) gpu_.res_fmt_ = XFormat::F32;
-            else if (res && !strcmp(res, "i24")) gpu_.res_fmt_ = XFormat::I24_1;
-            else if (res && !strcmp(res, "i16_1")) gpu_.res_fmt_ = XFormat::I16_1;
-            else if (m_.res_q24) gpu_.res_fmt_ = XFormat::I24_1;
-            else gpu_.res_fmt_ = wo_packs ? XFormat::I16_2 : XFormat::I16_1;
-            gpu_.res_pack_ = x_per_texel(gpu_.res_fmt_) == 2;
-            if (res && strcmp(res, "i16") && m_.res_q24 && strcmp(res, "i24"))
-                cerr << "RES overrides the container's q24 residual\n";
-            // A projection's output: the single-value matvec store (the pair
-            // kernels keep their packed q16).  `f32` is exact and costs the
-            // same to decode (probes/codec_probe: 6.08 ns against 6.08) but
-            // needs ESSL 3.00 for the bit-cast; `i24` is the shipped default.
-            const char* proj = sw_enum("PROJ");
-            if (proj && !strcmp(proj, "f32")) gpu_.proj_fmt_ = XFormat::F32;
-            else gpu_.proj_fmt_ = XFormat::I24_1;
-            if (gpu_.proj_fmt_ == XFormat::F32 && !gpu_es3_ok()) {
-                cerr << "PROJ=f32: the projection store is a bit-cast and needs an "
-                        "ESSL 3.00 context; this driver reports less\n";
-                exit(2);
-            }
-            // The v5 bias and LayerNorm rows are packed *in the formats chosen
-            // above*, so they cannot be uploaded before this block runs.  They
-            // were uploaded from App::upload_weights(), i.e. while res_fmt_ was
-            // still its I16_1 default: every row went out one-value-a-texel
-            // (alpha = 255) and the row passes read the odd half of an I16_2
-            // row as that alpha byte -- a constant +255/256 on every odd
-            // component, which is what the "odd components are wrong" hunt was
-            // chasing for six commits.
-            if (m_.is_encdec()) {
-                // The v5 LayerNorm's statistics are f32 (a bit-cast), so every
-                // norm pass is an ESSL 3.00 kernel.  The ES 3.0 context request
-                // and the Mesa override the q4 path sets normally provide it;
-                // say it here rather than let the first layer die in a shader
-                // compile with a line number.
-                if (!gpu_es3_ok()) {
-                    cerr << "encoder-decoder: the v5 LayerNorm statistics are f32 and "
-                            "need an ESSL 3.00 context; this driver reports less "
-                            "(on Mesa, Q4_SHIFT=0 turns off the version override)\n";
-                    exit(2);
-                }
-                // Every v5 add reads its base as a *residual* stream (the
-                // previous LayerNorm's output, see matvec_add_rf), so the
-                // activation format has to be one the residual codec covers.
-                // ACT=i8 does not, and without this it dies in a link error
-                // ("no function with name Y1Q") at the first layer.
-                if (!x_can_residual(gpu_.act_fmt_)) {
-                    cerr << "encoder-decoder: ACT=" << x_format_name(gpu_.act_fmt_)
-                         << " cannot be a residual stream, and a v5 block adds into "
-                            "the previous LayerNorm's output\n";
-                    exit(2);
-                }
-                // The qkv bias rides in the qkv target's own layout, which is
-                // the pair it packs into or -- unpaired -- the projection's.
-                gpu_.upload_v5_rows(m_, (qkv_pair && ((m_.dim + 2 * m_.kv_dim) % 2 == 0))
-                                            ? XFormat::I16_2 : gpu_.proj_fmt_);
+                cerr << "FFN_HID=" << fh << " has no effect on a v5 container: "
+                        "its FFN hidden is the ACT stream\n";
+            } else {
+                refusev(want, "FFN_HID", "w2", m_.w2);
+                refusev(want, "FFN_HID", "w2a", m_.w2a);
+                refusev(want, "FFN_HID", "w2b", m_.w2b);
+                for (const auto& layer : m_.moe)
+                    for (const auto& e : layer) {
+                        refuse(want, "FFN_HID", "moe.w2", e.w2);
+                        refuse(want, "FFN_HID", "moe.w2a", e.w2a);
+                        refuse(want, "FFN_HID", "moe.w2b", e.w2b);
+                    }
+                gpu_.ffn_fmt_ = want;
             }
         }
-        if (gpu_attn_)
-            gpu_.init_attention(m_.dim, m_.kv_dim, m_.heads, m_.kv_heads, m_.head_dim,
-                                m_.seq, m_.rope_half, m_.qk_norm, m_.layers,
-                                m_.q_norm, m_.k_norm, rope_cos_, rope_sin_, qkv_pair,
-                                m_.hybrid, m_.hybrid ? &m_.layer_type : nullptr,
-                                /*rope_none=*/m_.is_encdec(), qkv_triple);
+        // Residual stream packed two int16 per texel: halves the fetch count in
+        // every rmsnorm pass (stats and norm both read the residual) and lets
+        // matvec_add produce two rows per fragment.  Measured -11% decode on
+        // the q8 model, perplexity unchanged.  RES_PACK=0 opts out.
+        // A hybrid model's layer 0 is a conv layer with no wo, so wo[0] is an
+        // empty Mat whose type defaults to INT8.  Testing it claimed the q8/q4
+        // packed residual for an i16 container, whose add kernels then wrote
+        // one q16 per texel into a target the rmsnorm read as pairs -- the
+        // LFM2 i16 packs answered with 0.996 constants (2026-11-12).  Use the
+        // first attention layer's matrix, like the fused-loop check above.
+        bool wo_packs = false;
+        for (const Mat& w : m_.wo)
+            if (w.rows > 0) {
+                // A t3 matrix writes the packed pair too (matvec_t3_add_pair),
+                // so it takes the same two-values-a-texel residual the q8 and
+                // q4 paths use: half the fetch count in every rmsnorm pass.
+                wo_packs = w.type == WeightType::INT8 || w.type == WeightType::INT4 ||
+                           w.type == WeightType::T3;
+                break;
+            }
+        // The residual axis, one value: `i16` keeps the default decision
+        // (two q16 a texel where the wo kernels can pack, which halves the
+        // fetch count in every rmsnorm pass: -11% decode on the q8 model,
+        // perplexity unchanged), `i16_1` the one-a-texel q16 stream (what
+        // RES_PACK=0 used to force), `i24` and `f32` the wide ones.
+        // A container that declares a 24-bit residual gets one value per
+        // texel: packing two values into a texel is a q16-only idea, and
+        // the residual-consuming kernels store q16, so a container's own
+        // declaration wins over the default but not over an explicit RES.
+        const char* res = sw_enum("RES");
+        // bf16: f32's exponent range at q16's two bytes a value -- the rung
+        // between "q16 rails at +-128" and "f32 costs 21% more decode"
+        // (docs/benchmarks.md, 2026-11-18).
+        if (res && !strcmp(res, "bf16")) gpu_.res_fmt_ = XFormat::BF16;
+        else if (res && !strcmp(res, "f32")) gpu_.res_fmt_ = XFormat::F32;
+        else if (res && !strcmp(res, "i24")) gpu_.res_fmt_ = XFormat::I24_1;
+        else if (res && !strcmp(res, "i16_1")) gpu_.res_fmt_ = XFormat::I16_1;
+        else if (m_.res_q24) gpu_.res_fmt_ = XFormat::I24_1;
+        else gpu_.res_fmt_ = wo_packs ? XFormat::I16_2 : XFormat::I16_1;
+        gpu_.res_pack_ = x_per_texel(gpu_.res_fmt_) == 2;
+        if (res && strcmp(res, "i16") && m_.res_q24 && strcmp(res, "i24"))
+            cerr << "RES overrides the container's q24 residual\n";
+        // A projection's output: the single-value matvec store (the pair
+        // kernels keep their packed q16).  `f32` is exact and costs the
+        // same to decode (probes/codec_probe: 6.08 ns against 6.08) but
+        // needs ESSL 3.00 for the bit-cast; `i24` is the shipped default.
+        const char* proj = sw_enum("PROJ");
+        if (proj && !strcmp(proj, "f32")) gpu_.proj_fmt_ = XFormat::F32;
+        else gpu_.proj_fmt_ = XFormat::I24_1;
+        if (gpu_.proj_fmt_ == XFormat::F32 && !gpu_es3_ok()) {
+            cerr << "PROJ=f32: the projection store is a bit-cast and needs an "
+                    "ESSL 3.00 context; this driver reports less\n";
+            exit(2);
+        }
+        // The v5 bias and LayerNorm rows are packed *in the formats chosen
+        // above*, so they cannot be uploaded before this block runs.  They
+        // were uploaded from App::upload_weights(), i.e. while res_fmt_ was
+        // still its I16_1 default: every row went out one-value-a-texel
+        // (alpha = 255) and the row passes read the odd half of an I16_2
+        // row as that alpha byte -- a constant +255/256 on every odd
+        // component, which is what the "odd components are wrong" hunt was
+        // chasing for six commits.
+        if (m_.is_encdec()) {
+            // The v5 LayerNorm's statistics are f32 (a bit-cast), so every
+            // norm pass is an ESSL 3.00 kernel.  The ES 3.0 context request
+            // and the Mesa override the q4 path sets normally provide it;
+            // say it here rather than let the first layer die in a shader
+            // compile with a line number.
+            if (!gpu_es3_ok()) {
+                cerr << "encoder-decoder: the v5 LayerNorm statistics are f32 and "
+                        "need an ESSL 3.00 context; this driver reports less "
+                        "(on Mesa, Q4_SHIFT=0 turns off the version override)\n";
+                exit(2);
+            }
+            // Every v5 add reads its base as a *residual* stream (the
+            // previous LayerNorm's output, see matvec_add_rf), so the
+            // activation format has to be one the residual codec covers.
+            // ACT=i8 does not, and without this it dies in a link error
+            // ("no function with name Y1Q") at the first layer.
+            if (!x_can_residual(gpu_.act_fmt_)) {
+                cerr << "encoder-decoder: ACT=" << x_format_name(gpu_.act_fmt_)
+                     << " cannot be a residual stream, and a v5 block adds into "
+                        "the previous LayerNorm's output\n";
+                exit(2);
+            }
+            // The qkv bias rides in the qkv target's own layout, which is
+            // the pair it packs into or -- unpaired -- the projection's.
+            gpu_.upload_v5_rows(m_, (qkv_pair && ((m_.dim + 2 * m_.kv_dim) % 2 == 0))
+                                        ? XFormat::I16_2 : gpu_.proj_fmt_);
+        }
+        gpu_.init_attention(m_.dim, m_.kv_dim, m_.heads, m_.kv_heads, m_.head_dim,
+                            m_.seq, m_.rope_half, m_.qk_norm, m_.layers,
+                            m_.q_norm, m_.k_norm, rope_cos_, rope_sin_, qkv_pair,
+                            m_.hybrid, m_.hybrid ? &m_.layer_type : nullptr,
+                            /*rope_none=*/m_.is_encdec(), qkv_triple);
         // What this run actually asked the kernels for.  One line, because every
         // investigation here starts with "which stream is this texture in".
-        if (gpu_attn_) {
+        {
             const char* kvs = gpu_.kv_.codec == KvCodec::Bf16 ? "bf16"
                             : gpu_.kv_.codec == KvCodec::F32 ? "f32"
                             : gpu_.kv_.bits == 16 ? "q16"
@@ -390,19 +374,13 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                     x_format_name(gpu_.ffn_fmt_), x_format_name(gpu_.proj_fmt_), kvs,
                     gpu_.kv_.texels, (int)gpu_.att_qkv_pair_, (int)gpu_.att_qkv_triple_, rms,
                     rms_store_f32_from_container() ? " (container key 19)" : "");
-            // The parse above is inside `if (gpu_layer_)`; saying so is the
-            // difference between "the axis was applied" and "the axis was
-            // ignored and the defaults ran".
-            if (!gpu_layer_)
-                fprintf(stderr, "formats: ACT/RES/FFN_HID/PROJ apply only with "
-                                "GPU_LAYER=1; this run uses the defaults above\n");
         }
         // A v5 container has no model-wide norm: every layer carries its own
         // LayerNorm inside the bias rows, so init_persistent would memcpy from
         // three empty vectors (and did: SIGSEGV in memmove).
-        if ((gpu_layer_ || getenv("CPU_RMS_GPU")) && !m_.is_encdec())
+        if (!m_.is_encdec())
             gpu_.init_persistent(m_.dim, m_.layers, m_.rms_att, m_.rms_ffn, m_.rms_final);
-        if (gpu_layer_ && !m_.is_rwkv() && !m_.is_encdec()) {
+        if (!m_.is_rwkv() && !m_.is_encdec()) {
             const ExecCaps caps = exec_caps_from_env(gpu_.act_fmt_, gpu_.res_fmt_,
                                                      gpu_.ffn_fmt_, gpu_.proj_fmt_);
             const PlanDiag diag = plan_diag_from_env();
@@ -434,16 +412,13 @@ void Session::zero_rwkv_state(){
 
 void Session::zero_conv_state(){
         if (!m_.hybrid) return;
-        if (gpu_layer_) { gpu_.clear_conv_state(); return; }
-        for (auto& v : conv_state_)
-                for (float& f : v) f = 0.0f;
+        gpu_.clear_conv_state();
 }
 
 
 vector<float> Session::embedding(int token, bool exact_f32){
         vector<float> x(m_.dim);
-        const bool f32 = exact_f32 || act_f32();
-        auto q = [&](float v) { return f32 ? v : quantize_act_f(v); };
+        auto q = [&](float v) { return exact_f32 ? v : quantize_act_f(v); };
         if (m_.has_i16_emb) {
             float s = m_.emb_scale[token];
             const int16_t* e = m_.emb_i16_ptr();
@@ -494,29 +469,21 @@ vector<float> Session::step(int token, int pos, bool want_logits){
         // KV row to write per position, so the position only matters to the
         // caller's context limit; the block's history is the per-head state.
         if (m_.is_rwkv()) return step_rwkv(token, want_logits);
-        if (gpu_layer_) {
-            GLuint xf = forward_gpu_hidden(token, pos, want_logits);
-            if (g_stop || !want_logits) return {};
-            auto a = Clock::now();
-            vector<float> out = gpu_.logits_from(m_.logits_tiles, xf);
-            if (pass_dup("logits_draw")) gpu_.logits_pass_only(m_.logits_tiles, xf);
-            if (pass_dup("logits")) { vector<float> dup = gpu_.logits_from(m_.logits_tiles, xf); (void)dup; }
-            if (getenv("LAYER_PROFILE")) {
-                gpu_.sync();
-                cerr << "PROF logits " << elapsed_ms(a, Clock::now()) << "\n";
-            }
-            return out;
-        }
-        vector<float> x = forward(token, pos);
+        GLuint xf = forward_gpu_hidden(token, pos, want_logits);
         if (g_stop || !want_logits) return {};
-        vector<float> xb = getenv("CPU_RMS_GPU")
-                ? rms_final_gpu(x)
-                : rms_norm(x, m_.rms_final.data());
-        return gpu_.logits(m_.logits_tiles, xb);
+        auto a = Clock::now();
+        vector<float> out = gpu_.logits_from(m_.logits_tiles, xf);
+        if (pass_dup("logits_draw")) gpu_.logits_pass_only(m_.logits_tiles, xf);
+        if (pass_dup("logits")) { vector<float> dup = gpu_.logits_from(m_.logits_tiles, xf); (void)dup; }
+        if (getenv("LAYER_PROFILE")) {
+            gpu_.sync();
+            cerr << "PROF logits " << elapsed_ms(a, Clock::now()) << "\n";
+        }
+        return out;
     }
 
 bool Session::greedy_fast_ok() const {
-        return gpu_layer_ && !m_.is_rwkv() && !m_.is_encdec() && gpu_.logits_argmax_ok(m_.logits_tiles);
+        return !m_.is_rwkv() && !m_.is_encdec() && gpu_.logits_argmax_ok(m_.logits_tiles);
     }
 
 int Session::step_greedy(int token, int pos){
@@ -568,15 +535,9 @@ CandidateResult Session::step_candidates(int token, int pos, int topk, float tem
                 if (g_stop) return {};
                 return gpu_.logits_candidates(m_.logits_tiles, rwkv_head_input(x), topk, temp, top_p);
         }
-        if (gpu_layer_) {
-            GLuint xf = forward_gpu_hidden(token, pos, true);
-            if (g_stop) return {};
-            return gpu_.logits_candidates_from(m_.logits_tiles, xf, topk, temp, top_p);
-        }
-        vector<float> x = forward(token, pos);
+        GLuint xf = forward_gpu_hidden(token, pos, true);
         if (g_stop) return {};
-        vector<float> xb = rms_norm(x, m_.rms_final.data());
-        return gpu_.logits_candidates(m_.logits_tiles, xb, topk, temp, top_p);
+        return gpu_.logits_candidates_from(m_.logits_tiles, xf, topk, temp, top_p);
     }
 
 // One texture row as floats.  The layout is the *GPU's* residual format: a
@@ -630,4 +591,3 @@ vector<float> Session::read_hidden(const Target& t){
         vector<uint8_t> b = gpu_.read_bytes(const_cast<Target&>(t), t.w, 1);
         return decode_act_row(b, t.w, gpu_.res_fmt_);
 }
-

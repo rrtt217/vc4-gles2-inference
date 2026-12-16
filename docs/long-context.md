@@ -304,10 +304,9 @@ holds 219 programs, and the split's own programs were added to it, not into it.
 ## 7. What has to move in the same change
 
 The clamp lives in one place (`App::prepare_model`, and again after a `/model`
-swap), and it is applied to every model that is not RWKV-7 because the CPU
-layer loop allocates its own `seq`-sized KV.  That is why the number a user
-sees is the same with `GPU_LAYER=0`: the limit is not the GPU's to lift, it is
-the session's.
+swap), and it is applied to every model that is not RWKV-7 because the session
+owns the `seq`-sized KV and score targets.  The limit is not the GPU's to lift,
+it is the session's.
 
 Every seq-sized target has to move together: the KV cache, the rope table, the
 V step plane and the score grid.  A change that raises the cache and not the

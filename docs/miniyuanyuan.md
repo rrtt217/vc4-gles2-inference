@@ -61,13 +61,12 @@ An i16 container needs `--quant i16` and is otherwise identical.
 ## Run
 
 ```bash
-GPU_LAYER=1 ./engine_mm3 --model ../models/miniyuanyuan/miniyuanyuan.q4.mmcf \
+./engine_mm3 --model ../models/miniyuanyuan/miniyuanyuan.q4.mmcf \
   --chat --prompt "你好，你是谁？" --gen 32 --greedy
 ```
 
-`GPU_LAYER=1` is the fused path; the BiCross block's three kernels only exist
-there.  Without it the layer loop runs on the host and `CPU_FFN=1` selects the
-block's own CPU oracle (`Session::bicross_ffn`).
+The fused GPU layer loop is the only path; the BiCross block's three kernels
+live there (the CPU FFN oracle was retired with `GPU_LAYER=0`, 2026-12-16).
 
 On the Pi Zero the same command runs with `KV=q16` and, for the q8 container
 only, `QKV_PAIR=0` (see Quality).  The rms partial sums need no switch: the
@@ -81,7 +80,7 @@ bad PPL two stages later.
 
 ## Quality
 
-Measured 2026-11-28 on both machines, one protocol: `GPU_LAYER=1`, `KV=q16`, corpus
+Measured 2026-11-28 on both machines, one protocol: fused GPU path, `KV=q16`, corpus
 `engine/data/ppl_test.txt` (md5 `dc0c8b7c`), one 512-token window
 (`SEQ=512 PPL_STRIDE=256`), which is 378 predicted tokens for this tokenizer.
 
@@ -125,7 +124,7 @@ pay for the byte unpacking here, which is the opposite of MiniMind3 on the same
 board.  That is a per-model fact, so measure it per model.
 
 `QKV_PAIR=0` is required for q8 on VC4 and is the only switch this model needs
-beyond `GPU_LAYER=1`: without it the load dies in `program 'xkv' did not draw`,
+beyond the defaults: without it the load dies in `program 'xkv' did not draw`,
 vc4's register allocator refusing the row-pair int8 qkv kernel.  The workaround is
 numerically neutral -- Xe PPL 69.6895 with pairing and 69.6895 without (measured
 2026-11-28).
@@ -218,7 +217,7 @@ python3 engine/tools/ref_forward_pth.py <release>/weights/m12l_d384_ep2_fp16.pt 
   --logits-out /tmp/ref.bin
 
 # the engine's logits for the same ids
-GPU_LAYER=1 LOGITS_OUT=/tmp/eng.bin ./engine_mm3 \
+LOGITS_OUT=/tmp/eng.bin ./engine_mm3 \
   --model ../models/miniyuanyuan/miniyuanyuan.q4.mmcf \
   --chat --prompt "你" --gen 1
 

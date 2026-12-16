@@ -267,10 +267,6 @@ public:
     CandidateResult logits_candidates_from(const vector<Mat>& tiles, GLuint xt,
                                            int topk, float temp, float top_p);
 
-    bool gpu_attn_enabled() const;
-
-    bool gpu_layer_enabled() const;
-
     void init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_dim,
                         int seq, bool rope_half, bool qk_norm, int layers,
                         const vector<float>& qn, const vector<float>& kn,
@@ -578,8 +574,8 @@ public:
     // The same, in an explicit format: a target does not carry one, and
     // guessing it is what made an i24 row read as saturated q16.
     void dump_target(const Target& t, const char* name, int n, XFormat f);
-    // CPU path: the same bytes and the same printer, so HIDDEN_DUMP under
-    // GPU_LAYER=0 is diffable against GPU_LAYER=1 (see dump_row in gpu.cpp).
+    // A host-side float row in the same format and printer as dump_target
+    // (STAGE_DUMP / HIDDEN_DUMP on the fused path).
     void dump_cpu_row(const vector<float>& v, XFormat f, const char* name, int n);
     // ATT_DUMP=<pos> probe: the exact integers the score/softmax path consumed
     // and produced, for every layer at one position.  qrot and the K row are in

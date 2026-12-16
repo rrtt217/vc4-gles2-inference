@@ -311,8 +311,6 @@ normally.  The break is in the q8 runtime path, not the weights; see
 docs/benchmarks.md, "q8 precision is not why TinyBrainBot degrades".  Use
 **q4 or i16** for this model.
 
-It also needs the CPU layer: its `GPU_LAYER=1` path is not correct on VC4
-(docs/benchmarks.md, item 12), so `--no-gpu-layer` is the deployable setting.
 
 ### With its real template
 
@@ -320,7 +318,7 @@ Tested on 2026-11-07: the hand-written renderer above was an approximation: `<|u
 with no `<|end|>` after the user turn.  With the model's own template
 (`templates/tinybrainbot.jinja`: a leading space, `<|user|>\n{q}\n<|end|>\n`,
 then `<|assistant|>\n`) and the container's stop id, the output changes
-qualitatively.  q4 and i16, `GPU_LAYER=0`, greedy:
+qualitatively.  q4 and i16, greedy:
 
 | prompt | q4, old renderer | q4, real template | i16, real template |
 |---|---|---|---|

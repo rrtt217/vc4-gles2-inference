@@ -54,7 +54,6 @@ def main():
                     help="Id for the matching --model, in order; defaults to the "
                          "container file name for every model after the first.")
     ap.add_argument("--seq", type=int, default=1024)
-    ap.add_argument("--no-gpu-layer", action="store_true")
     ap.add_argument("--worker-log", default=str(Path(__file__).resolve().parent / "worker.log"))
     ap.add_argument("--prefix-cache", default=None)
     ap.add_argument("--kv-pack", type=int, choices=[0, 8, 16], default=0,
@@ -107,7 +106,7 @@ def main():
         ids.append(Path(paths[len(ids)]).name.replace(".mmcf", ""))
     models = [{"id": i, "path": p} for i, p in zip(ids, paths)]
     worker = EngineWorker(a.engine, models[0]["path"], a.tokenizer, a.seq,
-                          gpu_layer=not a.no_gpu_layer, log_path=a.worker_log,
+                          log_path=a.worker_log,
                           prefix_cache=a.prefix_cache, kv_pack=a.kv_pack,
                           auto_restart=not a.no_auto_restart, max_restarts=a.max_restarts)
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)

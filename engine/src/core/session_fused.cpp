@@ -54,13 +54,6 @@ GLuint Session::run_bicross_gpu_2d(const Mat& up, int l, GLuint x, int H, int n,
                         gpu_.proj_fmt_, m_.hidden, H, n, gpu_.p2d_bic_m_);
 }
 
-// The FFN's hidden stream, on the fused path.  One place, because the block now
-// has three shapes and every call site used to spell the choice out: a SwiGLU
-// pair (w1/w3), a fused W13, or the BiCrossGate block (q + gate + w1-as-up).
-// A BiCross model has no w3 at all, so the old `f.w1 && f.w1->rows` test was
-// true and `ffn_split` was handed a null w3 -- which surfaced as a 0-wide
-// target rather than as a wrong answer, but only because the width came from
-// the empty Mat.
 bool Session::bicross_fuse_ok(const Mat& up) const {
     static const bool fuse = !env_zero("BICROSS_FUSE");
     const bool wt_ok = up.type == WeightType::INT8 ||
@@ -69,14 +62,6 @@ bool Session::bicross_fuse_ok(const Mat& up) const {
     const bool proj_ok = gpu_.proj_fmt_ == XFormat::I24_1 || gpu_.proj_fmt_ == XFormat::F32;
     return fuse && wt_ok && proj_ok &&
            gpu_.act_fmt_ == XFormat::I16_2 && gpu_.ffn_fmt_ == XFormat::I16_2;
-}
-
-GLuint Session::ffn_hidden(const Mat& w1, const Mat& w3, const Mat& w13,
-                          int width, int l, GLuint x, int hs){
-    if (m_.is_bicross())
-        return run_bicross_gpu(w1, l, x, bicross_fuse_ok(w1), env_set("BICROSS_DUMP"));
-    if (w1.rows) return gpu_.ffn_split(w1, w3, x, width, hs);
-    return gpu_.ffn_fused(w13, x, width, hs);
 }
 
 GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
@@ -339,7 +324,6 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                                 break;
                             case FfnPath::None:
                             case FfnPath::Merged:
-                            case FfnPath::BicrossCpu:
                             case FfnPath::BicrossFused:
                             case FfnPath::BicrossSplit:
                             case FfnPath::SplitFusedGateInt8:
@@ -360,13 +344,6 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         gpu_.dump_target(gpu_.ffn_h_b_, "hb", 8);
                     }
                     if (op.mark_after) mark("ffn", op.layer);
-                    break;
-                }
-                case ExecOpKind::BicrossCpuOracle: {
-                    vector<float> xb = read_hidden(gpu_.xbf_);
-                    vector<float> y = bicross_ffn(xb, op.layer);
-                    gpu_.upload_hidden_fmt(y, gpu_.ffn_fmt_);
-                    active_h = op.dst_slot;
                     break;
                 }
                 case ExecOpKind::BicrossFfn: {
@@ -405,7 +382,6 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         case FfnPath::ChunkedFusedGateInt4:
                         case FfnPath::ChunkedPair:
                         case FfnPath::ChunkedSerial:
-                        case FfnPath::BicrossCpu:
                         case FfnPath::BicrossFused:
                         case FfnPath::BicrossSplit:
                             fprintf(stderr, "FfnDense: unexpected ffn_path %d\n", (int)op.ffn_path);
@@ -424,4 +400,3 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
         mark("rms_final", -1);
         return xf;
     }
-

@@ -79,8 +79,6 @@ is stripped and the neutral default is filled in when the client sends none.
 | `tinybrainbot` | `<|user|> {q}<|assistant|> `, no system turn, no `<think>`; history turns end with `<|end|>` |
 | `plain` / unknown | whatever the container's own template renders; a container with no template is refused with 400 |
 
-TinyBrainBot also needs `--no-gpu-layer`: its full texture-resident GPU layer
-path is not correct on VC4 yet, so the CPU path is the deployable one.
 
 ## Endpoints
 
@@ -524,8 +522,6 @@ Three more files in this directory have no other home:
   `localtools.py` (`system_status`, `get_current_time`, `calculate_math`,
   `network_info`, `disk_usage`), and only when the client names one via
   `tool_choice`; the general case is still the client-side `tool_calls` flow.
-- The worker runs with `GPU_LAYER=1` by default; use `--no-gpu-layer` for the
-  CPU-attention path.
 - This is not a multi-tenant server.  Queueing is via a Python lock; a second
   request waits for the first.
 - **Only one GPU client may run at a time.** The worker holds the model and the

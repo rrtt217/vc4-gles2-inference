@@ -24,7 +24,7 @@ Five rules before using this list:
   KV cache's encoding; `RES=i16|i16_1|i24|f32` is the residual's.  The old
   spellings keep working — the registry rewrites them onto the axis value and
   says so on stderr once: `ACT8=1` -> `ACT=i8` + `FFN_HID=i8`, `ACT8=2` ->
-  `FFN_HID=i8`, `ACT_FMT` -> `ACT`, `ACT_F32` -> `ACT_CPU`, `RES_FMT` -> `RES`,
+  `FFN_HID=i8`, `ACT_FMT` -> `ACT`, `RES_FMT` -> `RES`,
   `RES_PACK=0` -> `RES=i16_1`, `KV_PACK=16` -> `KV=q16`, `KV_FMT=bf16` ->
   `KV=bf16`, `KV_SCALE` -> `KV_GRID`, `ATT_SCALE` -> `ATT_SCORE_GRID`,
   `ATT_SUM_SCALE` -> `ATT_SUM_GRID`.
@@ -59,14 +59,13 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-197 switches: 34 permanent, 135 probe, 28 retired; 16 legacy spellings are translated.
+197 switches: 32 permanent, 128 probe, 37 retired; 15 legacy spellings are translated.
 
 ### The activation streams
 
 | Switch | Takes | What it moves |
 |---|---|---|
 | `ACT` <br><sub>`ACT_FMT`</sub> | `i16\|i8\|bf16\|f32` | the GPU activation streams' format: i16 q16 grid (default), i8, bf16, or bit-cast f32 |
-| `ACT_CPU` <br><sub>`ACT_F32`</sub> | `q16\|f32` | the CPU layer loop's activation grid (ACT_F32 meant f32, whatever its value) |
 | `FFN_HID` | `i16\|i8\|bf16\|f32` | the FFN hidden stream's format: q16 (default), i8, bf16, or f32 past the q16 rail |
 | `PROJ` | `i24\|f32` | a projection's output: i24 (default) or f32 (exact, same decode cost, needs ESSL 3.00) |
 | `Q16_DECODE` | value | the q16 decode: fast classifies the -32768 rail at 32767.5, exact is integer |
@@ -89,9 +88,6 @@ same table with what *this* environment resolved to).
 |---|---|---|
 | `KV` | `i24\|q8\|q16\|bf16\|f32` | the KV value encoding (i24 fixed 24-bit, q16/q8 packed, bf16, or f32) |
 | `KV_GRID` <br><sub>`KV_SCALE`</sub> | N | the fixed-point KV scale (16384 for i24, 2048 for q16, 16 for q8) |
-| `KV8_SIM` | `0..6` | price an 8-bit KV grid on the CPU attention path (1..6 = which grids) |
-| `KV8_SIM_SCALE` | value | the global grid the KV8_SIM pricing arms use (default 16) |
-| `KV8_STATS` | value | the per-head V statistics KV8_SIM needs, on the CPU path |
 | `KV_VSTEP` | `=1` | q8 only: a per-head, per-position V grid (buys q4 6% PPL, costs q8 6%) |
 
 ### The residual stream
@@ -121,14 +117,11 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `GPU_ATTN` | `=1` | GPU attention with a CPU FFN |
-| `GPU_LAYER` | `=1` | hidden state, attention, RMSNorm and FFN all on the GPU |
+| `GPU_LAYER` | `=1` | no-op: the fused GPU layer loop is the only path; GPU_LAYER=0 is refused at startup |
 | `MV_LEAN` | `=1` | the generated q8 matvec body's two 2026-12-02 rewrites, on by default since 2026-12-02 (MV_LEAN=0 restores the non-lean body): one running float for the texture coordinates (texel-exact, asserted at emit) and the q8 -128 zero point folded into one activation sum (a reassociation, needs the PPL gate); rewrites PairLogits, AddPair, PairSwiglu and PairFused's inline I16_2 bodies only |
 | `CONV_SKIP` | value | the LFM2 conv layers become identity copies |
-| `CPU_FFN` | value | force the FFN onto the CPU (overrides GPU_LAYER's FFN) |
 | `DRAW_CLEAR` | `=1` | clear the target before every draw (a correctness oracle, not a setting) |
 | `EGL_PLATFORM_DEVICE` | `=1` | use EGL_PLATFORM_DEVICE_EXT from eglQueryDevicesEXT (EGL_EXT_platform_device, an EGL_NV_device_cuda device) instead of Mesa's EGL_PLATFORM_SURFACELESS_MESA display |
-| `GPU_FFN` | value | force the FFN onto the GPU |
 | `LOGITS_R3` | `=1` | the logits pass's third lane: three vocabulary rows a fragment, rows 3t and 3t+1 in the colour texel exactly as the pair family writes them and 3t+2 as (q16 + 32768) * 256 / 16777215 in gl_FragDepth, through a DEPTH_COMPONENT24 attachment that is never cleared; a non-I16_2 activation and a per-row scale plane keep the shipped two-row family, and the top-k and argmax reductions fall back to the full read-back because they sample the colour plane; a tile whose row count does not divide by 3 is padded since 2026-12-07 (its phantom rows fetch the last weight texel and are never read); the row-scale plane is refused because a repeated WS fetch inside the matvec loop returns garbage on VC4 from the second tile on (measured, feng q8 2026-12-08), which is why LFM2.5's and BitCPM's --head-dedup heads cannot take the lane; off is the shipped plane |
 | `MATVEC_STRIP` | value | override the fragment budget of the matvec draws |
 | `MV_LOOP_STRIP` | `0..4` | column iterations merged per loop step in the generated matvec; 2 (default) splits the loop into two accumulator chains and changes the summation order, so PPL and shader digests are rebaselined on 2 (1 = the old shipped text) |
@@ -178,14 +171,12 @@ same table with what *this* environment resolved to).
 | `BICROSS_DUMP` | `=1` | the BiCrossGate FFN's per-stage values (bicq/bicac/bicg/bicup/bichid), each in the format it is stored in -- the only way to bisect a block whose three kernels feed each other |
 | `CHAT_CACHE` | value | the cache split of every model call (cached / prefill / prompt) |
 | `CHAT_DUMP` | `=1` | the rendered prompt on stderr, segment by segment |
-| `CONV_DEBUG` | value | the LFM2 conv block's stages for layer 0, next to the CPU reference |
-| `CPU_ADD_GPU` | value | the CPU layer loop folds the residual add in the kernel |
-| `CPU_RMS_GPU` | value | the CPU layer loop's RMSNorm runs the GPU shader (A/B for the PPL gap) |
+| `CONV_DEBUG` | value | the LFM2 conv block's stages for layer 0 |
 | `DUMP_F32` | value | dump rows as raw IEEE bits instead of q16 texels |
 | `FFN_DUMP` | value | the first 8 texels of layer 0's gate output |
 | `GLSL_DUMP` | value | write every program this run builds to <dir>/<key>.glsl: the seed for a kernel experiment |
 | `GLSL_OVERRIDE` | value | compile <file> for <key>, one or more <key>=<file>[,<key>=<file>...]; a key that never builds is named at exit |
-| `HIDDEN_DUMP` | value | the same for the layer output on the GPU path (GPU_LAYER 0 vs 1) |
+| `HIDDEN_DUMP` | value | the same for the layer output on the GPU path |
 | `KG_TRACE` | `=1` | print the KMatvec spec of every kernel the generator is asked for (one KGSPEC line each) |
 | `LOGITS_OUT` | value | float32 logits after prefill, for cmp_logits.py |
 | `MATVEC_DUP` | value | replay one weight-matrix pass per layer (wo,ffn,w2 or all); dup_env() |
@@ -200,7 +191,7 @@ same table with what *this* environment resolved to).
 | `RMS_DUMP` | value | prints the 32 rms partial sums as the shader wrote them (RMS_DUMP=<layer> for one layer) |
 | `RWKV_DUMP` | `=1` | the RWKV block's per-layer peaks (state/residual/sqrelu rails) |
 | `SHADER_SRC` | value | print the GLSL of every program whose key contains the substring |
-| `STAGE_DUMP` | value | per-layer xb/att/x1/xbf/hid/hidA as q16 texels (the pair path adds x1b/p2in/p2part); diff_paths.sh reads it |
+| `STAGE_DUMP` | value | per-layer xb/att/x1/xbf/hid/hidA as q16 texels (the pair path adds x1b/p2in/p2part) |
 | `T3_GEOM` | value | the 2-bit body's tile geometry as the uploader made it and as the shader reads it -- two machines comparing numbers need this to be the same lines |
 | `TOKENS_OUT` | value | prompt and generated token ids (int32) |
 
@@ -319,8 +310,17 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
+| `ACT_CPU` <br><sub>`ACT_F32`</sub> | `q16\|f32` | 2026-12-16 retired with the CPU layer loop: the GPU textures are q16 by construction |
 | `ATTN_FUSE_PROB` | value | dead: there is no probability texture to read, att_v fuses the decode |
 | `ATTN_HOIST` | value | dead: the hoisted attention path is mandatory, there is no other score kernel |
+| `CPU_ADD_GPU` | value | 2026-12-16 retired with the CPU layer loop |
+| `CPU_FFN` | value | 2026-12-16 retired with the CPU layer loop and the BiCrossGate CPU oracle |
+| `CPU_RMS_GPU` | value | 2026-12-16 retired with the CPU layer loop |
+| `GPU_ATTN` | `=1` | 2026-12-16 retired with the CPU layer loop: GPU attention with a CPU FFN has no path |
+| `GPU_FFN` | value | 2026-12-16 retired with the CPU layer loop: the fused path always runs the GPU FFN |
+| `KV8_SIM` | `0..6` | 2026-12-16 retired with the CPU layer loop: it priced an 8-bit KV grid on CPU attention |
+| `KV8_SIM_SCALE` | value | 2026-12-16 retired with KV8_SIM |
+| `KV8_STATS` | value | 2026-12-16 retired with KV8_SIM |
 | `LEGACY_Q8` | value | dead: gone with the legacy q8 reader (the container states its precision) |
 | `PAIR_PROFILE` | value | 2026-12-06 retired with PREFILL_PAIR |
 | `PAIR_WROW` | value | 2026-12-06 retired with PREFILL_PAIR |
@@ -357,7 +357,6 @@ These still work: the registry rewrites them onto the axis value and says so on 
 | `ACT_FMT` | `ACT=<same>` |
 | `ACT8=0` | `ACT=i16` |
 | `ACT8=1` | `ACT=i8` |
-| `ACT_F32` | `ACT_CPU=f32` |
 | `ATT_SCALE` | `ATT_SCORE_GRID=<same>` |
 | `ATT_SUM_SCALE` | `ATT_SUM_GRID=<same>` |
 | `ACT8=0` | `FFN_HID=i16` |
@@ -386,9 +385,10 @@ exist.
 
 `engine/scripts/dump_stats.py` turns a `STAGE_DUMP`/`HIDDEN_DUMP` file into
 `max|x| / mean|x| / clamped-count` per row, which is how a saturating
-accumulator is spotted.  `engine/scripts/diff_paths.sh` runs both paths and
-compares them with `dump_diff.awk` — read that script's header before drawing a
-conclusion from its output.
+accumulator is spotted.  `engine/tools/ref_stages.py` emits a float32 reference
+in the same `DUMP` format, and `engine/scripts/dump_diff.awk` compares it with
+an engine dump; a per-stage delta names a lead, not a defect, because the
+reference does not reproduce the engine's quantised GPU matvecs.
 
 - `MATVEC_DUP=wo,ffn,w2|all` — the same for the weight-matrix passes, which the
   two probes above leave as one residual (they are ~78% of a q4 token).  `ffn`
@@ -592,9 +592,8 @@ conclusion from its output.
   `RES_FMT=i24_1` used to do, in the other direction).
 
 - `FFN_FLUSH=0`, `FFN_SYNC=1`, `LAYER_SAFE_FINISH=1`, `FORCE_GLFINISH=1` —
-  finish/flush policy.  `LAYER_SAFE_FINISH=1` restores the fully-finished
-  `GPU_LAYER` path; `FORCE_GLFINISH=1` forces the VC4 finish path on other
-  drivers.
+  finish/flush policy.  `LAYER_SAFE_FINISH=1` restores the fully-finished GPU
+  layer path; `FORCE_GLFINISH=1` forces the VC4 finish path on other drivers.
 
 ### Precision and the format axes
 
@@ -615,15 +614,6 @@ conclusion from its output.
   target's width and forces the two-buffer FFN path: the paired gate kernels
   write (gate_r, up_r) as two q16 values in one texel, a layout f32 cannot
   express (`gpu_ffn.cpp` says so at the branch).
-
-- `ACT_CPU=q16|f32` — the CPU layer loop's activation grid, a *placement*
-  question next to the two above (was `ACT_F32=1`; that spelling meant "on" for
-  any value, including `ACT_F32=0`, and the new one means `f32`).  The grid is
-  fine for a residual of order 1 and fatal for one of order 0.01: LFM2.5's
-  embedding row peaks at 0.05, so its first norm saw 2-3 significant bits per
-  component and came out 8.8% off against the float32 numpy reference.  On the
-  q4 container it is worth 1.3 PPL, on i16 it is *worse* than the grid — the
-  activation grid is not the only error left in that model.
 
 - `Q8_LAYERS=all|0,1,...`, `Q8_PARTS=qkv,wo,ffn,w2,logits,emb` — precision mix.
 
@@ -745,21 +735,21 @@ conclusion from its output.
   `KV=q8` four int8 (width 192), instead of the `i24` layout's one 24-bit value
   (width 768) — that is the `KV_PACK=16|8` spelling folded into the axis.
 
-- `KV8_SIM=1..6`, `KV8_SIM_SCALE=N`, `KV8_STATS=1` — price an 8-bit KV grid on
-  the CPU attention path (`GPU_LAYER=0`): 1 global K+V, 2 per-head K+V, 3 global
-  K, 4 global V, 5 per-head V, 6 per-head K.  Probe only, no GPU kernel.
+- `KV8_SIM=1..6`, `KV8_SIM_SCALE=N`, `KV8_STATS=1` were retired with the CPU
+  attention path (`GPU_LAYER=0`); the KV codecs are the `KV` axis.
 
 - `SEQ=N` — override the checkpoint KV cache length; tools auto-bump to 768,
   worker mode auto-bumps to 1024.
 
 ### Placement
 
-- `GPU_LAYER=1` — hidden state, attention, RMSNorm and FFN all on the GPU.  The
-  fast path; not correct for every model on VC4 (see `docs/benchmarks.md`).
+- `GPU_LAYER` — compatibility no-op: the fused GPU layer loop is the only path
+  for transformer models.  `GPU_LAYER=0` is refused at startup instead of
+  falling back to the retired CPU layer loop.
 
-- `GPU_ATTN=1` — GPU RoPE + KV cache + attention, CPU FFN.
-
-- `CPU_FFN=1`, `GPU_FFN=1` — force FFN placement.
+- `GPU_ATTN`, `CPU_FFN`, `GPU_FFN`, `CPU_RMS_GPU`, `CPU_ADD_GPU`, `ACT_CPU` and
+  `KV8_*` are retired with the CPU layer loop; their rows remain in the
+  inventory as historical spellings.
 
 ### Loading, tokenizer, sampling, prefix cache
 
@@ -812,8 +802,8 @@ conclusion from its output.
   `ACT_SCALE=256`, `f32` the same bit-cast one-value-a-texel encoding as
   `RES=f32`, also ESSL 3.00).  Defined in `xformat.cpp` (`x_f32`/`x_f32enc`)
   and threaded through every shader that carries one of those streams, so it is
-  a format switch, not a placement one: `ACT_CPU` moves the CPU loop, `FFN_HID`
-  changes the width of the FFN hidden stream.  Measured on MNN-Pocket
+  a format switch, not a placement one: `FFN_HID` changes the width of the
+  FFN hidden stream.  Measured on MNN-Pocket
   (q4 container, f32 residual, against the float32 numpy forward): cosine
   0.9415 with the q16 streams, 0.9552 with the f32 ones — the largest single
   fidelity gain of the 2026-11-17 campaign, and the reason the qkv and attention

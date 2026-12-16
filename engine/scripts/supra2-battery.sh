@@ -1,5 +1,5 @@
 #!/bin/sh
-# supra2-100M-Instruct smoke battery, CPU path.
+# supra2-100M-Instruct smoke battery, fused GPU path.
 #
 # English only (the model card is explicit), 1024-token training context, and a
 # 100M model, so judge it on "coherent and on topic", not on facts.  Every case
@@ -7,8 +7,7 @@
 #
 #   MODEL=../models/supra2/supra2.q24.mmcf sh supra2-battery.sh
 #
-# SEQ defaults to 512 to cover the longest prompt here.  LAYER=1 runs the same
-# battery on the GPU path, which is what a Pi deployment uses.
+# SEQ defaults to 512 to cover the longest prompt here.
 set -u
 BIN="${BIN:-./engine_mm3}"
 MODEL="${MODEL:?set MODEL to a supra2 container}"
@@ -17,7 +16,7 @@ GEN="${GEN:-24}"
 
 run() { # prompt, gen, extra...
     p="$1"; shift
-    MODEL="$MODEL" GPU_LAYER="${LAYER:-0}" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
+    MODEL="$MODEL" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
         --prompt "$p" --gen "$1" --greedy 2>/dev/null | sed -n 's/^Assistant: //p' | tr '\n' ' '
 }
 
@@ -29,7 +28,7 @@ case_n() { # label, prompt, gen
     echo
 }
 
-echo "model: $MODEL   greedy, gen $GEN, GPU_LAYER=${LAYER:-0} (LAYER=1 for the GPU path)"
+echo "model: $MODEL   greedy, gen $GEN"
 echo
 echo "--- identity / chat ---"
 case_n "two sentences about you" "Introduce yourself in two sentences." 24
@@ -55,10 +54,10 @@ echo "$out (${#out} chars)"
 echo
 echo "--- sampling (temp 0.8) ---"
 printf '%-26s | ' "temp 0.8 seed 1"
-MODEL="$MODEL" GPU_LAYER="${LAYER:-0}" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
+MODEL="$MODEL" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
     --prompt "Tell me a joke." --gen 24 --temp 0.8 --seed 1 2>/dev/null |
     sed -n 's/^Assistant: //p' | tr '\n' ' '; echo
 printf '%-26s | ' "temp 0.8 seed 2"
-MODEL="$MODEL" GPU_LAYER="${LAYER:-0}" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
+MODEL="$MODEL" KV_PACK=16 SEQ=512 "$BIN" --chat --system "$SYS" \
     --prompt "Tell me a joke." --gen 24 --temp 0.8 --seed 2 2>/dev/null |
     sed -n 's/^Assistant: //p' | tr '\n' ' '; echo

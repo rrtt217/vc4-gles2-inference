@@ -36,20 +36,20 @@ class ContextFull(WorkerError):
 
 class EngineWorker:
     def __init__(self, engine: str, model: str, tokenizer: str, seq: int,
-                 gpu_layer: bool = True, log_path: str = "worker.log",
+                 log_path: str = "worker.log",
                  prefix_cache: str | None = None, kv_pack: int = 0,
                  auto_restart: bool = True, max_restarts: int = 5):
         # Kept so a dead worker can be rebuilt without restarting the HTTP server.
         self._init_args = dict(engine=engine, model=model, tokenizer=tokenizer, seq=seq,
-                               gpu_layer=gpu_layer, log_path=log_path,
+                               log_path=log_path,
                                prefix_cache=prefix_cache, kv_pack=kv_pack,
                                auto_restart=auto_restart, max_restarts=max_restarts)
         self.auto_restart = auto_restart
         self.max_restarts = max_restarts
         self.restarts = 0
-        self._open(engine, model, tokenizer, seq, gpu_layer, log_path, prefix_cache, kv_pack)
+        self._open(engine, model, tokenizer, seq, log_path, prefix_cache, kv_pack)
 
-    def _open(self, engine, model, tokenizer, seq, gpu_layer, log_path, prefix_cache, kv_pack):
+    def _open(self, engine, model, tokenizer, seq, log_path, prefix_cache, kv_pack):
         if prefix_cache:
             # A cache is machine- and model-specific, and a stale one does not
             # fail: it misses, and the request pays a full prefill (83 s against
@@ -79,7 +79,6 @@ class EngineWorker:
             # makes the engine load that file instead of the embedded one.
             env["TOKENIZER"] = tokenizer
         env["SEQ"] = str(seq)
-        env["GPU_LAYER"] = "1" if gpu_layer else "0"
         if kv_pack:
             env["KV_PACK"] = str(kv_pack)
         self._log_path = log_path
@@ -191,7 +190,7 @@ class EngineWorker:
         except Exception:
             pass
         a = self._init_args
-        self._open(a["engine"], a["model"], a["tokenizer"], a["seq"], a["gpu_layer"],
+        self._open(a["engine"], a["model"], a["tokenizer"], a["seq"],
                    a["log_path"], a["prefix_cache"], a["kv_pack"])
         return True
 

@@ -235,8 +235,7 @@ RWKV, the encoder-decoder, a container with a bias row, an FFN path with no
 2D kernels (pure `INT16` body weights — `INT8`, `INT4`, and `T3` all have 2D
 paths, while `Model::split_ffn()` splits fused `w13` at load time when
 row-aligned), non-`I16_2` activation/FFN streams or residuals outside
-`I16_2`/`I24_1`, serial-only diagnostic probes and overrides (`CPU_FFN`,
-`STAGE_DUMP`, `HIDDEN_DUMP`, `QKV_DUMP`, `ATT_DUMP`, `FFN_DUMP`, `PASS_DUP`,
+`I16_2`/`I24_1`, serial-only diagnostic probes and overrides (`STAGE_DUMP`, `HIDDEN_DUMP`, `QKV_DUMP`, `ATT_DUMP`, `FFN_DUMP`, `PASS_DUP`,
 `MATVEC_DUP`, `ATTN_DUP`, `DUP_PROFILE=1`), and -- on a routed model --
 `top_k > 1`, unnormalised gates, or `MOE_FIXED`.
 

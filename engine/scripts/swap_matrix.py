@@ -46,7 +46,7 @@ import argparse, base64, json, os, subprocess, sys
 SYS = "You are a helpful assistant."
 GEN = 16
 Q = "用一句话介绍你自己。"
-ENV = dict(os.environ, SEQ="512", GPU_LAYER="1", KV_PACK="16")
+ENV = dict(os.environ, SEQ="512", KV_PACK="16")
 BIN = "./engine_mm3"
 
 GEN = 16

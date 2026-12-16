@@ -155,8 +155,8 @@ def run_ifeval(a, base):
     # worker path had.  The window and the KV packing are what the engine
     # reports over /health; a row that asks for anything else (pocket's grid,
     # BitCPM's f32 rms store) is refused, because the server has no switch for
-    # it.  GPU_LAYER is not reported at all, so it is stated and not checked.
-    want = {"GPU_LAYER": "1", "KV_PACK": "16"}
+    # it.  The worker always runs the fused GPU layer loop.
+    want = {"KV_PACK": "16"}
     want.update(row.get("env") or {})
     code, body, _, _ = http(base, "GET", "/health", timeout=15)
     stats = (body.get("engine") or {}) if isinstance(body, dict) else {}
@@ -182,7 +182,7 @@ def run_ifeval(a, base):
                "restart it with --kv-pack %d"
                % (served_kv, expect_kv, expect_kv))
         return
-    cannot = sorted(k for k in want if k not in ("SEQ", "KV_PACK", "GPU_LAYER"))
+    cannot = sorted(k for k in want if k not in ("SEQ", "KV_PACK"))
     if cannot:
         record("ifeval not run", False,
                "protocol row %s asks for %s, which the server has no switch for; "
@@ -218,8 +218,7 @@ def run_ifeval(a, base):
     print("   container %s  protocol %s"
           % (path, pattern or "none (battery defaults)"))
     print("   preset %s  sampling %s  system %r" % (preset, sampling, system))
-    print("   window %d  KV_PACK %d  (GPU_LAYER is not reported over HTTP; the "
-          "battery runs GPU_LAYER=1)" % (expect_seq, expect_kv))
+    print("   window %d  KV_PACK %d" % (expect_seq, expect_kv))
     print("   (these measure the model, not the HTTP surface: a failure here is a")
     print("    model result, and the surface verdict is the cases above)")
     rows = []
@@ -266,8 +265,7 @@ def run_ifeval(a, base):
                    "protocol": {"row": pattern, "preset": preset,
                                 "sampling": {k: sampling[k] for k in sorted(sampling)},
                                 "seeds": seeds, "system": system,
-                                "seq": expect_seq, "kv_pack": expect_kv,
-                                "unverified": ["GPU_LAYER"]}},
+                                "seq": expect_seq, "kv_pack": expect_kv}},
                   f, ensure_ascii=False, indent=1, sort_keys=True)
     s = summarize(rows)
     print("  cases %d  attempts %d  pass %.3f  95%% CI [%.3f, %.3f]  hard-pass "

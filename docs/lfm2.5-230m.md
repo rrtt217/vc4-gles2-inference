@@ -96,29 +96,24 @@ run is a comparison.
 cd engine
 # laptop: fused (GPU conv + GPU attention + texture residual), ~33 ms/token
 MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 \
-GPU_LAYER=1 ./engine_mm3 --chat \
+./engine_mm3 --chat \
   --system "You are a helpful assistant trained by Liquid AI." \
   --prompt "What is the capital of France?" --gen 32 \
   --temp 0.1 --top-k 50 --repeat-penalty 1.05   # see the sampling note below
 
-# laptop: serial (CPU attention/conv, GPU matvecs) — the reference path
-MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 GPU_LAYER=0 \
-  ./engine_mm3 --prompt "The capital of France is" --gen 24 --greedy
-
 # Pi Zero (runtime dir, no checkout): SEQ=256 fits the CMA
 MODEL=models/lfm2.5-230m/lfm2.5.qad.q4.mmcf SEQ=256 KV=q16 \
-GPU_LAYER=1 ./bin/engine_mm3_pi --chat \
+./bin/engine_mm3_pi --chat \
   --system "You are a helpful assistant trained by Liquid AI." \
   --prompt "What is the capital of France?" --gen 32 --greedy
 ```
 
-* `GPU_LAYER=1` is what puts the conv block on the GPU: it selects the fused
-  layer loop, and a conv layer takes its GPU branch there.  The serial
-  `GPU_LAYER=0` loop is the one that runs the conv on the CPU, and it is the
-  reference (see the gap below); the fused path is the fast one.  There is **no
-  separate conv switch** — `CONV_GPU` was documented here and read by nothing;
-  a 2026-11-13 audit found it in no source file, no git history and no built
-  binary, so a command carrying it behaves exactly like `GPU_LAYER=1` alone.
+* The fused layer loop is the only path for this model and runs the conv block
+  on the GPU.  The former serial CPU-conv loop was retired with `GPU_LAYER=0`
+  (2026-12-16).  There is **no separate conv switch** — `CONV_GPU` was
+  documented here and read by nothing; a 2026-11-13 audit found it in no source
+  file, no git history and no built binary, so a command carrying it is a
+  no-op.
 * `KV=q16` is the hybrid default.  The 24-bit KV layout is **wrong for this
   shape** (kv_dim 512, head_dim 64) and the fused path answers garbage with it.
 * **`PREFILL_2D=8` is the prefill lever on the board**, and it works for a
@@ -190,8 +185,8 @@ measurement:
 
 | Pi Zero, QAD q4, `SEQ=256`, 334 scored tokens | cold (`PPL_STRIDE=0`) | warm (default, `stride=128`) |
 |---|---:|---:|
-| serial (`GPU_LAYER=0`) | 43.9130 | **28.6196** |
-| fused (`GPU_LAYER=1`) | 45.5248 | 31.6824 |
+| serial (retired CPU loop) | 43.9130 | **28.6196** |
+| fused (GPU) | 45.5248 | 31.6824 |
 | Xe, same corpus, serial | 42.63 | 28.82 |
 | Xe, same corpus, fused | 45.00 | 30.10 |
 
@@ -283,20 +278,21 @@ reference translation, the same metric as [evaluation.md](evaluation.md)):
 
 | what | path | mean chrF |
 |---|---|---:|
-| LFM2-350M-ENJP-MT **i16**, this engine | serial (`GPU_LAYER=0`) | **0.630** |
-| LFM2-350M-ENJP-MT **q4**, this engine | serial (`GPU_LAYER=0`) | 0.457 |
-| LFM2-350M-ENJP-MT **q8**, this engine | serial (`GPU_LAYER=0`) | 0.456 |
-| LFM2-350M-ENJP-MT **q4**, this engine | fused (`GPU_LAYER=1`) | 0.559 |
-| LFM2-350M-ENJP-MT **q8**, this engine | fused (`GPU_LAYER=1`) | 0.525 |
-| LFM2-350M-ENJP-MT **i16**, this engine | fused (`GPU_LAYER=1`) | 0.491 |
+| LFM2-350M-ENJP-MT **i16**, this engine | serial (retired) | **0.630** |
+| LFM2-350M-ENJP-MT **q4**, this engine | serial (retired) | 0.457 |
+| LFM2-350M-ENJP-MT **q8**, this engine | serial (retired) | 0.456 |
+| LFM2-350M-ENJP-MT **q4**, this engine | fused (GPU) | 0.559 |
+| LFM2-350M-ENJP-MT **q8**, this engine | fused (GPU) | 0.525 |
+| LFM2-350M-ENJP-MT **i16**, this engine | fused (GPU) | 0.491 |
 | the vendor `Q4_0` GGUF, llama.cpp b12128, same prompts/system | llama.cpp | **0.675** |
 | LFM2.5-230M base q4, this engine (control) | fused | 0.419 |
 
-Both loops are correct for every precision since the gap-8 fixes of 2026-11-12.
-The fused/serial split is not uniform (q4 0.56/0.46, q8 0.53/0.46, i16 0.49/0.63)
-and nine sentences move by ~0.08, so read it as "either loop works, i16 prefers
-the serial one" -- the fused loop still lacks the per-tensor activation scale of
-gap 4, which costs i16 the most.
+Both loops were correct for every precision since the gap-8 fixes of 2026-11-12;
+the serial CPU layer loop was retired with `GPU_LAYER=0` (2026-12-16), so the
+fused column is the only live path.  The fused/serial split was not uniform
+(q4 0.56/0.46, q8 0.53/0.46, i16 0.49/0.63) and nine sentences move by ~0.08 --
+the fused loop still lacks the per-tensor activation scale of gap 4, which costs
+i16 the most.
 
 Nine sentences is a coarse probe (a single sentence moves the mean by up to
 ~0.08), so read this table as two effects: **precision matters** (i16 0.630 /
@@ -388,27 +384,27 @@ are described in [`deterministic-tools.md`](deterministic-tools.md).
 | # | what | status |
 |---|---|---|
 | 1 | **prompt longer than `SEQ` corrupts the heap** — prints `[context full]` then aborts at exit (`corrupted size vs. prev_size`); pre-existing at `d802cb8`, most likely the pair prefill writing rows `pos, pos+1` | not fixed; treat `SEQ` as a hard prompt limit |
-| 2 | **i16 container + fused path is wrong**: PPL 1.4e7 against 15.97 on the serial path; pre-existing at `f22bb76` | not fixed; the i16 container is serial-only |
+| 2 | **i16 container + fused path is wrong**: PPL 1.4e7 against 15.97 on the since-retired serial path; pre-existing at `f22bb76` | not fixed; the i16 container needs a fused fix |
 | 3 | **tokenizer splits digit runs differently** from llama.cpp (`6789` → `6`+`789` here, `678`+`9` there, because `tokenizer.ggml.pre = lfm2` means the llama-3 pre-tokenizer with `\p{N}{1,3}`); prose is identical (334/335 ids on the PPL corpus), 5 of 20 probe strings differ | not fixed; matters for arithmetic prompts |
 | 4 | **the fused path's I16_2 targets have no per-tensor scale** (`matvec_s` is serial-only), so the board's fused quality is 3.7% behind its own serial path | next step |
 | 5 | ~~`--ppl` degrades window by window~~ — **was our metric, not the engine**: a window that starts mid-text is cold and costs ~1.8 nats/token (f32 3.80 against 5.61 on the same text), and llama.cpp's chunked number is a full-context estimate.  `--ppl` now warms each window up (`PPL_STRIDE=0` for the old behaviour) | fixed 2026-11-12 in `--ppl`; correction and numbers in `benchmarks.md` |
 | 6 | **`--thinking` is plumbed but unobserved** — the model did not emit `<think>` in three probes; an unclosed `<think>` is kept as text.  **Why (2026-11-17):** no 230M thinking checkpoint exists (the Hub's is 1.2B), and neither vendor template opens the block — a thinking checkpoint emits `<think>` itself as its first tokens.  `--thinking` prefils a block this checkpoint was never trained to fill, and the engine also wires it to the vendor's *different* `preserve_thinking` variable (`chattmpl.cpp:66`), so the flag means two things at once | plumbed; needs the 1.2B-Thinking container to test |
 | 7 | ~~q8 LFM2 containers die in `matvec_q8_pair_logits: rows=0 cols=0`~~ — the **pair prefill called `attention_block` for conv layers**, which carry no qkv.  `pair_ok()` now refuses a hybrid model (there is no conv pair kernel); the q8 container itself is correct there.  `PREFILL_2D` gives the conv block its own 2D form instead (2026-12-06, [`prefill-batching.md`](prefill-batching.md)) while the later-retired `PREFILL_BATCH` always refused a hybrid | fixed 2026-11-12 |
-| 8 | ~~the fused layer loop (`GPU_LAYER=1`) was wrong for hybrid q8 and i16~~ — two independent bugs, both fixed 2026-11-12.  **(a) i16**: `res_pack_` was decided from `wo[0]`, and a hybrid model's layer 0 is a conv layer with an empty `wo` whose type defaults to INT8, so the i16 container got the packed I16_2 residual while its i16 add kernels wrote one q16 per texel -- every hidden state read back as 0.996 constants.  **(b) q8**: `matvec_q8`'s I16_2 fast path encoded its result as unsigned-then-biased (+65536 for a negative sum before adding 2^23), so **every negative matvec output came back 256 too large**; the conv block is the only user of that non-pair q8 path, which is why dense q8 models never showed it.  Evidence per stage: conv `gated` 55.98/127.99 against the CPU reference 0.07; after the fix it matches to the last q16 step.  Both hybrid containers now run either loop; the shader-hash file was re-baselined for the one changed program (`matvec_q8_6400x768_i16_2`, 839 -> 748 B) and the dense PPL pins did not move | fixed 2026-11-12 |
+| 8 | ~~the fused GPU layer loop was wrong for hybrid q8 and i16~~ — two independent bugs, both fixed 2026-11-12.  **(a) i16**: `res_pack_` was decided from `wo[0]`, and a hybrid model's layer 0 is a conv layer with an empty `wo` whose type defaults to INT8, so the i16 container got the packed I16_2 residual while its i16 add kernels wrote one q16 per texel -- every hidden state read back as 0.996 constants.  **(b) q8**: `matvec_q8`'s I16_2 fast path encoded its result as unsigned-then-biased (+65536 for a negative sum before adding 2^23), so **every negative matvec output came back 256 too large**; the conv block is the only user of that non-pair q8 path, which is why dense q8 models never showed it.  Evidence per stage: conv `gated` 55.98/127.99 against the CPU reference 0.07; after the fix it matches to the last q16 step.  Both hybrid containers now run either loop; the shader-hash file was re-baselined for the one changed program (`matvec_q8_6400x768_i16_2`, 839 -> 748 B) and the dense PPL pins did not move | fixed 2026-11-12 |
 
 ## Measuring it
 
 ```bash
 cd engine
 # the number that decides: PPL with the BOS; `windows=1` when the corpus is shorter than SEQ
-MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 GPU_LAYER=0 \
+MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 \
   ./engine_mm3 --ppl data/ppl_test.txt          # "PPL <n> ... windows=1"
 # per-token NLL, for "is the gap a few catastrophes or a uniform offset"
-MODEL=... SEQ=512 GPU_LAYER=0 PPL_DUMP=/tmp/nll.txt ./engine_mm3 --ppl ...
+MODEL=... SEQ=512 PPL_DUMP=/tmp/nll.txt ./engine_mm3 --ppl ...
 # a file longer than SEQ is scored window by window: `stride=` (default SEQ/2)
 # says how many tokens of each window are scored after the warm-up prefix.
 # PPL_STRIDE=0 restores the pre-2026-11-12 cold windows; never compare the two.
-MODEL=... SEQ=512 GPU_LAYER=0 ./engine_mm3 --ppl /tmp/long.md   # "PPL <n> ... windows=4 span=512 stride=256"
+MODEL=... SEQ=512 ./engine_mm3 --ppl /tmp/long.md   # "PPL <n> ... windows=4 span=512 stride=256"
 
 # the float32 reference, from the same safetensors
 python3 models/lfm2.5-230m/probe_logits.py --ids "1 6 24131 708 ..." --top 8
@@ -423,16 +419,15 @@ refs/llamacpp/bin/b12283-cpu/llama-perplexity \
 ```
 
 For a byte-level bisect of *where* the engine diverges from the reference:
-`STAGE_DUMP=1 HIDDEN_DUMP=1 DUMP_F32=1` (plus `ACT_CPU=f32` to take the fixed-point
-stores out of the picture) gives one row per layer, position and stage, which is
-how the conv-gate problem was localised; on the GPU side the fused path has
-`CONV_DEBUG=1` instead.  [`test-hooks.md`](test-hooks.md) lists every switch, and
-`refs/llamacpp/scripts/bisect_stages.py` (local, gitignored) is the reader for
-that dump.
+`STAGE_DUMP=1 HIDDEN_DUMP=1 DUMP_F32=1` gives one row per layer, position and
+stage, which is how the conv-gate problem was localised; `CONV_DEBUG=1` prints
+the conv block's stages.  [`test-hooks.md`](test-hooks.md) lists every switch,
+and `refs/llamacpp/scripts/bisect_stages.py` (local, gitignored) is the reader
+for that dump.
 
 ## Where a token goes on the board
 
-Pi Zero, `GPU_LAYER=1 KV=q16 SEQ=512`, the QAD q4 container, greedy `--gen 16`
+Pi Zero, `KV=q16 SEQ=512`, the QAD q4 container, greedy `--gen 16`
 with `IGNORE_EOS=1` (2026-12-07).  Five timed runs read 536.44 / 550.98 /
 560.79 / **831.05** / 546.96 ms a token, median **550.98**, min 536.44; the
 831 is a board outlier, not a bimodal engine.  Every number below is that

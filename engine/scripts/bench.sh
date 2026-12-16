@@ -32,8 +32,5 @@ run() {
 run "q8 kv0"              "$Q8" KV_PACK=0
 run "q8 kv8"              "$Q8" KV_PACK=8
 run "q8 kv16"             "$Q8" KV_PACK=16
-run "q8 kv16 gpu_ffn=0"   "$Q8" KV_PACK=16 GPU_FFN=0
-run "q8 kv16 gpu_ffn=1"   "$Q8" KV_PACK=16 GPU_FFN=1
-run "q8 kv16 cpu_ffn"     "$Q8" KV_PACK=16 CPU_FFN=1
 run "q4 kv16"             "$Q4" KV_PACK=16
 run "q4 kv8"              "$Q4" KV_PACK=8

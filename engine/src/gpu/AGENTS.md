@@ -24,7 +24,7 @@ Rules for agents changing the GLES2/EGL host layer (`gpu/` and `core/session*.cp
 
 ## Measurement & regression rules
 
-- **Same-path A/B only**: Two binaries add variance that hides 1 ms effects; A/B via environment switches inside one binary with [`engine/scripts/bench_ab.sh`](../../scripts/bench_ab.sh). `diff_paths.sh` compares CPU f32 vs GPU q16 and is a diagnostic lead, never a pass/fail defect.
+- **Same-path A/B only**: Two binaries add variance that hides 1 ms effects; A/B via environment switches inside one binary with [`engine/scripts/bench_ab.sh`](../../scripts/bench_ab.sh). The fp32 reference from [`engine/tools/ref_stages.py`](../../tools/ref_stages.py) compared with `STAGE_DUMP` is a diagnostic lead, never a pass/fail defect.
 - **Verify reverts by hash**: Keeping a uniform set to an old constant is not equivalent to restoring a GLSL literal (driver folding differs). Verify reverts with `STAGE_DUMP` hashes and `PPL`.
 - **Decode is the stable metric; prefill is noisy** on Pi (SD card / background load). Never compare Pi vs Xe runs, never compare PPL across different `SEQ` values, and never compare cold windows (`PPL_STRIDE=0`) against default warmed windows (`PPL_STRIDE=SEQ/2`).
 - **Golden string is a tripwire; PPL is the gate**: [`engine/scripts/regression.sh`](../../scripts/regression.sh) enforces pinned expected strings (`--rebaseline` prints machine pins; `ALLOW_UNPINNED=1` skips) plus determinism, second-prompt behaviour, and PPL.
@@ -36,12 +36,12 @@ Run from `engine/` (always pin `--system`; also verify omitting `--system` match
 
 ```bash
 # q8
-MODEL=../models/minimind3/minimind3.q8.mmcf GPU_LAYER=1 KV=q16 \
+MODEL=../models/minimind3/minimind3.q8.mmcf KV=q16 \
   ./engine_mm3 --chat --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 16 --greedy
 
 # offline q4 (do not set Q4_WEIGHTS)
-MODEL=../models/minimind3/minimind3.q4.mmcf GPU_LAYER=1 KV=q16 \
+MODEL=../models/minimind3/minimind3.q4.mmcf KV=q16 \
   ./engine_mm3 --chat --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 16 --greedy
 ```

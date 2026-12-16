@@ -261,8 +261,8 @@ writes its output in the *activation* format and an add-into-residual writes in
 the *residual* format, so `matvec_t3_add` takes both and must be handed
 `res_fmt_`.  Handing it the activation's layout decodes the residual wrongly: on
 this model the two are I16_2 and I16_1, every odd row gained exactly 255/256, and
-the reply collapsed to one token on both drivers (`CPU_ADD_GPU=1` reproduces it
-on the CPU loop, which is the same-path A/B that isolates it).
+the reply collapsed to one token on both drivers (originally isolated with the
+since-retired `CPU_ADD_GPU=1` CPU loop).
 
 ## Where a token goes on the board
 
@@ -377,6 +377,5 @@ accounting of the same milliseconds.
   not lossless.  Judge it with PPL before shipping a q4 container.
 - **SEQ above 1024** is untested.  The rope table covers 32768 and the container
   claims 1024; the KV textures are the limit (`docs/long-context.md`).
-- The **CPU layer loop** (`GPU_LAYER=0`) reproduces the GPU numbers here, which
-  is unusual for the models in this tree (it degenerates on SmolLM2 and supra2)
-  and worth keeping as a second acceptance path.
+- The CPU layer loop that reproduced the GPU numbers here was retired with
+  `GPU_LAYER=0` (2026-12-16); the fused GPU loop is the only path.

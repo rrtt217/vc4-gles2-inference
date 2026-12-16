@@ -81,7 +81,7 @@ MiniMind3 q8，GPU 层 + packed KV：
 
 ```bash
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "请写一段关于春天的短文。" --gen 64 --greedy
 ```
 
@@ -89,7 +89,7 @@ MiniMind3 离线 q4（45 MB，推荐的 q4 路径）：
 
 ```bash
 MODEL=../models/minimind3/minimind3.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 64 --greedy
 ```
 
@@ -101,7 +101,7 @@ MiniMind3-MoE（4 experts、top-1、容器 v3）——q4 的 131 MB 是 Pi Zero 
 
 ```bash
 MODEL=../models/minimind3-moe/minimind3-moe.q4.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 24 --greedy
 ```
@@ -118,7 +118,7 @@ MiniMind2 使用 Qwen ChatML 模板（容器里的 template kind 1）。源 `Q8M
 
 ```bash
 MODEL=../models/llama2c/minimind2-small.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 24 --greedy
 ```
 
@@ -188,7 +188,7 @@ prompt 的 prefill、`--build-prefix-cache` 和 `--ppl`。
 
 ```bash
 MODEL=../models/llama2c/stories42M.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3 \
+KV=q16 ./engine_mm3 \
   --prompt "Once upon a time" --gen 64 --greedy
 ```
 
@@ -205,13 +205,12 @@ Pi 上 stories15M q8 约 116 ms/token、stories42M q8 约 160（行归
 ### LFM2.5-230M（混合：conv + attention）
 
 唯一带 **conv** 层的模型：层类型写在 metadata key 14 里，conv 是 depthwise、
-causal、k=3，每层两行状态。融合路径是 `GPU_LAYER=1`（它选中融合层循环，conv 在那里走
-GPU 分支；串行 `GPU_LAYER=0` 在 CPU 上跑 conv，是参考路径，融合路径困惑度差 4%、快几倍，
-细节见 [docs/lfm2.5-230m.md](../docs/lfm2.5-230m.md)）：
+causal、k=3，每层两行状态。融合 GPU 层循环是唯一路径（串行 CPU-conv 循环已随
+`GPU_LAYER=0` 退役，细节见 [docs/lfm2.5-230m.md](../docs/lfm2.5-230m.md)）：
 
 ```bash
 MODEL=../models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf SEQ=512 \
-GPU_LAYER=1 ./engine_mm3 --chat \
+./engine_mm3 --chat \
   --system "You are a helpful assistant trained by Liquid AI." \
   --prompt "What is the capital of France?" --gen 32 --greedy
 ```
@@ -363,8 +362,7 @@ REPL 里对应的是 `/constrain`：裸 `/constrain` 显示当前设置，`/cons
 |---|---|
 | `MODEL` | 模型路径（一个 MMCF 容器自带 tokenizer、模板和 rope） |
 | `SEQ` | KV cache 长度；配置 tools 时自动到 768 |
-| `GPU_ATTN=1` | GPU RoPE + KV cache + attention |
-| `GPU_LAYER=1` | hidden、attention、RMSNorm、FFN 全在 GPU |
+| `GPU_LAYER` | 兼容空操作；融合 GPU 层循环是唯一路径（`=0` 会被拒绝） |
 | `KV=q16` | packed q16 KV（每个 texel 两个 int16；hybrid 默认） |
 | `KV=q8` | packed q8 KV；质量不适合默认 |
 | `KV_GRID` | KV 定点 scale |
@@ -392,7 +390,7 @@ teacher-forced 困惑度是量化格式的质量闸门：
 
 ```bash
 MODEL=../models/minimind3/minimind3.q8.mmcf \
-GPU_LAYER=1 KV=q16 ./engine_mm3  --ppl data/ppl_test.txt
+KV=q16 ./engine_mm3  --ppl data/ppl_test.txt
 ```
 
 比较格式时用同一个语料；`ACT=i8` 和 `FFN_HID=i8` 并非在所有语料上都安全。
@@ -413,15 +411,14 @@ GPU_LAYER=1 KV=q16 ./engine_mm3  --ppl data/ppl_test.txt
 | 文件内容是我以为的吗？ | `tools/mmcf_dump.py <file>` |
 | 转换是否忠实？ | `tools/mmcf_pack.py --verify`，或 `LOGITS_OUT=` + `scripts/cmp_logits.py` |
 | 源模型本身对吗？ | `tools/ref_forward.py <hf-dir> "<prompt>"` |
-| CPU 和 GPU 在哪个 stage 不同？ | `scripts/diff_paths.sh <file.mmcf>` + `scripts/dump_diff.awk` |
+| 哪个 stage 偏离 fp32 参考？ | `tools/ref_stages.py` + `scripts/dump_diff.awk` |
 | 某一行是不是饱和了？ | `STAGE_DUMP=1` + `scripts/dump_stats.py` |
 | attention 块自身是否自洽？ | `ATT_DUMP=<pos>` + `scripts/check_att.py` |
 | 是不是某一次 pass 的开销？ | `ATTN_DUP`、`PASS_DUP`、`DRAWCOUNT`、`LAYER_PROFILE` |
 | 数值有没有被我改坏？ | `scripts/regression.sh`（看 PPL，不要只看一个字符串） |
 
-`GPU_LAYER=0` 不是 matvec 的 CPU 参考：attention 和 FFN 走 CPU，但所有 matvec
-仍在 GPU 上。所以逐段 CPU-vs-GPU 差异只是线索而不是缺陷，下结论前先读
-`scripts/diff_paths.sh` 的文件头。
+`tools/ref_stages.py` 的 fp32 参考不会复现引擎的量化 GPU matvec，所以逐段差异
+只是线索而不是缺陷。
 
 ## 文档地图
 

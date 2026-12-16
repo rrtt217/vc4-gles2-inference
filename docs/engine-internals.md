@@ -280,7 +280,7 @@ decode that drops its fold or uses the old threshold, and
 
 ## FFN policy
 
-- **Default `GPU_LAYER=1` path (`ExecPlan`, `src/core/exec_plan.cpp`)**: compiled
+- **Fused GPU layer loop (`ExecPlan`, `src/core/exec_plan.cpp`)**: compiled
   once per session in `build_exec_plan()`, selecting Tier 2 fast paths via
   `wf_can()` and format constraints and falling back to Tier 1 general
   primitives + `MatvecAdd` when shapes, formats, or switches disallow Tier 2:
@@ -289,23 +289,17 @@ decode that drops its fold or uses the old threshold, and
     (`FFN_FUSE=1` + `FFN_PAIR=1`, even chunks), `chunked_pair`,
     `bicross_fused` (`BICROSS_FUSE=1`, q8), `split_pair`, `fused_w13_pair`.
   - **Tier 1** (serial + residual add): `chunked_serial`, `bicross_split`,
-    `bicross_cpu`, `split_serial`, `fused_w13_serial`.
-- **Serial `GPU_LAYER=0` fallback (`Session::forward`)**: GPU FFN is the
-  default for split W1/W3 and MoE models; fused W13 (15M) defaults to CPU FFN
-  (on Pi 15M q8, fused W13 GPU SwiGLU measured ~139.4 vs ~138.3 ms/token for CPU
-  FFN because the extra pass/finish cancels the removed W13 readback).
-  `CPU_FFN=1` forces CPU FFN; `GPU_FFN=1` forces GPU FFN.
+    `split_serial`, `fused_w13_serial`.
+- **No CPU layer loop**: the former `GPU_LAYER=0` path (`Session::forward`),
+  `GPU_ATTN`, `CPU_FFN`, `GPU_FFN`, the BiCross CPU oracle and the CPU-path
+  `KV8_SIM` probe are retired.  `GPU_LAYER` is a compatibility no-op; setting
+  `GPU_LAYER=0` is refused at startup instead of silently selecting a different
+  loop.
 
 ## GPU attention / KV cache
 
-> `GPU_LAYER=0` is **not** CPU-only: attention/FFN move to the CPU, but the
-> matvecs and logits still run on the GPU.  The engine has no CPU matvec path,
-> so the CPU-attention numbers below are mixed CPU/GPU measurements.
-
-
-`GPU_ATTN=1` keeps RoPE, the KV cache, attention scores/softmax and the
-weighted V sum on the GPU.  Only the attention output is fed to the existing
-GPU `wo` matvec; the CPU still handles the residual and FFN.
+Attention, RoPE and the KV cache always run on the GPU for transformer models
+(RWKV-7 keeps its recurrence in host/GPU state and has no KV cache).
 
 Layout:
 
@@ -319,9 +313,6 @@ Layout:
 - probabilities: decoded inside `att_v`;
 - attention output: the activation axis (`act_fmt_`), read by `wo`.
 
-The CPU KV cache is not allocated when `GPU_ATTN=1`, so for 42M the 33 MB CPU
-cache is replaced by a 33 MB GPU cache instead of adding both.
-
 Initial 15M/42M bring-up correctness on Iris Xe (I16/q8, `--temp 0.001`;
 current MiniMind3/model numbers live in [benchmarks.md](benchmarks.md)):
 
@@ -331,28 +322,9 @@ current MiniMind3/model numbers live in [benchmarks.md](benchmarks.md)):
 | 42M | same | 0.99999 | 0.0175 |
 | MiniMind | same at prefill | 0.99815 | 0.186 |
 
-15M/42M match CPU attention for 32-token greedy generations; MiniMind can
-diverge after ~20 tokens at `temp=0.001` because of q16/24-bit rounding.
-
-Initial 15M/42M bring-up performance on Iris Xe and Pi Zero (q8):
-
-| machine | case | CPU attention | `GPU_ATTN=1` |
-|---|---|---:|---:|
-| Iris Xe | 15M, 32 tokens | ~11.8 ms/token | ~15.1 ms/token |
-| Iris Xe | 42M, 141-token prefill / decode | 4.01 s / 22.5 ms | **3.60 s / 19.7 ms** |
-| Pi Zero | 15M, short prompt / 71-tok prefill | 140.8 ms / 9.08 s | 166.7 ms / 11.75 s |
-| Pi Zero | 42M, 71-token prefill | 32.14 s | **29.63 s** |
-| Pi Zero | 42M, decode after 71-tok prefill | 414–484 ms/token | **383–421 ms/token** |
-
-GPU attention starts to win when the sequence is long enough to amortize the
-extra passes (~8% prefill and ~10–20% decode on 42M Pi Zero, ~100 MB `CmaFree`);
-at short sequences CPU attention was faster when `GPU_LAYER=0`.  MiniMind q8
-with `GPU_ATTN=1` is coherent but can diverge from CPU attention after ~10
-tokens at `temp=0.001` due to q16/24-bit rounding.
-
 ## Persistent GPU layer
 
-`GPU_LAYER=1` is the shipped default for transformers; `Session::forward_gpu_hidden()` compiles its layer sequence once per session into an [`ExecPlan`](engine-layout.md#execution-plan-execplan) and keeps the hidden state on the GPU for every layer:
+`Session::forward_gpu_hidden()` is the only transformer layer loop; it compiles its layer sequence once per session into an [`ExecPlan`](engine-layout.md#execution-plan-execplan) and keeps the hidden state on the GPU for every layer:
 
 - attention, RoPE and KV cache stay on GPU;
 - Q RoPE is applied inside the score shader, K/V RoPE is written directly to
@@ -365,23 +337,21 @@ This removes all per-layer readbacks: 15M/42M go from ~25 readbacks/token to
 one final logits readback.  The two residual fusions remove two more passes per
 layer.  RMSNorm sum-of-squares uses a 24-bit fixed-point value at scale 4096.
 
-Initial 15M/42M bring-up speedups (current MiniMind3/model numbers are in
-[benchmarks.md](benchmarks.md)):
+Initial 15M/42M bring-up speedups against the since-retired CPU layer loop
+(current MiniMind3/model numbers are in [benchmarks.md](benchmarks.md)):
 
-| machine | case | CPU layer | `GPU_LAYER=1` |
+| machine | case | CPU layer (retired) | fused GPU |
 |---|---|---:|---:|
 | Iris Xe | 15M / 42M, 32 tokens | ~17.9 / ~24.9 ms | **~7.4 / ~17.6 ms** |
 | Iris Xe | 42M, 141-tok prefill / decode | 3.80 s / 31.4 ms | **3.26 s / 21.2 ms** |
 | Pi Zero | 15M / 42M, short prompt | 142–143 / ~332–350 ms | **~135–138 / ~306–330 ms** |
 | Pi Zero | MiniMind q8, 12 tokens | 15.7 s wall | **12.1 s wall** |
 
-On VC4, `GPU_LAYER=1` skips `glFinish()` after RMS/MAT/ATT passes and keeps
+On VC4, the fused path skips `glFinish()` after RMS/MAT/ATT passes and keeps
 `glFlush()` after SwiGLU (cutting 15M/42M decode from ~191/435 ms to
 ~135/306 ms); `LAYER_SAFE_FINISH=1` restores full finishes for debugging.
-15M/42M greedy strings match CPU on Xe (32 tokens) and Pi (64 tokens for 15M
-I16), while longer runs can diverge on q16/24-bit rounding.  `GPU_LAYER=1`
-implies GPU attention and GPU FFN, and `--top-k 64 --top-k-candidates` remains
-composable on top.
+The path always includes GPU attention, RMSNorm and GPU FFN, and
+`--top-k 64 --top-k-candidates` remains composable on top.
 
 ### 4d-known. A prompt longer than `SEQ` corrupts the heap
 
@@ -396,18 +366,19 @@ The guard that prints the message runs before the token that would overflow, so
 the write is somewhere after it.  Not fixed; treat `SEQ` as a hard prompt limit
 and repack with a larger `--seq`.
 
-The write is **not** in the prefill path.  Re-measured 2026-12-07, `--gen 8
+The write was **not** in the prefill path.  Re-measured 2026-12-07, `--gen 8
 --greedy`, two containers:
 
-| container | prompt | `GPU_LAYER` unset | `GPU_LAYER=1` |
+| container | prompt | `GPU_LAYER=0` (retired CPU loop) | fused GPU |
 |---|---|---|---|
 | `stories15M.q8` (`SEQ=256`) | ~630 tok | aborts 5/5, `PREFILL_2D=0` and `8` alike | exits 0 5/5, both |
 | `minimind2-small.q8` (`SEQ=512`) | 766 tok | aborts 3/3 | exits 0 3/3 |
 
-So the CPU layer loop is where it lives, and the prefill mode does not reach
-it: `PREFILL_2D=0` and `PREFILL_2D=8` abort identically, and the pair prefill
+The CPU layer loop that exhibited it was retired with `GPU_LAYER=0`, and the
+fused path exited 0 on every run above.  The prefill mode did not reach it:
+`PREFILL_2D=0` and `PREFILL_2D=8` aborted identically, and the pair prefill
 the original attribution named is retired (`PREFILL_PAIR`, 2026-12-06) and was
-never on that loop.  glibc now reports `double free or corruption (out)` or
+never on that loop.  glibc reported `double free or corruption (out)` or
 segfaults rather than the 2026-11-11 `corrupted size vs. prev_size`.
 
 ### 4e. The activation grid is absolute, so a matvec input carries its own scale
@@ -495,14 +466,15 @@ fetches from one sampler at 512x3 -- the wrow plane's failure (§ below,
 `probes/wrow_probe`) is shape-specific, not a general rule.
 
 Known gap: an **i16** hybrid container on the fused path is wrong (PPL 1.39e7
-against 15.97 serial).  It was already wrong at `f22bb76`, the serial path is
-fine, and the q4 containers (the path the board runs) are exact; the cause is
-not identified, so the fused path is only safe for q4/(q6 head) hybrids today.
+against 15.97 on the since-retired serial path).  It was already wrong at
+`f22bb76`; the q4 containers (the path the board runs) are exact, the cause is
+not identified, and the fused path is the only live hybrid path today.
 
 ## RWKV-7 (recurrent) block
 
-The third layer loop (`Session::forward_rwkv`), and the only one that is not a
-transformer block: no qkv, no KV cache, no softmax, no RoPE.  A layer is
+RWKV-7's layer loop (`Session::forward_rwkv` / `forward_gpu_rwkv`), the only
+one that is not a transformer block: no qkv, no KV cache, no softmax, no RoPE.
+A layer is
 
 ```
 xb   = LayerNorm(att_norm)(x)                     mean/var, with a bias vector
