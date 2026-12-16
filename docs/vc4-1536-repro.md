@@ -133,7 +133,7 @@ one.
 ```bash
 # raspi
 cd /home/david/vc4-llm-runtime
-export MODEL=models/minimind3/minimind3.q8.mmcf GPU_LAYER=1 KV_PACK=16 SEQ=768
+export MODEL=models/minimind3/minimind3.q8.mmcf KV_PACK=16 SEQ=768
 SYS="You are a helpful assistant."
 P="用一句话介绍你自己。"
 

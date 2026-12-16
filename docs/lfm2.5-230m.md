@@ -213,12 +213,12 @@ template was supposed to supply `<|startoftext|>`, and `--ppl` sent no BOS at
 all (98.10 against 15.97 for the same text).  That is the 5× above —
 `d802cb8`/`c92b895` and `4ffb536`.
 
-`GPU::matvec_s()` comes from the same investigation: a matvec input gets a
-power-of-two scale from its own maximum before it is uploaded, because this
-model's conv gate output at the start of a sequence is order 1e-4 and the q16
-grid (step 1/256) sent it to zero.  Layer-by-layer agreement with the float32
-reference went from 6–11% to 0.2–1.4%; MiniMind3's PPL is bit-identical with the
-change, because for well-scaled activations it is a no-op.
+The former serial layer loop's scaled matvec came from the same investigation:
+a matvec input got a power-of-two scale from its own maximum before upload,
+because this model's conv gate output at the start of a sequence is order 1e-4
+and the q16 grid (step 1/256) sent it to zero.  That loop was retired with
+`GPU_LAYER=0`; the fused path has no per-input scale, which remains the gap in
+the table below.
 
 ## A translation fine-tune of the same architecture (LFM2-350M-ENJP-MT)
 
@@ -299,7 +299,7 @@ Nine sentences is a coarse probe (a single sentence moves the mean by up to
 0.491 against q4 0.46-0.56) and **the loop matters** (i16 serial 0.630 against
 fused 0.491; the q4 serial/fused spread is inside the noise).
 
-Timing (Xe, `SEQ=512 GPU_LAYER=1 KV=q16`, q4; 2026-11-13): prefill 1.79 s for a
+Timing (Xe, `SEQ=512 KV=q16`, q4; 2026-11-13): prefill 1.79 s for a
 ~60-token prompt, decode **33.2 ms/token** (about 30 tok/s).  On the Pi this
 would be ~1.3-1.5 s/token, i.e. not interactive.
 
@@ -386,7 +386,7 @@ are described in [`deterministic-tools.md`](deterministic-tools.md).
 | 1 | **prompt longer than `SEQ` corrupts the heap** — prints `[context full]` then aborts at exit (`corrupted size vs. prev_size`); pre-existing at `d802cb8`, most likely the pair prefill writing rows `pos, pos+1` | not fixed; treat `SEQ` as a hard prompt limit |
 | 2 | **i16 container + fused path is wrong**: PPL 1.4e7 against 15.97 on the since-retired serial path; pre-existing at `f22bb76` | not fixed; the i16 container needs a fused fix |
 | 3 | **tokenizer splits digit runs differently** from llama.cpp (`6789` → `6`+`789` here, `678`+`9` there, because `tokenizer.ggml.pre = lfm2` means the llama-3 pre-tokenizer with `\p{N}{1,3}`); prose is identical (334/335 ids on the PPL corpus), 5 of 20 probe strings differ | not fixed; matters for arithmetic prompts |
-| 4 | **the fused path's I16_2 targets have no per-tensor scale** (`matvec_s` is serial-only), so the board's fused quality is 3.7% behind its own serial path | next step |
+| 4 | **the fused path's I16_2 targets have no per-tensor scale**; the since-retired serial path had a scaled matvec input, and the board's fused quality was 3.7% behind that path | next step |
 | 5 | ~~`--ppl` degrades window by window~~ — **was our metric, not the engine**: a window that starts mid-text is cold and costs ~1.8 nats/token (f32 3.80 against 5.61 on the same text), and llama.cpp's chunked number is a full-context estimate.  `--ppl` now warms each window up (`PPL_STRIDE=0` for the old behaviour) | fixed 2026-11-12 in `--ppl`; correction and numbers in `benchmarks.md` |
 | 6 | **`--thinking` is plumbed but unobserved** — the model did not emit `<think>` in three probes; an unclosed `<think>` is kept as text.  **Why (2026-11-17):** no 230M thinking checkpoint exists (the Hub's is 1.2B), and neither vendor template opens the block — a thinking checkpoint emits `<think>` itself as its first tokens.  `--thinking` prefils a block this checkpoint was never trained to fill, and the engine also wires it to the vendor's *different* `preserve_thinking` variable (`chattmpl.cpp:66`), so the flag means two things at once | plumbed; needs the 1.2B-Thinking container to test |
 | 7 | ~~q8 LFM2 containers die in `matvec_q8_pair_logits: rows=0 cols=0`~~ — the **pair prefill called `attention_block` for conv layers**, which carry no qkv.  `pair_ok()` now refuses a hybrid model (there is no conv pair kernel); the q8 container itself is correct there.  `PREFILL_2D` gives the conv block its own 2D form instead (2026-12-06, [`prefill-batching.md`](prefill-batching.md)) while the later-retired `PREFILL_BATCH` always refused a hybrid | fixed 2026-11-12 |
@@ -621,13 +621,13 @@ cd /home/david/vc4-llm-runtime
 M=models/lfm2.5-230m/lfm2.5.qad.q4.mmcf
 A=(--chat --system "You are a helpful assistant trained by Liquid AI."
    --prompt "The capital of France is" --gen 16 --greedy)
-flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 SEQ=512 IGNORE_EOS=1 \
   TIMING=1 ./bin/engine_mm3_pi "${A[@]}"                      # the wall
-flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 SEQ=512 IGNORE_EOS=1 \
   PROFILE_CPU=1 ./bin/engine_mm3_pi "${A[@]}"                 # the CPU table
-flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 SEQ=512 IGNORE_EOS=1 \
   LAYER_PROFILE=1 PERFCNT=1 LOGITS_PERFCNT=1 ./bin/engine_mm3_pi "${A[@]}"   # the stages
-flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 GPU_LAYER=1 SEQ=512 IGNORE_EOS=1 \
+flock -w 900 /tmp/vc4-pi.lock env MODEL=$M KV=q16 SEQ=512 IGNORE_EOS=1 \
   BLOCK_PROFILE=1 PERFCNT=1 PC_TMU=1 ./bin/engine_mm3_pi "${A[@]}"           # the attention passes
 ```
 

@@ -65,8 +65,9 @@ public:
 
     // Greedy fast path: run one position and return the winning token id
     // without reading the vocabulary back.  When the GPU reduction is not
-    // available (CPU path, unpacked logits, GPU_ARGMAX=0) it falls back to
-    // step() + argmax_token, so the answer is the same either way.  Returns
+    // available (unpacked logits, GPU_ARGMAX=0, or the RWKV/encdec loops) it
+    // falls back to step() + argmax_token, so the answer is the same either
+    // way.  Returns
     // -1 when g_stop interrupted the forward pass.  The caller must still
     // apply its own eligibility rules (penalties, marker masks, LOGITS_OUT,
     // logprobs) -- this only guarantees the argmax itself is unchanged.
@@ -189,9 +190,8 @@ private:
     // A matvec through the GPU, with the input normalised by a power of two so
     // it cannot cross the q16 rail (the token-shift lerps reach 225).  The
     // compensating factor goes into the matrix's read-back scale, *not* into
-    // the result -- GPU::matvec_s does it the other way round, which multiplies
-    // the output before the kernel's own clamp and would break this block's
-    // 90-magnitude outputs.  See the comment on the definition.
+    // the result, so the kernel's own clamp sees the scaled input and the
+    // read-back is already in model units.  See the comment on the definition.
     vector<float> rwkv_mv(const Mat& m, const vector<float>& x);
     // The same matvec, for a group: one read-back for all of them.  Each keeps
     // its own 2^k input scaling, its own draw and its own uniforms, so the

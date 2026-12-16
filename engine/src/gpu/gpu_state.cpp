@@ -559,7 +559,6 @@ void GPU::release_scene(){
         // names; without this the next model would draw into textures that no
         // longer exist (the first swap's answer came back empty exactly so).
         input_textures_.clear();
-        input_textures2_.clear();
         conv_k_tex_.clear();
         rwkv_const_.clear();
         rwkv_in_tex_.clear();

@@ -26,7 +26,7 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
                                uint64_t system_fnv, uint64_t tools_fnv){
         // Version 6: RWKV-7 O(1) recurrent state snapshot (WKV f32 state +
         // att/ffn token-shift vectors).  Fixed ~2.4 MB on 0.1B regardless of
-        // prompt length; works across both RWKV_GPU=1 and CPU paths.
+        // prompt length; works across both RWKV_GPU=1 and RWKV_GPU=0 loops.
         if (m_.is_rwkv()) {
             if (toks.empty()) return false;
             if (rwkv_gpu_ && rwkv_gpu_dirty_) {

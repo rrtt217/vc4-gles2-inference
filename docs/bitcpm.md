@@ -22,7 +22,7 @@ about running it needs CANN or an NPU.
 ```bash
 cd engine
 MODEL=../models/bitcpm-0.5b/bitcpm-0.5b.q8.mmcf RMS_STORE=f32 \
-GPU_LAYER=1 KV=q16 ./engine_mm3 --chat \
+KV=q16 ./engine_mm3 --chat \
   --prompt "用一句话介绍你自己。" --gen 32 --greedy
 ```
 
@@ -173,7 +173,7 @@ not the format: the fix allocates the pair chunk's two-row target before the
 first draw instead of reallocating it between the two row draws.  The chat
 answer stays fluent and `fmt` stays 1.000 on a 10-item multiple-choice slice.
 
-The **2-bit matvec runs on both machines** -- 24 layers, `GPU_LAYER=1`, the
+The **2-bit matvec runs on both machines** -- 24 layers, the
 same answer from Xe and from the board:
 
 | | decode | note |
@@ -266,7 +266,7 @@ since-retired `CPU_ADD_GPU=1` CPU loop).
 
 ## Where a token goes on the board
 
-Pi Zero, `RMS_STORE=f32 GPU_LAYER=1 KV=q16 SEQ=512`, the t3 container, greedy
+Pi Zero, `RMS_STORE=f32 KV=q16 SEQ=512`, the t3 container, greedy
 `--gen 16` with `IGNORE_EOS=1` (2026-12-07).  Six timed runs read 1270.90 /
 1274.12 / 1280.84 / 1286.19 / 1297.95 / 1334.99 ms a token, median **1283.5**;
 two later runs read 1390.67 and 1722.15 while the board was swapping, so the

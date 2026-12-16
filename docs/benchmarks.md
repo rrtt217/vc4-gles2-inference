@@ -19,8 +19,8 @@ not necessarily to the row above it.
 
 | | |
 |---|---|
-| Pi Zero | cross-built ARMv6/VFPv2, `GPU_LAYER=1 KV=q16`, greedy, `--gen 16`, `SEQ` and prompt per row |
-| Iris Xe | in-tree `engine_mm3`, `GPU_LAYER=1 KV=q16`, greedy |
+| Pi Zero | cross-built ARMv6/VFPv2, `KV=q16`, greedy, `--gen 16`, `SEQ` and prompt per row |
+| Iris Xe | in-tree `engine_mm3`, `KV=q16`, greedy |
 | warm-up (Pi) | `drop_caches`, then one **discarded** run (it faults the mmap'd rows the timed runs touch), then **three timed runs 20 s apart**, median reported |
 | PPL | `data/ppl_test.txt`, `SEQ` as stated, `PPL_STRIDE` default `SEQ/2` (warm windows) |
 
@@ -80,7 +80,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 **MiniMind3 q4 is faster than q8** (164.7 against 167.9): `Q4_LEAN` removes 19.05 ms/token on top of the flat 8-wide q4 gate (`185.7`, itself down from 304.4 before 2026-11-16), keeping q4 ahead of q8 (`ATTN_FUSE` + `MV_LEAN`).
 
 The 2026-11-13 rows were taken under protocol v1 (a discarded warm-up after
-`drop_caches`, then three timed runs 20 s apart, median, `GPU_LAYER=1 KV=q16`,
+`drop_caches`, then three timed runs 20 s apart, median, `KV=q16`,
 greedy, `--gen 16`) with a per-model prompt; the `SEQ` column is theirs.  Prefill
 from that campaign ranged 3-36 s and is not carried here — it moves with the SD
 card and the background load, so it is only meaningful next to its own run.
@@ -98,7 +98,7 @@ ms/token median on `a4d90c4` after a reboot, against this table's 1138 from
 2026-11-17.  A row worth quoting needs a reboot, `sync; echo 3 >
 /proc/sys/vm/drop_caches` before every run, and a `pswpin` delta of zero across
 each run.  The board's *accuracy* pins are unaffected — swapping moves time, not
-numbers (fused loop 9.4464, CPU loop 9.6250 at `SEQ=512`).
+numbers (fused loop 9.4464, RWKV CPU loop 9.6250 at `SEQ=512`).
 
 ## Iris Xe decode
 
@@ -112,7 +112,7 @@ has it.  Current rows, each with the conditions that produced it:
 | BitCPM-CANN-0.5B q8 | `bitcpm-0.5b.q8.mmcf` | **52.5** ms/token | `RMS_STORE=f32`, `--gen 64`, three runs (46.3 / 53.8 / 52.5) |
 | BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **37.8** ms/token | `RMS_STORE=f32`, 2-bit matvec, prefill 0.75 s |
 | OPUS-MT en-zh q8 | `opus.q8.mmcf` | **18.5** ms/token | `SEQ=512`, `IGNORE_EOS`, `--gen 16`, 29-token encode `0.081 s` (`526014b`), `translate.jsonl` `en->zh` (`n=15`) `chrF=0.4002` |
-| RWKV-7 0.1B q8r | `rwkv7-g1d-0.1b.q8r.chat.mmcf` | **34.0** ms/token (fused GPU loop, the default) / **68.5** (CPU loop, `RWKV_GPU=0`) | `--gen 48`, medians of 6 interleaved runs on `5686c8b`; main `89641dc` `RWKV_GPU=1` reads 32.5, so Xe decode is a wash against main and 2.0x against the CPU loop.  Prefill of the 34-token prompt is where the branch lands: **1.021 s -> 0.387 s** (2.64x), ttft 1048 -> 401 ms; two of the six runs read 63-64 ms/token, so quote the median |
+| RWKV-7 0.1B q8r | `rwkv7-g1d-0.1b.q8r.chat.mmcf` | **34.0** ms/token (fused GPU loop, the default) / **68.5** (RWKV CPU loop, `RWKV_GPU=0`) | `--gen 48`, medians of 6 interleaved runs on `5686c8b`; main `89641dc` `RWKV_GPU=1` reads 32.5, so Xe decode is a wash against main and 2.0x against the CPU loop.  Prefill of the 34-token prompt is where the branch lands: **1.021 s -> 0.387 s** (2.64x), ttft 1048 -> 401 ms; two of the six runs read 63-64 ms/token, so quote the median |
 
 Draw counts explain much of the difference between the two machines: SmolLM2
 is 515 draws/token on Xe against 454 on the board, and VC4 is draw-bound at
@@ -193,7 +193,7 @@ fragments with an ALU loop in them), so a merge buys only the exposed submit.
 The engine's own merges agree: `ATTN_FUSE` (8 jobs a token) is **-8.6 ms**
 median over five interleaved pairs, `FFN_MERGE` (16) **+1.0** -- its merged
 kernel costs what the jobs save -- and both together **-7.3**, against 183.7 for
-the chunked path (`--gen 64`, MiniMind3 q8, `GPU_LAYER=1 KV=q16 SEQ=768`).
+the chunked path (`--gen 64`, MiniMind3 q8, `KV=q16 SEQ=768`).
 
 **The FFN's two chunk pairs become two draws (`FFN_MERGE`, 2026-11-30).**  The
 chunked FFN already fuses gate+swiglu per chunk, but the two chunks are two
@@ -530,7 +530,7 @@ and there is nothing to buy with it today.
 
 `ROW2` (default off) puts the qkv projection's output in a two-row target with
 `t = 2x + y` and teaches the attention readers the mapping.  Board, MiniMind3
-q8, `GPU_LAYER=1 KV_PACK=16 SEQ=768`, one session, `flock`, each arm one
+q8, `KV_PACK=16 SEQ=768`, one session, `flock`, each arm one
 discarded warm-up then three timed runs:
 
 | arm | decode ms/token (three runs) | median | PPL |
@@ -1130,7 +1130,7 @@ of the bad reading and removed; Whether the shipped ACT8 path is sound on the bo
 `MV_LOOP_STRIP` merges K column iterations into K accumulator chains, in all
 four q8 matvec families, through `kernel_gen`'s strip transform.  Probe:
 1.47x at K=4 on an isolated body.  Engine, MiniMind3 q8 on the board,
-`GPU_LAYER=1 KV_PACK=16 SEQ=768`, three runs each:
+`KV_PACK=16 SEQ=768`, three runs each:
 
 | arm | decode ms/token (three runs) | median | PPL |
 |---|---|---:|---:|

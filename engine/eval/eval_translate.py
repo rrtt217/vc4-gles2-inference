@@ -434,7 +434,7 @@ def main(argv=None):
         # way); RWKV-7 is scored with its model card's recommended sampling,
         # the same preset eval_ifeval uses -- greedy is not its protocol.
         row, pattern = protocol_for(proto_rows, path)
-        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env = {"KV_PACK": "16"}
         env.update(row.get("env") or {})
         env.update(cli_env)
         tr_row = row.get("translate") or {}

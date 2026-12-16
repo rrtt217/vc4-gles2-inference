@@ -536,7 +536,7 @@ most likely tokens before top-p (0 = off, the default), and
 `--top-k-candidates` takes those k from the candidate pass instead of the full
 logits.  The candidate path is approximate: it falls back to full logits when
 the candidate mass is below `top_p` and does not guarantee the exact global
-top-k.  Without `--top-k-candidates`, the CPU path selects with `nth_element`
+top-k.  Without `--top-k-candidates`, the full-logits path selects with `nth_element`
 and sorts only the k kept logits.
 
 ## Perplexity

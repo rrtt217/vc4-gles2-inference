@@ -44,7 +44,7 @@
 //     mod  = ss @ s2 + s0                     [hidden]
 //
 // written into `mod` for the hidden slice [offset, offset + n).  It is a free
-// function because two callers own the two halves of the work: the CPU layer
+// function because two callers own the two halves of the work: the RWKV CPU
 // loop multiplies its relu^2 hidden by it in place, and the fused GPU loop
 // uploads it as a texture and multiplies there.  One implementation, so the two
 // loops cannot drift apart.

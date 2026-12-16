@@ -381,31 +381,21 @@ the original attribution named is retired (`PREFILL_PAIR`, 2026-12-06) and was
 never on that loop.  glibc reported `double free or corruption (out)` or
 segfaults rather than the 2026-11-11 `corrupted size vs. prev_size`.
 
-### 4e. The activation grid is absolute, so a matvec input carries its own scale
+### 4e. The activation grid is absolute, so small activations need scaling
 
 `I16_2` stores q16: step 1/256, rail +-128.  That is an *absolute* resolution,
 and a model whose activations live at 1e-4 -- LFM2.5's conv gate output at the
 first position, its attention output at the second layer -- lands on a handful
 of levels or on zero.  The upload is the boundary where this bites, because
-every matvec reads its activation from a texture:
+every matvec reads its activation from a texture.
 
-```cpp
-vector<float> GPU::matvec_s(const Mat& m, const vector<float>& x);  // gpu_matvec.cpp
-```
-
-`matvec_s` takes the input's own maximum, picks the power of two that puts it
-near 64 on the grid, uploads `x * 2^k` and multiplies the result back.  Because
-`2^k` is exact and the hardware rounds on a lattice that scales with it,
-`q16(x * 2^k) / 2^k` equals `q16(x)` whenever `x` is already well scaled -- MiniMind3's
-perplexity is bit-identical with the serial path routed through it -- and only
-differs where the unscaled grid would have rounded the value away.  LFM2.5's
-layer-by-layer agreement with the float32 reference went from 6-11% to 0.2-1.4%,
-and its first generated token for "What is C. elegans?" became the one the
-reference predicts.
-
-The same argument applies to the I16_2 *targets* the fused path writes
-(`conv_mul`'s gate output, `conv3`'s result): they have no scale, so the fused
-path still loses small activations.  The serial path is the reference today.
+The former serial layer loop scaled each matvec input by a power of two from
+its own maximum; that loop was retired with `GPU_LAYER=0` and the helper is
+gone.  The fused path still has no per-tensor scale on its `I16_2` inputs or on
+the `I16_2` targets it writes (`conv_mul`'s gate output, `conv3`'s result), so
+it loses small activations there -- the open hybrid quality gap in
+`docs/lfm2.5-230m.md`.  RWKV's host loops use their own exact power-of-two
+input scaling in `Session::rwkv_mv` / `GPU::matvec_rows`.
 
 ## Hybrid (conv) block
 

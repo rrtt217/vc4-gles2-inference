@@ -33,7 +33,7 @@ responsibility, not by line count:
 | `src/gpu/gpu_state.cpp` | textures/targets factories, `attach_dump_fbo`, `release_scene`/`reset_targets`, the scene ledgers (the ones `gate/check_target_reset.sh` keeps complete) |
 | `src/gpu/gpu_prog.cpp` | the program cache: `x_prog` (key **and** text hash), `link_program`, `es3ify`, the `Q4_SHIFT`/`Q4_INLINE` probes |
 | `src/gpu/gpu_select.cpp` | **the `x_*` selectors**: builder text to a cached program, and the key policy (causal, rope_none, qbatch, the formats and the row-scale flag all change the text) |
-| `src/gpu/gpu_matvec.cpp` | the projection drivers: `matvec_to`/`from`/`add`/`bias`, the read-back `matvec`/`matvec_s`, and `draw` |
+| `src/gpu/gpu_matvec.cpp` | the projection drivers: `matvec_to`/`from`/`add`/`bias`, the read-back `matvec`, and `draw` |
 | `src/gpu/gpu_logits.cpp` | the vocabulary projection: tiles to logits, candidates, the greedy argmax and their read-back |
 | `src/gpu/gpu_attn.cpp` | the attention block: qkv draws, RoPE, scores, softmax, KV writes and their probes |
 | `src/gpu/gpu_ffn.cpp` | FFN: split/fused SwiGLU, the 2-row packing, the pair variants |

@@ -60,7 +60,7 @@
 #   defaulted to on since 2026-12-09.  This script holds no RWKV pins: the run
 #   follows the engine default unless RWKV_GPU=0, and compares against that
 #   loop's own pair -- RWKV_GPU_EXPECT / RWKV_GPU_PPL_EXPECT for the GPU loop,
-#   RWKV_EXPECT / RWKV_PPL_EXPECT for the CPU one.  It records the loop and the
+#   RWKV_EXPECT / RWKV_PPL_EXPECT for the RWKV CPU loop.  It records the loop and the
 #   pair it used in the manifest, so a result is not misread as covering the
 #   other one.
 #
@@ -121,7 +121,7 @@ if [ -n "$TOK" ]; then export TOKENIZER="$TOK"; fi
 # are compared with.  It has defaulted to on since 2026-12-09, so this run follows
 # the engine unless the caller pins RWKV_GPU=0, and it compares against that
 # loop's own pin pair: RWKV_GPU_EXPECT / RWKV_GPU_PPL_EXPECT for the GPU loop,
-# RWKV_EXPECT / RWKV_PPL_EXPECT for the CPU one.  The two are not comparable --
+# RWKV_EXPECT / RWKV_PPL_EXPECT for the RWKV CPU loop.  The two are not comparable --
 # the elementwise chain is host f32 in the batched prefill and GLSL in the fused
 # decode loop, which is worth 1.8 nats on the logits.  None of the pins live
 # here; they come from the environment.
@@ -164,7 +164,7 @@ RWKV_GPU_EXPECT="${RWKV_GPU_EXPECT:-}"
 RWKV_GPU_PPL_EXPECT="${RWKV_GPU_PPL_EXPECT:-}"
 RWKV_PPL_SEQ="${RWKV_PPL_SEQ:-512}"
 # The pin pair this run compares against, by loop.  An empty GPU pin falls back
-# to the CPU one so a machine that only ever ran the CPU loop still gets a
+# to the RWKV CPU one so a machine that only ever ran the RWKV CPU loop still gets a
 # comparison -- and prints which pair it used, so a green ACCEPT is not read as
 # covering a loop it did not pin.
 if [ "$RWKV_LOOP" = gpu ] && [ -n "$RWKV_GPU_EXPECT" ]; then

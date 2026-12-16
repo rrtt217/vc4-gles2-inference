@@ -183,13 +183,8 @@ public:
     void reset_targets();
 
     vector<float> matvec(const Mat& m, const vector<float>& x);
-    // Same, with the activation scaled by 2^k so a small input keeps its
-    // resolution on the q16 grid (see the comment in gpu.cpp).
-    vector<float> matvec_s(const Mat& m, const vector<float>& x);
 
     GLuint upload_input(const vector<float>& x);
-    // Prefill batch: position A then position B in one texture (see upload_input2).
-    GLuint upload_input2(const vector<float>& a, const vector<float>& b);
 
     void matvec_to(const Mat& m, GLuint x, Target& out);
 
@@ -475,7 +470,8 @@ public:
 
     // RWKV-7 (Goose) fused GPU layer loop (docs/rwkv7.md).
     // init_rwkv_formats sets the RWKV stream formats (F32 when ESSL 3.00 is
-    // available, I24_1/I16_1 fallback otherwise) for both GPU and CPU loops.
+    // available, I24_1/I16_1 fallback otherwise) for both RWKV GPU and CPU
+    // loops.
     // init_rwkv additionally uploads the per-channel constant vectors (F32) and
     // allocates the per-head WKV state ping-pong, the token-shift rows and the
     // scratch targets.  rwkv_block runs one whole layer on textures and returns
@@ -497,8 +493,8 @@ public:
     // One host sync for a group of matvecs: each is drawn into its own row of one
     // scratch target and the block is read back with a single glReadPixels.  The
     // draws, their programs and their uniforms are unchanged, so the result is
-    // bit-identical to calling matvec() once per matrix -- the CPU path's cost is
-    // the read-back, and it paid one per matvec (docs/rwkv7.md).
+    // bit-identical to calling matvec() once per matrix -- the RWKV CPU loop's
+    // cost is the read-back, and it paid one per matvec (docs/rwkv7.md).
     // rows[i].x is uploaded to its own staging texture (slot i), so several
     // inputs of the same length cannot overwrite each other.
     struct MvRow { const Mat* m; const vector<float>* x; };
@@ -947,7 +943,6 @@ public:
     GLuint sampler_prog_ = 0;
     vector<SampRec>* sampler_tab_ = nullptr;
     unordered_map<int, GLuint> input_textures_;
-    unordered_map<int, GLuint> input_textures2_;  // pair-of-positions activation
     unordered_map<int, Target> targets_;
     Target logits_target_;
     Target candidate_target_;

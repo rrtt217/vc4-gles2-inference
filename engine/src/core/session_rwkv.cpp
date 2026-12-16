@@ -88,16 +88,11 @@ void Session::rwkv_de_modulate(int token, int layer, const vector<float>& xn2,
 // the *output* unchanged, because the kernel computes scale*dot; it only moves
 // the input rail to 128*2^k.
 //
-// k normalises the peak into 32..63 -- the same target GPU::matvec_s aims at --
-// rather than being the smallest value that fits under the rail: both forms fix
-// the overflow, and they differ only in which quantisation of the same row the
-// kernel sees (measured: cos 0.99605 against the container-weight oracle for
-// this form, 0.99547 for the threshold form; at that level it is the grid's
-// noise floor, not a quality ranking).
-//
-// GPU::matvec_s is the opposite operation -- it scales the input *up* to buy
-// resolution, which multiplies the output before the kernel's own clamp -- so
-// it cannot be used here: this block's matvec outputs run to 90.
+// k normalises the peak into 32..63 rather than being the smallest value that
+// fits under the rail: both forms fix the overflow, and they differ only in
+// which quantisation of the same row the kernel sees (measured: cos 0.99605
+// against the container-weight oracle for this form, 0.99547 for the threshold
+// form; at that level it is the grid's noise floor, not a quality ranking).
 vector<float> Session::rwkv_mv(const Mat& m, const vector<float>& x){
         if (gpu_.act_fmt_ == XFormat::F32) return gpu_.matvec(m, x);
         float mx = 0.0f;
@@ -970,8 +965,9 @@ vector<float> Session::rwkv_head_input(const vector<float>& x){
 
 // P6: the fused GPU layer loop.  The embedding and token norm stay on the host
 // in f32 (g1d's embedding rows peak at 0.08, where the q16 grid leaves 2-3 bits
-// -- the trap the CPU path's exact_f32 embedding avoids); after the token norm
-// the row is O(1), so the q16 residual store is the grid the CPU uses too.  The
+// -- the trap the RWKV CPU loop's exact_f32 embedding avoids); after the token
+// norm the row is O(1), so the q16 residual store is the grid the CPU loop uses
+// too.  The
 // whole layer loop then runs on textures; only the final residual crosses back.
 vector<float> Session::forward_gpu_rwkv(int token){
         if (rwkv_cpu_dirty_) {

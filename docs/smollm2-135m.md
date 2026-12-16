@@ -66,7 +66,7 @@ its end token (Xe) or 24 tokens of raw bytes (Pi).
 ```bash
 # laptop (Iris Xe)
 MODEL=$PWD/models/smollm2-135m/smollm2-135m.q8q24.mmcf \
-RMS_STORE=f32 GPU_LAYER=1 KV=q16 SEQ=512 ./engine/engine_mm3 --chat \
+RMS_STORE=f32 KV=q16 SEQ=512 ./engine/engine_mm3 --chat \
   --prompt "What is the capital of France?" --gen 24 --greedy
 ```
 
@@ -123,7 +123,7 @@ two runs.
 
 ## Cost
 
-**Xe** (`GPU_LAYER=1 KV=q16 RMS_STORE=f32`): **11.3 ms/token** (88 tok/s),
+**Xe** (`KV=q16 RMS_STORE=f32`): **11.3 ms/token** (88 tok/s),
 derived from two gen lengths (2.05 s at 32, 4.59 s at 256), **515 draws/token**,
 startup+prefill ~1.7 s.
 
@@ -206,7 +206,7 @@ MiniMind3 shows (0.36%).
 
 ```bash
 # the isolation that named the limit (Xe or Pi; on the Pi, expect the numbers above)
-RMS_STORE=f32 GPU_LAYER=1 KV=q16 SEQ=512 DRAWCOUNT=1 \
+RMS_STORE=f32 KV=q16 SEQ=512 DRAWCOUNT=1 \
   ./engine/engine_mm3 --chat --prompt "What is the capital of France?" \
   --gen 24 --greedy
 
@@ -214,13 +214,13 @@ RMS_STORE=f32 GPU_LAYER=1 KV=q16 SEQ=512 DRAWCOUNT=1 \
 # ref_forward.py takes the HF directory positionally and an optional prompt.
 python3 engine/tools/ref_forward.py models/smollm2-135m "What is the capital of France?" \
   --logits-out /tmp/smol.ref.bin
-LOGITS_OUT=/tmp/smol.mmcf.bin RMS_STORE=f32 GPU_LAYER=1 KV=q16 \
+LOGITS_OUT=/tmp/smol.mmcf.bin RMS_STORE=f32 KV=q16 \
   ./engine/engine_mm3 --chat --prompt "What is the capital of France?" --gen 1
 python3 engine/scripts/cmp_logits.py /tmp/smol.ref.bin /tmp/smol.mmcf.bin
 
 # per-layer divergence between the machines (the open experiment): dump the same
 # prompt on each and diff the per-layer rows
-HIDDEN_DUMP=1 RMS_STORE=f32 GPU_LAYER=1 KV=q16 \
+HIDDEN_DUMP=1 RMS_STORE=f32 KV=q16 \
   ./engine/engine_mm3 --chat --prompt "What is the capital of France?" \
   --gen 1 > /tmp/xe.hidden     # the board writes /tmp/pi.hidden with its own binary
 ```

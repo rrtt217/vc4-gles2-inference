@@ -25,7 +25,7 @@ The data lives next to the tools, so a re-run needs no download:
 ## The models in the tables
 
 Every row below is one of these containers, on the same machine: laptop, Intel
-Iris Xe (ADL GT2), `GPU_LAYER=1 KV=q16`.  The rows were re-measured on
+Iris Xe (ADL GT2), `KV=q16`.  The rows were re-measured on
 2026-12-14, Mesa 26.2.7, against the tree at `12109e4`, with the instruments
 this document describes: the slot-filled calibration baseline, `--mode cloze`,
 the case-level interval, the effective-order chrF, the per-container protocol
@@ -637,7 +637,7 @@ tokenizer probe whose cwd is not `engine/`):
 ```bash
 cd engine
 M=$(readlink -f ../models/pocket-qat/pocket-qat.q4q24.dedup.q6.mmcf)
-E='--env GPU_LAYER=1 --env SEQ=512 --env KV=q16 --env KV_GRID=512 --env RES=f32 --env ACT=f32'
+E='--env --env SEQ=512 --env KV=q16 --env KV_GRID=512 --env RES=f32 --env ACT=f32'
 python3 eval/bench_mc.py      --model qat=$M --data eval/data/mc_en.jsonl \
     --data eval/data/mc_zh.jsonl $E --out /tmp/pocket_mc
 python3 eval/eval_ifeval.py   --model qat=$M --preset greedy $E --out /tmp/pocket_if
@@ -684,7 +684,7 @@ one manifest and let `eval_campaign.py` plan or execute it:
     "minimind3-q8=models/minimind3/minimind3.q8.mmcf",
     "lfm2.5-qad-q4=models/lfm2.5-230m/qad/lfm2.5.qad.q4.mmcf"
   ],
-  "env": {"GPU_LAYER": "1", "KV_PACK": "16"},
+  "env": {"KV_PACK": "16"},
   "runs": [
     {"name": "mc_mcf", "battery": "mc",
      "args": ["--data", "engine/eval/data/mc_zh.jsonl",
@@ -753,14 +753,14 @@ layouts differ is refused -- two runs with a different `SEQ` or `PPL_STRIDE`
 score the same tokens at different context lengths, which is not one
 measurement.
 
-Single-container reference (`GPU_LAYER=1 KV_PACK=16 RWKV_GPU=1`, protocol
+Single-container reference (`KV_PACK=16 RWKV_GPU=1`, protocol
 `rwkv7*.mmcf` with `SEQ=512 PPL_STREAM=1`, Iris Xe, 2026-12-15):
 
 | Model | Tokens | Weighted PPL | `zh_prose` | `en_prose` | `code_tech` | `long_doc` |
 |---|---:|---:|---:|---:|---:|---:|
 | RWKV-7a 0.1B q8r (DeepEmbed) | 14,476 | 12.4620 | 10.7498 | 18.6009 | 8.2510 | 19.4464 |
 
-Reference Iris Xe quantization-loss pairs (2026-12-14, `GPU_LAYER=1 KV=q16`;
+Reference Iris Xe quantization-loss pairs (2026-12-14, `KV=q16`;
 Pocket adds `KV_GRID=512 RES=f32 ACT=f32`).  The MiniMind-family containers carry
 their completion BOS from this date on (key 8 `bos = <|im_start|>`, key 10
 `add_bos = 0`), so a `--ppl` run and a chat run start on the same token:

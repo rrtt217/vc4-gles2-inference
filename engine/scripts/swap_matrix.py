@@ -177,7 +177,7 @@ def main():
     else:
         skip("deepembed", "no DeepEmbed container under ../models/rwkv7")
     # The RWKV chain runs whichever loop RWKV_GPU selects.  Say which one this
-    # run exercised: the pins in regression.sh are the CPU path's only.
+    # run exercised: regression.sh pins the loop selected by RWKV_GPU.
     if os.environ.get("RWKV_GPU", "") not in ("", "0"):
         print("note: RWKV_GPU is set; the rwkv chain exercises the GPU loop")
     fail = 0

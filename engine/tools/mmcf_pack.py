@@ -1104,8 +1104,8 @@ def main():
     # `RMS_STORE=f32|i24` still overrides at run time.
     #
     # An RWKV block has no such store either: its norm is a LayerNorm whose mean
-    # and variance are f32 on the host (CPU loop) or in the F32 bit-cast kernel
-    # (fused loop), so key 19 would be a key nothing reads.
+    # and variance are f32 on the host (RWKV CPU loop) or in the F32 bit-cast
+    # kernel (fused loop), so key 19 would be a key nothing reads.
     if peaks and not meta.get('encdec') and not rwkv_container:
         lanebound = worst * worst * (int(meta.get('dim') or 0) / 32.0)
         if args.rms_store == 'i24':

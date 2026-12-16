@@ -214,8 +214,8 @@ void GPU::init_persistent(int dim, int layers, const vector<float>& rms_att,
         layer_fast_finish_ = true;
         // PROFILE_CPU is latched here so the hot path only reads a bool.
         cpu_prof_on_ = env_flag("PROFILE_CPU");
-        // rmsnorm() sizes its target from att_dim_, which init_attention sets
-        // on the fused path; the CPU loop's A/B probe calls rmsnorm without it.
+        // rmsnorm() sizes its target from att_dim_, which init_attention
+        // also sets for the fused path.
         att_dim_ = dim;
         const int rw = x_texels(dim, res_fmt_);
         const int aw = x_texels(dim, act_fmt_);
@@ -271,27 +271,6 @@ Target& GPU::v5_h(int b, int n){
         return v5_h_[b];
 }
 
-
-GLuint GPU::upload_input2(const vector<float>& a, const vector<float>& b){
-        const int n = (int)a.size();
-        const int tw = x_texels(n, act_fmt_);
-        vector<uint8_t> data = x_pack(a, act_fmt_);
-        vector<uint8_t> db = x_pack(b, act_fmt_);
-        if ((int)data.size() != tw * 4 || (int)db.size() != tw * 4) {
-            cerr << "upload_input2: activation size mismatch\n";
-            exit(1);
-        }
-        data.insert(data.end(), db.begin(), db.end());
-        auto it = input_textures2_.find(n);
-        if (it == input_textures2_.end()) {
-            input_textures2_[n] = make_texture(2 * tw, 1, data.data());
-            return input_textures2_[n];
-        }
-        bind_tex(0, it->second);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2 * tw, 1, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
-        if (needs_finish()) { glFlush(); glFinish(); }
-        return it->second;
-    }
 
 GLuint GPU::upload_activations(const vector<float>& x){
         const int n = (int)x.size();

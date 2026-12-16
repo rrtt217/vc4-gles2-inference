@@ -244,8 +244,8 @@ void GPU::init_rwkv(const Model& m, bool de_active){
 // matrix keeps its own draw, its own program and its own uniforms -- the strip
 // split, the q8 row-scale fetch and the 2^k input scaling all happen exactly as
 // in matvec() -- and only the *read-back* is shared: the draws land in the rows
-// of one target and a single glReadPixels takes the block.  The CPU path's cost
-// is that sync (one per matvec, 14 per layer), not the draw.
+// of one target and a single glReadPixels takes the block.  The RWKV CPU loop's
+// cost is that sync (one per matvec, 14 per layer), not the draw.
 // RWKV_PROFILE (docs/test-hooks.md): read-only timing.  The serial path's
 // counters are wall time around the GL calls in rwkv_upload_slot / matvec_rows /
 // GPU::matvec; the fused path's are per-stage glFinish laps in rwkv_block.

@@ -68,7 +68,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 // P6: the fused GPU layer loop is the default; RWKV_GPU=0
                 // restores the CPU serial loop (the numeric reference).
                 if (rwkv_gpu_wanted() && !gpu_es3_ok()) {
-                    fprintf(stderr, "RWKV_GPU: driver offers no ESSL 3.00; falling back to CPU layer loop\n");
+                    fprintf(stderr, "RWKV_GPU: driver offers no ESSL 3.00; falling back to the RWKV CPU loop\n");
                 }
                 rwkv_gpu_ = rwkv_gpu_wanted() && gpu_es3_ok();
                 rwkv_wkv_cpu_ = env_flag("RWKV_WKV_CPU") || !gpu_es3_ok();

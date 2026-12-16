@@ -168,7 +168,7 @@ def selftest():
         "version": 1,
         "out": "/tmp/campaign_test",
         "models": ["m1=models/a.mmcf", "m2=models/b.mmcf"],
-        "env": {"GPU_LAYER": "1", "KV_PACK": "16"},
+        "env": {"KV_PACK": "16"},
         "runs": [
             {"name": "mc_mcf", "battery": "mc",
              "args": ["--data", "engine/eval/data/mc_zh.jsonl"]},
@@ -182,7 +182,7 @@ def selftest():
     cmd = plan[0]["cmd"]
     if cmd.count("--model") != 2 or "--resume" not in cmd:
         bad.append("model list/resume not forwarded")
-    if "--env" not in cmd or cmd.count("--env") != 2:
+    if "--env" not in cmd or cmd.count("--env") != 1:
         bad.append("campaign env not forwarded")
     for broken in (
         dict(cfg, version=2),

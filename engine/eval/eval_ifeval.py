@@ -472,7 +472,7 @@ def main(argv=None):
         # auto is per container: an RWKV-7 file gets the model card's sampling,
         # everything else keeps the minimind default the old rows were run with.
         row, pattern = protocol_for(proto_rows, path)
-        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env = {"KV_PACK": "16"}
         env.update(row.get("env") or {})
         env.update(cli_env)
         if_row = row.get("ifeval") or {}

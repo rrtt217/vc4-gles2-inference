@@ -417,7 +417,7 @@ def resolve_env(env_extra):
     different environments and refuses a resume that is in fact the same run.
     """
     out = {}
-    for key, default in (("GPU_LAYER", "1"), ("KV", "q16")):
+    for key, default in (("KV", "q16"),):
         out[key] = os.environ.get(key, default)
     out.update(env_extra)
     return out

@@ -310,8 +310,8 @@ public:
     bool hybrid = false;
     // The conv block's per-layer pieces.  conv_in/conv_out are ordinary
     // matrices (3*dim x dim, dim x dim); conv_w is the depthwise kernel,
-    // dim x k floats, kept on the host because the CPU path reads it and the
-    // GPU upload repacks it into a texture.  Empty on attention layers.
+    // dim x k floats, kept on the host so init uploads it into the GPU's
+    // q16 kernel texture.  Empty on attention layers.
     vector<Mat> conv_in, conv_out;
     // conv_in split by output rows: B (0:dim), C (dim:2dim), x (2dim:3dim).
     // The GPU path draws each slice into its own 1024-wide target; a single

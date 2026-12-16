@@ -290,11 +290,11 @@ def main():
         with open(harness_path, "w", encoding="utf-8") as f:
             f.write("x = 1\n")
         with env_vars(RES="f32"):
-            prov1 = provenance(fake, model_a, {"GPU_LAYER": "1"},
+            prov1 = provenance(fake, model_a, {"KV_PACK": "16"},
                                {"battery": "t"}, data_paths=[data_path],
                                harness_files=[harness_path])
         with env_vars(RES=None):
-            prov2 = provenance(fake, model_a, {"GPU_LAYER": "1"},
+            prov2 = provenance(fake, model_a, {"KV_PACK": "16"},
                                {"battery": "t"}, data_paths=[data_path],
                                harness_files=[harness_path])
         check(prov1.get("schema") == 2 and prov1.get("env", {}).get("RES") == "f32",
@@ -307,7 +307,7 @@ def main():
               "provenance_diff sees an inherited env change")
         with open(data_path, "w", encoding="utf-8") as f:
             f.write('{"id":"a","changed":true}\n')
-        prov3 = provenance(fake, model_a, {"GPU_LAYER": "1"},
+        prov3 = provenance(fake, model_a, {"KV_PACK": "16"},
                            {"battery": "t"}, data_paths=[data_path],
                            harness_files=[harness_path])
         check(any(d.startswith("data:") for d in provenance_diff(prov2, prov3)),

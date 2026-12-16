@@ -142,7 +142,7 @@ the model degrades regardless of what the engine can address.
 ## 5. Cost at runtime, measured
 
 Attention work per generated token is linear in the context, and on this board
-the linear term is no longer the small one.  MiniMind3 q8, `GPU_LAYER=1
+the linear term is no longer the small one.  MiniMind3 q8, `
 KV=q16`, greedy, `--gen 4..8`, one run each (`TIMING`):
 
 | machine | context | decode |
@@ -247,7 +247,7 @@ number when broken:
   texel for an odd length, and every fetch then lands a texel short.
 
 **The acceptance.**  Measured 2026-11-22 on Iris Xe (Mesa 26.2.6), MiniMind3
-q8, `GPU_LAYER=1 KV=q16`, `data/ppl_test.txt`:
+q8, `KV=q16`, `data/ppl_test.txt`:
 
 | window | slices | PPL |
 |---|---:|---:|
@@ -282,7 +282,7 @@ group is split where the slice changes, and the attention of a batch in slice
 the queries, each with the program that owns that slice.  The join is the
 serial fold's, one row a query: a `heads x H` (max, sum) plane folded on the
 host and a value fold over a plane of per-slice partials.  Measured
-2026-12-07 on Iris Xe (`GPU_LAYER=1 KV=q16 SEQ=768`, MiniMind3, `SEG_CAP`
+2026-12-07 on Iris Xe (`KV=q16 SEQ=768`, MiniMind3, `SEG_CAP`
 forcing the split, `LOGITS_OUT cmp -s` against `PREFILL_2D=0`): EXACT at
 `SEG_CAP=72` (72/73/80/88/89/97/193-token prompts), `64`/`32` (97), `128`/`64`
 (193) and `8` (193, 96 slices -- the fold's rounds), on MoE q8/q4 and on the

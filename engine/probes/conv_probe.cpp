@@ -1,7 +1,7 @@
 // Does the conv block's texture fetching work on this driver?
 //
 // The fused conv kernels were written against the shapes the layer needs and
-// verified end to end ("layer 0's x1/xbf are byte-identical to the CPU path"),
+// verified end to end ("layer 0's x1/xbf are byte-identical to the fused path"),
 // which is a strong check of the *composition* and a weak one of each fetch.
 // Three patterns in particular are outside what the engine does elsewhere:
 //

@@ -465,7 +465,7 @@ writes **key 15**: one byte per layer, the smallest `k` whose store fits
 byte-identical when `k = 0`), and `Model::apply_hidden_scale()` folds `2^k` into
 every w2 (and its chunks) after `split_ffn()` — free on the read side, because
 `ws`/`ps` already carry a per-matrix scale.  This is the same device
-`GPU::matvec_s` uses for a matvec input far from the grid.
+the retired serial layer loop used for a matvec input far from the grid.
 
 The cost is one bit of hidden resolution on the scaled layers: measured on
 MiniMind3-MoE,
@@ -926,7 +926,7 @@ the store (`check_deepembed`) plus synthetic negative refusal cases
 - The tokenizer blob (`0x30`) and the chat template (key 9) are ordinary
   keys/tensors; a v4 file may carry embedded SentencePiece/RWKV vocabulary and
   template metadata, and otherwise falls back as usual.
-- Both the host-state CPU loop and the `RWKV_GPU=1` bit-cast GPU loop run v4
+- Both the host-state RWKV CPU loop and the `RWKV_GPU=1` bit-cast GPU loop run v4
   containers; the prefix cache writes an O(1) state snapshot for them (MMKV
   version 6) instead of a KV copy, and refuses a snapshot taken by a different
   prefill loop (`docs/rwkv7.md`).

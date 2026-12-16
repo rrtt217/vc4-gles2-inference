@@ -383,7 +383,7 @@ def run_cloze(args, models, items, cli_env, proto_rows):
     summaries = []
     for name, path in models:
         row, pattern = protocol_for(proto_rows, path)
-        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env = {"KV_PACK": "16"}
         env.update(row.get("env") or {})
         env.update(cli_env)
         seq = container_seq(path)
@@ -928,7 +928,7 @@ def main(argv=None):
         if not os.path.exists(path):
             raise SystemExit("no such model: %s" % path)
         row, pattern = protocol_for(proto_rows, path)
-        env = {"GPU_LAYER": "1", "KV_PACK": "16"}
+        env = {"KV_PACK": "16"}
         env.update(row.get("env") or {})
         env.update(cli_env)
         mc_row = row.get("mc") or {}

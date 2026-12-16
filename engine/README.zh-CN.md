@@ -381,7 +381,7 @@ REPL 里对应的是 `/constrain`：裸 `/constrain` 显示当前设置，`/cons
 Top-k 现在是采样参数而不是环境变量：`--top-k N` 在 top-p 之前只保留概率最高的
 N 个 token（0 = 关闭，默认），`--top-k-candidates` 则让这 k 个候选走上表的
 candidate 路径而不是全 logits。candidate 路径是近似的：候选质量不足 `top_p` 时
-回退全 logits，也不保证精确的全局 top-k；不加这个开关时，CPU 路径用
+回退全 logits，也不保证精确的全局 top-k；不加这个开关时，全 logits 路径用
 `nth_element` 选出 k 个、只排序这 k 个。
 
 ## 困惑度（PPL）

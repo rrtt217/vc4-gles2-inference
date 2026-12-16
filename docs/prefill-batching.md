@@ -141,7 +141,7 @@ per-layer MoE row permutations (`perm_row_2d`) can also collapse into the
 following norm pass.
 
 Evidence, 2026-12-06 (`ad30b96`; MiniMind3-MoE, 59-token English prompt,
-`GPU_LAYER=1 KV=q16`, `PREFILL_REPEAT=3`, the warm repeats):
+`KV=q16`, `PREFILL_REPEAT=3`, the warm repeats):
 - Xe, q8: 130.8 -> 30.0 ms/token (4.4x), q4: 130.9 -> 36.6 (3.6x); draws
   25527 -> 5512 (q8) and 26941 -> 5716 (q4), `GL_AUDIT` `self_sampled=0`.
 - Pi Zero (ARMv6/VFPv2, load ~0.5, one process a `PREFILL_REPEAT=3` arm, so the
@@ -197,7 +197,7 @@ Two preconditions from the serial split apply unchanged: `KV_VSTEP` planes and
 the rope table are per slice, and each slice's program is a separate compile (so
 `precompile_attention` loops the slices and links the fold too).
 
-Evidence, 2026-12-07 (`GPU_LAYER=1 KV=q16 SEQ=768`, MiniMind3 q8, `SEG_CAP`
+Evidence, 2026-12-07 (`KV=q16 SEQ=768`, MiniMind3 q8, `SEG_CAP`
 forcing the split on a machine whose own limit would not, `--greedy --gen 1`,
 `LOGITS_OUT cmp -s` `PREFILL_2D=0` vs `8`):
 - 72/73/80/88/89/97/193-token prompts at `SEG_CAP=72` (a 72-position slice:
@@ -211,7 +211,7 @@ forcing the split on a machine whose own limit would not, `--greedy --gen 1`,
   tokens): EXACT.
 - `GL_AUDIT` `self_sampled=0` (`draws` 99809 serial vs 9127 at `SEG_CAP=72`,
   `--gen 8`), `--chat --greedy` prints the same reply on both arms.
-- Pi Zero (`engine_mm3_pi.m4`, ARMv6/VFPv2, `GPU_LAYER=1 KV=q16 SEQ=4096` ->
+- Pi Zero (`engine_mm3_pi.m4`, ARMv6/VFPv2, `KV=q16 SEQ=4096` ->
   SEG=2048, nseg=2, `--gen 1 --greedy`): `LOGITS_OUT` EXACT at a 356-token and a
   2841-token prompt (the second crosses the 2048 boundary, so its later groups
   scan two slices) and at `SEG_CAP=256` (nseg=16) on the same 356 tokens; no new
@@ -282,7 +282,7 @@ at session creation, worker `load`, and REPL `/model`.  Commands with no decode 
 probe draw so precompiling residual-add, row-permutation, and conv copy kernels before
 any inference draw never samples the probe FBO's sentinel color.
 
-Evidence, 2026-12-06 (`cd0c9bb`, `GPU_LAYER=1 KV=q16 PREFILL_2D=8 --gen 8|16 --greedy`,
+Evidence, 2026-12-06 (`cd0c9bb`, `KV=q16 PREFILL_2D=8 --gen 8|16 --greedy`,
 `PRECOMPILE=0` vs `PRECOMPILE=1`):
 - Xe (`--gen 16`): `shader=0.0ms` and 0 post-ready shader links across all tested
   architectures; precompile adds ~44-99 ms to startup (`--gen 0` links 14 programs in
@@ -334,7 +334,7 @@ With `PRECOMPILE=1` resolving cold shader link stalls, `PREFILL_2D=8` is default
 RMSNorm, and FFN serial per position (`step_group` / `grp_*`).  It was **removed
 on 2026-12-07**:
 
-- On Pi Zero VC4 (`BitCPM` T3, `GPU_LAYER=1 KV=q16 RMS_STORE=f32`, 2026-11-20),
+- On Pi Zero VC4 (`BitCPM` T3, `KV=q16 RMS_STORE=f32`, 2026-11-20),
   warm prefill measured `-1.9%` at ~18 tokens (`24.85 -> 24.38 s`) and `-1.0%`
   at ~150 tokens (`201.7 -> 199.7 s`) — below the board's 2% resolution
   (`fb48114`) — because score is a small fraction of a short prefill (~2.0 ms of

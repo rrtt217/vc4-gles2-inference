@@ -70,9 +70,10 @@ void GPU::dump_target(const Target& t, const char* name, int n, XFormat f){
         fprintf(stderr, "\n");
 }
 
-// The CPU path has no target to read back: the activation is a plain float
-// vector.  Pack it exactly as a GPU producer would (x_pack applies the same
-// q16 quantisation and the same layout) and print it with the same printer.
+// A host-side float row has no target to read back: the activation is a plain
+// float vector.  Pack it exactly as a GPU producer would (x_pack applies the
+// same q16 quantisation and the same layout) and print it with the same
+// printer.  Used by STAGE_DUMP / HIDDEN_DUMP on the fused path.
 void GPU::dump_cpu_row(const vector<float>& v, XFormat f, const char* name, int n){
         // DUMP_F32 prints the raw IEEE bits instead of the q16 texels the GPU
         // would hold.  The q16 form is the right thing to compare between two

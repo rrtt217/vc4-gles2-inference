@@ -405,7 +405,7 @@ reference does not reproduce the engine's quantised GPU matvecs.
   — the turn records the delta around its decode loop, so the prompt's launches
   do not move a per-token figure — and they are the meters the RWKV work is
   judged by, because that path is launch/sync-bound rather than MAC-bound
-  (`docs/rwkv7.md`).  One token on the CPU path is ~230
+  (`docs/rwkv7.md`).  One token on the RWKV CPU loop is ~230
   draws / ~167 syncs; the fused GPU path is ~1150 draws / ~3 syncs (Xe).
 
 - `LAYER_PROFILE=1` — per-pass marks.  The `glFinish` in the lap also retires
@@ -463,7 +463,7 @@ reference does not reproduce the engine's quantised GPU matvecs.
 - `RWKV_CHUNK_TEST=1`：在桌面（GL 上限 16384）强制 RWKV channel-mix 按 2048 行分块，
   复现/验证 VC4 的分块路径（Pi 天然触发）。只影响 split_rwkv 的 max_dim。
 
-- `RWKV_GPU=1`：启用 RWKV-7 GPU 融合层循环（P6，默认 CPU 串行）。
+- `RWKV_GPU=1`：启用 RWKV-7 GPU 融合层循环（P6，默认启用）；`RWKV_GPU=0` 恢复 CPU 串行参考循环（数值参考）。
 
 ### The decode path's A/B switches
 
@@ -777,8 +777,8 @@ reference does not reproduce the engine's quantised GPU matvecs.
 - `--seed N` — RNG seed for non-greedy sampling (default 1234).
 
 - `--top-k N` — hard top-k truncation before top-p (0 = off).  The default is
-  the exact CPU path: the k kept logits are selected with `nth_element` and
-  sorted, the rest are dropped.
+  the exact full-logits path: the k kept logits are selected with `nth_element`
+  and sorted, the rest are dropped.
 
 - `--top-k-candidates` — with `--top-k`, use the candidate pass (per-tile
   top-2 + logsumexp) instead of the full logits; it falls back to full logits

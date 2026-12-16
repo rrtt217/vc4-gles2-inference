@@ -73,7 +73,7 @@ RWKV_GPU=1 KV=q16 SEQ=512 ./engine_mm3 --chat \
   --system "You are a helpful assistant." \
   --prompt "用一句话介绍你自己。" --gen 32 --greedy
 
-# the same container on the CPU layer loop — a SEPARATE pin, not comparable
+# the same container on the RWKV CPU loop (`RWKV_GPU=0`) — a SEPARATE pin, not comparable
 MODEL=../models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
 RWKV_GPU=0 KV=q16 SEQ=512 ./engine_mm3 --chat --prompt "用一句话介绍你自己。" --gen 32
 
@@ -149,7 +149,7 @@ different `SEQ`):
 | container | path | PPL | nll |
 |---|---|---:|---:|
 | 0.1B q8r | GPU fused (`RWKV_GPU=1`, Xe, F32 pipeline) | **8.1255** | 2.0950 |
-| 0.1B q8r | CPU loop (`RWKV_GPU=0`, Xe, F32 pipeline) | **8.1255** | 2.0950 |
+| 0.1B q8r | RWKV CPU loop (`RWKV_GPU=0`, Xe, F32 pipeline) | **8.1255** | 2.0950 |
 | 0.1B q8r | GPU fused (`RWKV_GPU=1`, Pi Zero VC4, F32 pipeline) | **8.1286** | 2.0954 |
 | 0.1B q8r | pure-f32-math Q8R oracle (numpy, same ids) | 8.1103 | 2.0931 |
 | 0.1B q4 | GPU fused (`RWKV_GPU=1`, Xe, F32 pipeline) | **10.1877** | 2.3212 |
@@ -224,11 +224,11 @@ Iris Xe; the VC4 rows are Pi Zero VC4:
 
 | path | PPL | nll |
 |---|---:|---:|
-| CPU layer loop (`RWKV_GPU=0`, Xe) | **7.3365** | 1.9929 |
+| RWKV CPU loop (`RWKV_GPU=0`, Xe) | **7.3365** | 1.9929 |
 | fused GPU loop (`RWKV_GPU=1`, `RWKV_DE_GPU=0` host DE, Xe) | **7.3365** | 1.9929 |
 | fused GPU loop (`RWKV_GPU=1`, `RWKV_DE_GPU=1` GPU DE, default, Xe) | **7.3483** | 1.9945 |
 | fused GPU loop, **q4-g32 inline tail** (`RWKV_DE_GPU=1`, Xe) | **7.5193** | 2.0175 |
-| `RWKV_DE=0`, CPU loop (Xe) | 6069.0466 | 8.7110 |
+| `RWKV_DE=0`, RWKV CPU loop (Xe) | 6069.0466 | 8.7110 |
 | `RWKV_DE=0`, fused loop (Xe) | 6069.0185 | 8.7110 |
 | fused GPU loop (`RWKV_GPU=1`, `RWKV_DE_GPU=1` GPU DE, default, **Pi Zero VC4**) | **7.3491** | 1.9946 |
 | fused GPU loop (`RWKV_GPU=1`, `RWKV_DE_GPU=0` host DE, **Pi Zero VC4**) | **7.3369** | 1.9929 |

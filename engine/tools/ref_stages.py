@@ -96,7 +96,7 @@ def dump(name, values, limit, f32=False):
     its dump little-endian and every second value is garbage, which is how a
     first attempt at this comparison produced a bogus 256x scale factor.
 
-    With `f32` the line is what the engine prints under `DUMP_F32=1` on its CPU
+    With `f32` the line is what the engine prints under `DUMP_F32=1` on its dump
     path: the raw IEEE-754 bit pattern of every value, one 8-hex-digit group
     each, after "DUMP <name> w=<count> h=0".  The whole row is printed (the
     engine does too), so `limit` is ignored on that form.
@@ -247,14 +247,11 @@ def main():
     ap.add_argument("--layers", type=int, default=0, help="stop after N layers (0 = all)")
     ap.add_argument("--first-pos", action="store_true", help="only the last position")
     ap.add_argument("--texels", type=int, default=64, help="texels to print per line")
-    ap.add_argument("--stages", choices=["gpu", "cpu"], default="gpu",
-                    help="gpu = xb/att/x1/xbf/hidA per layer (what GPU FFN dumps); "
-                         "cpu adds the SwiGLU hidden")
     ap.add_argument("--ids", help="comma-separated token ids; skips the tokenizer so the "
                                  "comparison cannot be confused by a prefix-space difference")
     ap.add_argument("--f32", action="store_true",
                     help="DUMP_F32 form: raw IEEE bits instead of q16 texels (the engine "
-                         "prints this form on its CPU path under DUMP_F32=1)")
+                         "prints this form under DUMP_F32=1)")
     ap.add_argument("--extra-hidden", action="store_true",
                     help="MoE only: also dump the selected expert's SwiGLU hidden (2432 "
                          "wide), which is where a wrong expert/scale shows up first")
@@ -351,11 +348,6 @@ def main():
             gg = xbf @ g("mlp.gate_proj.weight").T
             uu = xbf @ g("mlp.up_proj.weight").T
             hid = (gg / (1 + np.exp(-gg))) * uu
-            # The engine only dumps the SwiGLU hidden on its CPU FFN path; a
-            # model that takes the GPU FFN (any split checkpoint) has no `hid`
-            # line, so keep it off by default or the diff is misaligned.
-            if a.stages == "cpu":
-                dump("hid", hid, a.texels, a.f32)
             x = x.copy()
             x[t] = x1row + hid @ g("mlp.down_proj.weight").T
             dump("hidA", x[t], a.texels, a.f32)
