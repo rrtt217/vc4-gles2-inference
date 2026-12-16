@@ -8,6 +8,9 @@ Rules and tool inventory for MMCF packing, inspection, tokenizers, and numpy ref
 |---|---|
 | `mmcf_pack.py` | Converting an HF dir (safetensors + config), torch zip, bare pickle, `{model,cfg}` `.pt`, or legacy checkpoint into MMCF |
 | `mmcf_format.py` | Single layout/CRC/dtype/TLV definition; cross-checked against `engine/src/core/model.cpp` by [`test_mmcf_format.py`](../gate/test_mmcf_format.py) |
+| `adapter_format.py` | Single stdlib definition of the MMAD v1 adapter layout (header, metadata, records, CRC/content hash); cross-checked against `engine/src/core/adapter.cpp` by [`test_mmad_format.py`](../gate/test_mmad_format.py) |
+| `mmad_pack.py` | Packing an MMAD v1 adapter from RWKV-PEFT state (`.npz`/`.pth`), an MMKV v6 state snapshot (`--from-mmkv`) or a HF PEFT LoRA directory |
+| `mmad_dump.py` | Inspecting an MMAD v1 adapter (`--tensors`, `--values`, `--check` verifies CRCs and content hash) |
 | `mmcf_dump.py` | Inspecting all container metadata & tensor tables (`--check` verifies CRCs) before blaming the engine |
 | `store_audit.py` | Auditing `models/` containers, sources, and derived leftovers (`--check` verifies CRCs) |
 | `mmcf_requant_q8.py` | Rebuilding q8 matrices from an i16 sibling (`--clip P` percentile scale) |
@@ -22,8 +25,8 @@ Rules and tool inventory for MMCF packing, inspection, tokenizers, and numpy ref
 
 ## Python runtime contract
 
-- Numpy-importing tools (`mmcf_pack.py`, `mmcf_hf.py`, `ref_*.py`, `mmcf_requant_q8.py`, `pth_*.py`) run via `uv run engine/tools/...` (`pyproject.toml` + `uv.lock`; `.venv/`). Under sandboxes where `~/.cache/uv` is read-only, set `UV_CACHE_DIR=$PWD/.uv-cache`.
-- **`mmcf_format.py`, `mmcf_dump.py`, `make_tok.py`, `engine/gate/`, and `server/` must stay stdlib-only** so bare `python3` runs them on the board and in `make check`.
+- Numpy-importing tools (`mmcf_pack.py`, `mmcf_hf.py`, `mmad_pack.py`, `ref_*.py`, `mmcf_requant_q8.py`, `pth_*.py`) run via `uv run engine/tools/...` (`pyproject.toml` + `uv.lock`; `.venv/`). Under sandboxes where `~/.cache/uv` is read-only, set `UV_CACHE_DIR=$PWD/.uv-cache`.
+- **`mmcf_format.py`, `mmcf_dump.py`, `adapter_format.py`, `mmad_dump.py`, `make_tok.py`, `engine/gate/`, and `server/` must stay stdlib-only** so bare `python3` runs them on the board and in `make check`.
 
 ## Container packing rules
 

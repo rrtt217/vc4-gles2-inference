@@ -16,6 +16,7 @@ Deep dives live here; the component READMEs carry quick starts.
 | Document | Contents |
 |---|---|
 | [checkpoint-container.md](checkpoint-container.md) | **the MMCF container**: header, metadata TLV, tensor table, loader rules, what it enforces; the t3 body and the v4 (RWKV-7) layout |
+| [adapter-format.md](adapter-format.md) | **the MMAD v1 adapter container**: fixed header, metadata keys, RWKV state and LoRA tensor layouts, content hash and tooling |
 | [model-formats.md](model-formats.md) | the legacy layouts the packer consumes, the models this repo runs, and the `templates/` inventory |
 | [quantization.md](quantization.md) | q4/q6 experiments, offline Q4M1, packed KV, quality caveats |
 
