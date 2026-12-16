@@ -88,7 +88,8 @@ string lora_res_shader(int rows, int rank, XFormat rf) {
     return s;
 }
 
-string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u, XFormat proj_fmt) {
+string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
+                       XFormat out_fmt, int hs, XFormat proj_fmt) {
     const int h_g = has_g ? rg : 0;
     const int rmax = std::max(has_g ? rg : 0, has_u ? ru : 0);
     const int nmod = (has_g ? 1 : 0) + (has_u ? 1 : 0);
@@ -102,35 +103,60 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u, XForm
         abort();
     }
     const string H = to_string(hidden);
-    string s = frag_prec() + x_codec_glsl(XFormat::F32) + x_proj_glsl(proj_fmt);
+    const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
+    string s = head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) +
+               x_proj_glsl(proj_fmt);
+    if (out_fmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
+    s += HD;
     s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
          "uniform float SG;\nuniform float SU;\nuniform float HW;\n";
     s += "float hv(int i){return " + hsample("i") + ";}\n";
     s += "float bv(int row,int r){return " +
          bsample("row", "r", bw, bh) + ";}\n";
-    // Both base rows are fetched unconditionally, exactly like swiglu_2row:
-    // VC4 miscompiled the conditional y coordinate/ternary form even when the
-    // adapter's delta was all zeros.  Both delta loops are also straight-line;
-    // the row choice is a scalar blend, with no branch or ternary at all.
-    s += "void main(){int i=int(gl_FragCoord.x);"
+    // Fuse gate/up LoRA delta + SwiGLU into one pass writing directly to ffn_h_:
+    // both base rows are fetched unconditionally and combined straight-line,
+    // avoiding the intermediate 2-row FBO and cutting 5 draws/layer to 1.
+    s += "float yat(int i){"
          "vec2 u1=vec2((float(i)+0.5)/float(" + H + "),0.25);"
          "vec2 u2=vec2((float(i)+0.5)/float(" + H + "),0.75);"
-         "float bg=x_projdec(texture2D(BASE,u1));"
-         "float bu=x_projdec(texture2D(BASE,u2));"
-         "float sg=0.0,su=0.0;";
+         "float g=x_projdec(texture2D(BASE,u1));"
+         "float u=x_projdec(texture2D(BASE,u2));";
     if (has_g) {
-        s += "for(int r=0;r<" + to_string(rg) +
+        s += "float sg=0.0;for(int r=0;r<" + to_string(rg) +
              ";r++)sg+=hv(" + to_string(0) + "+r)*bv(i," + to_string(0) +
-             "+r);sg*=SG;";
+             "+r);g+=sg*SG;";
     }
     if (has_u) {
-        s += "for(int r=0;r<" + to_string(ru) +
+        s += "float su=0.0;for(int r=0;r<" + to_string(ru) +
              ";r++)su+=hv(" + to_string(h_g) + "+r)*bv(i," +
-             to_string(has_g ? rmax : 0) + "+r);su*=SU;";
+             to_string(has_g ? rmax : 0) + "+r);u+=su*SU;";
     }
-    s += "float w=clamp(float(int(gl_FragCoord.y)),0.0,1.0);"
-         "float y=((bg+sg)*(1.0-w))+(bu+su)*w;"
-         "gl_FragColor=x_projenc(y*256.0);}\n";
+    s += "return (g/(1.0+" + EXP("-g") + "))*u;}\n";
+    switch (out_fmt) {
+        case XFormat::F32:
+            s += "void main(){int i=int(gl_FragCoord.x);"
+                 "gl_FragColor=x_f32enc(yat(i)" + HM + ");}\n";
+            break;
+        case XFormat::BF16:
+            s += "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                 "gl_FragColor=x_bf16enc2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}\n";
+            break;
+        case XFormat::I8_4:
+            s += "void main(){int t=int(gl_FragCoord.x);int i0=4*t;"
+                 "gl_FragColor=x_i8enc4(yat(i0)" + HM + ",yat(i0+1)" + HM +
+                 ",yat(i0+2)" + HM + ",yat(i0+3)" + HM + ");}\n";
+            break;
+        case XFormat::I16_2:
+            s += "void main(){int t=int(gl_FragCoord.x);int i0=2*t;"
+                 "gl_FragColor=x_st2(yat(i0)" + HM + ",yat(i0+1)" + HM + ");}\n";
+            break;
+        case XFormat::I16_1:
+        case XFormat::I24_1:
+        case XFormat::S24_1:
+            fprintf(stderr, "lora_ffn_shader: unsupported output format %s\n",
+                    x_format_name(out_fmt));
+            abort();
+    }
     return s;
 }
 

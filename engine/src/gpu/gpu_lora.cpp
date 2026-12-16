@@ -423,14 +423,16 @@ void GPU::lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int laye
             if (g.target[i] == 4) { has_g = true; rg = g.rank[i]; sg = g.scale[i]; }
             if (g.target[i] == 5) { has_u = true; ru = g.rank[i]; su = g.scale[i]; }
         }
-        if (lora_ffn_ab_.tex == 0 || lora_ffn_ab_.w != hidden || lora_ffn_ab_.h != 2)
-            lora_ffn_ab_ = make_target(hidden, 2);
+        const int aw = x_texels(hidden, ffn_fmt_);
+        if (ffn_h_.tex == 0 || ffn_h_.w != aw) ffn_h_ = make_target(aw, 1);
         const string key = "loraF_" + std::to_string(hidden) +
                            (has_g ? "_g" + std::to_string(rg) : "") +
                            (has_u ? "_u" + std::to_string(ru) : "") +
+                           "_" + x_format_name(ffn_fmt_) + "_hs" + std::to_string(hs) +
                            "_" + x_format_name(proj_fmt_);
-        const GLuint p = x_prog(key, lora_ffn_shader(hidden, rg, has_g, ru, has_u, proj_fmt_));
-        bind_fbo(lora_ffn_ab_.fbo);
+        const GLuint p = x_prog(key, lora_ffn_shader(hidden, rg, has_g, ru, has_u,
+                                                     ffn_fmt_, hs, proj_fmt_));
+        bind_fbo(ffn_h_.fbo);
         use_program(p);
         bind_tex(0, ffn_ab_.tex);    set_sampler(p, "BASE", 0);
         bind_tex(1, lora_h_.tex);    set_sampler(p, "H", 1);
@@ -439,14 +441,14 @@ void GPU::lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int laye
         { GLint loc = uloc(p, "SU"); if (loc >= 0) uniform1f(loc, su); }
         { GLint loc = uloc(p, "HW"); if (loc >= 0) uniform1f(loc, (float)lora_h_.w); }
         setup_attrib(p);
-        for (int y0 = 0; y0 < 2; ++y0)
-            for (int x0 = 0; x0 < hidden; x0 += kDrawCap) {
-                viewport(x0, y0, std::min(kDrawCap, hidden - x0), 1);
-                draw_tri();
-            }
+        for (int x0 = 0; x0 < aw; x0 += kDrawCap) {
+            viewport(x0, 0, std::min(kDrawCap, aw - x0), 1);
+            draw_tri();
+        }
         if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
         else layer_finish("NF_LORA");
         ffn_sync();
+        return;
     }
-    swiglu_2row(lora_ffn_ab_.tex ? lora_ffn_ab_ : ffn_ab_, hidden, hs);
+    swiglu_2row(ffn_ab_, hidden, hs);
 }
