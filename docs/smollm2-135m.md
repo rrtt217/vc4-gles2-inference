@@ -147,10 +147,14 @@ PPL match to Xe.
 
 Cost on Xe (single `DRAWCOUNT=1 TIMING=1` run, 2026-12-16; draw counts are
 deterministic, timings are indicative): base 485 draws/token; `nada` and
-`eternis` both take 935 draws/step (a 7-token `eternis` reply hitting EOS on
-step 8 divides the same 7445 draws by 7 and prints 1064/token).  LoRA adds an A
-pass and a B pass per projection group, and forces the serial FFN path when
-gate/up are adapted.
+`eternis` both take **815 draws/step** (down from 935 after fusing gate/up LoRA
+delta + SwiGLU into `ffn_h_`; a 7-token `eternis` reply hitting EOS on step 8
+divides 6485 draws by 7 and prints 926.4/token).  LoRA precompiles its shaders
+at startup (`shader=0.0ms` on the first token), folds `scale` into B on upload,
+supports `LORA_FMT=f32|bf16|q8` (default `f32`; `bf16` 2-wide and `q8` 4-wide
+cut LoRA texture memory 2×/4× with matching greedy outputs and cosine `> 0.9999`
+on `eternis`), and runs 2D batched prefill (`PREFILL_2D=8` is bit-identical to
+`PREFILL_2D=0`, cutting 27-token Xe prefill from ~1.25 s to **0.20–0.22 s**).
 
 ## Why `RMS_STORE=f32`
 
