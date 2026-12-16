@@ -70,12 +70,12 @@ string lora_res_shader(int rows, int rank, XFormat rf) {
     const string RANK = to_string(rank);
     string s = frag_prec() + x_glsl(rf) + x_codec_glsl(XFormat::F32);
     s += "uniform sampler2D H;\nuniform sampler2D B;\nuniform sampler2D R;\n"
-         "uniform float scale;\nuniform float HW;\n";
+         "uniform float HW;\n";
     s += "float hv(int r){return " + hsample("r") + ";}\n";
     s += "float bv(int row,int r){return " +
          bsample("row", "r", rank, rows) + ";}\n";
     s += "float dv(int row){float s=0.0;for(int r=0;r<" + RANK +
-         ";r++)s+=hv(r)*bv(row,r);return s*scale;}\n";
+         ";r++)s+=hv(r)*bv(row,r);return s;}\n";
     if (x_per_texel(rf) == 1) {
         s += "void main(){int i=int(gl_FragCoord.x);"
              "float y=X1(R,i," + RW + ")+dv(i);gl_FragColor=XST1(y);}\n";
@@ -109,7 +109,7 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
     if (out_fmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
     s += HD;
     s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
-         "uniform float SG;\nuniform float SU;\nuniform float HW;\n";
+         "uniform float HW;\n";
     s += "float hv(int i){return " + hsample("i") + ";}\n";
     s += "float bv(int row,int r){return " +
          bsample("row", "r", bw, bh) + ";}\n";
@@ -124,12 +124,12 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
     if (has_g) {
         s += "float sg=0.0;for(int r=0;r<" + to_string(rg) +
              ";r++)sg+=hv(" + to_string(0) + "+r)*bv(i," + to_string(0) +
-             "+r);g+=sg*SG;";
+             "+r);g+=sg;";
     }
     if (has_u) {
         s += "float su=0.0;for(int r=0;r<" + to_string(ru) +
              ";r++)su+=hv(" + to_string(h_g) + "+r)*bv(i," +
-             to_string(has_g ? rmax : 0) + "+r);u+=su*SU;";
+             to_string(has_g ? rmax : 0) + "+r);u+=su;";
     }
     s += "return (g/(1.0+" + EXP("-g") + "))*u;}\n";
     switch (out_fmt) {
@@ -180,7 +180,7 @@ string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int 
     string s = frag_prec() + x_codec_glsl(XFormat::F32);
     s += pair_layout ? x_scaled_glsl() : x_proj_glsl(proj_fmt);
     s += "uniform sampler2D Q;\nuniform sampler2D H;\nuniform sampler2D B;\n"
-         "uniform float SQ;\nuniform float SK;\nuniform float SV;\nuniform float HW;\n";
+         "uniform float HW;\n";
     s += "float hv(int i){return " + hsample("i") + ";}\n";
     s += "float bv(int row,int r){return " +
          bsample("row", "r", rmax, bh) + ";}\n";
@@ -188,19 +188,19 @@ string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int 
     if (has_q) {
         s += "if(row<" + to_string(qdim) + "){float t=0.0;for(int r=0;r<" +
              to_string(rq) + ";r++)t+=hv(" + to_string(hq) + "+r)*bv(" +
-             to_string(bq) + "+row,r);s=t*SQ;}";
+             to_string(bq) + "+row,r);s=t;}";
     }
     if (has_k) {
         s += "if(row>=" + to_string(qdim) + " && row<" + to_string(qdim + kdim) +
              "){int j=row-" + to_string(qdim) + ";float t=0.0;for(int r=0;r<" +
              to_string(rk) + ";r++)t+=hv(" + to_string(hk) + "+r)*bv(" +
-             to_string(bk) + "+j,r);s=t*SK;}";
+             to_string(bk) + "+j,r);s=t;}";
     }
     if (has_v) {
         s += "if(row>=" + to_string(qdim + kdim) + " && row<" + to_string(qkv_rows) +
              "){int j=row-" + to_string(qdim + kdim) + ";float t=0.0;for(int r=0;r<" +
              to_string(rv) + ";r++)t+=hv(" + to_string(hv) + "+r)*bv(" +
-             to_string(bv) + "+j,r);s=t*SV;}";
+             to_string(bv) + "+j,r);s=t;}";
     }
     s += "return s;}\n";
     if (pair_layout) {

@@ -361,7 +361,7 @@ vector<float> Session::step_2d(const vector<int>& toks, int pos0, bool want_logi
 bool Session::precompile_wanted() const {
         const char* v = getenv("PRECOMPILE");
         if (v && *v) return strcmp(v, "0") != 0;
-        return prefill_2d_ok();
+        return prefill_2d_ok() || lora_active_;
 }
 
 void Session::precompile_programs(bool need_decode) {
@@ -610,6 +610,7 @@ void Session::precompile_programs(bool need_decode) {
                 }
         }
 
+        if (lora_active_) gpu_.precompile_lora(m_);
         if (!m_.logits_tiles.empty()) gpu_.precompile_logits(m_.logits_tiles);
         prog.end();
 

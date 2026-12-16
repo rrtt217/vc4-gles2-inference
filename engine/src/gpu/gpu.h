@@ -630,6 +630,7 @@ public:
                                XFormat in_fmt, bool gate_wrow = false, bool add_wrow = false);
     void precompile_perm_row_2d(int tw, int H);
     void precompile_logits(const vector<Mat>& tiles);
+    void precompile_lora(const class Model& m);
     void precompile_rwkv(const class Model& m, bool need_decode, bool need_batch, bool wkv_cpu, bool de_active = false);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
