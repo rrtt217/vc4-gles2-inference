@@ -26,6 +26,7 @@ struct Chat {
     std::vector<char> marker_mask;   // BLOCK_MARKERS: ids to suppress
     std::vector<int> kv_tokens;      // tokens already in the session's KV
     std::vector<int> cli_cache_tokens;   // what --prefix-cache loaded
+    RwkvTurnCache rwkv_turn_;            // last completed RWKV turn for suffix continuation
     std::string tools_array;         // the normalised tool list the CLI passed
     CliConstraint constrain_;        // the reply's constraint, if any (flags or /constrain)
     // From the flags, after the model and tokenizer exist.  false + the message
@@ -47,7 +48,9 @@ struct Chat {
     void print_params() const;
     void print_stats() const;
     bool quit_after_line = false;   // /exit or /quit asked the loop to leave
-    bool cleared_ = false;          // /clear or /model: the loop resets its history
+    bool cleared_ = false;          // /clear, /system or /model: the loop resets its history
+    bool reload_prefix_cache_ = false;  // /clear or /model: reload --prefix-cache if still valid
+    bool system_changed_ = false;       // /system replaced the prompt; startup cache no longer matches
     // Handlers behind the table.  `arg` is the text after "/name ".
     bool cmd_model(const std::string& arg);
     bool cmd_clear(const std::string& arg);

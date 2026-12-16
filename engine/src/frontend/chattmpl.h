@@ -69,3 +69,37 @@ bool chat_parse_request(const std::string& json, std::vector<ChatMsg>& msgs,
 // through, a sequence of one-object-per-line is wrapped.  Returns "" on a
 // payload that is neither.
 std::string chat_tools_array(const std::string& tools);
+
+// Saved state of the last completed RWKV chat turn so the next turn can
+// continue directly from the live recurrent state instead of re-prefilling from
+// token 0 when the template omits a generation-only marker (e.g. rwkv7-g1's
+// `<think>\n</think>`) or greedy re-tokenisation merges a boundary inside the
+// assistant reply.
+struct RwkvTurnCache {
+    std::vector<ChatMsg> prompt_msgs;   // messages rendered for the last turn
+    ChatMsg reply_msg;                  // assistant message emitted by that turn
+    std::string tools;                  // tools JSON of the last turn
+    std::vector<int> tokens;            // exact tokens currently absorbed by Session
+
+    void clear() {
+        prompt_msgs.clear();
+        reply_msg = ChatMsg{};
+        tools.clear();
+        tokens.clear();
+    }
+    bool empty() const { return tokens.empty(); }
+};
+
+// If `msgs` is a direct continuation of `prev` (identical earlier messages and
+// tools, followed by the previous turn's assistant reply and at least one new
+// message), extract the rendered prompt suffix starting immediately after that
+// assistant reply so RWKV can prefill only the new suffix on top of `prev.tokens`.
+bool rwkv_continue_suffix(const ChatTemplate& tmpl,
+                          const RwkvTurnCache& prev,
+                          const std::vector<ChatMsg>& msgs,
+                          const std::string& tools,
+                          const std::vector<PromptPart>& rendered_parts,
+                          bool open_thinking,
+                          const std::string& bos_token,
+                          const std::string& eos_token,
+                          std::vector<PromptPart>& out_suffix);

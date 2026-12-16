@@ -114,6 +114,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
     // Process-level defaults (CLI flags / env vars), restored before each request.
     const SamplingSettings base_sampling = g_sampling;
     vector<int> cache_tokens;
+    RwkvTurnCache rwkv_turn;
     if (!app.opt.prefix_cache_path.empty() && !app.load_prefix_cache_any(app.opt.prefix_cache_path, cache_tokens, session))
         cerr << "PREFIX_CACHE ignored " << app.opt.prefix_cache_path << "\n";
     // The HTTP layer renders the prompt text itself, so it has to know which
@@ -181,6 +182,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                 PplResult r = score_ppl(path, app.model, app.gpu,
                                         app.tokenizer, session, dump);
                 cache_tokens.clear();
+                rwkv_turn.clear();
                 // Reset state in place, never Session::reset(): the latter
                 // reconstructs the session without GPU::release_scene() and
                 // leaks the previous scene's textures (severe on DeepEmbed).
@@ -232,6 +234,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             // syllables ("德德德德...").  Same reason the REPL clears
             // kv_tokens.
             cache_tokens.clear();
+            rwkv_turn.clear();
             // The cache belongs to a container: the one loaded for the
             // previous model went with session.reset(), so the new
             // container's is loaded here.  With a directory this is the
@@ -360,9 +363,12 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         // server sends it only when this container carries a chat template,
         // because only then can the engine be the renderer.
         vector<PromptPart> req_parts;
+        vector<ChatMsg> req_msgs;
+        string req_tools;
+        bool req_open_thinking = app.opt.open_thinking;
+        bool is_chat_req = false;
         if (f.size() > 10 && !f[10].empty()) {
-            vector<ChatMsg> req_msgs;
-            string req_tools, perr;
+            string perr;
             int req_thinking = -1;
             if (!chat_parse_request(base64_decode(f[10]), req_msgs, req_tools, perr, req_thinking)) {
                 emit_error("bad request: " + perr);
@@ -372,8 +378,10 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                 emit_error("this checkpoint carries no chat template; send a prompt string");
                 continue;
             }
+            is_chat_req = true;
+            req_open_thinking = req_thinking >= 0 ? req_thinking != 0 : app.opt.open_thinking;
             req_parts = app.chat_tmpl->render(req_msgs, req_tools, true,
-                                          req_thinking >= 0 ? req_thinking != 0 : app.opt.open_thinking,
+                                          req_open_thinking,
                                           app.bos_str, app.eos_str);
             if (chat_dump)
                 for (auto& p : req_parts)
@@ -382,9 +390,31 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         }
         // Raw-prompt requests mirror the CLI's completion path (`complete()`
         // tokenizes with BOS and the dummy prefix); message requests mirror
-        // `--chat` and use the container's template.
-        auto tokens = req_parts.empty() ? app.tokenizer.encode(prompt, true, true)
-                                        : app.tokenizer.encode_parts(req_parts, enc_bos, enc_bos);
+        // `--chat` and use the container's template.  For RWKV multi-turn chat,
+        // continue from the live recurrent state by tokenising only the new
+        // suffix after the previous assistant reply so generation-only markers
+        // (e.g. rwkv7-g1's `<think>\n</think>`) or greedy re-tokenisation merges
+        // do not force a full re-prefill from token 0.
+        vector<int> tokens;
+        bool rwkv_continued = false;
+        if (app.model.is_rwkv() && is_chat_req && app.chat_tmpl &&
+            !rwkv_turn.empty() && rwkv_turn.tokens == cache_tokens) {
+            vector<PromptPart> suffix_parts;
+            if (rwkv_continue_suffix(*app.chat_tmpl, rwkv_turn, req_msgs, req_tools, req_parts,
+                                     req_open_thinking, app.bos_str, app.eos_str,
+                                     suffix_parts)) {
+                auto suffix_toks = app.tokenizer.encode_parts(suffix_parts, false, false);
+                if (!suffix_toks.empty()) {
+                    tokens = rwkv_turn.tokens;
+                    tokens.insert(tokens.end(), suffix_toks.begin(), suffix_toks.end());
+                    rwkv_continued = true;
+                }
+            }
+        }
+        if (!rwkv_continued) {
+            tokens = req_parts.empty() ? app.tokenizer.encode(prompt, true, true)
+                                       : app.tokenizer.encode_parts(req_parts, enc_bos, enc_bos);
+        }
         if (chat_dump) {
             fprintf(stderr, "PROMPT_IDS %zu:", tokens.size());
             for (int t : tokens) fprintf(stderr, " %d", t);
@@ -415,6 +445,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         if (app.model.is_rwkv()) {
             if (common < (int)cache_tokens.size() || common >= (int)tokens.size()) {
                 session.zero_rwkv_state();
+                rwkv_turn.clear();
                 common = 0;
             }
         } else if (common < (int)cache_tokens.size() && app.model.hybrid) {
@@ -542,8 +573,10 @@ mt19937 rng(seed);
                        (app.model.id_stop >= 0 && next == app.model.id_stop))
                     : (next == 1 || next == 2);
             if (is_eos) {
-                session.step(next, pos++, false);
-                all_tokens.push_back(next);
+                if (!app.model.is_rwkv()) {
+                    session.step(next, pos++, false);
+                    all_tokens.push_back(next);
+                }
                 finish = "stop";
                 break;
             }
@@ -576,8 +609,20 @@ mt19937 rng(seed);
             emit_req(common_json::object({{"event", string("token")}, {"text", text}}));
         }
         if (g_stop) finish = "stop";
-        if (g_stop) cache_tokens.clear();
-        else cache_tokens = all_tokens;
+        if (g_stop) {
+            cache_tokens.clear();
+            rwkv_turn.clear();
+        } else {
+            cache_tokens = all_tokens;
+            if (app.model.is_rwkv() && is_chat_req && !cancelled) {
+                rwkv_turn.prompt_msgs = std::move(req_msgs);
+                rwkv_turn.reply_msg = ChatMsg{"assistant", full, "", ""};
+                rwkv_turn.tools = std::move(req_tools);
+                rwkv_turn.tokens = all_tokens;
+            } else {
+                rwkv_turn.clear();
+            }
+        }
         if (cancelled)
             emit_req(common_json::object({{"event", string("cancelled")}, {"id", req_id}}));
         common_json done_ev = common_json::object({

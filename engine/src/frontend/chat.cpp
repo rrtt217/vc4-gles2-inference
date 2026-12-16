@@ -185,9 +185,9 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     if (constrained) constrain_.reset();   // one reply, one parse
     string text;
     vector<PromptPart> parts;
+    vector<ChatMsg> msgs;
     if (app.chat_tmpl) {
         const string& sys = app.system_prompt;
-        vector<ChatMsg> msgs;
         if (hist) {
             // The REPL keeps the conversation; the system turn goes in once,
             // at the front, and the whole history is re-rendered so the
@@ -255,24 +255,64 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
                         p.text.size(), dump_escape(p.text).c_str());
         }
     }
-    auto tokens = parts.empty() ? app.tokenizer.encode(text, enc_bos, enc_bos)
-                                : app.tokenizer.encode_parts(parts, enc_bos, enc_bos);
-    int skip = (first && !cli_cache_tokens.empty()) ? cache_prefix_len(tokens) : 0;
-    // A hybrid or RWKV model that only reuses part of the cache must not keep
-    // the loaded recurrent history: the history is a running state, and the
-    // tokens that produced it are not the ones about to be prefilled.
-    if (first && !cli_cache_tokens.empty() && skip < (int)cli_cache_tokens.size()) {
-        session.zero_conv_state();
-        session.zero_rwkv_state();
+    vector<int> tokens;
+    int skip = 0;
+    bool rwkv_continued = false;
+    if (app.model.is_rwkv() && app.chat_tmpl && hist && !rwkv_turn_.empty() &&
+        rwkv_turn_.tokens == kv_tokens) {
+        vector<PromptPart> suffix_parts;
+        if (rwkv_continue_suffix(*app.chat_tmpl, rwkv_turn_, msgs, tools_array, parts,
+                                 app.opt.open_thinking, app.bos_str, app.eos_str,
+                                 suffix_parts)) {
+            auto suffix_toks = app.tokenizer.encode_parts(suffix_parts, false, false);
+            if (!suffix_toks.empty()) {
+                tokens = rwkv_turn_.tokens;
+                tokens.insert(tokens.end(), suffix_toks.begin(), suffix_toks.end());
+                skip = (int)rwkv_turn_.tokens.size();
+                rwkv_continued = true;
+            }
+        }
     }
-    if (hist && !kv_tokens.empty()) {
-        size_t n = 0;
-        while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
-        // the KV holds rows, not the last token's logits, so the final
-        // token of an otherwise-cached prompt still has to run
-        if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
-        skip = (int)n;
+    if (!rwkv_continued) {
+        tokens = parts.empty() ? app.tokenizer.encode(text, enc_bos, enc_bos)
+                               : app.tokenizer.encode_parts(parts, enc_bos, enc_bos);
+        skip = (first && !cli_cache_tokens.empty()) ? cache_prefix_len(tokens) : 0;
+        // A hybrid or RWKV model that only reuses part of the cache must not keep
+        // the loaded recurrent history: the history is a running state, and the
+        // tokens that produced it are not the ones about to be prefilled.
+        if (first && !cli_cache_tokens.empty() && skip < (int)cli_cache_tokens.size()) {
+            session.zero_conv_state();
+            session.zero_rwkv_state();
+            rwkv_turn_.clear();
+        }
+        if (hist && !kv_tokens.empty()) {
+            size_t n = 0;
+            while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
+            if (app.model.is_rwkv()) {
+                // RWKV's recurrent state is an O(1) summary of kv_tokens and cannot
+                // be rewound to a shorter prefix; any divergence requires zeroing.
+                if (n < kv_tokens.size() || n >= tokens.size()) {
+                    session.zero_rwkv_state();
+                    rwkv_turn_.clear();
+                    n = 0;
+                }
+            } else {
+                if (n < kv_tokens.size() && app.model.hybrid) session.zero_conv_state();
+                // the KV holds rows, not the last token's logits, so the final
+                // token of an otherwise-cached prompt still has to run
+                if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
+            }
+            skip = (int)n;
+        }
     }
+    auto abort_recurrent = [&]() {
+        if (app.model.is_rwkv() || app.model.hybrid) {
+            kv_tokens.clear();
+            rwkv_turn_.clear();
+            session.zero_conv_state();
+            session.zero_rwkv_state();
+        }
+    };
     if (getenv("CHAT_CACHE"))
         fprintf(stderr, "CHAT_CACHE turn cached=%d prefill=%zu prompt=%zu\n",
                 skip, tokens.size() - (size_t)skip, tokens.size());
@@ -298,8 +338,8 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     tt.begin_prefill((int)(tokens.size() - (size_t)skip));
     ProgressScope pref("prefill", tokens.size() - (size_t)skip, "tok");
     for (size_t i = skip; i < tokens.size(); ++i) {
-        if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
-        if (pos >= app.model.seq) { tt.cut = "context"; cout << "[context full]\n"; return; }
+        if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); abort_recurrent(); return; }
+        if (pos >= app.model.seq) { tt.cut = "context"; cout << "[context full]\n"; abort_recurrent(); return; }
         bool last = (i + 1 == tokens.size());
         if (last && fast_greedy) {
             next_fast = session.step_greedy(tokens[i], pos++);
@@ -346,7 +386,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         pref.set(i + 1 - (size_t)skip);
     }
     pref.end();
-    if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
+    if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); abort_recurrent(); return; }
     tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
     // DRAWCOUNT / SYNCCOUNT count the decode loop only: the prompt's draws are a
     // prompt-specific extra, and a per-token figure that includes them moves with
@@ -363,7 +403,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     int prev = tokens.empty() ? 1 : tokens.back();
     vector<int> recent;
     for (int i = 0; i < app.opt.gen && pos < app.model.seq; ++i) {
-        if (g_stop) { tt.cut = "decode"; app.gpu.sync(); return; }
+        if (g_stop) { tt.cut = "decode"; app.gpu.sync(); abort_recurrent(); return; }
         int next;
         if (fast_greedy) {
             next = next_fast;   // produced by the previous step_greedy
@@ -381,7 +421,10 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         // mask()'s end state so the next step's mask is exact.
         if (constrained) constrain_.matcher()->accept(next);
         if (!getenv("IGNORE_EOS") && is_stop_token(next)) {
-            session.step(next, pos++, false);
+            if (!app.model.is_rwkv()) {
+                session.step(next, pos++, false);
+                tokens.push_back(next);
+            }
             break;
         }
         tt.mark_first_token();
@@ -423,8 +466,15 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
                         "not emit its end token (eos %d, stop %d); raise --gen]\n",
                 generated, app.model.id_eos, app.model.id_stop);
     if (hist) {
-        hist->push_back(ChatMsg{"assistant", reply, "", ""});
+        ChatMsg reply_msg{"assistant", reply, "", ""};
+        hist->push_back(reply_msg);
         kv_tokens = tokens;
+        if (app.model.is_rwkv() && app.chat_tmpl) {
+            rwkv_turn_.prompt_msgs = msgs;
+            rwkv_turn_.reply_msg = std::move(reply_msg);
+            rwkv_turn_.tools = tools_array;
+            rwkv_turn_.tokens = tokens;
+        }
     }
     if (getenv("TOKENS_OUT")) {
         ofstream f(getenv("TOKENS_OUT"), ios::binary);
@@ -505,8 +555,28 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                             p.text.size(), dump_escape(p.text).c_str());
             }
         }
-        auto tokens = app.chat_tmpl ? app.tokenizer.encode_parts(parts, enc_bos, enc_bos)
-                                : app.tokenizer.encode(text, false, false);
+        vector<int> tokens;
+        int skip = 0;
+        bool rwkv_continued = false;
+        if (app.model.is_rwkv() && app.chat_tmpl && !rwkv_turn_.empty() &&
+            rwkv_turn_.tokens == kv_tokens) {
+            vector<PromptPart> suffix_parts;
+            if (rwkv_continue_suffix(*app.chat_tmpl, rwkv_turn_, msgs, tools_array, parts,
+                                     app.opt.open_thinking, app.bos_str, app.eos_str,
+                                     suffix_parts)) {
+                auto suffix_toks = app.tokenizer.encode_parts(suffix_parts, false, false);
+                if (!suffix_toks.empty()) {
+                    tokens = rwkv_turn_.tokens;
+                    tokens.insert(tokens.end(), suffix_toks.begin(), suffix_toks.end());
+                    skip = (int)rwkv_turn_.tokens.size();
+                    rwkv_continued = true;
+                }
+            }
+        }
+        if (!rwkv_continued) {
+            tokens = app.chat_tmpl ? app.tokenizer.encode_parts(parts, enc_bos, enc_bos)
+                                   : app.tokenizer.encode(text, false, false);
+        }
         // CHAT_DUMP also prints the ids the model will see: a template that
         // renders to the same bytes can still tokenise differently, and the
         // ids are what the model actually reads.
@@ -526,24 +596,47 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
         const bool fast_greedy = app.opt.greedy && !sampling_penalties_active() && !constrained
                               && session.greedy_fast_ok();
         int next_fast = -1;
-        int skip = 0;
-        if (!kv_tokens.empty()) {
-            size_t n = 0;
-            while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
-            // A fully covered prompt still runs its last token: the KV keeps
-            // rows, not the logits that token would produce.
-            if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
-            skip = (int)n;
-        } else if (first && round == 0 && !cli_cache_tokens.empty()) {
-            skip = cache_prefix_len(tokens);
+        if (!rwkv_continued) {
+            if (!kv_tokens.empty()) {
+                size_t n = 0;
+                while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
+                if (app.model.is_rwkv()) {
+                    if (n < kv_tokens.size() || n >= tokens.size()) {
+                        session.zero_rwkv_state();
+                        rwkv_turn_.clear();
+                        n = 0;
+                    }
+                } else {
+                    if (n < kv_tokens.size() && app.model.hybrid) session.zero_conv_state();
+                    // A fully covered prompt still runs its last token: the KV keeps
+                    // rows, not the logits that token would produce.
+                    if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
+                }
+                skip = (int)n;
+            } else if (first && round == 0 && !cli_cache_tokens.empty()) {
+                skip = cache_prefix_len(tokens);
+                if (skip < (int)cli_cache_tokens.size()) {
+                    session.zero_conv_state();
+                    session.zero_rwkv_state();
+                    rwkv_turn_.clear();
+                }
+            }
         }
+        auto abort_recurrent = [&]() {
+            if (app.model.is_rwkv() || app.model.hybrid) {
+                kv_tokens.clear();
+                rwkv_turn_.clear();
+                session.zero_conv_state();
+                session.zero_rwkv_state();
+            }
+        };
         if (getenv("CHAT_CACHE"))
             fprintf(stderr, "CHAT_CACHE round=%d cached=%d prefill=%zu prompt=%zu\n",
                     round, skip, tokens.size() - (size_t)skip, tokens.size());
         tt.begin_prefill((int)(tokens.size() - (size_t)skip));
         ProgressScope pref("prefill", tokens.size() - (size_t)skip, "tok");
         for (size_t i = skip; i < tokens.size(); ++i) {
-            if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
+            if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); abort_recurrent(); return; }
             bool last = (i + 1 == tokens.size());
             if (last && fast_greedy) {
                 next_fast = session.step_greedy(tokens[i], (int)i);
@@ -571,7 +664,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             pref.set(i + 1 - (size_t)skip);
         }
         pref.end();
-        if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); return; }
+        if (g_stop) { tt.cut = "prefill"; app.gpu.sync(); abort_recurrent(); return; }
         tt.begin_decode(); app.gpu.cpu_prof_decode_begin();
         cout << "Assistant: "; cout.flush();
         string out;
@@ -580,7 +673,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
         int pos = (int)tokens.size();
         vector<int> recent;
         for (int i = 0; i < app.opt.gen && pos < app.model.seq; ++i) {
-            if (g_stop) { tt.cut = "decode"; app.gpu.sync(); return; }
+            if (g_stop) { tt.cut = "decode"; app.gpu.sync(); abort_recurrent(); return; }
             int next;
             if (fast_greedy) {
                 next = next_fast;
@@ -596,7 +689,10 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                 if (!quiet && is_bos_token(next))
                     fprintf(stderr, "\n[stopped after %d tokens: the model emitted its "
                                     "BOS token mid-generation (%d)]\n", i, next);
-                session.step(next, pos++, false);
+                if (!app.model.is_rwkv()) {
+                    session.step(next, pos++, false);
+                    tokens.push_back(next);
+                }
                 break;
             }
             tt.mark_first_token();
@@ -632,9 +728,17 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             // The final answer goes into the history too.  Before this the
             // tool path returned without recording it, so the next REPL turn
             // lost the answer and had no shared prefix to reuse.
-            msgs.push_back(ChatMsg{"assistant", strip_tool_calls(body),
-                                   calls.empty() ? string() : tool_calls_json(calls),
-                                   reasoning});
+            vector<ChatMsg> prompt_msgs = msgs;
+            ChatMsg reply_msg{"assistant", strip_tool_calls(body),
+                              calls.empty() ? string() : tool_calls_json(calls),
+                              reasoning};
+            msgs.push_back(reply_msg);
+            if (app.model.is_rwkv()) {
+                rwkv_turn_.prompt_msgs = std::move(prompt_msgs);
+                rwkv_turn_.reply_msg = std::move(reply_msg);
+                rwkv_turn_.tools = tools_array;
+                rwkv_turn_.tokens = tokens;
+            }
         }
         kv_tokens = tokens;
         if (getenv("TOKENS_OUT")) {
@@ -780,6 +884,7 @@ void Chat::print_help() const {
 
 bool Chat::cmd_clear(const std::string&) {
     cleared_ = true;   // repl() owns `first` and `history`; it resets them
+    reload_prefix_cache_ = !system_changed_;
     cout << "[conversation cleared]\n";
     return true;
 }
@@ -793,7 +898,9 @@ bool Chat::cmd_system(const std::string& text) {
     // The system prompt is part of the rendered prefix, so the KV cache no longer
     // matches: this is a /clear that also changes the prompt, and it says so.
     app.opt.system_prompt = text;
+    system_changed_ = true;
     cleared_ = true;
+    reload_prefix_cache_ = false;
     cout << "[system prompt set; conversation cleared]\n";
     return true;
 }
@@ -1017,6 +1124,7 @@ bool Chat::cmd_model(const std::string& path) {
         }
     }
     cleared_ = true;
+    reload_prefix_cache_ = !system_changed_;
     cout << "[model] " << (app.model.template_name.empty() ? string("(kind 0)") : app.model.template_name)
          << "  chat_template " << (app.chat_tmpl ? "yes" : "no")
          << "  " << (long) elapsed_ms(t_swap, Clock::now()) << " ms\n" << flush;
@@ -1192,7 +1300,25 @@ int Chat::repl() {
                     first = true;
                     history.clear();
                     kv_tokens.clear();
+                    // Zero recurrent states (RWKV WKV/token-shift, hybrid conv)
+                    // and drop any stale token list before optionally reloading
+                    // the startup --prefix-cache (for /clear or /model; skipped
+                    // after /system since the rendered prefix no longer matches).
+                    cli_cache_tokens.clear();
+                    rwkv_turn_.clear();
+                    session.zero_conv_state();
+                    session.zero_rwkv_state();
+                    if (reload_prefix_cache_ && !app.opt.prefix_cache_path.empty() &&
+                        !app.model.is_encdec()) {
+                        if (!app.load_prefix_cache_any(app.opt.prefix_cache_path,
+                                                       cli_cache_tokens, session)) {
+                            cli_cache_tokens.clear();
+                            session.zero_conv_state();
+                            session.zero_rwkv_state();
+                        }
+                    }
                     cleared_ = false;
+                    reload_prefix_cache_ = false;
                 }
                 if (quit_after_line) break;
                 continue;

@@ -169,3 +169,114 @@ std::string chat_tools_array(const std::string& tools) {
     out += "]";
     return out;
 }
+
+namespace {
+
+std::string trim_ws(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string join_parts(const std::vector<PromptPart>& parts) {
+    std::string out;
+    size_t n = 0;
+    for (const auto& p : parts) n += p.text.size();
+    out.reserve(n);
+    for (const auto& p : parts) out += p.text;
+    return out;
+}
+
+bool same_msg(const ChatMsg& a, const ChatMsg& b) {
+    return a.role == b.role && a.content == b.content &&
+           a.tool_calls == b.tool_calls && a.reasoning == b.reasoning;
+}
+
+bool reply_matches(const ChatMsg& cur, const ChatMsg& prev) {
+    if (cur.role != "assistant") return false;
+    if (cur.tool_calls != prev.tool_calls || cur.reasoning != prev.reasoning) return false;
+    if (cur.content == prev.content) return true;
+    // OpenAI clients frequently trim the leading newline RWKV-7 emits after
+    // `</think>`; treat whitespace-only trimming as the same reply.
+    const std::string pt = trim_ws(prev.content);
+    return !pt.empty() && trim_ws(cur.content) == pt;
+}
+
+}  // namespace
+
+bool rwkv_continue_suffix(const ChatTemplate& tmpl,
+                          const RwkvTurnCache& prev,
+                          const std::vector<ChatMsg>& msgs,
+                          const std::string& tools,
+                          const std::vector<PromptPart>& rendered_parts,
+                          bool open_thinking,
+                          const std::string& bos_token,
+                          const std::string& eos_token,
+                          std::vector<PromptPart>& out_suffix) {
+    out_suffix.clear();
+    if (prev.empty() || prev.prompt_msgs.empty()) return false;
+    if (tools != prev.tools) return false;
+    const size_t k = prev.prompt_msgs.size();
+    if (msgs.size() < k + 2) return false;
+    for (size_t i = 0; i < k; ++i)
+        if (!same_msg(msgs[i], prev.prompt_msgs[i])) return false;
+    if (!reply_matches(msgs[k], prev.reply_msg)) return false;
+    if (!msgs[k].tool_calls.empty()) return false;
+
+    const std::string all_text = join_parts(rendered_parts);
+    std::vector<ChatMsg> prefix_msgs(msgs.begin(), msgs.begin() + (long)(k + 1));
+    std::vector<PromptPart> upto_parts;
+    try {
+        upto_parts = tmpl.render(prefix_msgs, tools, /*add_generation_prompt=*/false,
+                                 open_thinking, bos_token, eos_token);
+    } catch (...) {
+        return false;
+    }
+    const std::string upto_text = join_parts(upto_parts);
+    if (all_text.size() <= upto_text.size() ||
+        all_text.compare(0, upto_text.size(), upto_text) != 0)
+        return false;
+
+    size_t close_len = 0;
+    if (!msgs[k].content.empty()) {
+        size_t last_in = upto_parts.size();
+        for (size_t i = upto_parts.size(); i-- > 0;) {
+            if (upto_parts[i].is_input) { last_in = i; break; }
+        }
+        if (last_in == upto_parts.size()) return false;
+        const std::string& t = upto_parts[last_in].text;
+        const std::string& c = msgs[k].content;
+        if (t.size() < c.size() || t.compare(t.size() - c.size(), c.size(), c) != 0)
+            return false;
+        for (size_t i = last_in + 1; i < upto_parts.size(); ++i)
+            close_len += upto_parts[i].text.size();
+    } else {
+        std::string sa, sb;
+        try {
+            prefix_msgs[k].content = "A";
+            sa = join_parts(tmpl.render(prefix_msgs, tools, false,
+                                        open_thinking, bos_token, eos_token));
+            prefix_msgs[k].content = "B";
+            sb = join_parts(tmpl.render(prefix_msgs, tools, false,
+                                        open_thinking, bos_token, eos_token));
+        } catch (...) {
+            return false;
+        }
+        size_t lcs = 0;
+        while (lcs < sa.size() && lcs < sb.size() &&
+               sa[sa.size() - 1 - lcs] == sb[sb.size() - 1 - lcs]) ++lcs;
+        if (lcs > upto_text.size() ||
+            upto_text.compare(upto_text.size() - lcs, lcs, sa, sa.size() - lcs, lcs) != 0)
+            return false;
+        close_len = lcs;
+    }
+
+    if (close_len > upto_text.size()) return false;
+    const size_t reply_end = upto_text.size() - close_len;
+    const std::string suffix = all_text.substr(reply_end);
+    if (suffix.empty()) return false;
+    out_suffix.push_back(PromptPart{suffix, false});
+    return true;
+}
