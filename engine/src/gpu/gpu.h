@@ -214,9 +214,14 @@ public:
     bool lora_needs_ffn_serial() const;
     bool lora_is_serial_ffn() const { return lora_ffn_serial_; }
     void lora_apply_qkv(int layer, GLuint x);
+    void lora_apply_qkv_2d(int layer, GLuint x, int H, int n);
     void lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int layer,
                                int hidden, int hs);
+    GLuint lora_ffn_split_2d(const Mat& w1, const Mat& w3, GLuint x, int layer,
+                             int hidden, int H, int n, int hs);
     void lora_add_residual(int layer, int target, GLuint x, GLuint residual, XFormat xf);
+    void lora_add_residual_2d(int layer, int target, GLuint x, GLuint residual, Target& out,
+                              XFormat xf, int H, int n);
     const Target& lora_res_target() const { return lora_res_; }
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused_pair(const Mat& w13, GLuint x, int hidden, int hs = 0);
@@ -630,7 +635,7 @@ public:
                                XFormat in_fmt, bool gate_wrow = false, bool add_wrow = false);
     void precompile_perm_row_2d(int tw, int H);
     void precompile_logits(const vector<Mat>& tiles);
-    void precompile_lora(const class Model& m);
+    void precompile_lora(const class Model& m, bool with_2d = false);
     void precompile_rwkv(const class Model& m, bool need_decode, bool need_batch, bool wkv_cpu, bool de_active = false);
     // RMSNorm epsilon: the container's `rms_norm_eps` when it states one, else
     // the historical 1e-5 the shaders used to hardcode.
@@ -1071,6 +1076,7 @@ private:
     std::vector<LoraLayer> lora_layers_;
     std::vector<GLuint> lora_tex_;
     Target lora_h_, lora_res_, lora_qkv_;
+    Target p2d_lora_h_, p2d_lora_qkv_, p2d_lora_g_, p2d_lora_u_;
     bool layer_fast_finish_ = false;
     bool res_pack_ = false;   // residual stream holds two int16 per texel
     XFormat act_fmt_ = XFormat::I16_2;

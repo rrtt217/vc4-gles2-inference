@@ -1846,6 +1846,8 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
         CpuScope cs(this, CPU_ATTN);
         const int sg = seg_of(pos0), off = seg_off(pos0);
         att_qkv_draw_2d(qkv, x, H, n);
+        if (lora_active_ && (lora_has(layer, 0) || lora_has(layer, 1) || lora_has(layer, 2)))
+                lora_apply_qkv_2d(layer, x, H, n);
         if (kv_.vstep) kv_vscale_2d(layer, pos0, n, H);
         kv_rope_write_2d(layer, pos0, n, H);
 

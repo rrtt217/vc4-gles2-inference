@@ -396,6 +396,10 @@ void GPU::reset_targets(){
         lora_h_ = Target();
         lora_res_ = Target();
         lora_qkv_ = Target();
+        p2d_lora_h_ = Target();
+        p2d_lora_qkv_ = Target();
+        p2d_lora_g_ = Target();
+        p2d_lora_u_ = Target();
         // QKV_R3_STALE's plane: a depth target the live qkv draw never writes.
         // It is a Target member like the rest, so it belongs in this list --
         // gate/check_target_reset.sh is what says so.

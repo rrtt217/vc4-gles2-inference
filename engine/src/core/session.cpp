@@ -450,7 +450,8 @@ bool Session::set_adapter(const Adapter* a, std::string* err) {
         }
         if (!m_.is_rwkv() && !m_.is_encdec()) {
             rebuild_exec_plan();
-            if (lora_active_ && precompile_wanted()) gpu_.precompile_lora(m_);
+            if (lora_active_ && precompile_wanted())
+                gpu_.precompile_lora(m_, prefill_2d_ok());
         }
         return true;
 }

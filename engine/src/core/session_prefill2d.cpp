@@ -34,9 +34,9 @@ int Session::prefill_2d_size() const {
 
 bool Session::prefill_2d_ok() const {
         if (prefill_2d_size() < 2) return false;
-        // The batched 2D kernels have no LoRA low-rank arms; fall back to the
-        // serial layer loop so every token still receives the adapter delta.
-        if (lora_active_) return false;
+        // 2D LoRA prefill covers dense, non-chunked Transformer layers.
+        if (lora_active_ && (m_.hybrid || m_.is_moe() || m_.is_bicross() || m_.ffn_chunked))
+                return false;
         if (m_.is_rwkv() || m_.is_encdec())
                 return false;
         // Both chunked and unchunked split FFN support fused gate+up+SwiGLU
@@ -267,11 +267,17 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                         gpu_.conv_block_2d(m_.conv_in_b[l], m_.conv_in_c[l],
                                            m_.conv_in_x[l], m_.conv_out[l],
                                            xb, cur->tex, l, H, n, *nxt);
+                        std::swap(cur, nxt);
                 } else {
                         GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
+                        if (lora_active_ && gpu_.lora_has(l, 3)) {
+                                gpu_.lora_add_residual_2d(l, 3, attn, cur->tex, *nxt,
+                                                          gpu_.act_fmt_, H, n);
+                                std::swap(cur, nxt);
+                        }
                         gpu_.matvec_add_2d(m_.wo[l], attn, cur->tex, *nxt, gpu_.act_fmt_, H, n);
+                        std::swap(cur, nxt);
                 }
-                std::swap(cur, nxt);
                 GLuint xbf = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_ffn_tex_[l], H, n, gpu_.p2d_xb_);
                 if (m_.is_moe()) {
                         // Routed per position, so the batch is bucketed by
@@ -297,7 +303,14 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                         gpu_.matvec_add_2d(*f.w2b, hb, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
                         std::swap(cur, nxt);
                 } else {
-                        GLuint hffn = gpu_.ffn_split_2d(*f.w1, *f.w3, xbf, f.width, H, n, hs);
+                        GLuint hffn = (lora_active_ && (gpu_.lora_has(l, 4) || gpu_.lora_has(l, 5)))
+                                    ? gpu_.lora_ffn_split_2d(*f.w1, *f.w3, xbf, l, f.width, H, n, hs)
+                                    : gpu_.ffn_split_2d(*f.w1, *f.w3, xbf, f.width, H, n, hs);
+                        if (lora_active_ && gpu_.lora_has(l, 6)) {
+                                gpu_.lora_add_residual_2d(l, 6, hffn, cur->tex, *nxt,
+                                                          gpu_.ffn_fmt_, H, n);
+                                std::swap(cur, nxt);
+                        }
                         gpu_.matvec_add_2d(*f.w2, hffn, cur->tex, *nxt, gpu_.ffn_fmt_, H, n);
                         std::swap(cur, nxt);
                 }
@@ -451,7 +464,12 @@ void Session::precompile_programs(bool need_decode) {
                                         gpu_.precompile_matvec_add(*f.w2a, gpu_.ffn_fmt_, true);
                                         gpu_.precompile_matvec_add(*f.w2b, gpu_.ffn_fmt_, true);
                                 } else {
-                                        gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                        if (lora_active_ && (gpu_.lora_has(l, 4) || gpu_.lora_has(l, 5))) {
+                                                gpu_.precompile_matvec_to(*f.w1, true);
+                                                gpu_.precompile_matvec_to(*f.w3, true);
+                                        } else {
+                                                gpu_.precompile_ffn_2d(*f.w1, *f.w3, f.width, hs);
+                                        }
                                         gpu_.precompile_matvec_add(*f.w2, gpu_.ffn_fmt_, true);
                                 }
                         }
@@ -610,7 +628,7 @@ void Session::precompile_programs(bool need_decode) {
                 }
         }
 
-        if (lora_active_) gpu_.precompile_lora(m_);
+        if (lora_active_) gpu_.precompile_lora(m_, prefill_2d_ok());
         if (!m_.logits_tiles.empty()) gpu_.precompile_logits(m_.logits_tiles);
         prog.end();
 
