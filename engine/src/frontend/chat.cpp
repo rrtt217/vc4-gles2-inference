@@ -816,7 +816,7 @@ static const CmdDef kCmd[] = {
     {"/help", "", "", "this list", &Chat::cmd_help},
     {"/model", "", "PATH", "load another container, keeping the GPU context",
      &Chat::cmd_model},
-    {"/adapter", "", "", "mount an MMAD state adapter PATH, or off",
+    {"/adapter", "", "PATH|off", "mount an MMAD state or LoRA adapter PATH, or off",
      &Chat::cmd_adapter},
     {"/clear", "", "", "forget the conversation so far", &Chat::cmd_clear},
     {"/stats", "", "", "the container, the context and the memory state",
@@ -929,6 +929,10 @@ bool Chat::cmd_adapter(const std::string& raw) {
     if (!session.set_adapter(&app.adapter, &err)) {
         cerr << "/adapter: " << err << "\n";
         app.unmount_adapter();
+        session.zero_rwkv_state();
+        rwkv_turn_.clear();
+        cleared_ = true;
+        reload_prefix_cache_ = !system_changed_;
         return true;
     }
     session.zero_rwkv_state();

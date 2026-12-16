@@ -589,7 +589,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         att_qkv_draw(qkv, x, q_dst);
         if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, q_dst); });
         att_finish();
-        if (lora_qkv) { lora_apply_qkv(layer, x); att_finish(); }
+        if (lora_qkv) lora_apply_qkv(layer, x);
         lap("qkv");
         // QKV_DUMP: exact per-row q16 values of the matvec output, layout-agnostic
         // (QKV_DUMP=1 hashes every layer/position, 2 also prints the first two

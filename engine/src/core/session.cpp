@@ -402,63 +402,50 @@ void Session::rebuild_exec_plan() {
 bool Session::set_adapter(const Adapter* a, std::string* err) {
         rwkv_adapter_ = nullptr;
         lora_adapter_ = nullptr;
+        auto fail_unmounted = [&]() -> bool {
+            gpu_.clear_lora_adapter();
+            lora_adapter_ = nullptr;
+            lora_active_ = false;
+            if (!m_.is_rwkv() && !m_.is_encdec()) rebuild_exec_plan();
+            return false;
+        };
         bool want_lora = false;
         if (a) {
             if (a->is_rwkv_state()) {
                 if (!m_.is_rwkv()) {
                     if (err) *err = "an rwkv_state adapter requires an RWKV-7 base model";
-                    gpu_.clear_lora_adapter();
-                    lora_active_ = false;
-                    return false;
+                    return fail_unmounted();
                 }
-                if (!a->matches(m_, err)) {
-                    gpu_.clear_lora_adapter();
-                    lora_active_ = false;
-                    return false;
-                }
+                if (!a->matches(m_, err)) return fail_unmounted();
                 rwkv_adapter_ = a;
             } else if (a->is_lora()) {
                 if (m_.is_rwkv() || m_.is_encdec() || m_.is_moe() || m_.is_bicross()) {
                     if (err) *err = "LoRA runtime supports dense transformer bases only";
-                    gpu_.clear_lora_adapter();
-                    lora_active_ = false;
-                    return false;
+                    return fail_unmounted();
                 }
                 if (m_.ffn_chunked) {
                     if (err) *err = "LoRA runtime does not support chunked-FFN containers";
-                    gpu_.clear_lora_adapter();
-                    lora_active_ = false;
-                    return false;
+                    return fail_unmounted();
                 }
-                if (!a->matches(m_, err)) {
-                    gpu_.clear_lora_adapter();
-                    lora_active_ = false;
-                    return false;
-                }
+                if (!a->matches(m_, err)) return fail_unmounted();
                 for (const AdapterModule& mod : a->modules()) {
                     if (mod.target_id > 6) {
                         if (err) *err = "LoRA conv in/out projection is not implemented";
-                        gpu_.clear_lora_adapter();
-                        lora_active_ = false;
-                        return false;
+                        return fail_unmounted();
                     }
                 }
                 lora_adapter_ = a;
                 want_lora = true;
             } else {
                 if (err) *err = "unknown adapter_type " + std::to_string(a->type());
-                return false;
+                return fail_unmounted();
             }
         }
         if (!want_lora || env_zero("ADAPTER_ENABLE")) {
             gpu_.clear_lora_adapter();
             lora_active_ = false;
         } else {
-            if (!gpu_.set_lora_adapter(a, err)) {
-                lora_adapter_ = nullptr;
-                lora_active_ = false;
-                return false;
-            }
+            if (!gpu_.set_lora_adapter(a, err)) return fail_unmounted();
             lora_active_ = true;
         }
         if (!m_.is_rwkv() && !m_.is_encdec()) rebuild_exec_plan();

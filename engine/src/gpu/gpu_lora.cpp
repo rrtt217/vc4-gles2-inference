@@ -77,7 +77,7 @@ bool build_raw(const Adapter& a, int layers, int dim, int hidden, int q_out, int
         switch (m.target_id) {
             case 0: in_exp = dim; out_exp = q_out; break;
             case 1: case 2: in_exp = dim; out_exp = kv_out; break;
-            case 3: in_exp = q_out; out_exp = q_out; break;
+            case 3: in_exp = q_out; out_exp = dim; break;
             case 4: case 5: in_exp = dim; out_exp = hidden; break;
             default: in_exp = hidden; out_exp = dim; break; // down_proj
         }
@@ -164,7 +164,7 @@ bool GPU::set_lora_adapter(const Adapter* a, std::string* err) {
     auto outdim_of = [&](int t) -> int {
         if (t == 0) return q_out;
         if (t == 1 || t == 2) return kv_out;
-        if (t == 3) return q_out;
+        if (t == 3) return dim;
         if (t == 4 || t == 5) return hidden;
         return dim;
     };
@@ -277,7 +277,7 @@ void GPU::lora_apply_qkv(int layer, GLuint x) {
 
     // A pass: stacked [q; k; v] rows share the activation stream x.
     {
-        const string key = "loraA_" + std::to_string(att_dim_) + "_" + std::to_string(g.total_rank) +
+        const string key = "loraA_" + std::to_string(g.cols) + "_" + std::to_string(g.total_rank) +
                            "_" + x_format_name(act_fmt_);
         const GLuint p = x_prog(key, lora_a_shader(g.cols, g.total_rank, act_fmt_));
         bind_fbo(lora_h_.fbo);

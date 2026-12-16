@@ -146,9 +146,11 @@ validated for shared shader correctness and coherent greedy replies, not as a
 PPL match to Xe.
 
 Cost on Xe (single `DRAWCOUNT=1 TIMING=1` run, 2026-12-16; draw counts are
-deterministic, timings are indicative): base 485 draws/token; nada 935
-draws/token, eternis 1064 draws/token.  LoRA adds an A pass and a B pass per
-projection group, and forces the serial FFN path when gate/up are adapted.
+deterministic, timings are indicative): base 485 draws/token; `nada` and
+`eternis` both take 935 draws/step (a 7-token `eternis` reply hitting EOS on
+step 8 divides the same 7445 draws by 7 and prints 1064/token).  LoRA adds an A
+pass and a B pass per projection group, and forces the serial FFN path when
+gate/up are adapted.
 
 ## Why `RMS_STORE=f32`
 
