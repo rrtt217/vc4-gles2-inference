@@ -26,7 +26,7 @@ enum class CliOpt {
     RepeatPenalty, FrequencyPenalty, PresencePenalty, NoRepeatNgram,
     Thinking, Tools, ToolsFile,
     JsonObject, JsonSchema, Grammar, Choice,
-    PrefixCache, BuildPrefixCache,
+    PrefixCache, BuildPrefixCache, Adapter,
     DumpShaders, DumpSwitches, Tokenize,
     Quiet, Version, Help,
 };
@@ -44,6 +44,7 @@ struct FlagDef {
 struct Options {
     std::string model_path, tokenizer_path, prompt, system_prompt, tools_json;
     std::string build_cache_prompt, build_cache_out, prefix_cache_path, ppl_path;
+    std::string adapter_path;
     int gen = 8;
     int dump_mode = 0;   // --dump-shaders: 1 = digests, 2 = raw GLSL
     bool dump_switches = false;  // --dump-switches: the registry, then exit

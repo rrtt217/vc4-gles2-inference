@@ -73,6 +73,12 @@ RMS_STORE=f32 KV=q16 SEQ=512 ./engine/engine_mm3 --chat \
 On the board the same container and the same switches cost 23 s to the first
 token; see the cost table below.
 
+LoRA adapters are separate MMAD v1 files
+([adapter-format.md](adapter-format.md)); `mmad_pack.py lora` packs a standard
+HF PEFT directory against this base's geometry.  Engine-side application of
+LoRA to the dense/hybrid kernels is not implemented yet; the base container is
+unmodified.
+
 ## Why `RMS_STORE=f32`
 
 It was not always stated that way.  The model was first recorded as having *two*
@@ -196,6 +202,9 @@ MiniMind3 shows (0.36%).
 - **The CPU layer loop** that degenerated with `ACT_CPU=q16|f32` is retired
   (2026-12-16); the fused GPU layer loop is the only path.
 - **The Pi/Xe divergence above** — no cause yet; the format axes are excluded.
+- **LoRA adapters are packable but not applied by the engine yet**: the MMAD
+  v1 `lora` container reads and validates, while the runtime branch for it is
+  still open.
 - **No `--ppl` pin for this model** anywhere.  The house gate does not cover it,
   because its PPL is only comparable against itself and each machine needs its
   own number.
@@ -227,5 +236,3 @@ HIDDEN_DUMP=1 RMS_STORE=f32 KV=q16 \
 
 The reference dump must be over the *same token ids* the engine consumed, so
 render the prompt once and pass `--ids` if the two tokenizers could disagree.
-
-

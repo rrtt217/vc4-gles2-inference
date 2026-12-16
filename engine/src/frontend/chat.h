@@ -53,6 +53,7 @@ struct Chat {
     bool system_changed_ = false;       // /system replaced the prompt; startup cache no longer matches
     // Handlers behind the table.  `arg` is the text after "/name ".
     bool cmd_model(const std::string& arg);
+    bool cmd_adapter(const std::string& arg);
     bool cmd_clear(const std::string& arg);
     bool cmd_stats(const std::string& arg);
     bool cmd_params(const std::string& arg);

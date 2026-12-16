@@ -15,6 +15,7 @@
 #include "frontend/cli.h"
 #include "gpu/gpu.h"
 #include "core/model.h"
+#include "core/adapter.h"
 #include "core/session.h"
 #include "frontend/tokenizer.h"
 
@@ -33,10 +34,15 @@ struct App {
     std::string bos_str, eos_str;
     std::string system_prompt;
     bool system_from_cli = false;
+    Adapter adapter;
+    bool adapter_mounted = false;
+    std::string adapter_path;
 
     void prepare_model();
     bool setup_from_model();
     void upload_weights();
+    bool mount_adapter(const std::string& path, std::string& err);
+    void unmount_adapter();
     // The session is built after the model and the context exist, so it is a
     // parameter rather than a member.
     bool load_prefix_cache_any(const std::string& path, std::vector<int>& toks,

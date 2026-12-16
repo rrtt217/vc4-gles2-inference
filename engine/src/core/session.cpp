@@ -1,4 +1,5 @@
 #include "core/session_internal.h"
+#include "core/adapter.h"
 
 // Default-off probe (PASS_DUP=embed,rms_att,rms_ffn,rms_final,logits,logits_draw
 // or all): replay one fixed per-token pass.  Every shader involved is
@@ -399,6 +400,38 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
 void Session::zero_rwkv_state(){
         if (!m_.is_rwkv()) return;
         const size_t hs = (size_t)m_.rwkv.head_size;
+        const bool use_adapter = rwkv_adapter_ && !env_zero("ADAPTER_ENABLE") &&
+                rwkv_adapter_->is_rwkv_state() && rwkv_adapter_->matches(m_, nullptr) &&
+                rwkv_adapter_->tensors().size() >= 1;
+        if (use_adapter) {
+                const auto& w = rwkv_adapter_->tensors()[0];
+                const size_t wkv_n = (size_t)m_.layers * m_.heads * hs * hs;
+                if (w.data.size() == wkv_n) {
+                        rwkv_state_.wkv = w.data;
+                        rwkv_state_.shift_att.assign((size_t)m_.layers * m_.dim, 0.0f);
+                        rwkv_state_.shift_ffn.assign((size_t)m_.layers * m_.dim, 0.0f);
+                        if (rwkv_adapter_->has_shift() && rwkv_adapter_->tensors().size() >= 2) {
+                                const auto& sh = rwkv_adapter_->tensors()[1];
+                                const size_t D = (size_t)m_.dim;
+                                if (sh.data.size() == (size_t)m_.layers * 2 * D) {
+                                        for (int l = 0; l < m_.layers; ++l) {
+                                                std::copy(sh.data.begin() + (size_t)l * 2 * D,
+                                                          sh.data.begin() + (size_t)l * 2 * D + D,
+                                                          rwkv_state_.shift_att.begin() + (size_t)l * D);
+                                                std::copy(sh.data.begin() + (size_t)l * 2 * D + D,
+                                                          sh.data.begin() + (size_t)l * 2 * D + 2 * D,
+                                                          rwkv_state_.shift_ffn.begin() + (size_t)l * D);
+                                        }
+                                }
+                        }
+                        rwkv_state_.v_first.assign(m_.dim, 0.0f);
+                        rwkv_state_.have_v_first = false;
+                        rwkv_gpu_dirty_ = false;
+                        rwkv_cpu_dirty_ = rwkv_gpu_;
+                        rwkv_loaded_flavour_ = -1;
+                        return;
+                }
+        }
         rwkv_state_.wkv.assign((size_t)m_.layers * m_.heads * hs * hs, 0.0f);
         rwkv_state_.shift_att.assign((size_t)m_.layers * m_.dim, 0.0f);
         rwkv_state_.shift_ffn.assign((size_t)m_.layers * m_.dim, 0.0f);
@@ -408,6 +441,13 @@ void Session::zero_rwkv_state(){
         rwkv_cpu_dirty_ = false;
         rwkv_loaded_flavour_ = -1;
         if (rwkv_gpu_) gpu_.clear_rwkv_state();
+}
+
+uint64_t Session::active_adapter_fnv64() const {
+        if (env_zero("ADAPTER_ENABLE")) return 0;
+        if (!m_.is_rwkv() || !rwkv_adapter_ || !rwkv_adapter_->is_rwkv_state() ||
+            !rwkv_adapter_->matches(m_, nullptr)) return 0;
+        return rwkv_adapter_->content_fnv64();
 }
 
 void Session::zero_conv_state(){

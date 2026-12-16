@@ -31,6 +31,8 @@ static const FlagDef kFlags[] = {
      "one-shot prompt ('-' reads stdin to EOF)"},
     {CliOpt::System, "--system", "", 1, "TEXT", "Input and output",
      "system prompt (default: the container's)"},
+    {CliOpt::Adapter, "--adapter", "", 1, "PATH", "Input and output",
+     "mount an MMAD v1 state adapter (or set ADAPTER)"},
     {CliOpt::Gen, "--gen", "", 1, "N", "Input and output",
      "tokens to generate (default 8, 128 with --chat)"},
     {CliOpt::Ppl, "--ppl", "", 1, "FILE", "Input and output",
@@ -165,8 +167,8 @@ void print_usage(FILE* out) {
         wrap(out, f.help, 78, col);
     }
     fprintf(out,
-            "\nIn the REPL: /help, /model PATH, /system TEXT, /temp F, /top-k N,\n"
-            "/greedy, /constrain, /clear, /exit.  Sampling penalties and the rest of the\n"
+            "\nIn the REPL: /help, /model PATH, /adapter PATH|off, /system TEXT, /temp F,\n"
+            "/top-k N, /greedy, /constrain, /clear, /exit.  Sampling penalties and the rest of the\n"
             "environment switches are in docs/test-hooks.md.  The container carries\n"
             "the tokenizer, the template, rope and the special-token ids, so there\n"
             "are no flags for those.\n");
@@ -191,6 +193,7 @@ static bool apply(CliOpt id, const char* const* v, int n, Options& opt, bool& qu
             }
             break;
         case CliOpt::System: opt.system_prompt = v[0]; break;
+        case CliOpt::Adapter: opt.adapter_path = v[0]; break;
         case CliOpt::Gen: opt.gen = atoi(v[0]); opt.gen_set = true; break;
         case CliOpt::Ppl: opt.ppl_path = v[0]; break;
         case CliOpt::Worker: opt.worker = true; break;
@@ -251,6 +254,7 @@ bool parse_args(int argc, char** argv, Options& opt, bool& quiet, int& exit_code
     opt.tokenizer_path = getenv("TOKENIZER") ? getenv("TOKENIZER")
                                             : "../models/llama2c/tokenizer.bin";
     opt.prompt = "One day, Lily";
+    opt.adapter_path = getenv("ADAPTER") ? getenv("ADAPTER") : "";
     if (getenv("REPETITION_PENALTY")) g_sampling.repetition_penalty = atof(getenv("REPETITION_PENALTY"));
     if (getenv("FREQUENCY_PENALTY")) g_sampling.frequency_penalty = atof(getenv("FREQUENCY_PENALTY"));
     if (getenv("PRESENCE_PENALTY")) g_sampling.presence_penalty = atof(getenv("PRESENCE_PENALTY"));

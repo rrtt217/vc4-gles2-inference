@@ -16,6 +16,7 @@
 #include "core/common.h"
 #include "core/model.h"
 #include "core/session.h"
+#include "core/adapter.h"
 #include "frontend/tokenizer.h"
 
 #include <algorithm>
@@ -33,7 +34,7 @@
 // process start nor a GL context rebuild, and each window still resets state.
 static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
                           Tokenizer& tokenizer, Session* reuse_session,
-                          FILE* ppl_dump) {
+                          const Adapter* adapter, FILE* ppl_dump) {
     PplResult res;
     if (model.is_encdec()) {
         res.error = "--ppl is not supported for encoder-decoder models";
@@ -86,6 +87,10 @@ static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
             return *reuse_session;
         }
         owned = std::make_unique<Session>(model, gpu);
+        if (adapter) {
+            owned->set_rwkv_adapter(adapter);
+            owned->zero_rwkv_state();
+        }
         return *owned;
     };
 
@@ -242,7 +247,7 @@ static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
 }
 
 int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu,
-            Tokenizer& tokenizer) {
+            Tokenizer& tokenizer, const Adapter* adapter) {
     std::unique_ptr<FILE, int(*)(FILE*)> ppl_dump(nullptr, fclose);
     if (const char* dp = getenv("PPL_DUMP")) {
         if (*dp) {
@@ -254,7 +259,7 @@ int run_ppl(const std::string& ppl_path, Model& model, GPU& gpu,
             ppl_dump.reset(f);
         }
     }
-    PplResult r = ppl_core(ppl_path, model, gpu, tokenizer, nullptr,
+    PplResult r = ppl_core(ppl_path, model, gpu, tokenizer, nullptr, adapter,
                            ppl_dump.get());
     if (!r.error.empty()) cerr << r.error << "\n";
     if (r.interrupted) return 130;
@@ -282,5 +287,5 @@ PplResult score_ppl(const std::string& ppl_path, Model& model, GPU& gpu,
         }
         ppl_dump.reset(f);
     }
-    return ppl_core(ppl_path, model, gpu, tokenizer, &session, ppl_dump.get());
+    return ppl_core(ppl_path, model, gpu, tokenizer, &session, nullptr, ppl_dump.get());
 }

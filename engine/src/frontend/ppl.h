@@ -7,6 +7,7 @@ class GPU;
 class Model;
 class Session;
 class Tokenizer;
+class Adapter;
 
 struct PplResult {
     bool ok = false;
@@ -22,7 +23,8 @@ struct PplResult {
     bool stream = false;
 };
 
-int run_ppl(const std::string& path, Model& model, GPU& gpu, Tokenizer& tokenizer);
+int run_ppl(const std::string& path, Model& model, GPU& gpu, Tokenizer& tokenizer,
+            const Adapter* adapter = nullptr);
 // Same protocol, reusing an existing Session (reset per window).  Used by the
 // worker protocol's eval ppl op; `dump_path` may be empty.
 PplResult score_ppl(const std::string& path, Model& model, GPU& gpu,

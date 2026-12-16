@@ -47,7 +47,11 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             f.write(magic, 8);
             auto u32 = [&](uint32_t v) { f.write((char*)&v, 4); };
             auto u64 = [&](uint64_t v) { f.write((char*)&v, 8); };
-            u32(6u);
+            // Version 7 adds the adapter content hash so a cache built under
+            // one adapter cannot be resumed under another (or the base).
+            // Version 6 files read as adapter_fnv64 = 0 below.
+            const uint64_t adapter_fnv = active_adapter_fnv64();
+            u32(7u);
             u64(m_.source_size); u64(m_.source_mtime);
             u32((uint32_t)m_.dim); u32((uint32_t)m_.hidden); u32((uint32_t)m_.layers);
             u32((uint32_t)m_.heads); u32((uint32_t)m_.rwkv.head_size); u32((uint32_t)m_.vocab);
@@ -60,6 +64,7 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             // made it, and a load under a different loop is refused.
             const int flavour = rwkv_state_flavour();
             u32((uint32_t)flavour);
+            u64(adapter_fnv);
             for (int t : toks) u32((uint32_t)t);
             f.write((const char*)rwkv_state_.wkv.data(), (std::streamsize)(wkv_n * sizeof(float)));
             f.write((const char*)rwkv_state_.shift_att.data(), (std::streamsize)(sh_n * sizeof(float)));
@@ -77,9 +82,11 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv);
             common_json meta = common_json::object();
             meta["format"] = string("mmkv");
-            meta["version"] = 6LL;
+            meta["version"] = 7LL;
             meta["rwkv"] = true;
             meta["state_flavour"] = (long long)flavour;
+            snprintf(h2, sizeof(h2), "%016llx", (unsigned long long)adapter_fnv);
+            meta["adapter_fnv64"] = string(h2);
             meta["source_size"] = (long long)m_.source_size;
             meta["source_mtime"] = (long long)m_.source_mtime;
             meta["dim"] = m_.dim; meta["hidden"] = m_.hidden;
@@ -225,12 +232,27 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             uint64_t size = 0, mtime = 0;
             u32(version); u64(size); u64(mtime);
             u32(dim); u32(hidden); u32(layers); u32(heads); u32(hs); u32(vocab); u32(n);
-            if (!f || version != 6u || size != m_.source_size || mtime != m_.source_mtime ||
+            if (!f || (version != 6u && version != 7u) ||
+                size != m_.source_size || mtime != m_.source_mtime ||
                 dim != (uint32_t)m_.dim || hidden != (uint32_t)m_.hidden ||
                 layers != (uint32_t)m_.layers || heads != (uint32_t)m_.heads ||
                 hs != (uint32_t)m_.rwkv.head_size || vocab != (uint32_t)m_.vocab || n == 0)
                 return false;
             u32(flavour);
+            uint64_t file_adapter_fnv = 0;
+            if (version == 7u) {
+                u64(file_adapter_fnv);
+                if (!f) return false;
+            }
+            const uint64_t want_adapter_fnv = active_adapter_fnv64();
+            if (file_adapter_fnv != want_adapter_fnv) {
+                fprintf(stderr, "prefix cache %s adapter_fnv64 mismatch "
+                                "(file: %016llx; this run: %016llx); mount the same "
+                                "ADAPTER/ADAPTER_ENABLE setting or rebuild the cache\n",
+                                path.c_str(), (unsigned long long)file_adapter_fnv,
+                                (unsigned long long)want_adapter_fnv);
+                return false;
+            }
             // The snapshot is the state one prefill loop reached; resuming from
             // it under another loop would answer from a state that loop never
             // produces (the fused loop and the batched prefill differ by the

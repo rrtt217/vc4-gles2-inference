@@ -140,6 +140,33 @@ variant is still inside an unclosed block at 200 tokens.  The same prompts under
 the card's preset answer inside 80 and translate, where the 0.1B only repeated
 its source (six runs, all rc=0, in `models/rwkv7/phase2-direct/`).
 
+## State-tuning adapters
+
+RWKV recurrent state adapters use the separate MMAD v1 container
+([adapter-format.md](adapter-format.md)): an `rwkv_state` record carries the
+f32 WKV state `[layers, heads * head_size, head_size]` and the optional f32
+token-shift vectors `[layers, 2 * dim]` (`shift_att` then `shift_ffn`), plus the
+base geometry it must match.  `v_first` is not stored.
+
+Mount one with `--adapter PATH` (or `ADAPTER=`), the REPL's `/adapter PATH` and
+`/adapter off`, or the worker's `{"op":"adapter","path":"..."}` /
+`{"op":"adapter","path":"off"}` control line.  The loader refuses a wrong
+target architecture or any geometry mismatch against the loaded container, and
+unmounts the adapter on a model swap.  On mount and on every state reset
+(`/clear`, a new turn after an abort, a PPL window, and so on),
+`Session::zero_rwkv_state()` copies the adapter template into the live state
+and marks the host state dirty for the fused GPU loop; the same template is
+followed by the CPU loop, `RWKV_WKV_CPU=1`, the batched prefill, and DeepEmbed
+containers.  `ADAPTER_ENABLE=0` keeps the adapter mounted but applies the zero
+initial state instead, for the ablation A/B.
+
+An MMKV version 7 prefix cache records `adapter_fnv64` after the `flavour`
+field and in its `.json` sidecar: the active adapter's `content_fnv64`, or 0
+when no adapter is active (including under `ADAPTER_ENABLE=0`).  Loading a
+cache with a different hash is refused with a line naming both hashes; old
+version 6 files are read as hash 0 and therefore only load without an active
+adapter.  `mmad_pack.py state --from-mmkv` accepts both versions.
+
 ## Quality
 
 Perplexity, `engine/data/ppl_test.txt`, `SEQ=512`, the container's own tokenizer
@@ -305,7 +332,7 @@ Greedy chat answers in coherent Chinese — `我是一个AI助手，我只是一
 | 3 | **the chat markers are a weak point of the checkpoint**: the 0.4B invents `<translation_output>`, `<answer>` wrappers and, worst, echoes the user turn as `<user>…</user>`; the 0.1B q8 body answers `\n<user_input>\n…`.  Rendering and token ids were checked and are identical to the oracle, so this is the model, not the template | documented, not fixable here |
 | 4 | **`--thinking` is not a switch this family honours the way the dense models do**: the 0.1B g1d was trained to open `<think>` itself, so the no-think template does not suppress it, and two translation prompts spent all 80 tokens inside the block | use `--thinking` deliberately and give it budget |
 | 5 | **two-position dense prefill is not applicable**, because the WKV recurrence is per position; use `RWKV_PREFILL=1` instead | by design |
-| 6 | **the prefix cache is a state snapshot, not a KV copy**: MMKV version 6 holds the WKV f32 state plus both token-shift vectors, a fixed ~2.4 MB at 0.1B whatever the prompt length.  Because the prefill loops do not agree (gap 2), the file records `state_flavour` — bit 0 the fused GPU loop, bit 1 the batched prefill — and a load under a different loop is refused with a line naming both; the same configuration round-trips to the identical reply in all four combinations.  `--build-prefix-cache` runs the same prefill loop a chat turn would | implemented 2026-12-09 |
+| 6 | **the prefix cache is a state snapshot, not a KV copy**: MMKV version 7 holds the WKV f32 state plus both token-shift vectors, a fixed ~2.4 MB at 0.1B whatever the prompt length.  Because the prefill loops do not agree (gap 2), the file records `state_flavour` — bit 0 the fused GPU loop, bit 1 the batched prefill — and a load under a different loop is refused with a line naming both; version 7 also records `adapter_fnv64` and refuses a cache whose active adapter differs (version 6 files read as hash 0).  The same configuration round-trips to the identical reply in all four combinations.  `--build-prefix-cache` runs the same prefill loop a chat turn would | implemented 2026-12-09 |
 | 7 | **0.4B is desktop-only**: 453 MB of texture against a ~170 MB board budget | by size |
 | 8 | **DeepEmbed runs on the board, but its speed is not measured cleanly**: PPL parity holds (7.3369 against Xe's 7.3366) and the ablation works on both loops, yet every timed run swapped, so the ~+326 ms/token the DeepEmbed path costs is a swapping number; a quotable row needs a reboot and a zero `pswpin` delta | measured 2026-12-13, not quotable |
 

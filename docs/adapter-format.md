@@ -113,10 +113,13 @@ matrix is row-major: layer `l` head `h` value row `i` key column `j` is at
 element index `(((l * heads + h) * head_size + i) * head_size + j)`.  The shift
 record is optional and must be absent when bit 1 is clear.
 
-`mmad_pack.py state --from-mmkv` extracts the state from an MMKV version 6
+`mmad_pack.py state --from-mmkv` extracts the state from an MMKV version 6 or 7
 prefix cache written by the engine: its header field order supplies geometry,
 then the `wkv`, `shift_att` and `shift_ffn` f32 arrays are copied into the two
-records above.  For an RWKV-PEFT `.pth` or `.npz` checkpoint, full-array names
+records above.  MMKV version 7 adds a `u64 adapter_fnv64` after the `flavour`
+field (0 for the base, the active adapter's `content_fnv64` otherwise) so a
+disk cache cannot be resumed under a different adapter; version 6 files read
+as hash 0.  For an RWKV-PEFT `.pth` or `.npz` checkpoint, full-array names
 (`wkv`, `wkv_state`, `state_wkv`, `shift`, `state_shift`, `shift_att`,
 `shift_ffn`) and per-layer `blocks.<l>.att...` / `blocks.<l>.ffn...` names are
 accepted.  A source whose last two WKV axes are transposed needs the explicit
@@ -165,7 +168,7 @@ and `mmad_dump.py` are stdlib-only so the gate and board can read containers
 with bare `python3`.
 
 ```bash
-# RWKV state from an MMKV v6 prefix cache, checked against the base geometry
+# RWKV state from an MMKV v6/v7 prefix cache, checked against the base geometry
 uv run engine/tools/mmad_pack.py state --from-mmkv /tmp/state.mmkv \
   --base-mmcf models/rwkv7/packed/rwkv7-g1d-0.1b.q8r.chat.mmcf \
   --out /tmp/state.mmad --verify
@@ -187,6 +190,13 @@ python3 engine/tools/mmad_dump.py /tmp/lora.mmad --tensors --values
 `Adapter::load()` in `engine/src/core/adapter.h` parses the same layout,
 decodes every payload to row-major floats, and exposes the geometry, RWKV
 state metadata, LoRA module table and per-module tensor indices for the engine.
+The engine mounts an `rwkv_state` adapter with `--adapter PATH` (or `ADAPTER=`),
+the REPL's `/adapter PATH` / `/adapter off`, or the worker's
+`{"op":"adapter","path":...}` control line; `Session::zero_rwkv_state()` copies
+its WKV and token-shift template into the live recurrent state, and
+`ADAPTER_ENABLE=0` runs the zero state for an ablation.  LoRA parsing and
+packing are implemented here, while engine-side LoRA application is a separate
+runtime step.
 `engine/tests/test_adapter.cpp` exercises the parser's positive and negative
 cases; `engine/gate/test_mmad_format.py` checks the Python layout against the
 C++ constants and round-trips synthetic RWKV-state and LoRA containers, wired

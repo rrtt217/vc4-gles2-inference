@@ -14,6 +14,31 @@
 #include <vector>
 
 #include "core/common.h"
+#include "core/adapter.h"
+
+bool App::mount_adapter(const std::string& path, std::string& err) {
+    Adapter a;
+    if (!Adapter::load(path, a, &err)) return false;
+    if (!a.is_rwkv_state()) {
+        err = "adapter " + path + " is not an rwkv_state adapter (LoRA application is not implemented in this engine build)";
+        return false;
+    }
+    if (!model.is_rwkv()) {
+        err = "an rwkv_state adapter requires an RWKV-7 base model";
+        return false;
+    }
+    if (!a.matches(model, &err)) return false;
+    adapter = std::move(a);
+    adapter_mounted = true;
+    adapter_path = path;
+    return true;
+}
+
+void App::unmount_adapter() {
+    adapter = Adapter();
+    adapter_mounted = false;
+    adapter_path.clear();
+}
 
 void App::prepare_model() {
     if (getenv("Q8_PARTS"))

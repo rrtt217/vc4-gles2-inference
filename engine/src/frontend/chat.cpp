@@ -816,6 +816,8 @@ static const CmdDef kCmd[] = {
     {"/help", "", "", "this list", &Chat::cmd_help},
     {"/model", "", "PATH", "load another container, keeping the GPU context",
      &Chat::cmd_model},
+    {"/adapter", "", "", "mount an MMAD state adapter PATH, or off",
+     &Chat::cmd_adapter},
     {"/clear", "", "", "forget the conversation so far", &Chat::cmd_clear},
     {"/stats", "", "", "the container, the context and the memory state",
      &Chat::cmd_stats},
@@ -886,6 +888,52 @@ bool Chat::cmd_clear(const std::string&) {
     cleared_ = true;   // repl() owns `first` and `history`; it resets them
     reload_prefix_cache_ = !system_changed_;
     cout << "[conversation cleared]\n";
+    return true;
+}
+
+bool Chat::cmd_adapter(const std::string& raw) {
+    string arg = raw;
+    while (!arg.empty() && (arg.back() == ' ' || arg.back() == '\t')) arg.pop_back();
+    size_t p = 0;
+    while (p < arg.size() && (arg[p] == ' ' || arg[p] == '\t')) ++p;
+    arg.erase(0, p);
+    if (arg.empty()) {
+        if (!app.adapter_mounted) {
+            cout << "adapter none\n";
+        } else {
+            cout << fmt("adapter %s  %s  content_fnv64 0x%016llx\n",
+                        app.adapter_path.c_str(), app.adapter.name().c_str(),
+                        (unsigned long long)app.adapter.content_fnv64());
+            if (env_zero("ADAPTER_ENABLE")) cout << "adapter disabled by ADAPTER_ENABLE=0\n";
+        }
+        return true;
+    }
+    if (arg == "off") {
+        const bool had = app.adapter_mounted;
+        app.unmount_adapter();
+        session.set_rwkv_adapter(nullptr);
+        session.zero_rwkv_state();
+        rwkv_turn_.clear();
+        cleared_ = true;
+        reload_prefix_cache_ = !system_changed_;
+        cout << (had ? "[adapter unmounted; conversation reset]\n"
+                     : "[adapter already off; conversation reset]\n");
+        return true;
+    }
+    string err;
+    if (!app.mount_adapter(arg, err)) {
+        cerr << "/adapter: " << err << "\n";
+        return true;
+    }
+    session.set_rwkv_adapter(&app.adapter);
+    session.zero_rwkv_state();
+    rwkv_turn_.clear();
+    cleared_ = true;
+    reload_prefix_cache_ = !system_changed_;
+    cout << fmt("[adapter] %s  %s  content_fnv64 0x%016llx%s\n",
+                app.adapter.name().c_str(), app.adapter_path.c_str(),
+                (unsigned long long)app.adapter.content_fnv64(),
+                env_zero("ADAPTER_ENABLE") ? "  (ADAPTER_ENABLE=0: disabled)" : "");
     return true;
 }
 
@@ -1103,6 +1151,9 @@ bool Chat::cmd_model(const std::string& path) {
              << "); keeping the current model\n";
         return true;
     }
+    const bool had_adapter = app.adapter_mounted;
+    app.unmount_adapter();
+    if (had_adapter) cerr << "/model: adapter unmounted (model changed)\n";
     app.gpu.release_scene();
     app.model.reset();
     if (!app.model.load(path)) { cerr << "no model loaded; leaving\n"; quit_after_line = true; return true; }
@@ -1111,6 +1162,7 @@ bool Chat::cmd_model(const std::string& path) {
     if (!app.setup_from_model()) { quit_after_line = true; return true; }
     app.upload_weights();
     session.reset();
+    session.set_rwkv_adapter(nullptr);
     session.precompile_programs(true);
     // The token table and the grammar's token boundaries belong to the old
     // vocabulary, so a swap rebuilds the constraint from its spec.  A build
@@ -1137,6 +1189,14 @@ void Chat::print_stats() const {
                 (double)m.source_size / (1024.0 * 1024.0));
     cout << fmt("shape    dim %d  hidden %d  layers %d  heads %d/%d  vocab %d  seq %d\n",
                 m.dim, m.hidden, m.layers, m.heads, m.kv_heads, m.vocab, m.seq);
+    if (app.adapter_mounted) {
+        cout << fmt("adapter  %s  %s  content_fnv64 0x%016llx%s\n",
+                    app.adapter_path.c_str(), app.adapter.name().c_str(),
+                    (unsigned long long)app.adapter.content_fnv64(),
+                    env_zero("ADAPTER_ENABLE") ? "  (disabled by ADAPTER_ENABLE=0)" : "");
+    } else {
+        cout << "adapter  none\n";
+    }
     string ffn = fmt("%d wide", m.ffn_width());
     if (m.is_moe()) ffn += fmt("  (MoE, %d experts, top-%d)", m.experts, m.top_k);
     if (m.hybrid) ffn += fmt("  (hybrid, %d conv layers)", m.n_conv_layers());

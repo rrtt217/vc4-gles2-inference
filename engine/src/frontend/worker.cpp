@@ -111,6 +111,11 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
     auto emit_error = [&](const string& message) {
         emit_req(common_json::object({{"event", string("error")}, {"message", message}}));
     };
+    auto fnv_hex = [](uint64_t v) {
+        char b[32];
+        snprintf(b, sizeof(b), "%016llx", (unsigned long long)v);
+        return string(b);
+    };
     // Process-level defaults (CLI flags / env vars), restored before each request.
     const SamplingSettings base_sampling = g_sampling;
     vector<int> cache_tokens;
@@ -129,6 +134,9 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         {"prefix_cache_tokens", (long long) cache_tokens.size()},
         {"template", string(effective_template)},
         {"chat_template", app.chat_tmpl != nullptr},
+        {"adapter", app.adapter_mounted ? app.adapter_path : string("")},
+        {"adapter_fnv64", app.adapter_mounted ? fnv_hex(app.adapter.content_fnv64()) : string("")},
+        {"adapter_enabled", !env_zero("ADAPTER_ENABLE")},
         {"cma_free_kb", (long long) proc_meminfo_kb("CmaFree:")},
         {"programs", (long long) app.gpu.program_count()},
         // The plan this process runs, reported at startup and not only after a
@@ -170,7 +178,49 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                                           {"seq", app.model.seq},
                                           {"kv_pack", (long long) kv_bits()},
                                           {"template", app.model.template_name.empty() ? string("(kind ") + std::to_string(app.model.template_kind) + ")" : app.model.template_name},
+                                          {"adapter", app.adapter_mounted ? app.adapter_path : string("")},
+                                          {"adapter_fnv64", app.adapter_mounted ? fnv_hex(app.adapter.content_fnv64()) : string("")},
+                                          {"adapter_enabled", !env_zero("ADAPTER_ENABLE")},
                                           {"uptime_ms", (long long) run_time_ms()}}));
+                continue;
+            }
+            if (kind == "adapter") {
+                string path = (op.contains("path") && op.at("path").is_string())
+                                  ? (string) op.at("path") : string();
+                bool off = path.empty() || path == "off" ||
+                           (op.contains("off") && op.at("off").is_boolean() && op.at("off").get<bool>());
+                if (off) {
+                    app.unmount_adapter();
+                    session.set_rwkv_adapter(nullptr);
+                    session.zero_rwkv_state();
+                    cache_tokens.clear();
+                    rwkv_turn.clear();
+                    emit(common_json::object({{"event", string("adapter")},
+                                              {"mounted", false},
+                                              {"path", string("")},
+                                              {"name", string("")},
+                                              {"content_fnv64", string("")},
+                                              {"prefix_cache_tokens", (long long) cache_tokens.size()}}));
+                    continue;
+                }
+                string err;
+                if (!app.mount_adapter(path, err)) {
+                    emit_error("adapter: " + err);
+                    continue;
+                }
+                session.set_rwkv_adapter(&app.adapter);
+                session.zero_rwkv_state();
+                cache_tokens.clear();
+                rwkv_turn.clear();
+                if (!app.opt.prefix_cache_path.empty())
+                    app.load_prefix_cache_any(app.opt.prefix_cache_path, cache_tokens, session);
+                emit(common_json::object({{"event", string("adapter")},
+                                          {"mounted", true},
+                                          {"path", app.adapter_path},
+                                          {"name", app.adapter.name()},
+                                          {"content_fnv64", fnv_hex(app.adapter.content_fnv64())},
+                                          {"enabled", !env_zero("ADAPTER_ENABLE")},
+                                          {"prefix_cache_tokens", (long long) cache_tokens.size()}}));
                 continue;
             }
             if (kind == "ppl") {
@@ -215,6 +265,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             // capacity pre-check: the kernel's free-CMA figure is not the budget
             // a new scene gets (see the REPL's /model).
             const auto t_load = Clock::now();
+            app.unmount_adapter();
             app.gpu.release_scene();
             app.model.reset();
             if (!app.model.load(want)) {
@@ -227,6 +278,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             if (!app.setup_from_model()) return 2;
             app.upload_weights();
             session.reset();
+            session.set_rwkv_adapter(nullptr);
             session.precompile_programs(true);
             // The rolling prefix cache belongs to the model that produced
             // it: keeping it made the next request skip prefill against a
@@ -250,6 +302,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                                       {"template", app.model.template_name.empty() ? app.model.template_kind >= 2 ? string("minimind3") : string("chatml") : app.model.template_name},
                                       {"chat_template", app.chat_tmpl != nullptr},
                                       {"chat_support", app.model.have_capabilities ? (bool) (app.model.capabilities & 1) : true},
+                                      {"adapter", string("")},
                                       {"seq", app.model.seq},
                                       {"cma_free_kb", (long long) proc_meminfo_kb("CmaFree:")},
                                       {"programs", (long long) app.gpu.program_count()}}));

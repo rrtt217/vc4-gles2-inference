@@ -203,6 +203,20 @@ int main(int argc, char** argv) {
     if (getenv("SHADER_TIME")) fprintf(stderr, "STARTUP %7.1f ms  weights uploaded\n", run_time_ms());
 
     Session session(app.model, app.gpu);
+    if (!app.opt.adapter_path.empty()) {
+        string err;
+        if (!app.mount_adapter(app.opt.adapter_path, err)) {
+            cerr << "adapter: " << err << "\n";
+            return 2;
+        }
+        session.set_rwkv_adapter(&app.adapter);
+        session.zero_rwkv_state();
+        if (!g_quiet)
+            cerr << "adapter: " << app.adapter.name() << " (" << app.adapter_path
+                 << ") mounted"
+                 << (env_zero("ADAPTER_ENABLE") ? " [ADAPTER_ENABLE=0: disabled]" : "")
+                 << "\n";
+    }
 
     if (translate_mode && !opt.chat) {
         // tokens -> encoder -> greedy decoder, with the source <eos> appended the
@@ -309,7 +323,9 @@ int main(int argc, char** argv) {
     session.precompile_programs(need_decode);
     if (getenv("SHADER_TIME")) fprintf(stderr, "STARTUP %7.1f ms  session ready\n", run_time_ms());
 
-    if (!opt.ppl_path.empty()) return run_ppl(opt.ppl_path, app.model, app.gpu, app.tokenizer);
+    if (!opt.ppl_path.empty())
+        return run_ppl(opt.ppl_path, app.model, app.gpu, app.tokenizer,
+                       app.adapter_mounted ? &app.adapter : nullptr);
 
     if (!opt.build_cache_prompt.empty())
         return build_prefix_cache(app.model, app.tokenizer, app.chat_tmpl.get(), opt, tools_array, enc_bos,

@@ -231,20 +231,30 @@ def extract_rwkv_state(arrays, L, H, hs, D, transpose_wkv=False):
 
 
 def read_mmkv_v6(path):
-    """Parse the RWKV O(1) state snapshot written by prefix_cache.cpp."""
+    """Parse an RWKV O(1) state snapshot (MMKV v6 or v7) from prefix_cache.cpp.
+
+    v7 adds a u64 adapter_fnv64 after the flavour field; v6 files (no adapter
+    isolation) are still accepted and read as adapter_fnv64 = 0.
+    """
     with open(path, "rb") as f:
         raw = f.read()
     if len(raw) < 60 or raw[:5] != b"MMKV1":
         _fail("%s: not an MMKV container" % path)
     version, = struct.unpack_from("<I", raw, 8)
-    if version != 6:
-        _fail("%s: MMKV version %d, expected 6 (RWKV state snapshot)" % (path, version))
+    if version not in (6, 7):
+        _fail("%s: MMKV version %d, expected 6 or 7 (RWKV state snapshot)" % (path, version))
     size, mtime = struct.unpack_from("<QQ", raw, 12)
     dim, hidden, layers, heads, hs, vocab, n = struct.unpack_from("<7I", raw, 28)
     flavour, = struct.unpack_from("<I", raw, 56)
     if dim == 0 or layers == 0 or heads == 0 or hs == 0 or n == 0:
         _fail("%s: MMKV v6 header has invalid geometry" % path)
     pos = 60
+    adapter_fnv = 0
+    if version == 7:
+        if len(raw) < 68:
+            _fail("%s: truncated MMKV v7 header" % path)
+        adapter_fnv, = struct.unpack_from("<Q", raw, 60)
+        pos = 68
     toks = struct.unpack_from("<%dI" % n, raw, pos)
     pos += 4 * n
     wkv_n = layers * heads * hs * hs
@@ -260,6 +270,7 @@ def read_mmkv_v6(path):
     geom = dict(target_arch=af.TARGET_ARCH_RWKV7, dim=dim, hidden=hidden,
                 layers=layers, heads=heads, kv_heads=0, head_size=hs)
     return dict(geom=geom, wkv=wkv, shift=shift, flavour=flavour,
+                adapter_fnv64=adapter_fnv, version=version,
                 tokens=toks, source_size=size, source_mtime=mtime, vocab=vocab)
 
 
