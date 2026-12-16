@@ -1075,8 +1075,8 @@ private:
     int lora_dim_ = 0, lora_hidden_ = 0, lora_kv_ = 0;
     std::vector<LoraLayer> lora_layers_;
     std::vector<GLuint> lora_tex_;
-    Target lora_h_, lora_res_, lora_qkv_;
-    Target p2d_lora_h_, p2d_lora_qkv_, p2d_lora_g_, p2d_lora_u_;
+    Target lora_h_, lora_res_, lora_qkv_, lora_ffn_ab_;
+    Target p2d_lora_h_, p2d_lora_qkv_, p2d_lora_g_, p2d_lora_u_, p2d_lora_tmp_;
     bool layer_fast_finish_ = false;
     bool res_pack_ = false;   // residual stream holds two int16 per texel
     XFormat act_fmt_ = XFormat::I16_2;

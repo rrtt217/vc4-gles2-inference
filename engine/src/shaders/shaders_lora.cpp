@@ -261,32 +261,33 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
     // B is laid out horizontally: [gate(rank) | up(rank)] x hidden rows.
     // Stacking gate+up vertically would be 2*hidden tall and exceed VC4's
     // 2048 texel limit at SmolLM2's hidden=1536.
-    const int rpad = lora_rpad(rmax, wfmt);
+    const int rpad = nmod > 0 ? lora_rpad(rmax, wfmt) : 0;
     const int bw = rpad * nmod;
     const int bh = hidden;
-    if (rmax <= 0 || nmod <= 0) {
-        fprintf(stderr, "lora_ffn_shader: no gate/up module\n");
+    if (nmod > 0 && rmax <= 0) {
+        fprintf(stderr, "lora_ffn_shader: invalid gate/up rank\n");
         abort();
     }
     const string H = to_string(hidden);
     const string HD = hid_scale_def(hs), HM = hid_scale_mul(hs);
-    string s = head(XFormat::I16_2) + poly_src() + x_codec_glsl(XFormat::F32) +
-               x_proj_glsl(proj_fmt);
-    if (out_fmt == XFormat::BF16 || wfmt == XFormat::BF16) s += x_codec_glsl(XFormat::BF16);
-    if (wfmt == XFormat::I8_4) s += x_scaled_glsl();
+    string s = head(XFormat::I16_2) + poly_src() +
+               (nmod > 0 ? x_codec_glsl(XFormat::F32) : string()) + x_proj_glsl(proj_fmt);
+    if (out_fmt == XFormat::BF16 || (nmod > 0 && wfmt == XFormat::BF16)) s += x_codec_glsl(XFormat::BF16);
+    if (nmod > 0 && wfmt == XFormat::I8_4) s += x_scaled_glsl();
     s += HD;
     if (batched_y) {
-        s += "uniform sampler2D BG;\nuniform sampler2D BU;\nuniform sampler2D H;\n"
-             "uniform sampler2D B;\nuniform float HW;\nuniform float xh;\n";
+        s += "uniform sampler2D BG;\nuniform sampler2D BU;\nuniform float xh;\n";
     } else {
-        s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
-             "uniform float HW;\n";
+        s += "uniform sampler2D BASE;\n";
     }
-    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
-    s += "float hv(int i){return " + hsample("i", batched_y) + ";}\n";
-    if (wfmt == XFormat::F32) {
-        s += "float bv(int row,int r){return " +
-             bsample("row", "r", bw, bh) + ";}\n";
+    if (nmod > 0) {
+        s += "uniform sampler2D H;\nuniform sampler2D B;\nuniform float HW;\n";
+        if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
+        s += "float hv(int i){return " + hsample("i", batched_y) + ";}\n";
+        if (wfmt == XFormat::F32) {
+            s += "float bv(int row,int r){return " +
+                 bsample("row", "r", bw, bh) + ";}\n";
+        }
     }
     // Fuse gate/up LoRA delta + SwiGLU into one pass writing directly to ffn_h_:
     // both base rows are fetched unconditionally and combined straight-line,
@@ -353,6 +354,92 @@ string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
                     x_format_name(out_fmt));
             abort();
     }
+    return s;
+}
+
+string lora_ffn_add_shader(int hidden, int rg, bool has_g, int ru, bool has_u,
+                           XFormat proj_fmt, XFormat wfmt) {
+    if (wfmt != XFormat::F32 && wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_ffn_add_shader: unsupported weight format %s\n", x_format_name(wfmt));
+        abort();
+    }
+    const int h_g = has_g ? rg : 0;
+    const int rmax = std::max(has_g ? rg : 0, has_u ? ru : 0);
+    const int nmod = (has_g ? 1 : 0) + (has_u ? 1 : 0);
+    const int rpad = lora_rpad(rmax, wfmt);
+    const int bw = rpad * nmod;
+    const int bh = hidden;
+    const int step = lora_wstep(wfmt);
+    const int bt = bw / step;
+    if (rmax <= 0 || nmod <= 0) {
+        fprintf(stderr, "lora_ffn_add_shader: no gate/up module\n");
+        abort();
+    }
+    const string H = to_string(hidden);
+    string s = frag_prec() + x_codec_glsl(XFormat::F32) + x_proj_glsl(proj_fmt) + lora_wcodec(wfmt);
+    s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
+         "uniform float HW;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
+    s += "float hv(int i){return " + hsample("i", false) + ";}\n";
+    if (wfmt == XFormat::F32) {
+        s += "float bv(int row,int r){return " + bsample("row", "r", bw, bh) + ";}\n";
+    }
+    s += "void main(){int i=int(gl_FragCoord.x);"
+         "vec2 u1=vec2((float(i)+0.5)/float(" + H + "),0.25);"
+         "vec2 u2=vec2((float(i)+0.5)/float(" + H + "),0.75);"
+         "float bg=x_projdec(texture2D(BASE,u1));"
+         "float bu=x_projdec(texture2D(BASE,u2));"
+         "float sg=0.0,su=0.0;";
+    if (has_g) {
+        if (wfmt == XFormat::F32) {
+            s += "for(int r=0;r<" + to_string(rg) + ";r++)sg+=hv(r)*bv(i,r);";
+        } else {
+            s += emit_bdot_packed("sg", "i", 0, 0, rg, bt, bh, wfmt);
+        }
+    }
+    if (has_u) {
+        if (wfmt == XFormat::F32) {
+            s += "for(int r=0;r<" + to_string(ru) + ";r++)su+=hv(" + to_string(h_g) +
+                 "+r)*bv(i," + to_string(has_g ? rmax : 0) + "+r);";
+        } else {
+            const int u_col_t = has_g ? (rpad / step) : 0;
+            s += emit_bdot_packed("su", "i", h_g, u_col_t, ru, bt, bh, wfmt);
+        }
+    }
+    s += "float w=clamp(float(int(gl_FragCoord.y)),0.0,1.0);"
+         "float y=((bg+sg)*(1.0-w))+(bu+su)*w;"
+         "gl_FragColor=x_projenc(y*256.0);}\n";
+    return s;
+}
+
+string lora_ffn_add_branch_2d_shader(int hidden, int rank, int h_off, int b_col, int bw,
+                                     XFormat proj_fmt, XFormat wfmt) {
+    if (wfmt != XFormat::F32 && wfmt != XFormat::BF16 && wfmt != XFormat::I8_4) {
+        fprintf(stderr, "lora_ffn_add_branch_2d_shader: unsupported weight format %s\n",
+                x_format_name(wfmt));
+        abort();
+    }
+    const int step = lora_wstep(wfmt);
+    const int bt = bw / step;
+    const string H = to_string(hidden);
+    string s = frag_prec() + x_codec_glsl(XFormat::F32) + x_proj_glsl(proj_fmt) + lora_wcodec(wfmt);
+    s += "uniform sampler2D BASE;\nuniform sampler2D H;\nuniform sampler2D B;\n"
+         "uniform float HW;\nuniform float xh;\n";
+    if (wfmt == XFormat::I8_4) s += "uniform float BS;\n";
+    s += "float hv(int i){return " + hsample("i", true) + ";}\n";
+    if (wfmt == XFormat::F32) {
+        s += "float bv(int row,int r){return " + bsample("row", "r", bw, hidden) + ";}\n";
+    }
+    s += "void main(){int i=int(gl_FragCoord.x);float vy=(floor(gl_FragCoord.y)+0.5)/xh;"
+         "float y=x_projdec(texture2D(BASE,vec2((float(i)+0.5)/float(" + H + "),vy)));"
+         "float acc=0.0;";
+    if (wfmt == XFormat::F32) {
+        s += "for(int r=0;r<" + to_string(rank) + ";r++)acc+=hv(" + to_string(h_off) +
+             "+r)*bv(i," + to_string(b_col) + "+r);";
+    } else {
+        s += emit_bdot_packed("acc", "i", h_off, b_col / step, rank, bt, hidden, wfmt);
+    }
+    s += "gl_FragColor=x_projenc((y+acc)*256.0);}\n";
     return s;
 }
 
