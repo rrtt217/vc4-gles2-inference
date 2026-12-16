@@ -132,8 +132,9 @@ acceptable as a default**:
 q16 first-step logits: cosine ~0.9998, MAE ~0.05, max ~0.30.  Use q16 if
 reducing KV memory; q8 needs per-head/block scales or better calibration.
 
-The `MMKV1` header — version 2 is the base, 3 and 4 add a plane and a history
-(see below) — binds the model metadata, the `KV` value and its
+The dense `MMKV1` header — version 2 is the base, 3 and 4 add a plane and a
+history, and version 5 adds the active adapter hash (see below) — binds the
+model metadata, the `KV` value and its
 codec (`i24`/`q16`/`q8`/`bf16`/`f32`), `KV_GRID`, `qk_norm`, `rope_half`, and
 the activation format (`ACT`).  The codec has its own flag bits because bf16
 and q16 share the width, the bits and the default scale; without them a cache
@@ -165,8 +166,9 @@ with a different `--kv-pack` or `KV_GRID` is rejected.
 `KV=q8` with `KV_VSTEP` keeps a second plane beside the KV rows: one texel per
 KV head per position, holding that head's V step.  A cache written without it
 cannot be resumed by a process that expects it and vice versa, so version 3
-records the plane's width.  The writer picks the version from the plane
-(`hybrid ? 4 : vsw > 0 ? 3 : 2`), so the default path still writes 2.
+records the plane's width.  The writer picks the version from the adapter
+hash, the hybrid flag and the plane (`adapter ? 5 : hybrid ? 4 : vsw > 0 ? 3 :
+2`), so the base default path still writes 2.
 
 The header gains one `u32` (`vsw`) between `width` and `kscale`, and the reader
 requires `vsw == (kv_vstep ? att_kv_heads : 0)` **exactly** — the flag bits do
@@ -180,7 +182,7 @@ whole header.
 
 So the on-disk order is: per-layer KV rows, then per-layer V-step planes when
 `vsw > 0`, then per-layer conv rows in a version 4 file.  `load_prefix_cache`
-accepts versions 2, 3 and 4 and refuses everything else.  The sidecar `.json`
+accepts versions 2 through 5 and refuses everything else.  The sidecar `.json`
 records both `version` and `vstep`, so `build_prefix_cache.py verify` can see
 the plane without opening the binary.
 
@@ -207,3 +209,27 @@ Two rules come with it, both measured:
 
 Round-trip is byte-identical (`PREFIX_CACHE_RESAVE` and `cmp`), and a loaded
 cache with a non-matching prefix produces the same text as no cache.
+
+## Version 5: dense adapter isolation
+
+An active dense LoRA adapter changes every KV row, so its cache cannot be
+resumed by the base or by another adapter.  Version 5 writes the adapter's
+`content_fnv64` as a `u64` immediately after `kscale` (before the token list)
+and records `adapter_fnv64` in the sidecar.  The selection is:
+
+```text
+adapter active (> 0)          -> version 5 (always carries the hash)
+baseline hybrid               -> version 4
+baseline vstep > 0            -> version 3
+baseline default              -> version 2
+```
+
+Version 5 writes the `vsw` field even when it is zero, like version 4.  On load
+a version 2–4 file reads its absent hash as `0`; a run with an active adapter
+therefore refuses a base cache, and a base run (or `ADAPTER_ENABLE=0`) refuses an
+adapter cache.  The refusal prints `prefix cache <path> adapter_fnv64 mismatch
+(file: ...; this run: ...)` and the chat/worker falls back to a fresh prefill.
+The same content hash and refusal rule exist for RWKV state snapshots at MMKV
+version 7 ([`adapter-format.md`](adapter-format.md), [`rwkv7.md`](rwkv7.md)).
+A cache built with `ADAPTER_ENABLE=0` hashes the inactive adapter as 0 and is a
+baseline version 2/3/4 file.

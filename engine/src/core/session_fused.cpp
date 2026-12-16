@@ -245,7 +245,14 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                             : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
                     }
                     const GLuint in_tex = slot_tex(op.in_slot);
-                    const GLuint res_tex = slot_tex(op.res_slot);
+                    GLuint res_tex = slot_tex(op.res_slot);
+                    if (op.mat_role == MatRole::Wo && gpu_.lora_has(op.layer, 3)) {
+                        gpu_.lora_add_residual(op.layer, 3, in_tex, res_tex, op.in_fmt);
+                        res_tex = gpu_.lora_res_target().tex;
+                    } else if (op.mat_role == MatRole::W2 && gpu_.lora_has(op.layer, 6)) {
+                        gpu_.lora_add_residual(op.layer, 6, in_tex, res_tex, op.in_fmt);
+                        res_tex = gpu_.lora_res_target().tex;
+                    }
                     Target& dst = slot_target(op.dst_slot);
                     gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt);
                     active_h = op.dst_slot;
@@ -367,7 +374,11 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                             gpu_.ffn_split_pair(*f.w1, *f.w3, in_tex, op.width, op.hs);
                             break;
                         case FfnPath::SplitSerial:
-                            gpu_.ffn_split_serial(*f.w1, *f.w3, in_tex, op.width, op.hs);
+                            if (gpu_.lora_has(op.layer, 4) || gpu_.lora_has(op.layer, 5))
+                                gpu_.lora_ffn_split_serial(*f.w1, *f.w3, in_tex, op.layer,
+                                                           op.width, op.hs);
+                            else
+                                gpu_.ffn_split_serial(*f.w1, *f.w3, in_tex, op.width, op.hs);
                             break;
                         case FfnPath::FusedW13Pair:
                             gpu_.ffn_fused_pair(*f.w13, in_tex, op.width, op.hs);

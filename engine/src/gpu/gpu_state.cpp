@@ -61,6 +61,16 @@ void gl_state_forget_bindings() {
     g_cur_fbo = 0xFFFFFFFFu;
 }
 
+// MMAD LoRA hot swap: delete one adapter-owned texture and remove its name
+// from the scene ledger, so release_scene() cannot delete it twice and the
+// ledger still accounts every texture the engine has made.
+void gpu_scene_forget_texture(GLuint t) {
+    if (!t) return;
+    for (auto it = g_scene_tex.begin(); it != g_scene_tex.end(); ++it) {
+        if (*it == t) { glDeleteTextures(1, &t); g_scene_tex.erase(it); return; }
+    }
+}
+
 GLint GPU::aloc(GLuint prog, const char* name) {
         if (prog != aloc_prog_ || !aloc_tab_) {
             aloc_tab_ = &aloc_cache_[prog];
@@ -383,6 +393,10 @@ void GPU::reset_targets(){
         ffn_b_ = Target();
         ffn_h_ = Target();
         ffn_ab_ = Target();
+        lora_h_ = Target();
+        lora_res_ = Target();
+        lora_ffn_ab_ = Target();
+        lora_qkv_ = Target();
         // QKV_R3_STALE's plane: a depth target the live qkv draw never writes.
         // It is a Target member like the rest, so it belongs in this list --
         // gate/check_target_reset.sh is what says so.
@@ -570,6 +584,10 @@ void GPU::release_scene(){
         q_norm_tex_.clear();
         k_norm_tex_.clear();
         merged_ws_tex_.clear();
+        lora_layers_.clear();
+        lora_tex_.clear();
+        lora_active_ = false;
+        lora_ffn_serial_ = false;
         gl_state_forget_bindings();
         glFinish();
         // A deletion that goes wrong shows up here and nowhere else: nothing in

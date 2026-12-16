@@ -30,6 +30,7 @@ size_t gpu_scene_bytes();   // textures this scene has uploaded so far
 double gpu_upload_texture_ms();
 
 class Model;
+class Adapter;
 class DeepEmbedStore;
 
 struct Candidate { float value; int token; };
@@ -203,6 +204,20 @@ public:
                         int hs = 0, int row0 = 0);
     GLuint ffn_split_pair(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
     GLuint ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int hidden, int hs = 0);
+    // MMAD LoRA (adapter_type = 2): the base projections stay frozen and the
+    // low-rank correction runs in its own draws.  The layer loop calls the
+    // qkv/residual/gate-up hooks only where the mounted adapter has a module.
+    bool set_lora_adapter(const Adapter* a, std::string* err = nullptr);
+    void clear_lora_adapter();
+    bool lora_active() const;
+    bool lora_has(int layer, int target) const;
+    bool lora_needs_ffn_serial() const;
+    bool lora_is_serial_ffn() const { return lora_ffn_serial_; }
+    void lora_apply_qkv(int layer, GLuint x);
+    void lora_ffn_split_serial(const Mat& w1, const Mat& w3, GLuint x, int layer,
+                               int hidden, int hs);
+    void lora_add_residual(int layer, int target, GLuint x, GLuint residual, XFormat xf);
+    const Target& lora_res_target() const { return lora_res_; }
     GLuint ffn_fused(const Mat& w13, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused_pair(const Mat& w13, GLuint x, int hidden, int hs = 0);
     GLuint ffn_fused_serial(const Mat& w13, GLuint x, int hidden, int hs = 0);
@@ -1033,6 +1048,26 @@ private:
     // bind the same two textures, on the units its own program declares.
     void bind_qkv_plane(GLuint prog, const char* name, int unit, int depth_unit);
     Target hidden_a_, hidden_b_, xb_, xbf_, xf_, rms_stats_, rms_partial_, ffn_pair_a_, ffn_pair_b_;
+    // ---- MMAD LoRA runtime (gpu_lora.cpp) -------------------------------
+    struct LoraGroup {
+        int nmod = 0;
+        int target[3] = {0, 0, 0};
+        int rank[3] = {0, 0, 0};
+        float scale[3] = {0.0f, 0.0f, 0.0f};
+        int cols = 0, total_rank = 0;
+        int b_w = 0, b_h = 0;
+        GLuint a_tex = 0, b_tex = 0;
+    };
+    struct LoraLayer {
+        unsigned mask = 0;   // bit t set when target t (0..6) is present
+        LoraGroup qkv, gate_up, o, down;
+    };
+    bool lora_active_ = false;
+    bool lora_ffn_serial_ = false;
+    int lora_dim_ = 0, lora_hidden_ = 0, lora_kv_ = 0;
+    std::vector<LoraLayer> lora_layers_;
+    std::vector<GLuint> lora_tex_;
+    Target lora_h_, lora_res_, lora_ffn_ab_, lora_qkv_;
     bool layer_fast_finish_ = false;
     bool res_pack_ = false;   // residual stream holds two int16 per texel
     XFormat act_fmt_ = XFormat::I16_2;

@@ -506,6 +506,25 @@ void test_mixed_precision_plans_and_q4_fmt() {
         CHECK(f1 && f1->ffn_path == FfnPath::SplitSerial && f1->tier == ExecTier::Tier1);
     }
 
+    // 2b. A LoRA gate/up correction forces the visible pre-activation path
+    // (SplitSerial, Tier 1) even when the base weights would fuse.
+    {
+        Model m = make_base_model(2, 64, 128);
+        m.w1.assign(2, make_mat(128, 64, WeightType::INT8));
+        m.w3.assign(2, make_mat(128, 64, WeightType::INT8));
+        m.w2.assign(2, make_mat(64, 128, WeightType::INT8));
+        ExecCaps caps;
+        caps.lora_gate_up = true;
+        ExecPlan p = build_exec_plan(m, caps);
+        assert_no_slot_hazard(p);
+        const ExecOp* f0 = find_op(p, 0, ExecOpKind::FfnDense);
+        const ExecOp* f1 = find_op(p, 1, ExecOpKind::FfnDense);
+        CHECK(f0 && f0->ffn_path == FfnPath::SplitSerial &&
+              f0->tier == ExecTier::Tier1 && f0->dst_slot == Slot::FfnH);
+        CHECK(f1 && f1->ffn_path == FfnPath::SplitSerial &&
+              f1->tier == ExecTier::Tier1 && f1->dst_slot == Slot::FfnH);
+    }
+
     // 3. apply_q4_fmt() marks INT4 matrices (and skips INT8) across RWKV-7 and v5.
     {
         Model rwkv;

@@ -494,6 +494,16 @@ vector<Case> cases() {
     add(v, "rwkv_q8_batch_h2_768x768", [] { return rwkv_q8_batch_h2(768, 768, false); });
     add(v, "rwkv_q8_batch_h2_768x3072", [] { return rwkv_q8_batch_h2(768, 3072, false); });
 
+    // --- MMAD LoRA low-rank passes (dense/hybrid).  A and H are always F32;
+    // the FFN/qkv/residual output keeps the container's projection/residual
+    // codec, so the digest covers each builder once in SmolLM2's geometry.
+    add(v, "lora_a_576_24_i16_2", [] { return lora_a_shader(576, 24, I16_2); });
+    add(v, "lora_res_576_16_i24_1", [] { return lora_res_shader(576, 16, I24_1); });
+    add(v, "lora_res_576_16_i16_2", [] { return lora_res_shader(576, 16, I16_2); });
+    add(v, "lora_ffn_1536_r8_i24_1", [] { return lora_ffn_shader(1536, 8, true, 8, true, I24_1); });
+    add(v, "lora_qkv_576_192_r8_pair_i24_1",
+        [] { return lora_qkv_shader(576, 192, true, 8, true, 8, true, 8, true, I24_1); });
+
     return v;
 }
 

@@ -377,3 +377,12 @@ std::string act_swish_biased(int dim, XFormat xf, XFormat f);
 std::string bicross_act(int dim, XFormat pf, XFormat xf, XFormat out, int act, bool batched_y = false);
 std::string mul2(int dim, XFormat out, XFormat af, XFormat bf, bool batched_y = false);
 std::string act_sqrelu(int dim, XFormat xf = XFormat::I24_1);
+
+// ---- MMAD LoRA low-rank passes (adapter_type = 2) ---------------------------
+// A is stacked [total_rank, cols] and B [sum(out_rows), max_rank], both F32
+// textures; the passes keep the frozen base projections on their own formats.
+std::string lora_a_shader(int cols, int total_rank, XFormat xf);
+std::string lora_res_shader(int rows, int rank, XFormat rf);
+std::string lora_ffn_shader(int hidden, int rg, bool has_g, int ru, bool has_u, XFormat proj_fmt);
+std::string lora_qkv_shader(int dim, int kv_dim, bool has_q, int rq, bool has_k, int rk,
+                            bool has_v, int rv, bool pair_layout, XFormat proj_fmt);

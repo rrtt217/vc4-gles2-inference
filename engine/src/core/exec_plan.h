@@ -92,6 +92,7 @@ struct ExecCaps {
     bool ffn_pair = true;
     bool ffn_fuse = true;
     bool bicross_fuse = true;
+    bool lora_gate_up = false;   // MMAD LoRA has gate/up modules: expose pre-activation outputs
     bool conv_skip = false;
     bool moe_fixed_set = false;
     int moe_fixed_id = 0;

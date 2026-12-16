@@ -163,6 +163,52 @@ SmolLM2 layouts, with `in_proj`/`out_proj` mapped to the reserved slots.  For
 with a symmetric per-tensor scale `max(|v|) / 127` and stores it in the
 record's `scale`, clipping to `[-127, 127]`.
 
+## LoRA runtime
+
+A LoRA adapter is applied on the GPU without rewriting the base container:
+`Session::set_adapter` validates the base/adapter geometry and uploads each
+module's A and B tensors as exact F32 textures, then rebuilds the execution
+plan.  The engine computes `h = A*x` once per shared input (q/k/v and gate/up
+share one A pass) and adds `scale * B*h` into the existing projection or
+residual stream; the frozen base matvecs keep their original kernels.
+
+Supported bases are dense transformer containers (including non-chunked FFN
+SmolLM2) with targets `0..6`; MoE, encoder-decoder, BiCross and chunked-FFN
+containers, and the reserved hybrid conv targets `7/8`, are refused at mount.
+The dense runtime requires `QKV_R3=0`, a q24/f32 projection store and a
+residual format with one or two values per texel (I16/I24/BF16/F32; S24 and
+I8_4 are refused).  When a layer has a gate or up LoRA delta the FFN plan is
+forced to `SplitSerial` so both pre-activation rows are visible before SwiGLU;
+q/k/v with LoRA disables the fused cross-q path.  The 2-D batched prefill path
+is disabled under an active LoRA adapter (the serial/prefill path is used).
+
+Every LoRA output draw is split into `kDrawCap` viewport strips and every F32
+texture is limited to the GL target bound: VC4 needs both (`1536`-wide draws
+silently drop their render target, and the stacked gate/up B tensor is packed
+horizontally as `[gate rank | up rank] x hidden` to stay under VC4's 2048-texel
+image limit).  `ADAPTER_ENABLE=0` keeps the adapter file accepted for display but clears
+the GPU LoRA state and rebuilds the base plan, so output and logits are
+bit-identical to an adapterless run with the same switches.
+
+The CLI `--adapter PATH` / `ADAPTER=`, the REPL's `/adapter PATH`, `/adapter
+off`, `/adapter` and the worker's `{"op":"adapter","path":...}` /
+`{"op":"adapter","off":true}` all mount the same runtime path.  Mounting or
+unmounting clears the rolling token/KV cache.  Dense disk prefix caches record
+the active adapter's `content_fnv64` in `MMKV1` header version 5 (base caches
+keep versions 2/3/4 and read an absent hash as 0); a cache built under another
+adapter, or under the base, is refused with an `adapter_fnv64 mismatch` line.
+RWKV state snapshots use MMKV version 7 for the same isolation.
+
+On SmolLM2-135M the public `lora_nada` (rank 8, scale 2) and `lora_eternis`
+(rank 16, scale 2) adapters run on Xe and on the Pi Zero; English prose PPL at
+`SEQ=512` is base `27.4726`, `ADAPTER_ENABLE=0` `27.4726`, nada `27.5824` and
+eternis `31.9929` (2026-12-16, Iris Xe, `RMS_STORE=f32 KV=q16`).  Zero-delta
+adapters reproduce the serial base logits bit-for-bit on Xe, and the Pi-run
+zero adapter reproduces the base greedy reply.  Full-adapter logits against an
+HF/PEFT q8-dequantized oracle agree in direction and magnitude (`cos 0.997`
+for both adapters with all-F32 streams); see
+[`smollm2-135m.md`](smollm2-135m.md) for the prompt/PPL protocol and limits.
+
 ## Tooling
 
 `mmad_pack.py` needs numpy (and `pth_reader.py` for torch zip checkpoints); run
@@ -197,9 +243,9 @@ The engine mounts an `rwkv_state` adapter with `--adapter PATH` (or `ADAPTER=`),
 the REPL's `/adapter PATH` / `/adapter off`, or the worker's
 `{"op":"adapter","path":...}` control line; `Session::zero_rwkv_state()` copies
 its WKV and token-shift template into the live recurrent state, and
-`ADAPTER_ENABLE=0` runs the zero state for an ablation.  LoRA parsing and
-packing are implemented here, while engine-side LoRA application is a separate
-runtime step.
+`ADAPTER_ENABLE=0` runs the zero state for an ablation.  A dense LoRA adapter
+uses the same mount path and `ADAPTER_ENABLE=0` skips its deltas; see
+[LoRA runtime](#lora-runtime).
 `engine/tests/test_adapter.cpp` exercises the parser's positive and negative
 cases; `engine/gate/test_mmad_format.py` checks the Python layout against the
 C++ constants and round-trips synthetic RWKV-state and LoRA containers, wired

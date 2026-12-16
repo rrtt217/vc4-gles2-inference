@@ -191,7 +191,8 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                            (op.contains("off") && op.at("off").is_boolean() && op.at("off").get<bool>());
                 if (off) {
                     app.unmount_adapter();
-                    session.set_rwkv_adapter(nullptr);
+                    string uerr;
+                    if (!session.set_adapter(nullptr, &uerr)) emit_error("adapter: " + uerr);
                     session.zero_rwkv_state();
                     cache_tokens.clear();
                     rwkv_turn.clear();
@@ -208,7 +209,11 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                     emit_error("adapter: " + err);
                     continue;
                 }
-                session.set_rwkv_adapter(&app.adapter);
+                if (!session.set_adapter(&app.adapter, &err)) {
+                    app.unmount_adapter();
+                    emit_error("adapter: " + err);
+                    continue;
+                }
                 session.zero_rwkv_state();
                 cache_tokens.clear();
                 rwkv_turn.clear();

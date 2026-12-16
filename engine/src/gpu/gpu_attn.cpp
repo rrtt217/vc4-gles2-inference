@@ -574,8 +574,11 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // same per-row q16 integers the 24-bit writer produced (x_st2q applies
         // the identical round/clamp), so the rope/qk-norm/qrot readers see the
         // same values.
+        const bool lora_qkv = lora_active_ &&
+                              (lora_has(layer, 0) || lora_has(layer, 1) || lora_has(layer, 2));
         const bool use_cross_q = !stage_kv && qkv.rows == att_dim_ &&
-                                 att_rope_none_ && !att_qk_norm_ && !env_flag("QROT_COPY");
+                                 att_rope_none_ && !att_qk_norm_ && !env_flag("QROT_COPY") &&
+                                 !lora_qkv;
         Target* q_dst = nullptr;
         if (use_cross_q) {
             const int cw = att_qkv_pair_ ? (att_dim_ + 1) / 2 : att_dim_;
@@ -586,6 +589,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         att_qkv_draw(qkv, x, q_dst);
         if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, q_dst); });
         att_finish();
+        if (lora_qkv) { lora_apply_qkv(layer, x); att_finish(); }
         lap("qkv");
         // QKV_DUMP: exact per-row q16 values of the matvec output, layout-agnostic
         // (QKV_DUMP=1 hashes every layer/position, 2 also prints the first two

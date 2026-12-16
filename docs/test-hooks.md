@@ -215,7 +215,6 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `ADAPTER_ENABLE` | `=1` | apply a mounted MMAD rwkv_state adapter's initial state (default on); ADAPTER_ENABLE=0 runs the zero state for the ablation A/B |
 | `DE_CACHE_MB` | n | the DeepEmbed token-record cache's fixed RAM budget in MiB (default 8, about 680 q8-row tokens); it never grows, so a long prompt cannot turn the table into a second copy of itself |
 | `PPL_STREAM` | `=1` | with --ppl on RWKV: score the whole file in one continuous recurrent pass without SEQ window resets (one step a token, so it never exercises RWKV_PREFILL's batched matvecs) |
 | `RWKV_CM_H2` | `=1` | with RWKV_GPU + RWKV_H2: H=2 interleaved channel-mix matvecs with fused sqrelu (and DeepEmbed modulation when active, default on); RWKV_CM_H2=0 forces only channel-mix onto H=1 for A/B attribution |
@@ -262,12 +261,13 @@ same table with what *this* environment resolved to).
 
 | Switch | Takes | What it moves |
 |---|---|---|
-| `ADAPTER` | value | path to an MMAD v1 state adapter to mount at startup (same as --adapter) |
+| `ADAPTER` | value | path to an MMAD v1 adapter (rwkv_state or dense LoRA) to mount at startup (same as --adapter) |
 | `MAX_SEG` | `1..64` | how many seq-sized textures the context may be split into (16 = 32768 on the board) |
 | `MODEL` | value | the container to run when --model is absent |
 | `MODEL_BORROW` | value | MODEL_BORROW=0 copies the CPU weights instead of borrowing the mapping |
 | `SEQ` | value | override the container's KV cache length (split over several textures past the GL limit) |
 | `TOKENIZER` | value | override the container's tokenizer blob; nothing warns, leave it unset |
+| `ADAPTER_ENABLE` | `=1` | apply a mounted MMAD adapter (rwkv_state initial state or dense LoRA deltas; default on); ADAPTER_ENABLE=0 skips it for the base ablation A/B and accepts a base prefix cache |
 | `KEEP_CPU_WEIGHTS` | value | keep the CPU weights after the upload (debugging only) |
 | `Q8_LAYERS` | value | per-layer weight precision mix at load |
 | `Q8_PARTS` | value | per-part weight precision mix at load |

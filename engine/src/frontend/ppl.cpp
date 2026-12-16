@@ -88,7 +88,11 @@ static PplResult ppl_core(const std::string& ppl_path, Model& model, GPU& gpu,
         }
         owned = std::make_unique<Session>(model, gpu);
         if (adapter) {
-            owned->set_rwkv_adapter(adapter);
+            string aerr;
+            if (!owned->set_adapter(adapter, &aerr)) {
+                cerr << "adapter: " << aerr << "\n";
+                exit(2);
+            }
             owned->zero_rwkv_state();
         }
         return *owned;

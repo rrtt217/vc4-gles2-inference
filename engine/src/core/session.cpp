@@ -381,18 +381,100 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // three empty vectors (and did: SIGSEGV in memmove).
         if (!m_.is_encdec())
             gpu_.init_persistent(m_.dim, m_.layers, m_.rms_att, m_.rms_ffn, m_.rms_final);
-        if (!m_.is_rwkv() && !m_.is_encdec()) {
-            const ExecCaps caps = exec_caps_from_env(gpu_.act_fmt_, gpu_.res_fmt_,
-                                                     gpu_.ffn_fmt_, gpu_.proj_fmt_);
-            const PlanDiag diag = plan_diag_from_env();
-            exec_plan_ = build_exec_plan(m_, caps, diag);
-            if (!exec_plan_.valid) {
-                cerr << "ExecPlan build failed: " << exec_plan_.error << "\n";
-                abort();
-            }
-            if (exec_plan_.diag.plan_dump) cerr << exec_plan_.format_plan();
-        }
+        if (!m_.is_rwkv() && !m_.is_encdec())
+            rebuild_exec_plan();
     }
+
+void Session::rebuild_exec_plan() {
+        if (m_.is_rwkv() || m_.is_encdec()) return;
+        ExecCaps caps = exec_caps_from_env(gpu_.act_fmt_, gpu_.res_fmt_,
+                                           gpu_.ffn_fmt_, gpu_.proj_fmt_);
+        caps.lora_gate_up = lora_active_ && gpu_.lora_needs_ffn_serial();
+        const PlanDiag diag = plan_diag_from_env();
+        exec_plan_ = build_exec_plan(m_, caps, diag);
+        if (!exec_plan_.valid) {
+            cerr << "ExecPlan build failed: " << exec_plan_.error << "\n";
+            abort();
+        }
+        if (exec_plan_.diag.plan_dump) cerr << exec_plan_.format_plan();
+}
+
+bool Session::set_adapter(const Adapter* a, std::string* err) {
+        rwkv_adapter_ = nullptr;
+        lora_adapter_ = nullptr;
+        bool want_lora = false;
+        if (a) {
+            if (a->is_rwkv_state()) {
+                if (!m_.is_rwkv()) {
+                    if (err) *err = "an rwkv_state adapter requires an RWKV-7 base model";
+                    gpu_.clear_lora_adapter();
+                    lora_active_ = false;
+                    return false;
+                }
+                if (!a->matches(m_, err)) {
+                    gpu_.clear_lora_adapter();
+                    lora_active_ = false;
+                    return false;
+                }
+                rwkv_adapter_ = a;
+            } else if (a->is_lora()) {
+                if (m_.is_rwkv() || m_.is_encdec() || m_.is_moe() || m_.is_bicross()) {
+                    if (err) *err = "LoRA runtime supports dense transformer bases only";
+                    gpu_.clear_lora_adapter();
+                    lora_active_ = false;
+                    return false;
+                }
+                if (m_.ffn_chunked) {
+                    if (err) *err = "LoRA runtime does not support chunked-FFN containers";
+                    gpu_.clear_lora_adapter();
+                    lora_active_ = false;
+                    return false;
+                }
+                if (!a->matches(m_, err)) {
+                    gpu_.clear_lora_adapter();
+                    lora_active_ = false;
+                    return false;
+                }
+                for (const AdapterModule& mod : a->modules()) {
+                    if (mod.target_id > 6) {
+                        if (err) *err = "LoRA conv in/out projection is not implemented";
+                        gpu_.clear_lora_adapter();
+                        lora_active_ = false;
+                        return false;
+                    }
+                }
+                lora_adapter_ = a;
+                want_lora = true;
+            } else {
+                if (err) *err = "unknown adapter_type " + std::to_string(a->type());
+                return false;
+            }
+        }
+        if (!want_lora || env_zero("ADAPTER_ENABLE")) {
+            gpu_.clear_lora_adapter();
+            lora_active_ = false;
+        } else {
+            if (!gpu_.set_lora_adapter(a, err)) {
+                lora_adapter_ = nullptr;
+                lora_active_ = false;
+                return false;
+            }
+            lora_active_ = true;
+        }
+        if (!m_.is_rwkv() && !m_.is_encdec()) rebuild_exec_plan();
+        return true;
+}
+
+uint64_t Session::active_adapter_fnv64() const {
+        if (env_zero("ADAPTER_ENABLE")) return 0;
+        if (m_.is_rwkv() && rwkv_adapter_ && rwkv_adapter_->is_rwkv_state() &&
+            rwkv_adapter_->matches(m_, nullptr))
+                return rwkv_adapter_->content_fnv64();
+        if (!m_.is_rwkv() && lora_adapter_ && lora_active_ &&
+            lora_adapter_->is_lora() && lora_adapter_->matches(m_, nullptr))
+                return lora_adapter_->content_fnv64();
+        return 0;
+}
 
 // The block's whole history: one head_size x head_size recurrence per head per
 // layer (f32, see session.h) and the two token-shift rows per layer.  Sized from
@@ -441,13 +523,6 @@ void Session::zero_rwkv_state(){
         rwkv_cpu_dirty_ = false;
         rwkv_loaded_flavour_ = -1;
         if (rwkv_gpu_) gpu_.clear_rwkv_state();
-}
-
-uint64_t Session::active_adapter_fnv64() const {
-        if (env_zero("ADAPTER_ENABLE")) return 0;
-        if (!m_.is_rwkv() || !rwkv_adapter_ || !rwkv_adapter_->is_rwkv_state() ||
-            !rwkv_adapter_->matches(m_, nullptr)) return 0;
-        return rwkv_adapter_->content_fnv64();
 }
 
 void Session::zero_conv_state(){

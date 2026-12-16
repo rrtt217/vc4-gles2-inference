@@ -172,6 +172,11 @@ FfnPath choose_chunked_path(const std::vector<LayerFfnView>& views,
 
 FfnPath choose_split_path(const std::vector<LayerFfnView>& views,
                           const ExecCaps& caps, int width) {
+    // A LoRA adapter's gate/up correction is added before SwiGLU; the paired
+    // and fused FFN kernels hide those two projections inside one draw, so a
+    // LoRA-gated layer uses the serial path whose pre-activation rows are
+    // visible to lora_ffn_split_serial.
+    if (caps.lora_gate_up) return FfnPath::SplitSerial;
     const bool pair_ok = caps.ffn_pair && caps.ffn_fmt == XFormat::I16_2 &&
                          all_views(views, [](const LayerFfnView& v) {
                              return v.w1->type == v.w3->type &&

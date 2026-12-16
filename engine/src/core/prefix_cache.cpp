@@ -118,7 +118,13 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
         // KV_VSTEP); without it the file is byte-for-byte a version 2 file
         // with a new version number, so the default path keeps writing 2.
         const int vsw = gpu_.kv_.vstep ? gpu_.att_kv_heads_ : 0;
-        u32(m_.hybrid ? 4u : vsw > 0 ? 3u : 2u);
+        // Version 5 records the active adapter's content hash.  Base caches
+        // keep version 2/3/4 byte-for-byte (a base or ADAPTER_ENABLE=0 run
+        // reads their absent hash as 0); a LoRA run writes 5 and refuses any
+        // cache produced under another adapter or the base.
+        const uint64_t adapter_fnv = active_adapter_fnv64();
+        const int version = adapter_fnv ? 5 : (m_.hybrid ? 4 : vsw > 0 ? 3 : 2);
+        u32((uint32_t)version);
         u64(m_.source_size); u64(m_.source_mtime);
         u32(m_.dim); u32(m_.hidden); u32(m_.layers); u32(m_.heads);
         u32(m_.kv_heads); u32(m_.vocab); u32(m_.seq); u32(m_.head_dim);
@@ -138,8 +144,9 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
         // The field exists in every version >= 3 file, so a version 4 file
         // (hybrid) writes it even when the V-step plane is absent -- otherwise
         // the load's read shifts and the whole header mismatches.
-        if (m_.hybrid || vsw > 0) u32((uint32_t)vsw);
+        if (version >= 4 || vsw > 0) u32((uint32_t)vsw);
         f.write((char*)&gpu_.kv_.scale, 4);
+        if (version >= 5) u64(adapter_fnv);
         for (int t : toks) u32((uint32_t)t);
         gpu_.sync();
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -189,7 +196,7 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             snprintf(hex, sizeof(hex), "%016llx", (unsigned long long) fnv);
             common_json meta = common_json::object();
             meta["format"] = string("mmkv");
-            meta["version"] = (long long) (m_.hybrid ? 4 : vsw > 0 ? 3 : 2);
+            meta["version"] = (long long) version;
             meta["source_size"] = (long long) m_.source_size;
             meta["source_mtime"] = (long long) m_.source_mtime;
             meta["dim"] = m_.dim;       meta["hidden"] = m_.hidden;
@@ -207,6 +214,8 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             meta["n_tokens"] = (long long) toks.size();
             meta["tokens_fnv64"] = string(hex);
             char h2[32];
+            snprintf(h2, sizeof(h2), "%016llx", (unsigned long long) adapter_fnv);
+            meta["adapter_fnv64"] = string(h2);
             snprintf(h2, sizeof(h2), "%016llx", (unsigned long long) system_fnv);
             meta["system_fnv64"] = string(h2);
             snprintf(h2, sizeof(h2), "%016llx", (unsigned long long) tools_fnv);
@@ -301,7 +310,8 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
         auto u64 = [&](uint64_t& v) { f.read((char*)&v, 8); };
         uint32_t version = 0, dim = 0, hidden = 0, layers = 0, heads = 0, kv_heads = 0;
         uint32_t vocab = 0, seq = 0, head_dim = 0, flags = 0, n = 0, width = 0, vsw = 0;
-        uint64_t size = 0, mtime = 0; float theta = 0, kscale = 0;
+        uint64_t size = 0, mtime = 0, file_adapter_fnv = 0;
+        float theta = 0, kscale = 0;
         u32(version); u64(size); u64(mtime);
         u32(dim); u32(hidden); u32(layers); u32(heads); u32(kv_heads);
         u32(vocab); u32(seq); u32(head_dim);
@@ -309,7 +319,8 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
         u32(flags); u32(n); u32(width);
         if (version >= 3) u32(vsw);   // per-head V step plane present
         f.read((char*)&kscale, 4);
-        if (!f || (version != 2 && version != 3 && version != 4) || dim != (uint32_t)m_.dim ||
+        if (version >= 5) u64(file_adapter_fnv);
+        if (!f || (version < 2 || version > 5) || dim != (uint32_t)m_.dim ||
             hidden != (uint32_t)m_.hidden ||
             layers != (uint32_t)m_.layers || heads != (uint32_t)m_.heads ||
             kv_heads != (uint32_t)m_.kv_heads || vocab != (uint32_t)m_.vocab ||
@@ -327,6 +338,17 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             cerr << "PREFIX_CACHE KV_GRID mismatch: cache " << kscale
                  << ", process " << gpu_.kv_.scale << endl;
             return false;
+        }
+        {
+            const uint64_t want_adapter_fnv = active_adapter_fnv64();
+            if (file_adapter_fnv != want_adapter_fnv) {
+                fprintf(stderr, "prefix cache %s adapter_fnv64 mismatch "
+                                "(file: %016llx; this run: %016llx); mount the same "
+                                "ADAPTER/ADAPTER_ENABLE setting or rebuild the cache\n",
+                        path.c_str(), (unsigned long long)file_adapter_fnv,
+                        (unsigned long long)want_adapter_fnv);
+                return false;
+            }
         }
         vector<int> tmp(n);
         for (uint32_t i = 0; i < n; ++i) { uint32_t v = 0; u32(v); tmp[i] = (int)v; }

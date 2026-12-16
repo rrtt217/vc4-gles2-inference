@@ -22,6 +22,7 @@ extern GLuint g_cur_fbo;
 extern GLuint g_cur_prog;
 
 void gl_state_forget_bindings();
+void gpu_scene_forget_texture(GLuint t);
 
 // The program layer (gpu_prog.cpp) shares three things with the kernel builders:
 // the key of the program being built (diagnostics name it), whether the q4 nibble

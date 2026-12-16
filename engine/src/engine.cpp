@@ -209,7 +209,10 @@ int main(int argc, char** argv) {
             cerr << "adapter: " << err << "\n";
             return 2;
         }
-        session.set_rwkv_adapter(&app.adapter);
+        if (!session.set_adapter(&app.adapter, &err)) {
+            cerr << "adapter: " << err << "\n";
+            return 2;
+        }
         session.zero_rwkv_state();
         if (!g_quiet)
             cerr << "adapter: " << app.adapter.name() << " (" << app.adapter_path

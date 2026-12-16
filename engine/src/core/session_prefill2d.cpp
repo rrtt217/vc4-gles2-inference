@@ -34,6 +34,9 @@ int Session::prefill_2d_size() const {
 
 bool Session::prefill_2d_ok() const {
         if (prefill_2d_size() < 2) return false;
+        // The batched 2D kernels have no LoRA low-rank arms; fall back to the
+        // serial layer loop so every token still receives the adapter delta.
+        if (lora_active_) return false;
         if (m_.is_rwkv() || m_.is_encdec())
                 return false;
         // Both chunked and unchunked split FFN support fused gate+up+SwiGLU

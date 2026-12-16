@@ -25,11 +25,12 @@ The chronological measurements are in
 
 Two consequences that cost time and are worth stating up front:
 
-- **The byte-level BPE chops Chinese into 1.76 bytes/token.**  The house PPL
-  corpus is Chinese, so this model's PPL is only comparable against *itself*.  A
-  per-token perplexity over a different tokenizer is not a quality comparison,
-  and it says nothing about SmolLM2 against MiniMind3's 270 on the same file.
-  Do not put the two numbers in the same column.
+- **This is an English-only model.**  Use English prompts, English PPL and
+  English evaluation batteries for SmolLM2-135M; do not run the house Chinese
+  PPL or translation battery against it.  Its byte-level BPE chops Chinese into
+  1.76 bytes/token, so a PPL over a different tokenizer is not a quality
+  comparison, and it says nothing about SmolLM2 against MiniMind3 on the
+  Chinese file.  Do not put the two numbers in the same column.
 - **Its terminator is `<|im_end|>` (2) and its BOS is `<|im_start|>` (1).**  The
   packer's name lists put `eos` on `<|endoftext|>` (0).  Generation still stops
   because `stop` is `<|im_end|>`, but the metadata is wrong, so pack with
@@ -75,9 +76,79 @@ token; see the cost table below.
 
 LoRA adapters are separate MMAD v1 files
 ([adapter-format.md](adapter-format.md)); `mmad_pack.py lora` packs a standard
-HF PEFT directory against this base's geometry.  Engine-side application of
-LoRA to the dense/hybrid kernels is not implemented yet; the base container is
-unmodified.
+HF PEFT directory against this base's geometry.  The engine applies them on
+the GPU without modifying the base container: mount with `ADAPTER=...`,
+`--adapter ...`, the REPL `/adapter PATH`, or the worker's adapter op.  See
+[LoRA adapters](#lora-adapters) for the packed files, validation numbers and
+limits.
+
+## LoRA adapters
+
+Two public English PEFT LoRA directories are packed against this base (the
+base container is unchanged; the adapter files live beside it in the local
+model store):
+
+| adapter | PEFT source | MMAD | rank / alpha / scale | targets |
+|---|---|---|---|---:|
+| nada | `smollm2-135m/lora_nada` | `smollm2-135m.lora_nada.mmad` (9.8 MB) | 8 / 16 / 2 | q,k,v,o,gate,up,down × 30 layers |
+| eternis | `smollm2-135m/lora_eternis` | `smollm2-135m.lora_eternis.mmad` (19.6 MB) | 16 / 32 / 2 | q,k,v,o,gate,up,down × 30 layers |
+
+Both were packed f32 with
+`uv run engine/tools/mmad_pack.py lora --in <peft_dir> --base-mmcf <q8q24> --out <mmad> --verify`.
+Content FNV-64: nada `0x681555bc33d0753a`, eternis `0xed9f18cc4b327178`.
+
+```bash
+# Xe; on the Pi add GPU_LAYER=1 (the same container uses RMS_STORE=f32 KV=q16)
+MODEL=$PWD/models/smollm2-135m/smollm2-135m.q8q24.mmcf \
+  ADAPTER=$PWD/models/smollm2-135m/smollm2-135m.lora_nada.mmad \
+  RMS_STORE=f32 KV=q16 SEQ=512 ./engine/engine_mm3 --chat \
+  --system "You are a helpful assistant." \
+  --prompt "What is the capital of France?" --gen 8 --greedy
+```
+
+`ADAPTER_ENABLE=0` keeps the file accepted but runs the exact base plan and
+produces base-identical output/logits.  Mounting or switching adapters clears
+the rolling token/KV cache and resets the conversation; dense disk prefix
+caches written under an adapter are `MMKV1` version 5 and carry
+`adapter_fnv64`, so a cache from another adapter or the base is refused.  The
+runtime refuses MoE/encoder-decoder/BiCross/RWKV bases, chunked-FFN containers,
+targets 7/8, `QKV_R3=1`, S24/I8_4 residuals, and any geometry mismatch.
+
+### Quality and validation
+
+English prose PPL on `engine/eval/data/ppl/en_prose.txt` (`SEQ=512`, span 512,
+stride 256, 2583 scored tokens, 10 windows; Iris Xe `RMS_STORE=f32 KV=q16`,
+measured 2026-12-16):
+
+| weights | PPL | nll | output on "What is the capital of France?" (`--gen 8`, greedy) |
+|---|---:|---:|---|
+| base | **27.4726** | 8557.9654 | `The capital of France is Paris. Paris` |
+| `lora_nada`, `ADAPTER_ENABLE=0` | **27.4726** | 8557.9654 | same as base, bit-identical logits |
+| `lora_nada` | **27.5824** | 8568.2706 | `Paris is the capital of France. Paris` |
+| `lora_eternis` | **31.9929** | 8951.4258 | `The capital of France is Paris.` |
+
+The adapters change the English prose distribution modestly rather than
+destroying it, and the SQuAD-style prompt shifts under nada as expected for a
+QA fine-tune; eternis changes style more (higher prose PPL) while leaving the
+first answer intact.  Compare only within this model and corpus; these are not
+cross-tokenizer quality scores.
+
+Numerical validation against the HF/PEFT oracle on a q8-dequantized copy of the
+same base (2026-12-16): the engine's base all-F32 logits match the oracle at
+mean |d| `0.1055`, cosine `0.99989`.  At the saved prompt the engine's full
+nada delta has cosine `0.99665` (F32 streams; `0.99701` default q16) and norm
+ratio `1.157` (F32) against the oracle; eternis F32 delta cosine `0.99732` and
+norm ratio `1.067`.  Per-target F32 deltas (q/k/v/o/gate/up/down) agree at
+cosine `0.92`–`0.999`.  A zeroed adapter reproduces the serial-FFN base logits
+bit-for-bit on Xe (and the base greedy reply on the Pi).  The default Pi/Xe
+numerical divergence noted below still applies to LoRA runs; the Pi was
+validated for shared shader correctness and coherent greedy replies, not as a
+PPL match to Xe.
+
+Cost on Xe (single `DRAWCOUNT=1 TIMING=1` run, 2026-12-16; draw counts are
+deterministic, timings are indicative): base 485 draws/token; nada 935
+draws/token, eternis 1064 draws/token.  LoRA adds an A pass and a B pass per
+projection group, and forces the serial FFN path when gate/up are adapted.
 
 ## Why `RMS_STORE=f32`
 
@@ -202,9 +273,6 @@ MiniMind3 shows (0.36%).
 - **The CPU layer loop** that degenerated with `ACT_CPU=q16|f32` is retired
   (2026-12-16); the fused GPU layer loop is the only path.
 - **The Pi/Xe divergence above** — no cause yet; the format axes are excluded.
-- **LoRA adapters are packable but not applied by the engine yet**: the MMAD
-  v1 `lora` container reads and validates, while the runtime branch for it is
-  still open.
 - **No `--ppl` pin for this model** anywhere.  The house gate does not cover it,
   because its PPL is only comparable against itself and each machine needs its
   own number.

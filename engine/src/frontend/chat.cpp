@@ -911,7 +911,8 @@ bool Chat::cmd_adapter(const std::string& raw) {
     if (arg == "off") {
         const bool had = app.adapter_mounted;
         app.unmount_adapter();
-        session.set_rwkv_adapter(nullptr);
+        string uerr;
+        if (!session.set_adapter(nullptr, &uerr)) cerr << "/adapter: " << uerr << "\n";
         session.zero_rwkv_state();
         rwkv_turn_.clear();
         cleared_ = true;
@@ -925,7 +926,11 @@ bool Chat::cmd_adapter(const std::string& raw) {
         cerr << "/adapter: " << err << "\n";
         return true;
     }
-    session.set_rwkv_adapter(&app.adapter);
+    if (!session.set_adapter(&app.adapter, &err)) {
+        cerr << "/adapter: " << err << "\n";
+        app.unmount_adapter();
+        return true;
+    }
     session.zero_rwkv_state();
     rwkv_turn_.clear();
     cleared_ = true;

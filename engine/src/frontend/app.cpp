@@ -19,12 +19,29 @@
 bool App::mount_adapter(const std::string& path, std::string& err) {
     Adapter a;
     if (!Adapter::load(path, a, &err)) return false;
-    if (!a.is_rwkv_state()) {
-        err = "adapter " + path + " is not an rwkv_state adapter (LoRA application is not implemented in this engine build)";
-        return false;
-    }
-    if (!model.is_rwkv()) {
-        err = "an rwkv_state adapter requires an RWKV-7 base model";
+    if (a.is_rwkv_state()) {
+        if (!model.is_rwkv()) {
+            err = "an rwkv_state adapter requires an RWKV-7 base model";
+            return false;
+        }
+    } else if (a.is_lora()) {
+        if (model.is_rwkv() || model.is_encdec() || model.is_moe() || model.is_bicross()) {
+            err = "LoRA runtime supports dense transformer bases only";
+            return false;
+        }
+        if (model.ffn_chunked) {
+            err = "LoRA runtime does not support chunked-FFN containers";
+            return false;
+        }
+        for (const AdapterModule& m : a.modules()) {
+            if (m.target_id > 6) {
+                err = "LoRA module target " + std::to_string(m.target_id) +
+                      " (hybrid conv in/out projection) is not implemented";
+                return false;
+            }
+        }
+    } else {
+        err = "adapter " + path + " has unsupported adapter_type " + std::to_string(a.type());
         return false;
     }
     if (!a.matches(model, &err)) return false;

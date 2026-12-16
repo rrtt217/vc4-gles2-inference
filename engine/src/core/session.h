@@ -28,9 +28,12 @@ public:
     // stream is wrong.
     void zero_conv_state();
     void zero_rwkv_state();
-    // The mounted MMAD rwkv_state adapter template (owned by App); null means
-    // start from the zero state.  ADAPTER_ENABLE=0 ablates its application.
-    void set_rwkv_adapter(const Adapter* a) { rwkv_adapter_ = a; }
+    // Mount an MMAD adapter (owned by App): rwkv_state copies its recurrence
+    // template, lora uploads its low-rank textures and rebuilds the exec plan.
+    // nullptr unmounts; ADAPTER_ENABLE=0 ablates application.
+    bool set_adapter(const Adapter* a, std::string* err = nullptr);
+    void set_rwkv_adapter(const Adapter* a) { (void)set_adapter(a, nullptr); }
+    bool lora_active() const { return lora_active_; }
     uint64_t active_adapter_fnv64() const;
 
     // system_fnv / tools_fnv are hashes of the inputs this cache was built from
@@ -152,7 +155,10 @@ private:
         bool have_v_first = false;
     };
     RwkvState rwkv_state_;
+    void rebuild_exec_plan();
     const Adapter* rwkv_adapter_ = nullptr;
+    const Adapter* lora_adapter_ = nullptr;
+    bool lora_active_ = false;
     // The DeepEmbed per-token table (metadata key 24).  Opened in the
     // constructor for a container that declares one; empty otherwise, and the
     // channel mix asks `rwkv_de_` before it reaches for it.
