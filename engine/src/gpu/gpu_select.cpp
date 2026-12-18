@@ -1630,6 +1630,19 @@ GLuint GPU::x_rwkv_q8_pair_h2(int rows, int cols, bool wrow){
         });
 }
 
+GLuint GPU::x_rwkv_q4_pair_h2(int rows, int cols, bool fmt4){
+        uint64_t k = key64(0x51000012ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)fmt4);
+        auto make_key = [&]{
+                return "rwkv_q4ph2_" + to_string(rows) + "_" + to_string(cols) +
+                       (fmt4 ? "_f4" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                return rwkv_q4_pair_h2(rows, cols, fmt4);
+        });
+}
+
 GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
         uint64_t k = key64(0x51000011ull, (uint64_t)(uint32_t)rows);
         k = key64(k, (uint64_t)(uint32_t)cols);
@@ -1646,15 +1659,18 @@ GLuint GPU::x_rwkv_q8_batch_h2(int rows, int cols, bool wrow){
 void GPU::precompile_logits(const vector<Mat>& tiles){
         if (tiles.empty()) return;
         if (logits_pair_ok(tiles)) {
-                bool all_q8 = true;
+                bool all_h2 = true;
                 for (const Mat& t : tiles) {
-                        if (t.type != WeightType::INT8) { all_q8 = false; break; }
+                        if (t.type == WeightType::INT8) continue;
+                        if (t.type == WeightType::INT4 && (t.cols & 31) == 0 && t.q4_param_tex != 0) continue;
+                        all_h2 = false; break;
                 }
                 const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
-                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_q8;
+                                rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_h2;
                 for (const Mat& m : tiles) {
                         if (m.type == WeightType::INT4) {
-                                x_i4_pair_logits(m.rows, m.cols, m.fmt4);
+                                if (h2) x_rwkv_q4_pair_h2(m.rows, m.cols, m.fmt4);
+                                else x_i4_pair_logits(m.rows, m.cols, m.fmt4);
                                 continue;
                         }
                         const bool wr = m.has_row_scale();

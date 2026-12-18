@@ -203,6 +203,12 @@ d4e89653e8cbbc9b     613 rwkv_mul_1536
 32f4e6b98d4fca07     613 rwkv_mul_3072
 924f9173dcb0e3e7     611 rwkv_mul_768
 46b97794e0d630ac     622 rwkv_mul_768_s256
+ab6a4f3ae967997d    4452 rwkv_q4_h2_1536x768_f4_sqrelu
+5c9b44e3bb2d3590    4379 rwkv_q4_h2_768x1536_f4_x2
+cb048f37c283dd10    4427 rwkv_q4_h2_768x768_f4
+0bfd6fe2067a00f3    4879 rwkv_q4_h2_768x768_p8
+79da6124006d5550    4674 rwkv_q4_pair_h2_1536x768_f4
+e8b9a7ada06fa95e    5318 rwkv_q4_pair_h2_1536x768_p8
 18985080f223c539    1110 rwkv_q8_batch_h2_768x3072
 1c744c07a33e16f9    1110 rwkv_q8_batch_h2_768x768
 9305b7418db8ec9b    1371 rwkv_q8_h2_1536x32_de_s2

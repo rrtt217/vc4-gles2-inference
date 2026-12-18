@@ -309,47 +309,49 @@ std::string top1_final(int groups);
 // outputs (x_st2) so VC4's single color attachment halves draws and read-back
 // bandwidth; batched prefill (rwkv_q8_batch_h2) uses H=2 interleaved x_f32enc.
 
-std::string rwkv_ln_stats(int dim, XFormat rf);
-std::string rwkv_ln_norm(int dim, XFormat rf);
+std::string rwkv_ln_stats(int dim, XFormat rf, bool x_h2 = false);
+std::string rwkv_ln_norm(int dim, XFormat rf, bool x_h2 = false);
 
 std::string rwkv_res_add(int dim);
 // H=2 interleaved matvec ((rows/2) x 2, row = 2*x + y) so VC4 2x2 quads run at
 // 100% lane occupancy instead of 50% on H=1 strips, with optional fused post-op
 // (act: 0=none, 1=sqrelu, 2=tanh, 3=sigmoid, 4=sqrelu*mod, 5=bias) and companion H=2 ops.
 std::string rwkv_q8_h2(int rows, int cols, bool wrow, bool x_h2, int act);
+std::string rwkv_q4_h2(int rows, int cols, bool fmt4, bool x_h2, int act);
 std::string rwkv_de_ss(int rank, int layers);
 std::string rwkv_q8_pair_h2(int rows, int cols, bool wrow);
+std::string rwkv_q4_pair_h2(int rows, int cols, bool fmt4);
 std::string rwkv_q8_batch_h2(int rows, int cols, bool wrow);
 std::string rwkv_h2_to_h1(int dim);
 std::string rwkv_lerp6(int dim);
 std::string rwkv_decay_h2(int dim);
-std::string rwkv_vres_h2(int dim);
+std::string rwkv_vres_h2(int dim, bool v_h2 = false);
 std::string rwkv_sigmoid_h2(int dim, bool has_bias, int oscale);
-std::string rwkv_rk_add_gate_h2(int dim, int hs);
+std::string rwkv_rk_add_gate_h2(int dim, int hs, bool v_h2 = false);
 std::string rwkv_res_add_h2(int dim);
 std::string rwkv_res_add2_h2(int dim);
 
 std::string rwkv_gn_stats(int dim, int hs);
 std::string rwkv_gn_norm(int dim, int hs);
 std::string rwkv_lerp(int dim, int which, int nrows);
-std::string rwkv_l2_stats(int dim, int hs);
-std::string rwkv_l2_norm(int dim, int hs);
-std::string rwkv_keydelta(int dim);
+std::string rwkv_l2_stats(int dim, int hs, bool k_h2 = false);
+std::string rwkv_l2_norm(int dim, int hs, bool k_h2 = false);
+std::string rwkv_keydelta(int dim, bool k_h2 = false, bool a_h2 = false);
 std::string rwkv_tanh(int dim);
 std::string rwkv_sigmoid(int dim, bool has_bias, int oscale);
 std::string rwkv_decay(int dim);
 std::string rwkv_vres(int dim);
 std::string rwkv_mul(int dim, int adiv);
-std::string rwkv_rk_reduce(int dim, int hs);
-std::string rwkv_rk_add(int dim, int hs);
+std::string rwkv_rk_reduce(int dim, int hs, bool r_h2 = false);
+std::string rwkv_rk_add(int dim, int hs, bool v_h2 = false);
 std::string rwkv_rk_add_gate(int dim, int hs);
 // WKV7 recurrence: three native-ESSL-3.00 passes over a per-head 64x64 state
 // held as bit-cast f32 in RGBA8 ping-pong textures (exact recurrence; f32 carries
 // its own exponent, so no per-head scale).  sa dots old state with kk; update
 // applies S*w + v*k + sa*(kk*a); out dots new state with r.
 std::string rwkv_wkv_sa(int heads, int hs);
-std::string rwkv_wkv_update(int heads, int hs);
-std::string rwkv_wkv_out(int heads, int hs);
+std::string rwkv_wkv_update(int heads, int hs, bool dc_h2 = false, bool v_h2 = false, bool a_h2 = false);
+std::string rwkv_wkv_out(int heads, int hs, bool r_h2 = false);
 
 // ---- post-norm block row passes --------------------------------------------
 // Generic and XFORMAT-clean: LayerNorm (mean removed) in two draws, x += b, and

@@ -481,6 +481,10 @@ vector<Case> cases() {
     add(v, "rwkv_wkv_update_12_64", [] { return rwkv_wkv_update(12, 64); });
     add(v, "rwkv_wkv_out_12_64", [] { return rwkv_wkv_out(12, 64); });
     add(v, "rwkv_q8_h2_768x768", [] { return rwkv_q8_h2(768, 768, false, false, 0); });
+    add(v, "rwkv_q4_h2_768x768_f4", [] { return rwkv_q4_h2(768, 768, true, false, 0); });
+    add(v, "rwkv_q4_h2_768x768_p8", [] { return rwkv_q4_h2(768, 768, false, false, 0); });
+    add(v, "rwkv_q4_h2_1536x768_f4_sqrelu", [] { return rwkv_q4_h2(1536, 768, true, false, 1); });
+    add(v, "rwkv_q4_h2_768x1536_f4_x2", [] { return rwkv_q4_h2(768, 1536, true, true, 0); });
     add(v, "rwkv_q8_h2_3072x768_demod", [] { return rwkv_q8_h2(3072, 768, true, false, 4); });
     add(v, "rwkv_q8_h2_1536x768_demod", [] { return rwkv_q8_h2(1536, 768, true, false, 4); });
     add(v, "rwkv_de_ss_32_12", [] { return rwkv_de_ss(32, 12); });
@@ -488,6 +492,8 @@ vector<Case> cases() {
     add(v, "rwkv_q8_h2_1536x32_de_s2", [] { return rwkv_q8_h2(1536, 32, true, true, 5); });
     add(v, "rwkv_q8_h2_3072x32_de_s2", [] { return rwkv_q8_h2(3072, 32, true, true, 5); });
     add(v, "rwkv_q8_pair_h2_1536x768", [] { return rwkv_q8_pair_h2(1536, 768, false); });
+    add(v, "rwkv_q4_pair_h2_1536x768_f4", [] { return rwkv_q4_pair_h2(1536, 768, true); });
+    add(v, "rwkv_q4_pair_h2_1536x768_p8", [] { return rwkv_q4_pair_h2(1536, 768, false); });
     // RWKV_PREFILL_H2's batched kernel, the shape the 0.1B container asks for
     // (768 rows, 768 cols).  No wrow entry for the reason matvec_q8_batch has
     // none: the per-row scale plane is wrow_scale()'s own text, shared verbatim.

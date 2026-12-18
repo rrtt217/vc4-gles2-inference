@@ -98,6 +98,15 @@ void GPU::init_rwkv(const Model& m, bool de_active){
             mk(RT_U2_H2, dim / 2, 2);
             mk(RT_U3_H2, dim / 2, 2);
             mk(RT_G_H2, dim / 2, 2);
+            mk(RT_R_H2, dim / 2, 2);
+            mk(RT_K_H2, dim / 2, 2);
+            mk(RT_V_H2, dim / 2, 2);
+            mk(RT_V2_H2, dim / 2, 2);
+            mk(RT_VFIRST_H2, dim / 2, 2);
+            mk(RT_DECAY_H2, dim / 2, 2);
+            mk(RT_A_H2, dim / 2, 2);
+            mk(RT_RES_H2, dim / 2, 2);
+            mk(RT_RES2_H2, dim / 2, 2);
         }
         if (rwm > 0 && (rwm & 1) == 0) mk(RT_TW_H2, rwm / 2, 2);
         if (ram > 0 && (ram & 1) == 0) mk(RT_TA_H2, ram / 2, 2);
@@ -291,8 +300,10 @@ bool rwkv_cm_h2_on(){
 }
 
 bool rwkv_h2_ok(const Mat& m){
-        return m.type == WeightType::INT8 && m.rows > 0 && m.cols > 0 &&
-               (m.rows & 1) == 0 && (m.cols & 3) == 0;
+        if (m.rows <= 0 || m.cols <= 0 || (m.rows & 1) != 0) return false;
+        if (m.type == WeightType::INT8) return (m.cols & 3) == 0;
+        if (m.type == WeightType::INT4) return (m.cols & 31) == 0 && m.q4_param_tex != 0;
+        return false;
 }
 
 void lap(int stage){
@@ -471,7 +482,10 @@ void GPU::clear_rwkv_state(){
         for (auto& t : rwkv_state_) { if (t.tex) { bind_fbo(t.fbo); glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT); } }
         for (auto& t : rwkv_shift_) { if (t.tex) { bind_fbo(t.fbo); glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT); } }
         if (rwkv_vfirst_.tex) { bind_fbo(rwkv_vfirst_.fbo); glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT); }
-        rwkv_cur_ = 0; rwkv_have_vfirst_ = false;
+        if (RT_VFIRST_H2 < (int)rwkv_tmp_.size() && rwkv_tmp(RT_VFIRST_H2).tex) {
+            bind_fbo(rwkv_tmp(RT_VFIRST_H2).fbo); glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
+        }
+        rwkv_cur_ = 0; rwkv_have_vfirst_ = false; rwkv_vfirst_h2_ = false;
         gl_state_forget_bindings();
 }
 
@@ -541,10 +555,23 @@ void GPU::download_rwkv_state(float* wkv, float* shift_att, float* shift_ffn){
 
 std::vector<float> GPU::rwkv_read_residual(GLuint tex){
         Target* t = nullptr;
+        bool h2 = false;
         if (tex == rwkv_tmp(RT_RES).tex) t = &rwkv_tmp(RT_RES);
         else if (tex == rwkv_tmp(RT_RES2).tex) t = &rwkv_tmp(RT_RES2);
+        else if (tex == rwkv_tmp(RT_RES_H2).tex) { t = &rwkv_tmp(RT_RES_H2); h2 = true; }
+        else if (tex == rwkv_tmp(RT_RES2_H2).tex) { t = &rwkv_tmp(RT_RES2_H2); h2 = true; }
         if (!t) return {};
         sync();
+        if (h2) {
+            vector<uint8_t> b = read_bytes(*t, t->w, 2);
+            vector<float> out((size_t)t->w * 2);
+            const size_t row_bytes = (size_t)t->w * 4;
+            for (int i = 0; i < t->w; ++i) {
+                out[(size_t)i * 2]     = x_unpack(b.data(), i, XFormat::F32);
+                out[(size_t)i * 2 + 1] = x_unpack(b.data() + row_bytes, i, XFormat::F32);
+            }
+            return out;
+        }
         vector<uint8_t> b = read_bytes(*t, t->w, 1);
         vector<float> out((size_t)t->w);
         if (res_fmt_ == XFormat::F32) {
@@ -572,21 +599,37 @@ GLuint GPU::rwkv_mv(const Mat& m, GLuint x, Target& out){
 }
 
 GLuint GPU::rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy, GLuint mod){
-        const bool wr = wf(m.type).wrow && m.has_row_scale();
         const int ow = m.rows / 2;
         if (out.tex == 0 || out.w < ow || out.h < 2) out = make_target(ow, 2);
-        const string key = "rwkv_q8_h2_" + to_string(m.rows) + "_" + to_string(m.cols) +
-                           (wr ? "_r" : "") + (x_h2 ? "_x2" : "") +
-                           (act ? ("_a" + to_string(act)) : "");
-        GLuint p = x_prog(key, ::rwkv_q8_h2(m.rows, m.cols, wr, x_h2, act));
-        bind_fbo(out.fbo);
-        use_program(p);
-        bind_tex(0, m.tex); set_sampler(p, "W", 0);
-        bind_tex(1, x);     set_sampler(p, "X", 1);
-        uniform1f(uloc(p, "ws"), m.scale);
-        if (!x_h2) uniform1f(uloc(p, "xy"), xy);
-        if ((act == 4 || act == 5) && mod != 0) { bind_tex(2, mod); set_sampler(p, "M", 2); }
-        if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        GLuint p = 0;
+        if (m.type == WeightType::INT4) {
+                const string key = "rwkv_q4_h2_" + to_string(m.rows) + "_" + to_string(m.cols) +
+                                   (m.fmt4 ? "_f4" : "") + (x_h2 ? "_x2" : "") +
+                                   (act ? ("_a" + to_string(act)) : "");
+                p = x_prog(key, ::rwkv_q4_h2(m.rows, m.cols, m.fmt4, x_h2, act));
+                bind_fbo(out.fbo);
+                use_program(p);
+                bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                bind_tex(1, x);     set_sampler(p, "X", 1);
+                bind_tex(2, m.q4_param_tex); set_sampler(p, "P", 2);
+                uniform1f(uloc(p, "ps"), m.q4_param_scale);
+                if (!x_h2) uniform1f(uloc(p, "xy"), xy);
+                if (act >= 4 && mod != 0) { bind_tex(3, mod); set_sampler(p, "M", 3); }
+        } else {
+                const bool wr = wf(m.type).wrow && m.has_row_scale();
+                const string key = "rwkv_q8_h2_" + to_string(m.rows) + "_" + to_string(m.cols) +
+                                   (wr ? "_r" : "") + (x_h2 ? "_x2" : "") +
+                                   (act ? ("_a" + to_string(act)) : "");
+                p = x_prog(key, ::rwkv_q8_h2(m.rows, m.cols, wr, x_h2, act));
+                bind_fbo(out.fbo);
+                use_program(p);
+                bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                bind_tex(1, x);     set_sampler(p, "X", 1);
+                uniform1f(uloc(p, "ws"), m.scale);
+                if (!x_h2) uniform1f(uloc(p, "xy"), xy);
+                if (act >= 4 && mod != 0) { bind_tex(2, mod); set_sampler(p, "M", 2); }
+                if (wr) { bind_tex(3, m.row_scale_tex); set_sampler(p, "WS", 3); }
+        }
         setup_attrib(p);
         const int strip = std::min(kDrawCap, ow);
         for (int x0 = 0; x0 < ow; x0 += strip) {
@@ -650,16 +693,17 @@ void GPU::rwkv_copy(GLuint src, Target& dst){
         draw_row(p, tw);
 }
 
-GLuint GPU::ln_affine(GLuint x, GLuint wb, Target& out){
+GLuint GPU::ln_affine(GLuint x, GLuint wb, Target& out, bool x_h2){
         const int dim = rwkv_dim_;
         Target& stat = rwkv_tmp(RT_LNSTAT);
         const string rf = x_format_name(res_fmt_);
-        GLuint ps = x_prog("lns_" + to_string(dim) + "_" + rf, rwkv_ln_stats(dim, res_fmt_));
+        const string suf = x_h2 ? "_h2" : "";
+        GLuint ps = x_prog("lns_" + to_string(dim) + "_" + rf + suf, rwkv_ln_stats(dim, res_fmt_, x_h2));
         bind_fbo(stat.fbo); use_program(ps);
         bind_tex(0, x); set_sampler(ps, "X", 0);
         uniform1f(uloc(ps, "eps"), rwkv_eps_);
         draw_row(ps, 2);
-        GLuint pn = x_prog("lnn_" + to_string(dim) + "_" + rf, rwkv_ln_norm(dim, res_fmt_));
+        GLuint pn = x_prog("lnn_" + to_string(dim) + "_" + rf + suf, rwkv_ln_norm(dim, res_fmt_, x_h2));
         bind_fbo(out.fbo); use_program(pn);
         bind_tex(0, x); set_sampler(pn, "X", 0);
         bind_tex(1, stat.tex); set_sampler(pn, "S", 1);
@@ -740,15 +784,16 @@ GLuint GPU::rwkv_lerp(GLuint xn, GLuint sh, GLuint lp, int which, int nrows, Tar
         return out.tex;
 }
 
-GLuint GPU::rwkv_l2(GLuint k, GLuint sc, Target& out){
+GLuint GPU::rwkv_l2(GLuint k, GLuint sc, Target& out, bool k_h2){
         const int dim = rwkv_dim_, hs = rwkv_hs_, H = rwkv_heads_;
         Target& stat = rwkv_tmp(RT_L2STAT);
-        GLuint ps = x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_stats(dim, hs));
+        const string suf = k_h2 ? "_h2" : "";
+        GLuint ps = x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs) + suf, rwkv_l2_stats(dim, hs, k_h2));
         bind_fbo(stat.fbo); use_program(ps);
         bind_tex(0, k); set_sampler(ps, "K", 0);
         bind_tex(1, sc); set_sampler(ps, "SC", 1);
         draw_row(ps, H);
-        GLuint pn = x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_norm(dim, hs));
+        GLuint pn = x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs) + suf, rwkv_l2_norm(dim, hs, k_h2));
         bind_fbo(out.fbo); use_program(pn);
         bind_tex(0, k); set_sampler(pn, "K", 0);
         bind_tex(1, sc); set_sampler(pn, "SC", 1);
@@ -757,9 +802,10 @@ GLuint GPU::rwkv_l2(GLuint k, GLuint sc, Target& out){
         return out.tex;
 }
 
-GLuint GPU::rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out){
+GLuint GPU::rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out, bool k_h2, bool a_h2){
         const int dim = rwkv_dim_;
-        GLuint p = x_prog("rwkv_kd_" + to_string(dim), ::rwkv_keydelta(dim));
+        const string key = "rwkv_kd_" + to_string(dim) + (k_h2 ? "_k2" : "") + (a_h2 ? "_a2" : "");
+        GLuint p = x_prog(key, ::rwkv_keydelta(dim, k_h2, a_h2));
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, k); set_sampler(p, "K", 0);
         bind_tex(1, a); set_sampler(p, "A", 1);
@@ -831,15 +877,16 @@ GLuint GPU::rwkv_vres(GLuint v, GLuint vf, GLuint u, GLuint v0, Target& out){
         return out.tex;
 }
 
-GLuint GPU::rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out){
+GLuint GPU::rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out, bool v_h2){
         const int dim = rwkv_dim_;
-        GLuint p = x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
+        GLuint p = x_prog("rwkv_vres_h2_" + to_string(dim) + (v_h2 ? "_v2" : ""), ::rwkv_vres_h2(dim, v_h2));
         bind_fbo(out.fbo); use_program(p);
         bind_tex(0, v);    set_sampler(p, "V", 0);
         bind_tex(1, vf);   set_sampler(p, "VF", 1);
         bind_tex(2, u_h2); set_sampler(p, "U", 2);
         bind_tex(3, v0);   set_sampler(p, "B", 3);
-        draw_row(p, dim);
+        if (v_h2) draw_row(p, dim / 2, 2);
+        else      draw_row(p, dim);
         return out.tex;
 }
 
@@ -867,10 +914,12 @@ GLuint GPU::rwkv_mul_w(GLuint a, GLuint b, Target& out, int width, int adiv){
         return out.tex;
 }
 
-GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate, bool gate_h2){
+GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out,
+                    GLuint gate, bool gate_h2, bool r_h2, bool v_h2){
         const int dim = rwkv_dim_, hs = rwkv_hs_, H = rwkv_heads_;
         Target& rk = rwkv_tmp(RT_RK);
-        GLuint pr = x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
+        GLuint pr = x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs) + (r_h2 ? "_r2" : ""),
+                           rwkv_rk_reduce(dim, hs, r_h2));
         bind_fbo(rk.fbo); use_program(pr);
         bind_tex(0, k); set_sampler(pr, "K", 0);
         bind_tex(1, r); set_sampler(pr, "R", 1);
@@ -878,7 +927,8 @@ GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& o
         draw_row(pr, H);
         if (gate) {
             GLuint pa = gate_h2
-                ? x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate_h2(dim, hs))
+                ? x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs) + (v_h2 ? "_v2" : ""),
+                         rwkv_rk_add_gate_h2(dim, hs, v_h2))
                 : x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
             bind_fbo(out.fbo); use_program(pa);
             bind_tex(0, y); set_sampler(pa, "Y", 0);
@@ -888,7 +938,8 @@ GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& o
             draw_row(pa, dim);
             return out.tex;
         }
-        GLuint pa = x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
+        GLuint pa = x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs) + (v_h2 ? "_v2" : ""),
+                           rwkv_rk_add(dim, hs, v_h2));
         bind_fbo(out.fbo); use_program(pa);
         bind_tex(0, y); set_sampler(pa, "Y", 0);
         bind_tex(1, v); set_sampler(pa, "V", 1);
@@ -898,7 +949,8 @@ GLuint GPU::rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& o
 }
 
 GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
-                     GLuint decay, Target& out){
+                     GLuint decay, Target& out,
+                     bool r_h2, bool dc_h2, bool v_h2, bool a_h2){
         const int H = rwkv_heads_, hs = rwkv_hs_, ROWS = H * hs;
         const int cur = rwkv_cur_, nxt = cur ^ 1;
         Target& st_old = rwkv_state_[(size_t)layer * 2 + cur];
@@ -912,7 +964,9 @@ GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint k
         bind_tex(1, kk); set_sampler(ps, "KK", 1);
         draw_row(ps, ROWS);
         // update: one fragment per state element, kDrawCap-bounded strips.
-        GLuint pu = x_prog("rwkv_wkv_up_" + shape, ::rwkv_wkv_update(H, hs));
+        const string up_key = "rwkv_wkv_up_" + shape +
+                              (dc_h2 ? "_d2" : "") + (v_h2 ? "_v2" : "") + (a_h2 ? "_a2" : "");
+        GLuint pu = x_prog(up_key, ::rwkv_wkv_update(H, hs, dc_h2, v_h2, a_h2));
         bind_fbo(st_new.fbo); use_program(pu);
         bind_tex(0, st_old.tex); set_sampler(pu, "ST", 0);
         bind_tex(1, sa.tex); set_sampler(pu, "SA", 1);
@@ -943,7 +997,7 @@ GLuint GPU::rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint k
             draw_tri();
         }
         // out: dot the updated state with r.
-        GLuint po = x_prog("rwkv_wkv_out_" + shape, ::rwkv_wkv_out(H, hs));
+        GLuint po = x_prog("rwkv_wkv_out_" + shape + (r_h2 ? "_r2" : ""), ::rwkv_wkv_out(H, hs, r_h2));
         bind_fbo(out.fbo); use_program(po);
         bind_tex(0, st_new.tex); set_sampler(po, "ST", 0);
         bind_tex(1, r); set_sampler(po, "R", 1);
@@ -1009,9 +1063,11 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         auto sh = [&](int kind, int parity) -> Target& {
                 return rwkv_shift_[(size_t)l * 4 + (size_t)kind * 2 + (size_t)parity];
         };
+        bool is_res_h2 = (resid == rwkv_tmp(RT_RES_H2).tex || resid == rwkv_tmp(RT_RES2_H2).tex);
+        const bool gpu_h2 = (cpu_wkv_state == nullptr);
         Target& shA = sh(0, ppar);              // previous token's xn (the lerp's SH)
         Target& xnT = pp ? sh(0, par) : rwkv_tmp(RT_XN);
-        GLuint xn = ln_affine(resid, rwkv_const(l, RC_ATTNorm), xnT);
+        GLuint xn = ln_affine(resid, rwkv_const(l, RC_ATTNorm), xnT, is_res_h2);
         lap(RS_LN);
         plap.mark("rwkv_ln", l);
         const bool h2 = rwkv_h2_on() && (rwkv_dim_ & 1) == 0;
@@ -1042,7 +1098,15 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         plap.mark("rwkv_lerp", l);
         // O4-O6: the three projections.
         GLuint r, k, v;
-        if (h2_rkv) {
+        bool r_h2 = false, k_h2 = false, v_h2 = false;
+        if (h2_rkv && gpu_h2) {
+                r = rwkv_mv_h2(m.rwkv_r[l], xr, rwkv_tmp(RT_R_H2), false, 0, xy_r);
+                k = rwkv_mv_h2(m.rwkv_k[l], xk, rwkv_tmp(RT_K_H2), false, 0, xy_k);
+                v = rwkv_mv_h2(m.rwkv_v[l], xv,
+                               (l == 0) ? rwkv_tmp(RT_VFIRST_H2) : rwkv_tmp(RT_V_H2),
+                               false, 0, xy_v);
+                r_h2 = k_h2 = v_h2 = true;
+        } else if (h2_rkv) {
                 GLuint r2 = rwkv_mv_h2(m.rwkv_r[l], xr, rwkv_tmp(RT_U_H2), false, 0, xy_r);
                 GLuint k2 = rwkv_mv_h2(m.rwkv_k[l], xk, rwkv_tmp(RT_U2_H2), false, 0, xy_k);
                 GLuint v2 = rwkv_mv_h2(m.rwkv_v[l], xv, rwkv_tmp(RT_U3_H2), false, 0, xy_v);
@@ -1059,7 +1123,13 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         RwkvTmp vidx = RT_V;
         // O7: decay branch (tanh on the down projection, then exp/sigmoid).
         GLuint decay;
-        if (h2_w) {
+        bool dc_h2 = false;
+        if (h2_w && gpu_h2) {
+                GLuint t = rwkv_mv_h2(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW_H2), false, 2, xy_w);
+                decay = rwkv_mv_h2(m.rwkv_w2[l], t, rwkv_tmp(RT_DECAY_H2), true, 6, 0.5f,
+                                   rwkv_const(l, RC_W0));
+                dc_h2 = true;
+        } else if (h2_w) {
                 GLuint t = rwkv_mv_h2(m.rwkv_w1[l], xw, rwkv_tmp(RT_TW_H2), false, 2, xy_w);
                 GLuint u = rwkv_mv_h2(m.rwkv_w2[l], t, rwkv_tmp(RT_U_H2), true, 0);
                 decay = rwkv_decay_h2(u, rwkv_const(l, RC_W0), rwkv_tmp(RT_DECAY));
@@ -1071,23 +1141,46 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         }
         // O8: value residual (layer 0 records v_first).
         if (l == 0) {
-            rwkv_copy(v, rwkv_vfirst_);
-            rwkv_have_vfirst_ = true;
+            if (v_h2) {
+                rwkv_vfirst_h2_ = true;
+                rwkv_have_vfirst_ = true;
+            } else {
+                rwkv_copy(v, rwkv_vfirst_);
+                rwkv_vfirst_h2_ = false;
+                rwkv_have_vfirst_ = true;
+            }
         } else if (have_v) {
-            if (h2_v) {
+            if (h2_v && v_h2 && rwkv_vfirst_h2_) {
                 GLuint t = rwkv_mv_h2(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV_H2), false, 0, xy_v);
                 GLuint u = rwkv_mv_h2(m.rwkv_v2[l], t, rwkv_tmp(RT_U_H2), true, 0);
-                v = rwkv_vres_h2(v, rwkv_vfirst_.tex, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
+                v = rwkv_vres_h2(v, rwkv_tmp(RT_VFIRST_H2).tex, u, rwkv_const(l, RC_V0),
+                                 rwkv_tmp(RT_V2_H2), true);
+            } else if (h2_v) {
+                if (v_h2) { v = rwkv_h2_to_h1(v, rwkv_tmp(RT_V)); v_h2 = false; }
+                GLuint vf = rwkv_vfirst_h2_ ? rwkv_h2_to_h1(rwkv_tmp(RT_VFIRST_H2).tex, rwkv_vfirst_)
+                                            : rwkv_vfirst_.tex;
+                GLuint t = rwkv_mv_h2(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV_H2), false, 0, xy_v);
+                GLuint u = rwkv_mv_h2(m.rwkv_v2[l], t, rwkv_tmp(RT_U_H2), true, 0);
+                v = rwkv_vres_h2(v, vf, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2), false);
             } else {
+                if (v_h2) { v = rwkv_h2_to_h1(v, rwkv_tmp(RT_V)); v_h2 = false; }
+                GLuint vf = rwkv_vfirst_h2_ ? rwkv_h2_to_h1(rwkv_tmp(RT_VFIRST_H2).tex, rwkv_vfirst_)
+                                            : rwkv_vfirst_.tex;
                 GLuint t = rwkv_mv(m.rwkv_v1[l], xv, rwkv_tmp(RT_TV));
                 GLuint u = rwkv_mv(m.rwkv_v2[l], t, rwkv_tmp(RT_U));
-                v = rwkv_vres(v, rwkv_vfirst_.tex, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
+                v = rwkv_vres(v, vf, u, rwkv_const(l, RC_V0), rwkv_tmp(RT_V2));
             }
             vidx = RT_V2;
         }
         // O9: ICLR gate a = sigmoid(a2(a1(xa)) + a0).
         GLuint a;
-        if (h2_a) {
+        bool a_h2 = false;
+        if (h2_a && gpu_h2) {
+            GLuint t = rwkv_mv_h2(m.rwkv_a1[l], xa, rwkv_tmp(RT_TA_H2), false, 0, xy_a);
+            a = rwkv_mv_h2(m.rwkv_a2[l], t, rwkv_tmp(RT_A_H2), true, 7, 0.5f,
+                           rwkv_const(l, RC_A0));
+            a_h2 = true;
+        } else if (h2_a) {
             GLuint t = rwkv_mv_h2(m.rwkv_a1[l], xa, rwkv_tmp(RT_TA_H2), false, 0, xy_a);
             GLuint u = rwkv_mv_h2(m.rwkv_a2[l], t, rwkv_tmp(RT_U_H2), true, 0);
             a = rwkv_sigmoid_h2(u, rwkv_const(l, RC_A0), rwkv_tmp(RT_A), 1);
@@ -1113,8 +1206,8 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         lap(RS_LOWRANK);
         plap.mark("rwkv_lowrank", l);
         // O11/O12: kk = l2norm(k*k_k) (*16 store), k' = k + (a-1)*k*k_a.
-        GLuint kk = rwkv_l2(k, sc, rwkv_tmp(RT_KK));
-        GLuint kd = rwkv_keydelta(k, a, sc, rwkv_tmp(RT_KD));
+        GLuint kk = rwkv_l2(k, sc, rwkv_tmp(RT_KK), k_h2);
+        GLuint kd = rwkv_keydelta(k, a, sc, rwkv_tmp(RT_KD), k_h2, a_h2);
         // O13/O14: the recurrence.
         GLuint y;
         if (cpu_wkv_state) {
@@ -1166,7 +1259,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
             y = rwkv_tmp(RT_Y).tex;
         } else {
-            y = rwkv_wkv(l, r, kd, v, a, kk, decay, rwkv_tmp(RT_Y));
+            y = rwkv_wkv(l, r, kd, v, a, kk, decay, rwkv_tmp(RT_Y), r_h2, dc_h2, v_h2, a_h2);
         }
         lap(RS_WKV);
         plap.mark("rwkv_wkv", l);
@@ -1175,23 +1268,30 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         lap(RS_GN);
         plap.mark("rwkv_gn", l);
         // O16+O17: r_k bonus (uses the delta key) fused with optional gate g.
-        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y), have_gate ? g : 0, g_h2);
+        y = rwkv_rk(kd, r, sc, v, y, rwkv_tmp(RT_Y), have_gate ? g : 0, g_h2, r_h2, v_h2);
         lap(RS_RK);
         lap(RS_GATE);
         plap.mark("rwkv_rk_gate", l);
-        // O18/O19: W_o + residual (F32).  Layer 0 reads rwkv_x0_ directly into
-        // RT_RES so layer 0 and layers 1..L-1 share the same add kernels.
+        // O18/O19: W_o + residual (F32).  With H=2, fuse the residual add into
+        // rwkv_mv_h2 (act=5 for H=1 input resid, act=8 for H=2 resid).
         {
-            Target& wo_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
             if (h2 && rwkv_h2_ok(m.wo[l])) {
-                GLuint wo_t = rwkv_mv_h2(m.wo[l], y, rwkv_tmp(RT_U_H2), false, 0);
-                resid = rwkv_res_add_h2(resid, wo_t, wo_out);
-            } else if (needs_finish()) {
-                GLuint wo_t = rwkv_mv(m.wo[l], y, rwkv_tmp(RT_U));
-                resid = rwkv_res_add(resid, wo_t, wo_out);
+                Target& wo_out = (resid == rwkv_tmp(RT_RES_H2).tex) ? rwkv_tmp(RT_RES2_H2) : rwkv_tmp(RT_RES_H2);
+                resid = rwkv_mv_h2(m.wo[l], y, wo_out, false, is_res_h2 ? 8 : 5, 0.5f, resid);
+                is_res_h2 = true;
             } else {
-                matvec_add(m.wo[l], y, resid, wo_out, act_fmt_);
-                resid = wo_out.tex;
+                if (is_res_h2) {
+                    resid = rwkv_h2_to_h1(resid, rwkv_tmp(RT_RES));
+                    is_res_h2 = false;
+                }
+                Target& wo_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
+                if (needs_finish()) {
+                    GLuint wo_t = rwkv_mv(m.wo[l], y, rwkv_tmp(RT_U));
+                    resid = rwkv_res_add(resid, wo_t, wo_out);
+                } else {
+                    matvec_add(m.wo[l], y, resid, wo_out, act_fmt_);
+                    resid = wo_out.tex;
+                }
             }
         }
         lap(RS_MV);
@@ -1199,7 +1299,7 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         // O20-O22: ffn norm, its token shift and the channel-mix lerp.
         Target& shF = sh(1, ppar);              // previous token's xn2 (the lerp's SH)
         Target& xn2T = pp ? sh(1, par) : rwkv_tmp(RT_XN2);
-        GLuint xn2 = ln_affine(resid, rwkv_const(l, RC_ATTNorm2), xn2T);
+        GLuint xn2 = ln_affine(resid, rwkv_const(l, RC_ATTNorm2), xn2T, is_res_h2);
         GLuint xk2 = rwkv_lerp(xn2, shF.tex, rwkv_const(l, RC_CMLERP), 0, 1, rwkv_tmp(RT_XR));
         if (!pp) rwkv_copy(xn2, shF);
         cm_lap(CMP_PRE);
@@ -1293,9 +1393,9 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
         // The cm_lap calls below are the RWKV_PROFILE sub-laps (the file's lap
         // helper); with the switch off they are one boolean test each.
         if (m.ffn_chunked) {
-            Target& mid = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
-            Target& fin = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES) : rwkv_tmp(RT_RES2);
             if (use_cm_h2) {
+                Target& mid_h2 = (resid == rwkv_tmp(RT_RES_H2).tex) ? rwkv_tmp(RT_RES2_H2) : rwkv_tmp(RT_RES_H2);
+                Target& fin_h2 = (resid == rwkv_tmp(RT_RES_H2).tex) ? rwkv_tmp(RT_RES_H2) : rwkv_tmp(RT_RES2_H2);
                 GLuint ha = rwkv_mv_h2(m.w1a[l], xk2, rwkv_tmp(RT_CMH_H2), false,
                                        de ? 4 : 1, 0.5f, mod_a);
                 cm_lap(CMP_KEY_A);
@@ -1304,17 +1404,20 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
                                        de ? 4 : 1, 0.5f, mod_b);
                 cm_lap(CMP_KEY_B);
                 plap.mark("rwkv_cm_key_b", l);
-                GLuint ca = rwkv_mv_h2(m.w2a[l], ha, rwkv_tmp(RT_U_H2), true, 0);
+                GLuint ca = rwkv_mv_h2(m.w2a[l], ha, mid_h2, true, is_res_h2 ? 8 : 5, 0.5f, resid);
                 cm_lap(CMP_VAL_A);
                 plap.mark("rwkv_cm_val_a", l);
-                GLuint cb = rwkv_mv_h2(m.w2b[l], hb, rwkv_tmp(RT_U2_H2), true, 0);
+                GLuint cm_fin = rwkv_mv_h2(m.w2b[l], hb, fin_h2, true, 8, 0.5f, ca);
                 cm_lap(CMP_VAL_B);
-                plap.mark("rwkv_cm_val_b", l);
-                GLuint cm_fin = rwkv_res_add2_h2(resid, ca, cb, mid);
-                cm_lap(CMP_ADD_B);
-                plap.mark("rwkv_cm_add", l, false);
+                plap.mark("rwkv_cm_val_b", l, false);
                 return finish(cm_fin);
             }
+            if (is_res_h2) {
+                resid = rwkv_h2_to_h1(resid, rwkv_tmp(RT_RES));
+                is_res_h2 = false;
+            }
+            Target& mid = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
+            Target& fin = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES) : rwkv_tmp(RT_RES2);
             GLuint ha = rwkv_mv(m.w1a[l], xk2, rwkv_tmp(RT_CMH));
             cm_lap(CMP_KEY_A);
             plap.mark("rwkv_cm_key_a", l);
@@ -1357,20 +1460,22 @@ GLuint GPU::rwkv_block(int l, const Model& m, GLuint resid, float* cpu_wkv_state
             plap.mark("rwkv_cm_val_b", l, false);
             return finish(fin.tex);
         }
-        Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
         if (use_cm_h2) {
+            Target& cm_out = (resid == rwkv_tmp(RT_RES_H2).tex) ? rwkv_tmp(RT_RES2_H2) : rwkv_tmp(RT_RES_H2);
             GLuint h = rwkv_mv_h2(m.w1[l], xk2, rwkv_tmp(RT_CMH_H2), false,
                                   de ? 4 : 1, 0.5f, mod_a);
             cm_lap(CMP_KEY);
             plap.mark("rwkv_cm_key", l);
-            GLuint cm_t = rwkv_mv_h2(m.w2[l], h, rwkv_tmp(RT_U_H2), true, 0);
+            GLuint cm_fin = rwkv_mv_h2(m.w2[l], h, cm_out, true, is_res_h2 ? 8 : 5, 0.5f, resid);
             cm_lap(CMP_VAL);
-            plap.mark("rwkv_cm_val", l);
-            GLuint cm_fin = rwkv_res_add_h2(resid, cm_t, cm_out);
-            cm_lap(CMP_ADD);
-            plap.mark("rwkv_cm_add", l, false);
+            plap.mark("rwkv_cm_val", l, false);
             return finish(cm_fin);
         }
+        if (is_res_h2) {
+            resid = rwkv_h2_to_h1(resid, rwkv_tmp(RT_RES));
+            is_res_h2 = false;
+        }
+        Target& cm_out = (resid == rwkv_tmp(RT_RES).tex) ? rwkv_tmp(RT_RES2) : rwkv_tmp(RT_RES);
         GLuint h = rwkv_mv(m.w1[l], xk2, rwkv_tmp(RT_CMH));
         cm_lap(CMP_KEY);
         plap.mark("rwkv_cm_key", l);
@@ -1446,12 +1551,20 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 if (mat.rows <= 0) return;
                 if (need_decode) {
                         if (allow_h2 && h2 && rwkv_h2_ok(mat)) {
-                                const bool wr = wf(mat.type).wrow && mat.has_row_scale();
-                                const string key = "rwkv_q8_h2_" + to_string(mat.rows) + "_" +
-                                                   to_string(mat.cols) + (wr ? "_r" : "") +
-                                                   (x_h2 ? "_x2" : "") +
-                                                   (act ? ("_a" + to_string(act)) : "");
-                                x_prog(key, ::rwkv_q8_h2(mat.rows, mat.cols, wr, x_h2, act));
+                                if (mat.type == WeightType::INT4) {
+                                        const string key = "rwkv_q4_h2_" + to_string(mat.rows) + "_" +
+                                                           to_string(mat.cols) + (mat.fmt4 ? "_f4" : "") +
+                                                           (x_h2 ? "_x2" : "") +
+                                                           (act ? ("_a" + to_string(act)) : "");
+                                        x_prog(key, ::rwkv_q4_h2(mat.rows, mat.cols, mat.fmt4, x_h2, act));
+                                } else {
+                                        const bool wr = wf(mat.type).wrow && mat.has_row_scale();
+                                        const string key = "rwkv_q8_h2_" + to_string(mat.rows) + "_" +
+                                                           to_string(mat.cols) + (wr ? "_r" : "") +
+                                                           (x_h2 ? "_x2" : "") +
+                                                           (act ? ("_a" + to_string(act)) : "");
+                                        x_prog(key, ::rwkv_q8_h2(mat.rows, mat.cols, wr, x_h2, act));
+                                }
                         } else {
                                 precompile_matvec_to(mat, false);
                         }
@@ -1468,10 +1581,15 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 }
         };
         if (need_decode) {
+                const bool gpu_h2 = !wkv_cpu;
                 const string rf = x_format_name(res_fmt_);
                 const string af = x_format_name(act_fmt_);
                 x_prog("lns_" + to_string(dim) + "_" + rf, rwkv_ln_stats(dim, res_fmt_));
                 x_prog("lnn_" + to_string(dim) + "_" + rf, rwkv_ln_norm(dim, res_fmt_));
+                if (any_h2_res || any_h2_res2) {
+                        x_prog("lns_" + to_string(dim) + "_" + rf + "_h2", rwkv_ln_stats(dim, res_fmt_, true));
+                        x_prog("lnn_" + to_string(dim) + "_" + rf + "_h2", rwkv_ln_norm(dim, res_fmt_, true));
+                }
                 if (any_lerp6) {
                         x_prog("rwkv_lerp6_" + to_string(dim), ::rwkv_lerp6(dim));
                 }
@@ -1483,38 +1601,51 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 x_prog("rwkv_lerp_" + to_string(dim) + "_0_1", ::rwkv_lerp(dim, 0, 1));
                 x_prog("rwkv_copy_" + to_string(dim) + "_" + af, copy_act(dim, act_fmt_));
                 (void)pp;
-                if (any_h2_w) x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
+                if (any_h2_w && !gpu_h2) x_prog("rwkv_decay_h2_" + to_string(dim), ::rwkv_decay_h2(dim));
                 if (any_h1_w) x_prog("rwkv_decay_" + to_string(dim), ::rwkv_decay(dim));
-                if (any_h2_v) x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim));
+                if (any_h2_v) {
+                        if (gpu_h2 && any_h2_to_h1)
+                                x_prog("rwkv_vres_h2_" + to_string(dim) + "_v2", ::rwkv_vres_h2(dim, true));
+                        else
+                                x_prog("rwkv_vres_h2_" + to_string(dim), ::rwkv_vres_h2(dim, false));
+                }
                 if (any_h1_v) x_prog("rwkv_vres_" + to_string(dim), ::rwkv_vres(dim));
-                if (any_h2_a) x_prog("rwkv_sig_h2_" + to_string(dim) + "_b_1", ::rwkv_sigmoid_h2(dim, true, 1));
+                if (any_h2_a && !gpu_h2) x_prog("rwkv_sig_h2_" + to_string(dim) + "_b_1", ::rwkv_sigmoid_h2(dim, true, 1));
                 if (any_h1_a) x_prog("rwkv_sig_" + to_string(dim) + "_b_1", ::rwkv_sigmoid(dim, true, 1));
-                x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_stats(dim, hs));
-                x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs), rwkv_l2_norm(dim, hs));
-                x_prog("rwkv_kd_" + to_string(dim), ::rwkv_keydelta(dim));
+                const bool k_h2_pre = gpu_h2 && any_h2_to_h1;
+                const bool a_h2_pre = gpu_h2 && any_h2_a;
+                const bool d_h2_pre = gpu_h2 && any_h2_w;
+                x_prog("rwkv_l2s_" + to_string(dim) + "_" + to_string(hs) + (k_h2_pre ? "_h2" : ""),
+                       rwkv_l2_stats(dim, hs, k_h2_pre));
+                x_prog("rwkv_l2n_" + to_string(dim) + "_" + to_string(hs) + (k_h2_pre ? "_h2" : ""),
+                       rwkv_l2_norm(dim, hs, k_h2_pre));
+                x_prog("rwkv_kd_" + to_string(dim) + (k_h2_pre ? "_k2" : "") + (a_h2_pre ? "_a2" : ""),
+                       ::rwkv_keydelta(dim, k_h2_pre, a_h2_pre));
                 if (!wkv_cpu && H > 0 && hs > 0) {
                         const string shape = to_string(H) + "_" + to_string(hs);
                         x_prog("rwkv_wkv_sa_" + shape, ::rwkv_wkv_sa(H, hs));
-                        x_prog("rwkv_wkv_up_" + shape, ::rwkv_wkv_update(H, hs));
-                        x_prog("rwkv_wkv_out_" + shape, ::rwkv_wkv_out(H, hs));
+                        x_prog("rwkv_wkv_up_" + shape +
+                               (d_h2_pre ? "_d2" : "") + (k_h2_pre ? "_v2" : "") + (a_h2_pre ? "_a2" : ""),
+                               ::rwkv_wkv_update(H, hs, d_h2_pre, k_h2_pre, a_h2_pre));
+                        x_prog("rwkv_wkv_out_" + shape + (k_h2_pre ? "_r2" : ""),
+                               ::rwkv_wkv_out(H, hs, k_h2_pre));
                 }
                 x_prog("rwkv_gns_" + to_string(dim) + "_" + to_string(hs), rwkv_gn_stats(dim, hs));
                 x_prog("rwkv_gnn_" + to_string(dim) + "_" + to_string(hs), rwkv_gn_norm(dim, hs));
-                x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_reduce(dim, hs));
+                x_prog("rwkv_rkr_" + to_string(dim) + "_" + to_string(hs) + (k_h2_pre ? "_r2" : ""),
+                       rwkv_rk_reduce(dim, hs, k_h2_pre));
                 if (m.rwkv.gate) {
                         if (any_h2_g)
-                                x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate_h2(dim, hs));
+                                x_prog("rwkv_rkag_h2_" + to_string(dim) + "_" + to_string(hs) + (k_h2_pre ? "_v2" : ""),
+                                       rwkv_rk_add_gate_h2(dim, hs, k_h2_pre));
                         if (any_h1_g)
                                 x_prog("rwkv_rkag_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add_gate(dim, hs));
                 } else {
-                        x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs), rwkv_rk_add(dim, hs));
+                        x_prog("rwkv_rka_" + to_string(dim) + "_" + to_string(hs) + (k_h2_pre ? "_v2" : ""),
+                               rwkv_rk_add(dim, hs, k_h2_pre));
                 }
-                if (any_h2_to_h1)
+                if (any_h2_to_h1 && !gpu_h2)
                         x_prog("rwkv_h2_to_h1_" + to_string(dim), ::rwkv_h2_to_h1(dim));
-                if (any_h2_res)
-                        x_prog("rwkv_res_add_h2_" + to_string(dim), ::rwkv_res_add_h2(dim));
-                if (any_h2_res2)
-                        x_prog("rwkv_res_add2_h2_" + to_string(dim), ::rwkv_res_add2_h2(dim));
                 if (any_h1_res && needs_finish())
                         x_prog("rwkv_res_add_" + to_string(dim), ::rwkv_res_add(dim));
                 if (any_h1_w && m.rwkv.r_w > 0)
@@ -1546,7 +1677,9 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                         }
                 }
         }
+        bool pre_res_h2 = false;
         for (int l = 0; l < m.layers; ++l) {
+                const bool gpu_h2 = !wkv_cpu;
                 const bool h2_w = h2 && rwkv_h2_ok(m.rwkv_w1[l]) && rwkv_h2_ok(m.rwkv_w2[l]);
                 const bool have_v = (l > 0) && l < (int)m.rwkv_v1.size() && m.rwkv_v1[l].rows > 0;
                 const bool h2_v = have_v && h2 && rwkv_h2_ok(m.rwkv_v1[l]) && rwkv_h2_ok(m.rwkv_v2[l]);
@@ -1557,35 +1690,48 @@ void GPU::precompile_rwkv(const Model& m, bool need_decode, bool need_batch, boo
                 pre_h2(m.rwkv_k[l], false, 0);
                 pre_h2(m.rwkv_v[l], false, 0);
                 pre_h2(m.rwkv_w1[l], false, h2_w ? 2 : 0);
-                pre_h2(m.rwkv_w2[l], h2_w, 0);
+                pre_h2(m.rwkv_w2[l], h2_w, (h2_w && gpu_h2) ? 6 : 0);
                 if (l < (int)m.rwkv_v1.size()) pre_h2(m.rwkv_v1[l], false, 0);
                 if (l < (int)m.rwkv_v2.size()) pre_h2(m.rwkv_v2[l], h2_v, 0);
                 pre_h2(m.rwkv_a1[l], false, 0);
-                pre_h2(m.rwkv_a2[l], h2_a, 0);
+                pre_h2(m.rwkv_a2[l], h2_a, (h2_a && gpu_h2) ? 7 : 0);
                 if (l < (int)m.rwkv_g1.size()) pre_h2(m.rwkv_g1[l], false, h2_g ? 3 : 0);
                 if (l < (int)m.rwkv_g2.size()) pre_h2(m.rwkv_g2[l], h2_g, 0);
-                pre_h2(m.wo[l], false, 0);
-                if (need_decode && !(h2 && rwkv_h2_ok(m.wo[l])) && !needs_finish())
-                        precompile_matvec_add(m.wo[l], act_fmt_, false);
+                const bool h2_wo = h2 && rwkv_h2_ok(m.wo[l]);
+                pre_h2(m.wo[l], false, h2_wo ? (pre_res_h2 ? 8 : 5) : 0);
+                if (h2_wo) pre_res_h2 = true;
+                else {
+                        pre_res_h2 = false;
+                        if (need_decode && !needs_finish())
+                                precompile_matvec_add(m.wo[l], act_fmt_, false);
+                }
                 if (m.ffn_chunked) {
                         const bool h2_cm = cm_h2 && rwkv_h2_ok(m.w1a[l]) && rwkv_h2_ok(m.w1b[l]) &&
                                            rwkv_h2_ok(m.w2a[l]) && rwkv_h2_ok(m.w2b[l]);
                         const int cm_act = h2_cm ? (de_active ? 4 : 1) : 0;
                         pre_h2(m.w1a[l], false, cm_act, h2_cm);
                         pre_h2(m.w1b[l], false, cm_act, h2_cm);
-                        pre_h2(m.w2a[l], h2_cm, 0, h2_cm);
-                        pre_h2(m.w2b[l], h2_cm, 0, h2_cm);
-                        if (need_decode && !h2_cm && !needs_finish()) {
-                                precompile_matvec_add(m.w2a[l], act_fmt_, false);
-                                precompile_matvec_add(m.w2b[l], act_fmt_, false);
+                        pre_h2(m.w2a[l], h2_cm, h2_cm ? (pre_res_h2 ? 8 : 5) : 0, h2_cm);
+                        pre_h2(m.w2b[l], h2_cm, h2_cm ? 8 : 0, h2_cm);
+                        if (h2_cm) pre_res_h2 = true;
+                        else {
+                                pre_res_h2 = false;
+                                if (need_decode && !needs_finish()) {
+                                        precompile_matvec_add(m.w2a[l], act_fmt_, false);
+                                        precompile_matvec_add(m.w2b[l], act_fmt_, false);
+                                }
                         }
                 } else {
                         const bool h2_cm = cm_h2 && rwkv_h2_ok(m.w1[l]) && rwkv_h2_ok(m.w2[l]);
                         const int cm_act = h2_cm ? (de_active ? 4 : 1) : 0;
                         pre_h2(m.w1[l], false, cm_act, h2_cm);
-                        pre_h2(m.w2[l], h2_cm, 0, h2_cm);
-                        if (need_decode && !h2_cm && !needs_finish())
-                                precompile_matvec_add(m.w2[l], act_fmt_, false);
+                        pre_h2(m.w2[l], h2_cm, h2_cm ? (pre_res_h2 ? 8 : 5) : 0, h2_cm);
+                        if (h2_cm) pre_res_h2 = true;
+                        else {
+                                pre_res_h2 = false;
+                                if (need_decode && !needs_finish())
+                                        precompile_matvec_add(m.w2[l], act_fmt_, false);
+                        }
                 }
         }
         if (need_decode && de_active && rwkv_de_gpu_) {

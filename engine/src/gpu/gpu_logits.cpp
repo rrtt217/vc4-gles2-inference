@@ -117,12 +117,14 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 r3 = r3 || t3;
                 tw = std::max(tw, t3 ? (n + 2) / 3 : (n + 1) / 2);
             }
-            bool all_q8 = true;
+            bool all_h2 = true;
             for (const Mat& t : tiles) {
-                if (t.type != WeightType::INT8) { all_q8 = false; break; }
+                if (t.type == WeightType::INT8) continue;
+                if (t.type == WeightType::INT4 && (t.cols & 31) == 0 && t.q4_param_tex != 0) continue;
+                all_h2 = false; break;
             }
             const bool h2 = !r3 && !env_zero("RWKV_H2") &&
-                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_q8;
+                            rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_h2;
             logits_h2_ = h2;
             if (h2) {
                 int tw2 = 0;
@@ -135,6 +137,19 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 logits_packed_ = true;
                 for (int i = 0; i < rows; ++i) {
                     const Mat& m = tiles[i];
+                    if (m.type == WeightType::INT4) {
+                        GLuint p = x_rwkv_q4_pair_h2(m.rows, m.cols, m.fmt4);
+                        bind_fbo(logits_target_.fbo);
+                        use_program(p);
+                        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                        bind_tex(1, x); set_sampler(p, "X", 1);
+                        bind_tex(2, m.q4_param_tex); set_sampler(p, "P", 2);
+                        uniform1f(uloc(p, "ps"), m.q4_param_scale);
+                        setup_attrib(p);
+                        viewport(0, i * 2, (m.rows + 3) / 4, 2);
+                        draw_tri();
+                        continue;
+                    }
                     const bool wr = m.has_row_scale();
                     GLuint p = x_rwkv_q8_pair_h2(m.rows, m.cols, wr);
                     bind_fbo(logits_target_.fbo);

@@ -744,6 +744,7 @@ private:
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
     GLuint x_i4_pair_logits(int rows, int cols, bool fmt4 = false);
     GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
+    GLuint x_rwkv_q4_pair_h2(int rows, int cols, bool fmt4);
     GLuint x_rwkv_q8_batch_h2(int rows, int cols, bool wrow = false);
     // LOGITS_R3: the same head with a third row a fragment, carried in
     // gl_FragDepth (docs/engine-internals.md, "The third lane").  It returns 0
@@ -1149,6 +1150,8 @@ private:  // matvec input (qkv/wo/gate/logits)
         RT_R, RT_K, RT_KD, RT_V, RT_V2, RT_TW, RT_TW2, RT_TA, RT_TV, RT_TG, RT_TG2, RT_U,
         RT_DECAY, RT_A, RT_G, RT_KK, RT_Y, RT_Y2, RT_CMH, RT_CMH2, RT_CMH3, RT_CMH4,
         RT_U_H2, RT_U2_H2, RT_U3_H2, RT_G_H2, RT_TW_H2, RT_TA_H2, RT_TV_H2, RT_TG_H2,
+        RT_R_H2, RT_K_H2, RT_V_H2, RT_V2_H2, RT_VFIRST_H2, RT_DECAY_H2, RT_A_H2,
+        RT_RES_H2, RT_RES2_H2,
         RT_CMH_H2, RT_CMH3_H2,
         RT_LNSTAT, RT_GNSTAT, RT_L2STAT, RT_RK, RT_SA,
         RT_DEMOD, RT_DEMOD2,          // the DeepEmbed modulation, H=1 per cm chunk
@@ -1170,6 +1173,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     int rwkv_cur_ = 0;                 // state/scale ping-pong parity, flips per token
     int rwkv_dim_ = 0, rwkv_layers_ = 0, rwkv_heads_ = 0, rwkv_hs_ = 0;
     bool rwkv_have_vfirst_ = false;
+    bool rwkv_vfirst_h2_ = false;
     float rwkv_eps_ = 1e-5f;
     bool rwkv_de_gpu_ = false;
     int rwkv_de_rank_ = 0;
@@ -1189,22 +1193,22 @@ private:  // matvec input (qkv/wo/gate/logits)
     GLuint rwkv_mv_h2(const Mat& m, GLuint x, Target& out, bool x_h2, int act, float xy = 0.5f, GLuint mod = 0);
     GLuint rwkv_h2_to_h1(GLuint src, Target& out);
     GLuint rwkv_lerp6(GLuint xn, GLuint sh, GLuint lp, Target& out);
-    GLuint ln_affine(GLuint x, GLuint wb, Target& out);
+    GLuint ln_affine(GLuint x, GLuint wb, Target& out, bool x_h2 = false);
     GLuint rwkv_res_add(GLuint resid, GLuint delta, Target& out);
     GLuint rwkv_res_add_h2(GLuint resid, GLuint delta_h2, Target& out);
     GLuint rwkv_res_add2_h2(GLuint resid, GLuint a_h2, GLuint b_h2, Target& out);
     GLuint rwkv_upload_x0(const std::vector<float>& x0);
     GLuint rwkv_gn(GLuint y, GLuint wb, Target& out);
     GLuint rwkv_lerp(GLuint xn, GLuint sh, GLuint lp, int which, int nrows, Target& out);
-    GLuint rwkv_l2(GLuint k, GLuint sc, Target& out);
-    GLuint rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out);
+    GLuint rwkv_l2(GLuint k, GLuint sc, Target& out, bool k_h2 = false);
+    GLuint rwkv_keydelta(GLuint k, GLuint a, GLuint sc, Target& out, bool k_h2 = false, bool a_h2 = false);
     GLuint rwkv_tanh(GLuint x, Target& out);
     GLuint rwkv_sigmoid(GLuint x, GLuint bias, Target& out, int oscale);
     GLuint rwkv_sigmoid_h2(GLuint x_h2, GLuint bias, Target& out, int oscale);
     GLuint rwkv_decay(GLuint u, GLuint w0, Target& out);
     GLuint rwkv_decay_h2(GLuint u_h2, GLuint w0, Target& out);
     GLuint rwkv_vres(GLuint v, GLuint vf, GLuint u, GLuint v0, Target& out);
-    GLuint rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out);
+    GLuint rwkv_vres_h2(GLuint v, GLuint vf, GLuint u_h2, GLuint v0, Target& out, bool v_h2 = false);
     GLuint act_sqrelu(GLuint x, Target& out);
     // The v5 row passes.  `wb` is one texture holding the LayerNorm weight at
     // row 0 and its bias at row 1 (dim-wide each, q16 pairs), which is the same
@@ -1253,9 +1257,11 @@ private:  // matvec input (qkv/wo/gate/logits)
     // the channel-mix hidden, which is the FFN width (or one chunk of it), not
     // the model's dim.
     GLuint rwkv_mul_w(GLuint a, GLuint b, Target& out, int width, int adiv = 0);
-    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out, GLuint gate = 0, bool gate_h2 = false);
+    GLuint rwkv_rk(GLuint k, GLuint r, GLuint sc, GLuint v, GLuint y, Target& out,
+                   GLuint gate = 0, bool gate_h2 = false, bool r_h2 = false, bool v_h2 = false);
     GLuint rwkv_wkv(int layer, GLuint r, GLuint k, GLuint v, GLuint a, GLuint kk,
-                    GLuint decay, Target& out);
+                    GLuint decay, Target& out,
+                    bool r_h2 = false, bool dc_h2 = false, bool v_h2 = false, bool a_h2 = false);
     void rwkv_copy(GLuint src, Target& dst);
     void draw_row(GLuint prog, int w, int h = 1);
 
