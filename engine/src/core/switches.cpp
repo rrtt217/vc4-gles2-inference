@@ -330,6 +330,8 @@ static const SwitchDef kSwitches[] = {
      "force a smaller attention segment than the driver needs, to A/B the split on a machine that does not need it"},
     {"TOKENIZER", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Load,
      "override the container's tokenizer blob; nothing warns, leave it unset"},
+    {"CHAT_TEMPLATE", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Load,
+     "override the container's embedded chat template with a Jinja file"},
     {"MODEL_BORROW", "", SwKind::Str, "", SwStatus::Permanent, SwAxis::Load,
      "MODEL_BORROW=0 copies the CPU weights instead of borrowing the mapping"},
     {"KEEP_CPU_WEIGHTS", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Load,

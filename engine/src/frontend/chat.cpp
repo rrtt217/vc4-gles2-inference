@@ -402,6 +402,8 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     string pending;   // holds an incomplete UTF-8 sequence between tokens
     int prev = tokens.empty() ? 1 : tokens.back();
     vector<int> recent;
+    const bool rwkv_nl_stop = app.model.is_rwkv() && !getenv("IGNORE_EOS") && app.eos_str == "\n\n";
+    bool stopped_by_eos = false;
     for (int i = 0; i < app.opt.gen && pos < app.model.seq; ++i) {
         if (g_stop) { tt.cut = "decode"; app.gpu.sync(); abort_recurrent(); return; }
         int next;
@@ -421,6 +423,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         // mask()'s end state so the next step's mask is exact.
         if (constrained) constrain_.matcher()->accept(next);
         if (!getenv("IGNORE_EOS") && is_stop_token(next)) {
+            stopped_by_eos = true;
             if (!app.model.is_rwkv()) {
                 session.step(next, pos++, false);
                 tokens.push_back(next);
@@ -436,8 +439,25 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
         pending += app.tokenizer.decode({next}, prev);
         string chunk = utf8_take(pending);
         if (!chunk.empty()) {
-            cout << chunk; cout.flush();
-            reply += chunk;
+            if (rwkv_nl_stop) {
+                const size_t prev_len = reply.size();
+                reply += chunk;
+                const size_t scan_from = prev_len > 0 ? prev_len - 1 : 0;
+                const size_t cut = reply.find("\n\n", scan_from);
+                if (cut != string::npos) {
+                    if (cut > prev_len) {
+                        cout << reply.substr(prev_len, cut - prev_len);
+                        cout.flush();
+                    }
+                    reply.resize(cut);
+                    stopped_by_eos = true;
+                    break;
+                }
+                cout << chunk; cout.flush();
+            } else {
+                cout << chunk; cout.flush();
+                reply += chunk;
+            }
         }
         tokens.push_back(next);
         recent.push_back(next);
@@ -461,7 +481,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     // The loop also stops at the KV limit, which otherwise looks like a
     // model that simply had nothing more to say.
     if (pos >= app.model.seq) tt.cut = "context";
-    if (!quiet && !g_stop && generated >= app.opt.gen && !is_stop_token(prev) && generated)
+    if (!quiet && !g_stop && generated >= app.opt.gen && !stopped_by_eos && !is_stop_token(prev) && generated)
         fprintf(stderr, "[stopped at the --gen limit: %d tokens.  This model did "
                         "not emit its end token (eos %d, stop %d); raise --gen]\n",
                 generated, app.model.id_eos, app.model.id_stop);
@@ -658,6 +678,16 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                     if (ends && !lg2.empty()) logits = std::move(lg2);
                 }
                 i += n - 1;
+            } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
+                // RWKV-7 chunked prefill (matches run_turn).
+                size_t n = (size_t)session.prefill_batch_size();
+                n = std::min(n, tokens.size() - i);
+                n = std::min(n, (size_t)(app.model.seq - (int)i));
+                const bool ends = (i + n == tokens.size());
+                vector<int> span(tokens.begin() + i, tokens.begin() + i + (long)n);
+                vector<float> lg2 = session.prefill_batch(span, ends);
+                if (ends && !lg2.empty()) logits = std::move(lg2);
+                i += n - 1;
             } else {
                 logits = session.step(tokens[i], (int)i, last);
             }
@@ -672,6 +702,8 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
         int prev = tokens.empty() ? 1 : tokens.back();
         int pos = (int)tokens.size();
         vector<int> recent;
+        const bool rwkv_nl_stop = app.model.is_rwkv() && !getenv("IGNORE_EOS") && app.eos_str == "\n\n";
+        bool stopped_by_eos = false;
         for (int i = 0; i < app.opt.gen && pos < app.model.seq; ++i) {
             if (g_stop) { tt.cut = "decode"; app.gpu.sync(); abort_recurrent(); return; }
             int next;
@@ -686,6 +718,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             }
             if (constrained) constrain_.matcher()->accept(next);
             if (is_stop_token(next)) {
+                stopped_by_eos = true;
                 if (!quiet && is_bos_token(next))
                     fprintf(stderr, "\n[stopped after %d tokens: the model emitted its "
                                     "BOS token mid-generation (%d)]\n", i, next);
@@ -699,8 +732,25 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             pending += app.tokenizer.decode({next}, prev);
             string chunk = utf8_take(pending);
             if (!chunk.empty()) {
-                cout << chunk; cout.flush();
-                out += chunk;
+                if (rwkv_nl_stop) {
+                    const size_t prev_len = out.size();
+                    out += chunk;
+                    const size_t scan_from = prev_len > 0 ? prev_len - 1 : 0;
+                    const size_t cut = out.find("\n\n", scan_from);
+                    if (cut != string::npos) {
+                        if (cut > prev_len) {
+                            cout << out.substr(prev_len, cut - prev_len);
+                            cout.flush();
+                        }
+                        out.resize(cut);
+                        stopped_by_eos = true;
+                        break;
+                    }
+                    cout << chunk; cout.flush();
+                } else {
+                    cout << chunk; cout.flush();
+                    out += chunk;
+                }
             }
             tokens.push_back(next);
             recent.push_back(next);
@@ -720,7 +770,17 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             out += "\xEF\xBF\xBD";
         }
         cout << "\n";
-        if (pos >= app.model.seq) tt.cut = "context";
+        if (pos >= app.model.seq) {
+            tt.cut = "context";
+            if (!quiet && !g_stop)
+                fprintf(stderr, "[stopped at the context limit: %d/%d tokens]\n",
+                        pos, app.model.seq);
+        } else if (!quiet && !g_stop && tt.generated >= app.opt.gen &&
+                   !stopped_by_eos && !is_stop_token(prev) && tt.generated) {
+            fprintf(stderr, "[stopped at the --gen limit: %d tokens.  This model did "
+                            "not emit its end token (eos %d, stop %d); raise --gen]\n",
+                    tt.generated, app.model.id_eos, app.model.id_stop);
+        }
         string reasoning;
         string body = take_thinking(out, reasoning);
         vector<ToolCall> calls = parse_tool_calls(body);
@@ -761,6 +821,8 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             text += "<|im_end|>\n<|im_start|>assistant\n";
             text += app.opt.open_thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
         }
+        if (round == 2 && !quiet && !g_stop)
+            fprintf(stderr, "[stopped at the tool-call round limit: 3 rounds]\n");
     }
 }
 

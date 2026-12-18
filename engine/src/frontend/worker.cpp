@@ -559,6 +559,14 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                     if (ends && !lg2.empty()) logits = std::move(lg2);
                 }
                 i += n - 1;
+            } else if (!fast_greedy && !cand_mode && session.prefill_batch_ok()) {
+                int n = std::min(session.prefill_batch_size(), (int)tokens.size() - i);
+                n = std::min(n, app.model.seq - i);
+                const bool ends = (i + n == (int)tokens.size());
+                vector<int> span(tokens.begin() + i, tokens.begin() + i + n);
+                vector<float> lg2 = session.prefill_batch(span, ends);
+                if (ends && !lg2.empty()) logits = std::move(lg2);
+                i += n - 1;
             } else {
                 logits = session.step(tokens[i], i, last);
             }
@@ -645,8 +653,23 @@ mt19937 rng(seed);
             pending += piece;
             string text = utf8_take(pending);
             if (!text.empty()) {
-                full += text;
-                emit_req(common_json::object({{"event", string("token")}, {"text", text}}));
+                if (app.model.is_rwkv() && app.eos_str == "\n\n") {
+                    const size_t prev_len = full.size();
+                    full += text;
+                    const size_t scan_from = prev_len > 0 ? prev_len - 1 : 0;
+                    const size_t cut = full.find("\n\n", scan_from);
+                    if (cut != string::npos) {
+                        if (cut > prev_len)
+                            emit_req(common_json::object({{"event", string("token")}, {"text", full.substr(prev_len, cut - prev_len)}}));
+                        full.resize(cut);
+                        finish = "stop";
+                        break;
+                    }
+                    emit_req(common_json::object({{"event", string("token")}, {"text", text}}));
+                } else {
+                    full += text;
+                    emit_req(common_json::object({{"event", string("token")}, {"text", text}}));
+                }
             }
             prev = next;
             ++generated;

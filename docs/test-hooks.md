@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-200 switches: 33 permanent, 130 probe, 37 retired; 15 legacy spellings are translated.
+201 switches: 34 permanent, 130 probe, 37 retired; 15 legacy spellings are translated.
 
 ### The activation streams
 
@@ -262,6 +262,7 @@ same table with what *this* environment resolved to).
 | Switch | Takes | What it moves |
 |---|---|---|
 | `ADAPTER` | value | path to an MMAD v1 adapter (rwkv_state or dense LoRA) to mount at startup (same as --adapter) |
+| `CHAT_TEMPLATE` | value | override the container's embedded chat template with a Jinja file |
 | `MAX_SEG` | `1..64` | how many seq-sized textures the context may be split into (16 = 32768 on the board) |
 | `MODEL` | value | the container to run when --model is absent |
 | `MODEL_BORROW` | value | MODEL_BORROW=0 copies the CPU weights instead of borrowing the mapping |

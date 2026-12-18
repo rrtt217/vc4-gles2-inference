@@ -122,10 +122,26 @@ bool App::setup_from_model() {
     }
     // Metadata key 9: the model's own Jinja template.  When it is present it
     // is the prompt builder; template_kind stays as the fallback for
-    // containers written before the key existed.  A template the vendored
-    // engine cannot parse is refused here, not silently swapped for a
-    // built-in one.
-    if (!model.chat_template.empty()) {
+    // containers written before the key existed.  CHAT_TEMPLATE=<file>
+    // overrides key 9 so a template can be iterated or enabled without
+    // repacking the container.  A template the vendored engine cannot parse
+    // is refused here, not silently swapped for a built-in one.
+    const char* tmpl_env = getenv("CHAT_TEMPLATE");
+    if (tmpl_env && *tmpl_env) {
+        ifstream tf(tmpl_env, ios::binary);
+        if (!tf) {
+            cerr << "CHAT_TEMPLATE: cannot open " << tmpl_env << "\n";
+            return false;
+        }
+        string src((istreambuf_iterator<char>(tf)), istreambuf_iterator<char>());
+        chat_tmpl.reset(new ChatTemplate(src));
+        if (!chat_tmpl->ok()) {
+            cerr << "CHAT_TEMPLATE rejected (" << tmpl_env << "): " << chat_tmpl->error() << "\n";
+            return false;
+        }
+        if (!quiet) cerr << "chat template: " << src.size()
+             << " B from " << tmpl_env << " (CHAT_TEMPLATE override)\n";
+    } else if (!model.chat_template.empty()) {
         chat_tmpl.reset(new ChatTemplate(model.chat_template));
         if (!chat_tmpl->ok()) {
             cerr << "chat template rejected: " << chat_tmpl->error() << "\n";
