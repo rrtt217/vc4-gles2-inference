@@ -75,7 +75,7 @@ is a rough guide only: rows come from different builds, and the engine has gaine
 | RWKV-7 0.1B q8r | **1138** GPU / **969** CPU | 512 | 2026-11-17 | the GPU loop is draw-bound on VC4 and slightly slower than the CPU one; the 3.3x GPU win is Xe-only.  **Not re-measured cleanly since** — see the note below the table |
 | **RWKV-7a DeepEmbed q8r** | **855** (`RWKV_DE_GPU=1`) / **971** (`RWKV_DE_GPU=0`) / **761** (`RWKV_DE=0`) / **799** (plain 0.1B) | 512 | **2026-12-13** | `7ef3549` (GPU DE + H=2 CM fusion + `GPU::upload()` 28.3 MB leak fix); warm `--gen 48` (no `drop_caches`), engine `max_VmSwap=0` on GPU DE and `RWKV_DE=0`. True net DE cost on VC4 is ~50 ms/token (48 FBO passes ~46.4 ms + ~2.4 ms cold 12 KB `pread`); background OS `pswpin` (`1,042–9,916` pages) still keeps end-to-end board decode non-quotable |
 | pocket 0.3B | **1168** | — | 2026-11-18 | `RMS_STORE=f32`; the default i24 rms store answers `杭州是中国中国中国…` |
-| BitCPM-CANN-0.5B t3 | **1283.5** | 512 | **2026-12-07** | 2-bit matvec, 167.5 MB file; median of six (1270.9-1335.0), `RMS_STORE=f32`; signbit weight decode (`6fee221`), was 1288 on 2026-11-20 |
+| BitCPM-CANN-0.5B t3 | **748.0** | 512 | **2026-12-19** | 2-bit matvec, 167.5 MB file (`b1c30b3`: `T3_LEAN=1 T3_DEC=xor T3_STRIP=2 T3_FUSE=1 T3_FFN_STRIP=1 T3_H2=1 HEAD_H2=1`, `RMS_STORE=f32`; `TIMING 752.37`; `bitcpm-0.5b.t3.q4head.mmcf` reads `790.95` vs `895.24` with `HEAD_H2=0`, `LOGITS` `141.62 -> 55.0 ms`; was `1291.67` on `07f742a` and `1283.5` on `2026-12-07`) |
 
 **MiniMind3 q4 is faster than q8** (164.7 against 167.9): `Q4_LEAN` removes 19.05 ms/token on top of the flat 8-wide q4 gate (`185.7`, itself down from 304.4 before 2026-11-16), keeping q4 ahead of q8 (`ATTN_FUSE` + `MV_LEAN`).
 
@@ -110,7 +110,7 @@ has it.  Current rows, each with the conditions that produced it:
 |---|---|---:|---|
 | SmolLM2-135M | `smollm2-135m.q8q24.mmcf` | **11.3** ms/token | `RMS_STORE=f32`, `SEQ=512`, 88 tok/s derived from two gen lengths |
 | BitCPM-CANN-0.5B q8 | `bitcpm-0.5b.q8.mmcf` | **52.5** ms/token | `RMS_STORE=f32`, `--gen 64`, three runs (46.3 / 53.8 / 52.5) |
-| BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **37.8** ms/token | `RMS_STORE=f32`, 2-bit matvec, prefill 0.75 s |
+| BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **42.0** ms/token | `RMS_STORE=f32`, `SEQ=512`, `b1c30b3` (`T3_H2=1`, down from `49.80` on `07f742a`; PPL `35.6726` unchanged; earlier `37.8` predates `b1c30b3` on another prompt) |
 | OPUS-MT en-zh q8 | `opus.q8.mmcf` | **18.5** ms/token | `SEQ=512`, `IGNORE_EOS`, `--gen 16`, 29-token encode `0.081 s` (`526014b`), `translate.jsonl` `en->zh` (`n=15`) `chrF=0.4002` |
 | RWKV-7 0.1B q8r | `rwkv7-g1d-0.1b.q8r.chat.mmcf` | **34.0** ms/token (fused GPU loop, the default) / **68.5** (RWKV CPU loop, `RWKV_GPU=0`) | `--gen 48`, medians of 6 interleaved runs on `5686c8b`; main `89641dc` `RWKV_GPU=1` reads 32.5, so Xe decode is a wash against main and 2.0x against the CPU loop.  Prefill of the 34-token prompt is where the branch lands: **1.021 s -> 0.387 s** (2.64x), ttft 1048 -> 401 ms; two of the six runs read 63-64 ms/token, so quote the median |
 

@@ -286,7 +286,16 @@ QPU issuing instructions and the stall bucket -- the price of the format's fetch
 count -- is 5%.  **A faster weight fetch buys nothing here; a cheaper decode
 does.**
 
-### The stages
+### Current board breakdown (`b1c30b3`, 2026-12-19)
+
+Measured on `bitcpm-0.5b.t3.mmcf` (`SEQ=512`, `RMS_STORE=f32`, `KV=q16`, defaults `T3_LEAN=1 T3_DEC=xor T3_STRIP=2 T3_FUSE=1 T3_FFN_STRIP=1 T3_H2=1 HEAD_H2=1`):
+
+- End-to-end decode: **`748.03 ms/token`** (`TIMING 752.37 ms/token`, down from `1291.67 ms/token` on `07f742a` / `1283.5` on `2026-12-07`).
+- `bitcpm-0.5b.t3.q4head.mmcf` (133 MB): **`790.95 ms/token`** (`HEAD_H2=0`: `895.24`; `LOGITS gpu` `141.62 -> 54.71–55.98 ms` after deferring `P` reads past the inner `q` loop in `Q4PairLogits4` H=2, vs `160.16 ms` before the move).
+- Total GPU frag (steady layer 0 × 24 + head): **`581.20 ms`** (down from `1120.16 ms`, `-48.1%`): `ffn_gate` `256.92 ms` (`1.28 ns/MAC`, was `538.97`), `w2` `139.77 ms` (`1.39 ns/MAC`, was `259.00`), `attn` (incl. `qkv`) `72.48 ms` (was `103.99`), `head` (`q8`) `70.03 ms` (`0.93 ns/MAC`, was `143.91`), `wo` `35.67 ms` (`1.42 ns/MAC`, was `65.20`), `rms`+`rms_final` `6.33 ms` (was `9.08`).
+- ICACHE cliffs confirmed on VC4: `T3_STRIP=4` on `T3Pair`/`T3AddPair` regresses `981.74 -> 1412.54 ms/token`, and `T3_FFN_STRIP=2` on fused `T3PairSwiglu` regresses `953.77 -> 1191.68 ms/token`.
+
+### Baseline stages (2026-12-07, pre-`t3-opt`)
 
 | stage | draws | frag | exec | idle | stall |
 |---|---:|---:|---:|---:|---:|
@@ -354,14 +363,7 @@ accounting of the same milliseconds.
   has; the t3 container is 167.5 MB and is what runs there. The ES2 float decode
   is 2.5x *slower* than q8, so the 2-bit kernels are ESSL 3.00 only -- on a
   driver without integer shifts the kind has no fast form.
-- **1.28 s/token is the number, and the FFN gate and w2 are 71% of it.**  The
-  2-bit matvec prices at 2.44 ns/MAC on VC4 in `probes/t3mv_probe` (1.22x q8's
-  2.98) and the model pays it over 358 M parameters; the fused `w1/w3` gate and
-  the paired qkv are the draws that carry it.  Attention
-  is not the largest remaining piece at this build -- 144 draws and 104 ms of
-  fragment time against the FFN's 539 -- so the levers are the decode and the
-  job count of the gate, not the attention block.  The per-stage table is in
-  "Where a token goes on the board".
+- **748.0 ms/token (`581.20 ms` GPU frag) on `b1c30b3`**, down from 1283.5 / 1120.16 ms via `T3_LEAN`, `T3_DEC=xor`, `T3_STRIP=2`, fused `T3PairSwiglu` (`T3_FUSE=1`, `T3_FFN_STRIP=1`), `T3_H2=1`, and `HEAD_H2=1` (on `t3.q4head.mmcf`, `LOGITS` drops `141.62 -> 55.0 ms`, faster than the `q8` head's `70.06 ms` while saving 27 MB RAM).  Remaining small levers are `qkv` H=2 (~15 ms theoretical upside) and extending `Q4PairLogits4`'s deferred `P` fetch to `Q4AddPair4` / H=1.
 - **`ACT=i8` on the 2-bit body is correct and not worth it.**  With the t3 add
   kernels fixed (`5b66ebc`) the 8-bit stream answers the same text as the q16
   one; it costs 0.24 nats/token (2026-11-21, Xe, 247 tokens: 35.6726 ->
