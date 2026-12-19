@@ -164,6 +164,56 @@ void GPU::logits_pass(const vector<Mat>& tiles, GLuint x){
                 }
                 return;
             }
+            bool all_head_h2 = !r3 && !h2 && !env_zero("HEAD_H2") &&
+                               rwkv_dim_ == 0 && act_fmt_ == XFormat::I16_2;
+            if (all_head_h2) {
+                for (const Mat& t : tiles) {
+                    const bool ok8 = (t.type == WeightType::INT8 && (t.cols % 4) == 0);
+                    const bool ok4 = (t.type == WeightType::INT4 && (t.cols % 32) == 0 && t.q4_param_tex != 0);
+                    if ((!ok8 && !ok4) || t.rows < 4 || (t.rows % 4) != 0) {
+                        all_head_h2 = false; break;
+                    }
+                }
+            }
+            if (all_head_h2) {
+                int tw2 = 0;
+                for (int i = 0; i < rows; ++i)
+                    tw2 = std::max(tw2, (tiles[i].rows + 3) / 4);
+                logits_r3_w_ = 0;
+                logits_r3_ = false;
+                logits_h2_ = true;
+                if (logits_target_.tex == 0 || logits_target_.h != rows * 2 || logits_target_.w != tw2)
+                    logits_target_ = make_target(tw2, rows * 2);
+                logits_packed_ = true;
+                for (int i = 0; i < rows; ++i) {
+                    const Mat& m = tiles[i];
+                    if (m.type == WeightType::INT4) {
+                        GLuint p = x_i4_pair_logits(m.rows, m.cols, m.fmt4, /*h2=*/true);
+                        bind_fbo(logits_target_.fbo);
+                        use_program(p);
+                        bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                        bind_tex(1, x); set_sampler(p, "X", 1);
+                        bind_tex(2, m.q4_param_tex); set_sampler(p, "P", 2);
+                        uniform1f(uloc(p, "ps"), m.q4_param_scale);
+                        setup_attrib(p);
+                        viewport(0, i * 2, (m.rows + 3) / 4, 2);
+                        draw_tri();
+                        continue;
+                    }
+                    const bool wr = m.has_row_scale();
+                    GLuint p = x_q8_pair_logits(m.rows, m.cols, wr, /*h2=*/true);
+                    bind_fbo(logits_target_.fbo);
+                    use_program(p);
+                    bind_tex(0, m.tex); set_sampler(p, "W", 0);
+                    bind_tex(1, x); set_sampler(p, "X", 1);
+                    uniform1f(uloc(p, "ws"), m.scale);
+                    if (wr) { bind_tex(2, m.row_scale_tex); set_sampler(p, "WS", 2); }
+                    setup_attrib(p);
+                    viewport(0, i * 2, (m.rows + 3) / 4, 2);
+                    draw_tri();
+                }
+                return;
+            }
             if (!r3) tw = kLogitsGridPacked;
             // The read-back reads the depth plane only over the triple columns
             // (read_logits_full), which is this target's width when every tile
@@ -426,6 +476,17 @@ bool GPU::logits_argmax_ok(const vector<Mat>& tiles) const{
         if (logits_r3_any(tiles)) return false;
         if (!env_zero("RWKV_H2") &&
             rwkv_dim_ > 0 && act_fmt_ == XFormat::F32) return false;
+        if (!env_zero("HEAD_H2") && rwkv_dim_ == 0 && act_fmt_ == XFormat::I16_2 &&
+            !logits_r3_any(tiles)) {
+            bool all_head_h2 = true;
+            for (const Mat& t : tiles) {
+                const bool ok8 = (t.type == WeightType::INT8 && (t.cols % 4) == 0);
+                const bool ok4 = (t.type == WeightType::INT4 && (t.cols % 32) == 0 && t.q4_param_tex != 0);
+                if ((!ok8 && !ok4) || t.rows < 4 || (t.rows % 4) != 0)
+                    { all_head_h2 = false; break; }
+            }
+            if (all_head_h2) return false;
+        }
         return logits_pair_ok(tiles);
     }
 

@@ -63,10 +63,11 @@ enum class KFamily : uint8_t {
     Q4BatchRow,
     Q4BatchRow4,
     // t3
-    T3Row,       // one row, 2-bit ternary weights, projection store
-    T3Add,       // one row, 2-bit ternary weights, residual add
-    T3Pair,      // two rows, 2-bit weights, one pair store (all four bytes used)
-    T3AddPair,   // two rows, 2-bit weights, pair residual add
+    T3Row,        // one row, 2-bit ternary weights, projection store
+    T3Add,        // one row, 2-bit ternary weights, residual add
+    T3Pair,       // two rows, 2-bit weights, one pair store (all four bytes used)
+    T3AddPair,    // two rows, 2-bit weights, pair residual add
+    T3PairSwiglu, // two rows, gate(W1)/up(W2) + swiglu in one draw
     // q8, the merged FFN (FFN_MERGE): two chunks in one draw each.  Their main
     // is two chunk loops, not one body per strip step, so they have no K axis
     // (kg_supported refuses strip > 1) and the emitter spells the whole main.
@@ -157,6 +158,16 @@ struct KMatvec {
     // tile is the untiled fetch; th is the matrix height when untiled.
     int t3_th = 0;
     int t3_tiles = 1;
+    // t3 optimization axes (default off/0 so existing golden tests stay exact):
+    //   t3_lean: hoist W row coord + running float g for W and inline I16_2 X.
+    //   t3_dec:  0 = signbit (shipped), 1 = xor_mul (XOR sign onto x * mag),
+    //            2 = sh24 (signbit with (u<<30..24)&0x80000000u).
+    bool t3_lean = false;
+    int t3_dec = 0;
+    // H=2 interleaved target (pair t at (t/2, t&1)) for VC4 2x2 quad fill.
+    bool h2 = false;
+    // H=2 interleaved activation input X (for T3AddPair consuming H=2 FFN output).
+    bool x_h2 = false;
     // q4 nibble decode: the ES3 bitwise split.  This is driver state, passed by
     // the caller; the emitter never asks the GPU.
     bool q4_shift = false;
@@ -201,6 +212,7 @@ KMatvec kg_t3_row(int rows, int cols, XFormat act, XFormat of, bool wrow, int th
 KMatvec kg_t3_add(int rows, int cols, XFormat act, XFormat res, XFormat of, bool wrow,
                   int th, int tiles);
 KMatvec kg_t3_pair(int rows, int cols, XFormat act, bool wrow, int th, int tiles);
+KMatvec kg_t3_pair_swiglu(int rows, int cols, XFormat act, bool wrow, int hs, int th, int tiles);
 KMatvec kg_t3_add_pair(int rows, int cols, XFormat act, XFormat res, XFormat of, bool wrow,
                        int th, int tiles);
 KMatvec kg_q4_row(int rows, int cols, XFormat act, XFormat of, bool inl, bool q4_shift);

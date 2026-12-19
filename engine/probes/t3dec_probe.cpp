@@ -237,34 +237,52 @@ int main(int argc, char** argv) {
         while (amax / pair_div > 120.0) pair_div *= 2.0;
     }
 
-    struct V { const char* name; string (*dec)(); bool wide; bool intacc; };
+    struct V { const char* name; string (*dec)(); bool wide; int mode; };
+    // mode: 0=default, 1=intacc, 2=xor_mul, 3=xor_mask, 4=sb_sh24,
+    //       5=sb_lean, 6=xor_mul_lean, 7=sb_h2, 8=sb_lean_h2,
+    //       9=xor_mul_lean_h2, 10=sb_lean_k2, 11=xor_mul_lean_k2,
+    //       12=xor_mask_lean_h2
     const V VS[] = {
-        {"ship (8x convert)", dec_ship, false, false},
-        {"hoist (uint once)", dec_hoist, false, false},
-        {"code (2-bit algebra)", dec_code, false, false},
-        {"lut (vec4 index)", dec_lut, false, false},
-        {"signbit (bit-cast)", dec_signbit, false, false},
-        {"sb_unroll (no loop)", dec_sb_unroll, false, false},
-        {"sb_trunc (no floor)", dec_sb_trunc, false, false},
-        {"sb_noand (sign no &1)", dec_sb_noand, false, false},
-        {"sb_mask (mask not mul)", dec_sb_mask, false, false},
-        {"subtract (bit0-2bit1)", dec_sub, false, false},
-        {"sub_vec (ivec4)", dec_sub_vec, false, false},
-        {"wide (16 a row)", dec_hoist, true, false},
-        {"sb_wide (2row+signbit)", dec_sb_trunc, true, false},
-        {"sub_wide (2row+sub)", dec_sub, true, false},
-        {"sub_vec_wide (2row)", dec_sub_vec, true, false},
-        {"int_acc (integer dot)", dec_hoist, false, true},
-        {"int_acc_wide (2row int)", dec_hoist, true, true},
+        {"ship (8x convert)", dec_ship, false, 0},
+        {"hoist (uint once)", dec_hoist, false, 0},
+        {"code (2-bit algebra)", dec_code, false, 0},
+        {"lut (vec4 index)", dec_lut, false, 0},
+        {"signbit (bit-cast)", dec_signbit, false, 0},
+        {"sb_unroll (no loop)", dec_sb_unroll, false, 0},
+        {"sb_trunc (no floor)", dec_sb_trunc, false, 0},
+        {"sb_noand (sign no &1)", dec_sb_noand, false, 0},
+        {"sb_mask (mask not mul)", dec_sb_mask, false, 0},
+        {"subtract (bit0-2bit1)", dec_sub, false, 0},
+        {"sub_vec (ivec4)", dec_sub_vec, false, 0},
+        {"wide (16 a row)", dec_hoist, true, 0},
+        {"sb_wide (2row+signbit)", dec_sb_trunc, true, 0},
+        {"sub_wide (2row+sub)", dec_sub, true, 0},
+        {"sub_vec_wide (2row)", dec_sub_vec, true, 0},
+        {"int_acc (integer dot)", dec_hoist, false, 1},
+        {"int_acc_wide (2row int)", dec_hoist, true, 1},
+        {"sb_sh24_wide", dec_sb_trunc, true, 4},
+        {"xor_mul_wide", dec_sb_trunc, true, 2},
+        {"xor_mask_wide", dec_sb_trunc, true, 3},
+        {"sb_lean_wide", dec_sb_trunc, true, 5},
+        {"xor_mul_lean_wide", dec_sb_trunc, true, 6},
+        {"sb_h2_wide", dec_sb_trunc, true, 7},
+        {"sb_lean_h2_wide", dec_sb_trunc, true, 8},
+        {"xor_mul_lean_h2", dec_sb_trunc, true, 9},
+        {"xor_mask_lean_h2", dec_sb_trunc, true, 12},
+        {"sb_lean_k2_wide", dec_sb_trunc, true, 10},
+        {"xor_mul_lean_k2", dec_sb_trunc, true, 11},
     };
     printf("\n%-22s %9s %10s %8s\n", "variant", "ms/draw", "ns/MAC", "check");
     for (const V& v : VS) {
         if (only && !strstr(v.name, only)) continue;
+        const bool is_h2 = (v.mode == 7 || v.mode == 8 || v.mode == 9 || v.mode == 12);
+        const bool is_lean = (v.mode >= 5 && v.mode != 7);
+        const bool is_k2 = (v.mode == 10 || v.mode == 11);
         const string ver = "#version 300 es\n";
         string vs = ver + "in vec2 pos;\nvoid main(){gl_Position=vec4(pos,0.0,1.0);}\n";
         string fs = ver + "precision highp float;\nprecision highp int;\nout vec4 frag_color;\n"
                     "uniform sampler2D W,X;\n" + v.dec();
-        if (v.intacc) {
+        if (v.mode == 1) {
             // Integer-domain dot: keep the activation as raw int8, decode the
             // weight to a sign/mag mask, (a ^ sign<<31) & (0-mag), accumulate
             // in ivec4, one ITOF at the end.  No per-weight float mul.  The
@@ -303,6 +321,85 @@ int main(int argc, char** argv) {
                       "float gg=floor(q/65536.0),b=floor(q/256.0)-gg*256.0,a=q-gg*65536.0-b*256.0;"
                       "frag_color=vec4(gg/255.0,b/255.0,a/255.0,1.0);}\n";
             }
+        } else if (v.mode >= 2) {
+            auto dot_fn = [&]() -> string {
+                if (v.mode == 4) {
+                    return "vec4 dec24(float bb){uint u=uint(bb*255.0+0.5);return vec4("
+                           "uintBitsToFloat(0x3F800000u|((u<<30)&0x80000000u))*float(u&1u),"
+                           "uintBitsToFloat(0x3F800000u|((u<<28)&0x80000000u))*float((u>>2)&1u),"
+                           "uintBitsToFloat(0x3F800000u|((u<<26)&0x80000000u))*float((u>>4)&1u),"
+                           "uintBitsToFloat(0x3F800000u|((u<<24)&0x80000000u))*float((u>>6)&1u));}\n"
+                           "float ddot(float bb,vec4 x){return dot(dec24(bb),x);}\n";
+                }
+                if (v.mode == 2 || v.mode == 6 || v.mode == 9 || v.mode == 11) {
+                    return "float ddot(float bb,vec4 x){uint u=uint(bb*255.0+0.5);"
+                           "return uintBitsToFloat(floatBitsToUint(x.x)^((u<<30)&0x80000000u))*float(u&1u)"
+                           "+uintBitsToFloat(floatBitsToUint(x.y)^((u<<28)&0x80000000u))*float((u>>2)&1u)"
+                           "+uintBitsToFloat(floatBitsToUint(x.z)^((u<<26)&0x80000000u))*float((u>>4)&1u)"
+                           "+uintBitsToFloat(floatBitsToUint(x.w)^((u<<24)&0x80000000u))*float((u>>6)&1u);}\n";
+                }
+                if (v.mode == 3 || v.mode == 12) {
+                    return "float ddot(float bb,vec4 x){uint u=uint(bb*255.0+0.5);"
+                           "return uintBitsToFloat((floatBitsToUint(x.x)^((u<<30)&0x80000000u))&(0u-(u&1u)))"
+                           "+uintBitsToFloat((floatBitsToUint(x.y)^((u<<28)&0x80000000u))&(0u-((u>>2)&1u)))"
+                           "+uintBitsToFloat((floatBitsToUint(x.z)^((u<<26)&0x80000000u))&(0u-((u>>4)&1u)))"
+                           "+uintBitsToFloat((floatBitsToUint(x.w)^((u<<24)&0x80000000u))&(0u-((u>>6)&1u)));}\n";
+                }
+                return "float ddot(float bb,vec4 x){return dot(dec(bb),x);}\n";
+            };
+            fs += dot_fn();
+            fs += "vec2 e16(float q){q=clamp(floor(q+0.5),-32768.0,32767.0);if(q<0.0)q+=65536.0;"
+                  "float hi=floor(q/256.0);return vec2(hi/255.0,(q-hi*256.0)/255.0);}\n";
+            const string t_expr = is_h2
+                ? "int t=int(gl_FragCoord.x)*2+int(gl_FragCoord.y);"
+                : "int t=int(gl_FragCoord.x);";
+            const double inv_w = 1.0 / (double)pnq;
+            const double inv_x = 1.0 / (double)(cols / 4);
+            const double step_g = (is_k2 ? 2.0 : 1.0) * inv_w;
+            auto fmt_d = [](double v) {
+                char b[40];
+                snprintf(b, sizeof b, "%.12g", v);
+                string s(b);
+                if (s.find('.') == string::npos && s.find('e') == string::npos &&
+                    s.find('E') == string::npos) s += ".0";
+                return s;
+            };
+            auto body = [&](const string& koff_w, const string& koff_x, const string& acc0, const string& acc1) -> string {
+                string wcoord = is_lean
+                    ? ("vec2(g+" + fmt_d(koff_w.empty() ? 0.5 * inv_w : 1.5 * inv_w) + ",wt)")
+                    : ("vec2((float(c)+0.5)/float(" + std::to_string(pnq) + "),(float(t)+0.5)/float(" + std::to_string(prows) + "))");
+                string xacoord = is_lean
+                    ? ("vec2(g+" + fmt_d(koff_x.empty() ? 0.5 * inv_x : 2.5 * inv_x) + ",0.5)")
+                    : ("vec2((float(2*c)+0.5)/float(" + std::to_string(cols / 4) + "),0.5)");
+                string xbcoord = is_lean
+                    ? ("vec2(g+" + fmt_d(koff_x.empty() ? 1.5 * inv_x : 3.5 * inv_x) + ",0.5)")
+                    : ("vec2((float(2*c+1)+0.5)/float(" + std::to_string(cols / 4) + "),0.5)");
+                return "vec4 w=texture2D(W," + wcoord + ");"
+                       "vec4 xa=texture2D(X," + xacoord + ")*255.0-128.0;"
+                       "vec4 xb=texture2D(X," + xbcoord + ")*255.0-128.0;"
+                       + acc0 + "+=ddot(w.r,xa)+ddot(w.g,xb);"
+                       + acc1 + "+=ddot(w.b,xa)+ddot(w.a,xb);";
+            };
+            fs += "void main(){" + t_expr;
+            if (is_lean)
+                fs += "float wt=(float(t)+0.5)/float(" + std::to_string(prows) + ");float g=0.0;";
+            if (is_k2) {
+                fs += "float s0a=0.0,s1a=0.0,s0b=0.0,s1b=0.0;"
+                      "for(int c=0;c<" + std::to_string(pnq / 2) + ";c++){{"
+                      + body("", "", "s0a", "s1a") + "}{"
+                      + body("1", "1", "s0b", "s1b") + "}"
+                      + "g+=" + fmt_d(step_g) + ";}"
+                      "float s0=s0a+s0b,s1=s1a+s1b;";
+            } else {
+                fs += "float s0=0.0,s1=0.0;"
+                      "for(int c=0;c<" + std::to_string(pnq) + ";c++){"
+                      + body("", "", "s0", "s1")
+                      + (is_lean ? "g+=" + fmt_d(step_g) + ";" : "")
+                      + "}";
+            }
+            fs += "vec2 p0=e16(s0*" + std::to_string(1.0 / pair_div) + "*256.0),p1=e16(s1*" +
+                  std::to_string(1.0 / pair_div) + "*256.0);"
+                  "frag_color=vec4(p0.x,p0.y,p1.x,p1.y);}\n";
         } else if (v.wide) {
             // 16-wide single row: a texel is 16 weights of ONE row (row-major),
             // so this arm needs its own weight layout -- skip the shared texture
@@ -354,7 +451,13 @@ int main(int argc, char** argv) {
         glUniform1i(glGetUniformLocation(p, "W"), 1);
         glActiveTexture(GL_TEXTURE0);
         const int frags = v.wide ? prows : rows;
-        glViewport(0, 0, frags, 1);
+        const int vw = is_h2 ? frags / 2 : frags;
+        const int vh = is_h2 ? 2 : 1;
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, out);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, vw, vh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glActiveTexture(GL_TEXTURE0);
+        glViewport(0, 0, vw, vh);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
         glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
@@ -364,13 +467,16 @@ int main(int argc, char** argv) {
         glFinish();
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0).count() / iters;
-        vector<unsigned char> px((size_t) frags * 4, 0);
-        glReadPixels(0, 0, frags, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        vector<unsigned char> px((size_t) vw * vh * 4, 0);
+        glReadPixels(0, 0, vw, vh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         int bad = 0; double worst = 0;
         for (int r = 0; r < rows; r++) {
             double got;
             if (v.wide) {
-                const size_t o = (size_t) (r / 2) * 4 + (size_t) (r & 1) * 2;
+                const int pair_idx = r / 2;
+                const int fx = is_h2 ? (pair_idx / 2) : pair_idx;
+                const int fy = is_h2 ? (pair_idx & 1) : 0;
+                const size_t o = ((size_t) fy * vw + fx) * 4 + (size_t) (r & 1) * 2;
                 double u = ((double) px[o] * 65280.0 + (double) px[o + 1] * 255.0) / 255.0;
                 if (u >= 32768.0) u -= 65536.0;
                 got = u / 256.0;

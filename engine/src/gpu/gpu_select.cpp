@@ -351,28 +351,121 @@ GLuint GPU::x_i4_pair_swiglu(int rows, int cols, int hs, bool fmt4){
         });
     }
 
+static bool t3_lean() {
+    static const bool v = !env_zero("T3_LEAN");
+    return v;
+}
+static int t3_dec_mode() {
+    static const int v = [] {
+        const char* s = getenv("T3_DEC");
+        if (!s || !*s || strcmp(s, "xor") == 0) return 1;
+        if (strcmp(s, "sh24") == 0) return 2;
+        return 0;  // "sb" or anything else -> shipped signbit
+    }();
+    return v;
+}
+static int t3_strip_k() {
+    static const int k = [] {
+        const int v = env_int("T3_STRIP", 2);
+        return v < 1 ? 1 : (v > 4 ? 4 : v);
+    }();
+    return k;
+}
+
+static int t3_ffn_strip_k() {
+    static const int k = [] {
+        const int v = env_int("T3_FFN_STRIP", 1);
+        return v < 1 ? 1 : (v > 4 ? 4 : v);
+    }();
+    return k;
+}
+
+GLuint GPU::x_t3_pair_swiglu(const Mat& w1, bool wrow, int hs, bool h2){
+        const int th = w1.t3_tile_h > 0 ? w1.t3_tile_h : (w1.rows + 1) / 2;
+        const int tiles = w1.t3_tiles();
+        const bool lean = t3_lean();
+        const int dec = t3_dec_mode();
+        const int strip = t3_ffn_strip_k();
+        uint64_t k = key64(0x52000077ull, (uint64_t)(uint32_t)w1.rows);
+        k = key64(k, (uint64_t)(uint32_t)w1.cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)wrow);
+        k = key64(k, (uint64_t)(uint32_t)hs);
+        k = key64(k, (uint64_t)(uint32_t)th);
+        k = key64(k, (uint64_t)(uint32_t)tiles);
+        k = key64(k, (uint64_t)lean);
+        k = key64(k, (uint64_t)(uint32_t)dec);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)h2);
+        auto make_key = [&]{
+                return "xt3ps_" + to_string(w1.rows) + "_" + to_string(w1.cols) + "_" +
+                       x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                       (hs ? "_h" + to_string(hs) : "") +
+                       (lean ? "_l" : "") + (dec ? "_d" + to_string(dec) : "") +
+                       (h2 ? "_h2" : "");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                std::string key = make_key();
+                KMatvec s = kg_t3_pair_swiglu(w1.rows, w1.cols, act_fmt_, wrow, hs, th, tiles);
+                s.t3_lean = lean;
+                s.t3_dec = dec;
+                s.strip = strip;
+                s.h2 = h2;
+                return mv_gen_hard(s, key);
+        });
+    }
+
+GLuint GPU::x_t3_pair_swiglu_2d(const Mat& w1, bool wrow, int hs){
+        const int th = w1.t3_tile_h > 0 ? w1.t3_tile_h : (w1.rows + 1) / 2;
+        const int tiles = w1.t3_tiles();
+        KMatvec s = kg_t3_pair_swiglu(w1.rows, w1.cols, act_fmt_, wrow, hs, th, tiles);
+        s.batched_y = true;
+        s.t3_lean = t3_lean();
+        s.t3_dec = t3_dec_mode();
+        s.strip = t3_ffn_strip_k();
+        std::string key = "xt3ps_2d_" + to_string(w1.rows) + "_" + to_string(w1.cols) + "_" +
+                          x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                          (hs ? "_h" + to_string(hs) : "") +
+                          (s.t3_lean ? "_l" : "") + (s.t3_dec ? "_d" + to_string(s.t3_dec) : "");
+        return x_prog(key, mv_gen_hard(s, key));
+}
+
 GLuint GPU::x_t3_pair(const Mat& m, bool wrow){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
+        const bool lean = t3_lean();
+        const int dec = t3_dec_mode();
+        const int strip = t3_strip_k();
         uint64_t k = key64(0x52000007ull, (uint64_t)(uint32_t)m.rows);
         k = key64(k, (uint64_t)(uint32_t)m.cols);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)wrow);
         k = key64(k, (uint64_t)(uint32_t)th);
         k = key64(k, (uint64_t)(uint32_t)tiles);
+        k = key64(k, (uint64_t)lean);
+        k = key64(k, (uint64_t)(uint32_t)dec);
+        k = key64(k, (uint64_t)(uint32_t)strip);
         auto make_key = [&]{
                 return "xt3p_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                       x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+                       x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                       (lean ? "_l" : "") + (dec ? "_d" + to_string(dec) : "");
         };
         return x_prog_cached(k, make_key, [&]{
                 std::string key = make_key();
-                return mv_gen_k1(kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles), key);
+                KMatvec s = kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles);
+                s.t3_lean = lean;
+                s.t3_dec = dec;
+                s.strip = strip;
+                return mv_gen_hard(s, key);
         });
     }
 
-GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow){
+GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow, bool h2, bool x_h2){
         const int th = m.t3_tile_h > 0 ? m.t3_tile_h : (m.rows + 1) / 2;
         const int tiles = m.t3_tiles();
+        const bool lean = t3_lean();
+        const int dec = t3_dec_mode();
+        const int strip = t3_strip_k();
         uint64_t k = key64(0x52000008ull, (uint64_t)(uint32_t)m.rows);
         k = key64(k, (uint64_t)(uint32_t)m.cols);
         k = key64(k, (uint64_t)(uint32_t)xf);
@@ -381,14 +474,27 @@ GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         k = key64(k, (uint64_t)wrow);
         k = key64(k, (uint64_t)(uint32_t)th);
         k = key64(k, (uint64_t)(uint32_t)tiles);
+        k = key64(k, (uint64_t)lean);
+        k = key64(k, (uint64_t)(uint32_t)dec);
+        k = key64(k, (uint64_t)(uint32_t)strip);
+        k = key64(k, (uint64_t)h2);
+        k = key64(k, (uint64_t)x_h2);
         auto make_key = [&]{
                 return "xt3ap_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
                        x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                       x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
+                       x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                       (lean ? "_l" : "") + (dec ? "_d" + to_string(dec) : "") +
+                       (h2 ? "_h2" : "") + (x_h2 ? "_xh2" : "");
         };
         return x_prog_cached(k, make_key, [&]{
                 std::string key = make_key();
-                return mv_gen_k1(kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles), key);
+                KMatvec s = kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
+                s.t3_lean = lean;
+                s.t3_dec = dec;
+                s.strip = strip;
+                s.h2 = h2;
+                s.x_h2 = x_h2;
+                return mv_gen_hard(s, key);
         });
     }
 
@@ -590,11 +696,13 @@ GLuint GPU::x_swiglu(int hidden, bool fused, int hs){
     }
 
 GLuint GPU::x_rms_split(){
+        const bool rh2 = res_h2_ && res_fmt_ == XFormat::I16_2;
         uint64_t k = key64(0x5200000cull, (uint64_t)(uint32_t)att_dim_);
         k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)rh2);
         return x_prog_cached(k,
-            [&]{ return "xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_); },
-            [&]{ return rms_stats_split(att_dim_, res_fmt_); });
+            [&]{ return "xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + (rh2 ? "_h2" : ""); },
+            [&]{ return rms_stats_split(att_dim_, res_fmt_, rh2); });
     }
 
 GLuint GPU::x_rms_reduce(){
@@ -605,16 +713,18 @@ GLuint GPU::x_rms_reduce(){
 
 GLuint GPU::x_rms_norm(bool use_eps_uniform){
         const bool fused = rms_fused() && act_fmt_ != XFormat::I8_4;
+        const bool rh2 = res_h2_ && res_fmt_ == XFormat::I16_2 && act_fmt_ == XFormat::I16_2;
         uint64_t k = key64(0x5200000eull, (uint64_t)(uint32_t)att_dim_);
         k = key64(k, (uint64_t)(uint32_t)res_fmt_);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)fused);
         k = key64(k, (uint64_t)use_eps_uniform);
+        k = key64(k, (uint64_t)rh2);
         return x_prog_cached(k,
             [&]{ return "xrmsn_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
                         x_format_name(act_fmt_) + (fused ? "_f" : "") +
-                        (use_eps_uniform ? "_e" : ""); },
-            [&]{ return rms_norm(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform); });
+                        (use_eps_uniform ? "_e" : "") + (rh2 ? "_h2" : ""); },
+            [&]{ return rms_norm(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform, rh2); });
     }
 
 // Long context: one program a segment.  The key carries `segk` because the
@@ -840,7 +950,7 @@ GLuint GPU::x_top2(int rows, int chunk){
                       top2(rows, chunk, proj_fmt_));
     }
 
-GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4){
+GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4, bool h2){
         const bool inl = q4_inline("w2");
         const bool shift = fmt4 ? false : gpu_q4_shift();
         uint64_t k = key64(0x5200007full, (uint64_t)(uint32_t)rows);
@@ -849,20 +959,22 @@ GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4){
         k = key64(k, (uint64_t)fmt4);
         k = key64(k, (uint64_t)inl);
         k = key64(k, (uint64_t)shift);
+        k = key64(k, (uint64_t)h2);
         auto make_key = [&]{
                 return string(fmt4 ? "xi4pl4_" : "xi4pl_") + to_string(rows) + "_" +
                        to_string(cols) + "_" + x_format_name(act_fmt_) +
-                       (inl ? "" : "_gen");
+                       (inl ? "" : "_gen") + (h2 ? "_h2" : "");
         };
         return x_prog_cached(k, make_key, [&]{
                 std::string key = make_key();
                 KMatvec s = fmt4 ? kg_q4_pair_logits4(rows, cols, act_fmt_, inl)
                                  : kg_q4_pair_logits(rows, cols, act_fmt_, inl, shift);
+                s.h2 = h2;
                 return mv_q4_gen(s, key);
         });
     }
 
-GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
+GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow, bool h2){
         (void)env_flag("PROG_CACHE");   // retired probe: x_prog_cached is always on
         const int strip = mv_strip_k();
         const bool lean = mv_lean();
@@ -872,16 +984,18 @@ GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow){
         k = key64(k, (uint64_t)wrow);
         k = key64(k, (uint64_t)(uint32_t)strip);
         k = key64(k, (uint64_t)lean);
+        k = key64(k, (uint64_t)h2);
         auto make_key = [&]{
                 return "xq8pl_" + to_string(rows) + "_" + to_string(cols) + "_" +
                        x_format_name(act_fmt_) + (wrow ? "_wr" : "") +
-                       (lean ? "_lean" : "");
+                       (lean ? "_lean" : "") + (h2 ? "_h2" : "");
         };
         return x_prog_cached(k, make_key, [&]{
                 KMatvec s = kg_q8_pair_logits(rows, cols, wrow);
                 s.act = act_fmt_;
                 s.strip = strip;
                 s.lean = lean;
+                s.h2 = h2;
                 std::string key = make_key();
                 return mv_gen_hard(s, key);
         });
@@ -1211,9 +1325,13 @@ GLuint GPU::x_t3_pair_2d(const Mat& m, bool wrow){
         const int tiles = m.t3_tiles();
         KMatvec s = kg_t3_pair(m.rows, m.cols, act_fmt_, wrow, th, tiles);
         s.batched_y = true;
+        s.t3_lean = t3_lean();
+        s.t3_dec = t3_dec_mode();
+        s.strip = t3_strip_k();
         std::string key = "xt3p_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
-                          x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_k1(s, key));
+                          x_format_name(act_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                          (s.t3_lean ? "_l" : "") + (s.t3_dec ? "_d" + to_string(s.t3_dec) : "");
+        return x_prog(key, mv_gen_hard(s, key));
 }
 
 GLuint GPU::x_t3_add_pair_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow){
@@ -1221,10 +1339,14 @@ GLuint GPU::x_t3_add_pair_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow){
         const int tiles = m.t3_tiles();
         KMatvec s = kg_t3_add_pair(m.rows, m.cols, xf, rf, res_fmt_, wrow, th, tiles);
         s.batched_y = true;
+        s.t3_lean = t3_lean();
+        s.t3_dec = t3_dec_mode();
+        s.strip = t3_strip_k();
         std::string key = "xt3ap_2d_" + to_string(m.rows) + "_" + to_string(m.cols) + "_" +
                           x_format_name(xf) + "_" + x_format_name(rf) + "_" +
-                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "");
-        return x_prog(key, mv_gen_k1(s, key));
+                          x_format_name(res_fmt_) + "_" + to_string(th) + (wrow ? "_wr" : "") +
+                          (s.t3_lean ? "_l" : "") + (s.t3_dec ? "_d" + to_string(s.t3_dec) : "");
+        return x_prog(key, mv_gen_hard(s, key));
 }
 
 GLuint GPU::x_swiglu_pair2row_2d(int hidden, int hs){
@@ -1562,13 +1684,24 @@ void GPU::precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs){
                 const bool wr = w1.has_row_scale() && w3.has_row_scale();
                 x_q8_pair_swiglu_2d(rows, w1.cols, wr, hs);
         } else if (w1.type == WeightType::T3) {
-                x_t3_pair_2d(w1, w1.has_row_scale());
-                x_t3_pair_2d(w3, w3.has_row_scale());
-                x_swiglu_pair2row_2d(rows, hs);
+                if (!env_zero("T3_FUSE") && w1.t3_tiles() == 1 && w3.t3_tiles() == 1 &&
+                    w1.rows == w3.rows && w1.cols == w3.cols && (w1.rows & 1) == 0 &&
+                    w1.has_row_scale() == w3.has_row_scale() && ffn_fmt_ == XFormat::I16_2) {
+                        x_t3_pair_swiglu_2d(w1, w1.has_row_scale(), hs);
+                } else {
+                        x_t3_pair_2d(w1, w1.has_row_scale());
+                        x_t3_pair_2d(w3, w3.has_row_scale());
+                        x_swiglu_pair2row_2d(rows, hs);
+                }
         }
 }
 
 void GPU::precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs){
+        if (!env_zero("T3_FUSE") && w1.t3_tiles() == 1 && (w1.rows & 1) == 0 &&
+            ffn_fmt_ == XFormat::I16_2) {
+                x_t3_pair_swiglu(w1, w1.has_row_scale(), hs);
+                return;
+        }
         x_t3_pair(w1, w1.has_row_scale());
         x_prog("xswp2_" + to_string(hidden) + "_" + x_format_name(ffn_fmt_) +
                    (hs ? "_h" + to_string(hs) : ""),
@@ -1665,16 +1798,29 @@ void GPU::precompile_logits(const vector<Mat>& tiles){
                         if (t.type == WeightType::INT4 && (t.cols & 31) == 0 && t.q4_param_tex != 0) continue;
                         all_h2 = false; break;
                 }
-                const bool h2 = !env_zero("RWKV_H2") && !logits_r3_any(tiles) &&
+                const bool r3_any = logits_r3_any(tiles);
+                const bool h2 = !env_zero("RWKV_H2") && !r3_any &&
                                 rwkv_dim_ > 0 && act_fmt_ == XFormat::F32 && all_h2;
+                bool head_h2 = !r3_any && !h2 && !env_zero("HEAD_H2") &&
+                               rwkv_dim_ == 0 && act_fmt_ == XFormat::I16_2;
+                if (head_h2) {
+                        for (const Mat& t : tiles) {
+                                const bool ok8 = (t.type == WeightType::INT8 && (t.cols % 4) == 0);
+                                const bool ok4 = (t.type == WeightType::INT4 && (t.cols % 32) == 0 && t.q4_param_tex != 0);
+                                if ((!ok8 && !ok4) || t.rows < 4 || (t.rows % 4) != 0) {
+                                        head_h2 = false; break;
+                                }
+                        }
+                }
                 for (const Mat& m : tiles) {
                         if (m.type == WeightType::INT4) {
                                 if (h2) x_rwkv_q4_pair_h2(m.rows, m.cols, m.fmt4);
-                                else x_i4_pair_logits(m.rows, m.cols, m.fmt4);
+                                else x_i4_pair_logits(m.rows, m.cols, m.fmt4, head_h2);
                                 continue;
                         }
                         const bool wr = m.has_row_scale();
                         if (h2) x_rwkv_q8_pair_h2(m.rows, m.cols, wr);
+                        else if (head_h2) x_q8_pair_logits(m.rows, m.cols, wr, true);
                         else if (logits_r3_tile(m)) x_q8_triple_logits(m.rows, m.cols, wr);
                         else x_q8_pair_logits(m.rows, m.cols, wr);
                 }

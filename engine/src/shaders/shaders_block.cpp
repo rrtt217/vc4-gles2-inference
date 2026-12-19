@@ -253,10 +253,23 @@ string swiglu(int hidden, bool fused, XFormat out, int hs, XFormat proj) {
     return head(XFormat::I16_2) + poly_src() + in_codec + x_codec_glsl(XFormat::BF16) + HD + read + body;
 }
 
-string rms_stats_split(int dim, XFormat residual) {
+string rms_stats_split(int dim, XFormat residual, bool r_h2) {
     need_dim("rms_stats_split", dim);
     const string D = to_string(dim);
     const string RW = to_string(x_texels(dim, residual));
+    if (r_h2 && residual == XFormat::I16_2) {
+        const string RW2 = to_string((dim + 3) / 4);
+        return head(residual) + x_residual_glsl(residual) +
+            "uniform sampler2D X;" + encs_glsl() +
+            "float rh2(int i){int p=i/2;int px=p/2;int py=p-px*2;"
+            "vec4 c=texture2D(X,vec2((float(px)+0.5)/" + RW2 + ".0,(float(py)+0.5)*0.5));"
+            "return (i-p*2==0)?x_i16(c.rg):x_i16(c.ba);}"
+            "void main(){int pid=int(gl_FragCoord.x);int per=(" + D + "+31)/32;"
+            "int i0=pid*per;float s=0.0;"
+            "for(int k=0;k<per;k++){int i=i0+k;if(i<" + D + "){"
+            "float v=rh2(i);s+=v*v;}}"
+            "gl_FragColor=S_ST(s);}";
+    }
     return head(residual) + x_residual_glsl(residual) +
         "uniform sampler2D X;"
                + encs_glsl() +
@@ -489,7 +502,7 @@ string perm_row_2d(int tw, int H) {
 }
 
 string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
-                bool use_eps_uniform) {
+                bool use_eps_uniform, bool r_h2) {
     need_dim("rms_norm", dim);
     const string eps_src = use_eps_uniform ? "eps" : "1e-5";
     // Fusing the 32-way reduce into every normalising fragment keeps the exact
@@ -537,6 +550,18 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
             break;
         case XFormat::BF16:
         case XFormat::I16_2:
+            if (r_h2 && residual == XFormat::I16_2 && out == XFormat::I16_2) {
+                const string RW2 = to_string((dim + 3) / 4);
+                body =
+                    "void main(){int t=int(gl_FragCoord.x);int px=t/2;int py=t-px*2;"
+                    + ss_read +
+                    "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
+                    "vec4 xc=texture2D(X,vec2((float(px)+0.5)/" + RW2 + ".0,(float(py)+0.5)*0.5));"
+                    "float v0=x_i16(xc.rg)*inv*w0;"
+                    "float v1=0.0;if(2*t+1<" + D + ")v1=x_i16(xc.ba)*inv*w1;"
+                    "gl_FragColor=x_st2(v0,v1);}";
+                break;
+            }
             body =
                 "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
                 + ss_read +

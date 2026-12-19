@@ -500,7 +500,8 @@ void GPU::reset_targets(){
         // (`hidden_in_ == 0`) was false -- it bound the corpse.  Same for
         // `rms_final_tex_`, and `rope_tex_` is `rope_parts_[0]`, which this list
         // clears underneath it.
-        hidden_in_ = hidden_in_w_ = 0;
+        hidden_in_ = hidden_in_w_ = hidden_in_h_ = 0;
+        res_h2_ = false;
         probe_zero_tex_ = 0;
         rms_final_tex_ = 0;
         rope_tex_ = 0;

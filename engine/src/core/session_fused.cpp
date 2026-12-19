@@ -162,6 +162,32 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             return slot_target(s).tex;
         };
 
+        const bool t3_h2 = [&]() {
+            if (env_zero("T3_H2") || env_zero("T3_FUSE")) return false;
+            if (d.stage_dump || d.hidden_dump || d.ffn_dump || gpu_.lora_active_) return false;
+            if (!gpu_.res_pack_ || gpu_.act_fmt_ != XFormat::I16_2 ||
+                gpu_.res_fmt_ != XFormat::I16_2 || gpu_.ffn_fmt_ != XFormat::I16_2) return false;
+            if (!m_.ffn_chunked || (m_.dim % 4) != 0 || (m_.ffn_chunk % 4) != 0 ||
+                ((m_.ffn_width() - m_.ffn_chunk) % 4) != 0 || m_.is_moe() || m_.is_bicross()) return false;
+            for (const ExecOp& op : exec_plan_.ops) {
+                if (op.kind == ExecOpKind::FfnSplitChunked && op.ffn_path != FfnPath::ChunkedT3Pair)
+                    return false;
+            }
+            if (m_.wo.size() != (size_t)m_.layers || m_.w2a.size() != (size_t)m_.layers ||
+                m_.w2b.size() != (size_t)m_.layers || m_.w1a.size() != (size_t)m_.layers ||
+                m_.w3a.size() != (size_t)m_.layers || m_.w1b.size() != (size_t)m_.layers ||
+                m_.w3b.size() != (size_t)m_.layers) return false;
+            for (int l = 0; l < m_.layers; ++l) {
+                if (m_.wo[l].type != WeightType::T3 || m_.w2a[l].type != WeightType::T3 ||
+                    m_.w2b[l].type != WeightType::T3 || m_.w1a[l].t3_tiles() != 1 ||
+                    m_.w3a[l].t3_tiles() != 1 || m_.w1b[l].t3_tiles() != 1 ||
+                    m_.w3b[l].t3_tiles() != 1) return false;
+            }
+            return true;
+        }();
+        gpu_.res_h2_ = t3_h2;
+        struct ResetH2 { GPU& g; ~ResetH2() { g.res_h2_ = false; } } reset_h2{gpu_};
+
         vector<float> emb = embedding(token);
         GLuint h = gpu_.upload_hidden(emb);
         if (d.dup_embed) replay("embed", -1, [&]{ emb = embedding(token); h = gpu_.upload_hidden(emb); });
@@ -254,7 +280,8 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         res_tex = gpu_.lora_res_target().tex;
                     }
                     Target& dst = slot_target(op.dst_slot);
-                    gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt);
+                    const bool x_h2 = t3_h2 && op.mat_role != MatRole::Wo;
+                    gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt, x_h2);
                     active_h = op.dst_slot;
                     if (op.mat_role == MatRole::Wo) {
                         if (d.dup_wo)

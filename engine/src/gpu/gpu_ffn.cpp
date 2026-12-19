@@ -537,8 +537,48 @@ GLuint GPU::swiglu_pair2row(Target& src, int hidden, Target& out, int hs){
         return out.tex;
 }
 
+GLuint GPU::ffn_t3_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden,
+                                     Target& out, int hs){
+        const bool h2 = res_h2_ && (hidden % 4) == 0 && (w1.rows % 4) == 0;
+        const int aw = h2 ? ((hidden + 3) / 4) : x_texels(hidden, ffn_fmt_);
+        const int ah = h2 ? 2 : 1;
+        if (out.tex == 0 || out.w != aw || out.h != ah) out = make_target(aw, ah);
+        const bool wr = w1.has_row_scale() && w3.has_row_scale();
+        GLuint p = x_t3_pair_swiglu(w1, wr, hs, h2);
+        bind_fbo(out.fbo);
+        use_program(p);
+        bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
+        bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
+        bind_tex(2, x);      set_sampler(p, "X", 2);
+        uniform1f(uloc(p, "ws1"), w1.scale);
+        uniform1f(uloc(p, "ws2"), w3.scale);
+        if (wr) {
+                bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
+                bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
+        }
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, aw);
+        for (int x0 = 0; x0 < aw; x0 += strip) {
+                const int w = std::min(strip, aw - x0);
+                viewport(x0, 0, w, ah);
+                draw_tri();
+        }
+        if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+        else layer_finish("NF_FFN");
+        ffn_sync();
+        return out.tex;
+}
+
 GLuint GPU::ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden,
                               Target& ab, Target& out, int hs){
+        static const bool fuse_env = !env_zero("T3_FUSE");
+        if (fuse_env && ffn_fmt_ == XFormat::I16_2 && act_fmt_ == XFormat::I16_2 &&
+            w1.type == WeightType::T3 && w3.type == WeightType::T3 &&
+            w1.rows == w3.rows && w1.cols == w3.cols && (w1.rows & 1) == 0 &&
+            w1.t3_tiles() == 1 && w3.t3_tiles() == 1 &&
+            w1.has_row_scale() == w3.has_row_scale()) {
+                return ffn_t3_pair_swiglu_chunk(w1, w3, x, hidden, out, hs);
+        }
         // Both rows must land in ONE texture.  matvec_pair_to_row grows a
         // too-short target by REALLOCATION, which drops the row already drawn:
         // the first call allocated height 1, the second (row 1) reallocated to
@@ -666,6 +706,40 @@ GLuint GPU::swiglu_pair2row_2d(Target& a, Target& b, int hidden, int H, int n, T
 
 GLuint GPU::ffn_t3_pair_chunk_2d(const Mat& w1, const Mat& w3, GLuint x, int hidden,
                                  int H, int n, Target& out, int hs, int row0){
+        static const bool fuse_env = !env_zero("T3_FUSE");
+        if (fuse_env && ffn_fmt_ == XFormat::I16_2 && act_fmt_ == XFormat::I16_2 &&
+            w1.type == WeightType::T3 && w3.type == WeightType::T3 &&
+            w1.rows == w3.rows && w1.cols == w3.cols && (w1.rows & 1) == 0 &&
+            w1.t3_tiles() == 1 && w3.t3_tiles() == 1 &&
+            w1.has_row_scale() == w3.has_row_scale()) {
+                const int aw = x_texels(hidden, ffn_fmt_);
+                if (out.tex == 0 || out.w != aw || out.h != H) out = make_target(aw, H);
+                const bool wr = w1.has_row_scale() && w3.has_row_scale();
+                GLuint p = x_t3_pair_swiglu_2d(w1, wr, hs);
+                bind_fbo(out.fbo);
+                use_program(p);
+                bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
+                bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
+                bind_tex(2, x);      set_sampler(p, "X", 2);
+                uniform1f(uloc(p, "ws1"), w1.scale);
+                uniform1f(uloc(p, "ws2"), w3.scale);
+                uniform1f(uloc(p, "xh"), (float)H);
+                if (wr) {
+                        bind_tex(3, w1.row_scale_tex); set_sampler(p, "WS1", 3);
+                        bind_tex(4, w3.row_scale_tex); set_sampler(p, "WS2", 4);
+                }
+                setup_attrib(p);
+                const int strip = std::min(kDrawCap, aw);
+                for (int x0 = 0; x0 < aw; x0 += strip) {
+                        const int w = std::min(strip, aw - x0);
+                        viewport(x0, row0, w, n);
+                        draw_tri();
+                }
+                if (ffn_flush_wanted(layer_fast_finish_)) ffn_flush();
+                else layer_finish("NF_FFN");
+                ffn_sync();
+                return out.tex;
+        }
         matvec_pair_to_2d(w1, x, H, n, p2d_t3_a_, row0);
         matvec_pair_to_2d(w3, x, H, n, p2d_t3_b_, row0);
         return swiglu_pair2row_2d(p2d_t3_a_, p2d_t3_b_, hidden, H, n, out, hs, row0);

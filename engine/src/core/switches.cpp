@@ -218,6 +218,20 @@ static const SwitchDef kSwitches[] = {
      "restore the fully-finished GPU layer path"},
     {"FORCE_GLFINISH", "", SwKind::Str, "", SwStatus::Probe, SwAxis::Ffn,
      "force the VC4 finish path on other drivers"},
+    {"T3_LEAN", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "T3 pair kernels hoist row coords and running float x/w coord (default on); T3_LEAN=0 restores the shipped texel-index form"},
+    {"T3_DEC", "", SwKind::Str, "xor|sh24|sb", SwStatus::Probe, SwAxis::Ffn,
+     "T3 2-bit decode form: xor (default, sign-bit flip + mag mul), sh24 (shift/mask signbit), or sb (shipped signbit)"},
+    {"T3_STRIP", "", SwKind::Int, "1..4", SwStatus::Probe, SwAxis::Ffn,
+     "loop strip factor for T3Pair/T3AddPair (default 2; 4 hits VC4 4 KB icache cliff)"},
+    {"T3_FUSE", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "fused T3PairSwiglu FFN gate (w1+w3+swiglu in one draw, default on); T3_FUSE=0 restores two-pass"},
+    {"T3_FFN_STRIP", "", SwKind::Int, "1..4", SwStatus::Probe, SwAxis::Ffn,
+     "loop strip factor for fused T3PairSwiglu (default 1; 2 hits VC4 4 KB icache cliff)"},
+    {"T3_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "H=2 interleaved target layout for T3 ffn_gate/w2/wo and rms read (default on); T3_H2=0 restores H=1"},
+    {"HEAD_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
+     "H=2 interleaved logits tiles for INT8 and INT4 heads when act_fmt=x16_2 (default on); HEAD_H2=0 restores H=1"},
 
     // ---- Q4: the 4-bit weight kernels --------------------------------------
     // This axis is where the regime hurt most: 26 arms from the 2026-11-16

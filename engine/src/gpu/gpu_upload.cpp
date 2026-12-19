@@ -241,20 +241,33 @@ GLuint GPU::upload_hidden(const vector<float>& x){
     }
 
 GLuint GPU::upload_hidden_fmt(const vector<float>& x, XFormat f){
-        const int tw = x_texels((int)x.size(), f);
+        const bool h2 = res_h2_ && f == XFormat::I16_2 && (((int)x.size() % 4) == 0);
+        const int tw = h2 ? ((int)x.size() / 4) : x_texels((int)x.size(), f);
+        const int th = h2 ? 2 : 1;
         // Allocate on demand: the two slots used to be created by
         // init_persistent(), which a v5 container skips (it has no model-wide
         // norm), so every decoder upload went to texture 0 and every read of it
         // came back black -- while the encoder, whose slots are Targets, was
         // fine.  An upload helper that hands back a name it never created is a
         // trap for the next caller too.
-        if (hidden_in_ == 0 || hidden_in_w_ != tw) {
-                hidden_in_ = make_texture(tw, 1, nullptr);
+        if (hidden_in_ == 0 || hidden_in_w_ != tw || hidden_in_h_ != th) {
+                hidden_in_ = make_texture(tw, th, nullptr);
                 hidden_in_w_ = tw;
+                hidden_in_h_ = th;
         }
         vector<uint8_t> data = x_pack(x, f);
+        if (h2) {
+                vector<uint8_t> h2data(data.size(), 0);
+                const int pairs = tw * 2;
+                for (int p = 0; p < pairs; ++p) {
+                        const int px = p / 2, py = p & 1;
+                        memcpy(h2data.data() + ((size_t)py * tw + px) * 4,
+                               data.data() + (size_t)p * 4, 4);
+                }
+                data.swap(h2data);
+        }
         bind_upload_tex(hidden_in_);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, 1, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
         layer_finish("NF_UPLOAD");
         return hidden_in_;
     }

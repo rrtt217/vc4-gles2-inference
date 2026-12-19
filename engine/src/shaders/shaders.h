@@ -269,10 +269,10 @@ std::string copy_row_2d(int dim, XFormat xf);
 // batch height the chain is emitted for.
 std::string perm_row_2d(int tw, int H);
 
-std::string rms_stats_split(int dim, XFormat residual);
+std::string rms_stats_split(int dim, XFormat residual, bool r_h2 = false);
 std::string rms_stats_reduce();
 std::string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
-                     bool use_eps_uniform);
+                     bool use_eps_uniform, bool r_h2 = false);
 std::string rms_stats_split_2d(int dim, XFormat residual);
 std::string rms_stats_reduce_2d();
 std::string rms_norm_2d(int dim, XFormat residual, XFormat out, bool fused_reduce,

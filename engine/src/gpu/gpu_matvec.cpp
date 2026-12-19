@@ -37,9 +37,9 @@ vector<float> GPU::matvec_from(const Mat& m, GLuint x){
         return read_proj(t, m.rows, 1);
     }
 
-void GPU::matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf){
+void GPU::matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, bool x_h2){
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
-        matvec_add_bias_rf(m, x, residual, 0, out, xf, res_fmt_);
+        matvec_add_bias_rf(m, x, residual, 0, out, xf, res_fmt_, 0, x_h2);
 }
 
 void GPU::matvec_add_rf(const Mat& m, GLuint x, GLuint residual, Target& out,
@@ -85,14 +85,18 @@ void GPU::matvec_add_rf_xrow(const Mat& m, GLuint x, int xrow, GLuint residual,
 // `bias` folds the following `bias_add` into this draw, for the kernels that
 // carry the arm (the q8 row-pair one).  Zero is the shipped form, unchanged.
 void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bias,
-                             Target& out, XFormat xf, XFormat rf, int out_row){
+                             Target& out, XFormat xf, XFormat rf, int out_row, bool x_h2){
         CpuScope cs(this, CPU_MATVEC);   // PROFILE_CPU
         if (!wf_accepts(m.type, xf)) wf_no_activation("matvec_add", m.type, xf);
         const bool pair = res_pack_ && (m.type == WeightType::INT8 ||
                                         m.type == WeightType::T3);
         const bool pair4 = res_pack_ && m.type == WeightType::INT4;
-        const int ow = (pair || pair4) ? (m.rows + 1) / 2 : m.rows;
-        if (out.tex == 0 || out.w != ow) out = make_target(ow, 1);
+        const bool h2 = res_h2_ && pair && m.type == WeightType::T3 &&
+                        xf == XFormat::I16_2 && rf == XFormat::I16_2 &&
+                        res_fmt_ == XFormat::I16_2 && (m.rows % 4) == 0;
+        const int ow = h2 ? ((m.rows + 3) / 4) : ((pair || pair4) ? (m.rows + 1) / 2 : m.rows);
+        const int oh = h2 ? 2 : 1;
+        if (out.tex == 0 || out.w != ow || out.h != oh) out = make_target(ow, oh);
         // The packed residual layout is a property of the model, not of the
         // weight format: a row-scale q8 matrix must still write the packed
         // texel the rmsnorm reads, so the paired kernel grows a wrow variant
@@ -125,7 +129,7 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
             case WeightType::INT6:
                 wf_no_kernel("matvec_add", m.type);
             case WeightType::T3:
-                p = res_pack_ ? x_t3_add_pair(m, xf, rf, wr)
+                p = res_pack_ ? x_t3_add_pair(m, xf, rf, wr, h2, h2 && x_h2)
                               : x_t3_add(m, xf, rf, wr);
                 break;
         }
@@ -168,7 +172,7 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
         const int strip = min(cap, ow);
         for (int x0 = 0; x0 < ow; x0 += strip) {
             int w = min(strip, ow - x0);
-            viewport(x0, out_row, w, 1);
+            viewport(x0, out_row, w, oh);
             draw_tri();
         }
         layer_finish("NF_MAT");

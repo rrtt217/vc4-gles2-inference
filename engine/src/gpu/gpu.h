@@ -263,6 +263,8 @@ public:
     GLuint swiglu_pair2row(Target& src, int hidden, Target& out, int hs = 0);
     GLuint ffn_t3_pair_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden,
                              Target& ab, Target& out, int hs = 0);
+    GLuint ffn_t3_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int hidden,
+                                    Target& out, int hs = 0);
     void matvec_pair_to_row(const Mat& m, GLuint x, Target& out, int row);
     GLuint swiglu_pair2row_2d(Target& a, Target& b, int hidden, int H, int n, Target& out,
                               int hs = 0, int row0 = 0);
@@ -436,7 +438,7 @@ public:
 
     GLuint rmsnorm(GLuint x, GLuint w, Target& out);
 
-    void matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf);
+    void matvec_add(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf, bool x_h2 = false);
     // `rf` is the format of the *base* being added into.  It is res_fmt_ in
     // the dense chain, and act_fmt_ in a v5 block, where every sublayer
     // adds into the previous LayerNorm's output.  The store is always
@@ -456,7 +458,7 @@ public:
         matvec_add_bias_rf(m, x, residual, bias, out, xf, res_fmt_);
     }
     void matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bias,
-                            Target& out, XFormat xf, XFormat rf, int out_row = 0);
+                            Target& out, XFormat xf, XFormat rf, int out_row = 0, bool x_h2 = false);
 
     // LFM2 conv block.  The three in_proj row slices are drawn into their own
     // 1024-wide targets (a 3072-wide draw would exceed VC4's 2048), the gates
@@ -681,6 +683,7 @@ private:
     GLuint x_t3_2d(const Mat& m, bool wrow = false);
     GLuint x_t3_add_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
     GLuint x_t3_pair_2d(const Mat& m, bool wrow = false);
+    GLuint x_t3_pair_swiglu_2d(const Mat& w1, bool wrow, int hs);
     GLuint x_t3_add_pair_2d(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
     GLuint x_swiglu_pair2row_2d(int hidden, int hs = 0);
     GLuint x_perm_row_2d(int tw, int H);
@@ -709,7 +712,9 @@ private:
     GLuint x_t3(const Mat& m, bool wrow = false);
     GLuint x_t3_add(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
     GLuint x_t3_pair(const Mat& m, bool wrow = false);
-    GLuint x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow = false);
+    GLuint x_t3_pair_swiglu(const Mat& w1, bool wrow, int hs, bool h2 = false);
+    GLuint x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow = false,
+                         bool h2 = false, bool x_h2 = false);
     GLuint x_q8_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool bias);
     GLuint x_i4_add_pair(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
     GLuint x_i16(int rows, int cols);
@@ -741,8 +746,8 @@ private:
     GLuint x_prob();
     GLuint x_top2_fast(int rows, int chunk);
     GLuint x_top2(int rows, int chunk);
-    GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false);
-    GLuint x_i4_pair_logits(int rows, int cols, bool fmt4 = false);
+    GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false, bool h2 = false);
+    GLuint x_i4_pair_logits(int rows, int cols, bool fmt4 = false, bool h2 = false);
     GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
     GLuint x_rwkv_q4_pair_h2(int rows, int cols, bool fmt4);
     GLuint x_rwkv_q8_batch_h2(int rows, int cols, bool wrow = false);
@@ -1080,6 +1085,7 @@ private:
     Target p2d_lora_h_, p2d_lora_qkv_, p2d_lora_g_, p2d_lora_u_, p2d_lora_tmp_;
     bool layer_fast_finish_ = false;
     bool res_pack_ = false;   // residual stream holds two int16 per texel
+    bool res_h2_ = false;     // T3_H2: residual + FFN intermediates stored in H=2 interleaved layout
     XFormat act_fmt_ = XFormat::I16_2;
     // A *projection*'s output (the single-value matvec store; the pair
     // kernels keep their packed q16).  PROJ=i24 (default) | f32.
@@ -1095,6 +1101,7 @@ private:  // matvec input (qkv/wo/gate/logits)
     XFormat res_fmt_ = XFormat::I16_1;  // residual stream layout
     GLuint hidden_in_ = 0;
     int hidden_in_w_ = 0;
+    int hidden_in_h_ = 0;
     vector<GLuint> rms_att_tex_, rms_ffn_tex_;
     GLuint rms_final_tex_ = 0;
     GLuint rope_tex_ = 0;

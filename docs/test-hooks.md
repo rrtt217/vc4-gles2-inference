@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-201 switches: 34 permanent, 130 probe, 37 retired; 15 legacy spellings are translated.
+208 switches: 34 permanent, 137 probe, 37 retired; 15 legacy spellings are translated.
 
 ### The activation streams
 
@@ -108,10 +108,17 @@ same table with what *this* environment resolved to).
 | `FFN_SW_INLINE` | value | FFN_SW_INLINE=0 restores the generic X4Q activation decode in the swiglu |
 | `FFN_SYNC` | `=1` | sync after the FFN's draws |
 | `FORCE_GLFINISH` | value | force the VC4 finish path on other drivers |
+| `HEAD_H2` | `=1` | H=2 interleaved logits tiles for INT8 and INT4 heads when act_fmt=x16_2 (default on); HEAD_H2=0 restores H=1 |
 | `LAYER_SAFE_FINISH` | value | restore the fully-finished GPU layer path |
 | `Q8AP_INLINE` | value | Q8AP_INLINE=0 restores the generic X4Q activation decode |
 | `RMS_FUSED` | value | force the fused rmsnorm reduce |
 | `RMS_SPLIT` | value | force the split rmsnorm reduce |
+| `T3_DEC` | `xor\|sh24\|sb` | T3 2-bit decode form: xor (default, sign-bit flip + mag mul), sh24 (shift/mask signbit), or sb (shipped signbit) |
+| `T3_FFN_STRIP` | `1..4` | loop strip factor for fused T3PairSwiglu (default 1; 2 hits VC4 4 KB icache cliff) |
+| `T3_FUSE` | `=1` | fused T3PairSwiglu FFN gate (w1+w3+swiglu in one draw, default on); T3_FUSE=0 restores two-pass |
+| `T3_H2` | `=1` | H=2 interleaved target layout for T3 ffn_gate/w2/wo and rms read (default on); T3_H2=0 restores H=1 |
+| `T3_LEAN` | `=1` | T3 pair kernels hoist row coords and running float x/w coord (default on); T3_LEAN=0 restores the shipped texel-index form |
+| `T3_STRIP` | `1..4` | loop strip factor for T3Pair/T3AddPair (default 2; 4 hits VC4 4 KB icache cliff) |
 
 ### Placement: which path runs
 
