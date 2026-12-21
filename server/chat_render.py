@@ -12,6 +12,7 @@ Split out of `server.py` (2026-11-14, P2-2).  Pure functions of the request body
 
 from __future__ import annotations
 
+import ast
 import json
 import uuid
 
@@ -65,7 +66,69 @@ def canonical_tools(tools):
         fn = t.get("function") if isinstance(t, dict) else None
         return order.get((fn or {}).get("name"), len(order))
     return sorted(out, key=key)
+def _parse_lfm_tool_calls(text: str):
+    """Parse LFM2.5 `<|tool_call_start|>[f(a="x"), g(b=1)]<|tool_call_end|>` blocks."""
+    calls = []
+    spans = []
+    open_tag, close_tag = "<|tool_call_start|>", "<|tool_call_end|>"
+    pos = 0
+    while True:
+        a = text.find(open_tag, pos)
+        if a < 0:
+            break
+        b = text.find(close_tag, a + len(open_tag))
+        if b < 0:
+            break
+        body = text[a + len(open_tag):b].strip()
+        try:
+            tree = ast.parse(body, mode="eval")
+        except SyntaxError:
+            pos = b + len(close_tag)
+            continue
+        node = tree.body
+        nodes = node.elts if isinstance(node, (ast.List, ast.Tuple)) else [node]
+        parsed_any = False
+        for call_node in nodes:
+            if not isinstance(call_node, ast.Call):
+                continue
+            if isinstance(call_node.func, ast.Name):
+                name = call_node.func.id
+            else:
+                continue
+            args = {}
+            ok = True
+            for kw in call_node.keywords:
+                if kw.arg is None:
+                    ok = False
+                    break
+                try:
+                    args[kw.arg] = ast.literal_eval(kw.value)
+                except Exception:
+                    ok = False
+                    break
+            if not ok or not name:
+                continue
+            calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            })
+            parsed_any = True
+        if parsed_any:
+            spans.append((a, b + len(close_tag)))
+        pos = b + len(close_tag)
+    if not calls:
+        return [], text.strip()
+    content = text
+    for a, b in reversed(spans):
+        content = content[:a] + content[b:]
+    return calls, content.strip()
+
+
 def parse_tool_calls(text: str):
+    lfm_calls, lfm_content = _parse_lfm_tool_calls(text)
+    if lfm_calls:
+        return lfm_calls, lfm_content
     calls = []
     spans = []
     pos = 0

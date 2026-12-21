@@ -57,7 +57,28 @@ std::vector<PromptPart> ChatTemplate::render(const std::vector<ChatMsg>& msgs,
         msg["role"] = m.role;
         msg["content"] = m.content;
         if (!m.reasoning.empty()) msg["reasoning_content"] = m.reasoning;
-        if (!m.tool_calls.empty()) msg["tool_calls"] = common_json::parse(m.tool_calls);
+        if (!m.tool_calls.empty()) {
+            common_json tc = common_json::parse(m.tool_calls);
+            // OpenAI clients send `function.arguments` as a JSON string, while
+            // templates like LFM2.5 iterate `func_args.items()` and require a
+            // mapping (and templates that accept strings also format objects
+            // via `| tojson`).  Decode JSON-object strings into objects here so
+            // multi-turn tool history works across every template.
+            if (tc.is_array()) {
+                for (auto& call : tc) {
+                    if (!call.is_object() || !call.contains("function")) continue;
+                    auto& fn = call["function"];
+                    if (!fn.is_object() || !fn.contains("arguments")) continue;
+                    if (fn["arguments"].is_string()) {
+                        common_json parsed_args =
+                            common_json::parse_no_throw((std::string)fn["arguments"]);
+                        if (!parsed_args.is_discarded() && parsed_args.is_object())
+                            fn["arguments"] = std::move(parsed_args);
+                    }
+                }
+            }
+            msg["tool_calls"] = std::move(tc);
+        }
         msgs_json.push_back(msg);
     }
     // Templates that render a reasoning field (LFM2.5) only keep it in history

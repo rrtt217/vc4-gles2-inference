@@ -18,6 +18,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_render  # noqa: E402
 import server as srv  # noqa: E402
 import localtools as local_tools  # noqa: E402
 
@@ -104,6 +105,29 @@ check("bad JSON arguments reported",
 check("extra args ignored but surfaced",
       local_tools.run_tool("calculate_math",
                            {"expression": "1+1", "bogus": 1}).get("ignored_args") == ["bogus"])
+
+
+print("== tools: LFM2.5 tool call dialect ==")
+lfm_calls, lfm_content = chat_render.parse_tool_calls(
+    '<|tool_call_start|>[calculate_math(expression="17*23"), get_current_time(timezone=\'UTC\')]<|tool_call_end|>'
+)
+check("parses LFM2.5 tool calls",
+      len(lfm_calls) == 2
+      and lfm_calls[0]["function"]["name"] == "calculate_math"
+      and json.loads(lfm_calls[0]["function"]["arguments"]) == {"expression": "17*23"}
+      and lfm_calls[1]["function"]["name"] == "get_current_time"
+      and json.loads(lfm_calls[1]["function"]["arguments"]) == {"timezone": "UTC"}
+      and lfm_content == "",
+      repr((lfm_calls, lfm_content)))
+lfm_calls2, lfm_content2 = chat_render.parse_tool_calls(
+    'Let me check. <|tool_call_start|>[disk_usage(path="/")]<|tool_call_end|>'
+)
+check("preserves text around LFM2.5 tool call",
+      len(lfm_calls2) == 1
+      and lfm_calls2[0]["function"]["name"] == "disk_usage"
+      and json.loads(lfm_calls2[0]["function"]["arguments"]) == {"path": "/"}
+      and lfm_content2 == "Let me check.",
+      repr((lfm_calls2, lfm_content2)))
 
 
 # --------------------------------------------------------------------------- server

@@ -159,10 +159,11 @@ int Chat::cache_prefix_len(const std::vector<int>& tokens) {
     size_t n = 0;
     while (n < cli_cache_tokens.size() && n < tokens.size() &&
            cli_cache_tokens[n] == tokens[n]) ++n;
-    // RWKV's recurrent state is an O(1) summary of the exact cached prefix:
-    // it cannot be sliced to a shorter length, and at least one token must
-    // remain to produce the next-token logits.
-    if (app.model.is_rwkv())
+    // RWKV's recurrent state and a hybrid model's conv history are exact
+    // summaries of the cached prefix: neither can be sliced to a shorter
+    // length, and at least one token must remain to produce next-token logits
+    // without feeding the last cached token twice.
+    if (app.model.is_rwkv() || app.model.hybrid)
         return (n == cli_cache_tokens.size() && n < tokens.size()) ? (int)n : 0;
     // The cache carries KV rows, not the logits of the last cached token,
     // so a prompt that is fully covered must still run its last token at
@@ -186,6 +187,7 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     string text;
     vector<PromptPart> parts;
     vector<ChatMsg> msgs;
+    const size_t hist_before = hist ? hist->size() : 0;
     if (app.chat_tmpl) {
         const string& sys = app.system_prompt;
         if (hist) {
@@ -276,6 +278,14 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
     if (!rwkv_continued) {
         tokens = parts.empty() ? app.tokenizer.encode(text, enc_bos, enc_bos)
                                : app.tokenizer.encode_parts(parts, enc_bos, enc_bos);
+    }
+    if ((int)tokens.size() >= app.model.seq) {
+        if (hist) hist->resize(hist_before);
+        tt.cut = "context";
+        cout << "[context full]\n";
+        return;
+    }
+    if (!rwkv_continued) {
         skip = (first && !cli_cache_tokens.empty()) ? cache_prefix_len(tokens) : 0;
         // A hybrid or RWKV model that only reuses part of the cache must not keep
         // the loaded recurrent history: the history is a running state, and the
@@ -291,19 +301,27 @@ void Chat::run_turn(const std::string& user, bool first, int pos, std::vector<Ch
             if (app.model.is_rwkv()) {
                 // RWKV's recurrent state is an O(1) summary of kv_tokens and cannot
                 // be rewound to a shorter prefix; any divergence requires zeroing.
-                if (n < kv_tokens.size() || n >= tokens.size()) {
+                if (n == 0 || n < kv_tokens.size() || n >= tokens.size()) {
                     session.zero_rwkv_state();
                     rwkv_turn_.clear();
                     n = 0;
                 }
+            } else if (app.model.hybrid) {
+                // Hybrid conv state holds the exact trailing gated activations of
+                // kv_tokens and cannot be rewound or re-fed its final token; only
+                // an exact proper-prefix continuation may skip prefill.
+                if (n == 0 || n < kv_tokens.size() || n >= tokens.size()) {
+                    session.zero_conv_state();
+                    n = 0;
+                }
             } else {
-                if (n < kv_tokens.size() && app.model.hybrid) session.zero_conv_state();
                 // the KV holds rows, not the last token's logits, so the final
                 // token of an otherwise-cached prompt still has to run
                 if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
             }
             skip = (int)n;
         }
+        if (skip == 0 && app.model.hybrid) session.zero_conv_state();
     }
     auto abort_recurrent = [&]() {
         if (app.model.is_rwkv() || app.model.hybrid) {
@@ -525,6 +543,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
     // local and holds this turn only.
     vector<ChatMsg> local_msgs;
     vector<ChatMsg>& msgs = hist ? *hist : local_msgs;
+    const size_t hist_before = hist ? hist->size() : 0;
     if (app.chat_tmpl) {
         if (hist) {
             if (msgs.empty() && !app.system_prompt.empty())
@@ -605,7 +624,12 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
             for (int t : tokens) fprintf(stderr, " %d", t);
             fprintf(stderr, "\n");
         }
-        if ((int)tokens.size() >= app.model.seq) { tt.cut = "context"; cout << "[context full]\n"; return; }
+        if ((int)tokens.size() >= app.model.seq) {
+            if (hist && round == 0) hist->resize(hist_before);
+            tt.cut = "context";
+            cout << "[context full]\n";
+            return;
+        }
         vector<float> logits;
         CandidateResult cand;
         bool cand_mode = app.opt.top_k_candidates && app.opt.top_k > 0 && !app.opt.greedy &&
@@ -621,13 +645,17 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                 size_t n = 0;
                 while (n < kv_tokens.size() && n < tokens.size() && kv_tokens[n] == tokens[n]) ++n;
                 if (app.model.is_rwkv()) {
-                    if (n < kv_tokens.size() || n >= tokens.size()) {
+                    if (n == 0 || n < kv_tokens.size() || n >= tokens.size()) {
                         session.zero_rwkv_state();
                         rwkv_turn_.clear();
                         n = 0;
                     }
+                } else if (app.model.hybrid) {
+                    if (n == 0 || n < kv_tokens.size() || n >= tokens.size()) {
+                        session.zero_conv_state();
+                        n = 0;
+                    }
                 } else {
-                    if (n < kv_tokens.size() && app.model.hybrid) session.zero_conv_state();
                     // A fully covered prompt still runs its last token: the KV keeps
                     // rows, not the logits that token would produce.
                     if (!tokens.empty() && n == tokens.size()) n = tokens.size() - 1;
@@ -641,6 +669,7 @@ void Chat::run_tool_turn(const std::string& user, bool first, std::vector<ChatMs
                     rwkv_turn_.clear();
                 }
             }
+            if (skip == 0 && app.model.hybrid) session.zero_conv_state();
         }
         auto abort_recurrent = [&]() {
             if (app.model.is_rwkv() || app.model.hybrid) {

@@ -361,15 +361,7 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
             glBindTexture(GL_TEXTURE_2D, gpu_.kv_cache_[l].tex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, n, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
         }
-        if (vsw > 0) {
-            for (int l = 0; l < m_.layers; ++l) {
-                f.read((char*)data.data(), (size_t)vsw * n * 4);
-                if (!f) return false;
-                glBindTexture(GL_TEXTURE_2D, gpu_.vs_targets_[l].tex);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vsw, n, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
-            }
-        }
-        if (version == 4) {
+        if (m_.hybrid) {
             vector<uint8_t> st((size_t)gpu_.conv_state_row_bytes());
             for (int l = 0; l < m_.layers; ++l) {
                 if (!m_.is_conv(l)) continue;
@@ -378,6 +370,14 @@ bool Session::load_prefix_cache(const string& path, vector<int>& toks){
                     if (!f) return false;
                     if (!gpu_.write_conv_state(l, which, st)) return false;
                 }
+            }
+        }
+        if (vsw > 0) {
+            for (int l = 0; l < m_.layers; ++l) {
+                f.read((char*)data.data(), (size_t)vsw * n * 4);
+                if (!f) return false;
+                glBindTexture(GL_TEXTURE_2D, gpu_.vs_targets_[l].tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vsw, n, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
             }
         }
         gpu_.forget_state();

@@ -193,6 +193,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                     app.unmount_adapter();
                     string uerr;
                     if (!session.set_adapter(nullptr, &uerr)) emit_error("adapter: " + uerr);
+                    session.zero_conv_state();
                     session.zero_rwkv_state();
                     cache_tokens.clear();
                     rwkv_turn.clear();
@@ -214,6 +215,7 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
                     emit_error("adapter: " + err);
                     continue;
                 }
+                session.zero_conv_state();
                 session.zero_rwkv_state();
                 cache_tokens.clear();
                 rwkv_turn.clear();
@@ -438,9 +440,14 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
             }
             is_chat_req = true;
             req_open_thinking = req_thinking >= 0 ? req_thinking != 0 : app.opt.open_thinking;
-            req_parts = app.chat_tmpl->render(req_msgs, req_tools, true,
-                                          req_open_thinking,
-                                          app.bos_str, app.eos_str);
+            try {
+                req_parts = app.chat_tmpl->render(req_msgs, req_tools, true,
+                                              req_open_thinking,
+                                              app.bos_str, app.eos_str);
+            } catch (const std::exception& e) {
+                emit_error(string("chat template render: ") + e.what());
+                continue;
+            }
             if (chat_dump)
                 for (auto& p : req_parts)
                     fprintf(stderr, "PROMPT[%s] %3zu B  %s\n", p.is_input ? "in" : "tmpl",
@@ -497,17 +504,23 @@ int run_worker(App& app, Session& session, bool enc_bos, bool chat_dump) {
         int common = 0;
         while (common < (int)cache_tokens.size() && common < (int)tokens.size() &&
                cache_tokens[common] == tokens[common]) ++common;
-        // Same rule as the CLI: a partial prefix reuse invalidates the
-        // loaded conv or RWKV running history (RWKV requires an exact prefix
-        // match with at least one trailing token for next-token logits).
+        // Same rule as the CLI: a hybrid conv block or RWKV recurrent state
+        // holds the exact running history of `cache_tokens` and cannot be
+        // rewound to a shorter prefix or re-fed its final token without
+        // corrupting the state.  Only an exact proper-prefix continuation
+        // (`0 < common == cache_tokens.size() < tokens.size()`) may keep it;
+        // every other case zeros the state and prefills from token 0.
         if (app.model.is_rwkv()) {
-            if (common < (int)cache_tokens.size() || common >= (int)tokens.size()) {
+            if (common == 0 || common < (int)cache_tokens.size() || common >= (int)tokens.size()) {
                 session.zero_rwkv_state();
                 rwkv_turn.clear();
                 common = 0;
             }
-        } else if (common < (int)cache_tokens.size() && app.model.hybrid) {
-            session.zero_conv_state();
+        } else if (app.model.hybrid) {
+            if (common == 0 || common < (int)cache_tokens.size() || common >= (int)tokens.size()) {
+                session.zero_conv_state();
+                common = 0;
+            }
         }
         int prefill_from = common;
         if (prefill_from >= (int)tokens.size()) prefill_from = (int)tokens.size() - 1;
@@ -693,6 +706,8 @@ mt19937 rng(seed);
         if (g_stop) {
             cache_tokens.clear();
             rwkv_turn.clear();
+            session.zero_conv_state();
+            session.zero_rwkv_state();
         } else {
             cache_tokens = all_tokens;
             if (app.model.is_rwkv() && is_chat_req && !cancelled) {
