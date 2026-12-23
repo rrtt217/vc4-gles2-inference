@@ -77,7 +77,10 @@ DEFAULT_SYSTEM = "You are a helpful assistant."
 CJK_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
-def render(item):
+def render(item, style="zh_instr"):
+    if style == "tag":
+        tag = "<2en>" if item["tgt_lang"] == "en" else "<2zh>"
+        return tag + item["source"]
     lang = "英文" if item["tgt_lang"] == "en" else "中文"
     return ("把下面这句话翻译成" + lang + "，只输出译文。" + NL + item["source"])
 
@@ -374,6 +377,9 @@ def main(argv=None):
     ap.add_argument("--system", default=None,
                     help="default: the protocol row's, else 'You are a helpful "
                          "assistant.'")
+    ap.add_argument("--prompt-style", default=None, choices=["zh_instr", "tag"],
+                    help="zh_instr: Chinese translation instruction (default); "
+                         "tag: <2en>/<2zh> prefix for dedicated MT models")
     ap.add_argument("--protocol", default=None,
                     help="per-container protocol manifest (default: "
                          "engine/eval/data/protocol.json)")
@@ -443,7 +449,16 @@ def main(argv=None):
             raise SystemExit("protocol row %s names preset %r, which this battery "
                              "does not have (known: auto, greedy, rwkv)"
                              % (pattern, preset))
-        system = args.system or tr_row.get("system") or DEFAULT_SYSTEM
+        if args.system is not None:
+            system = args.system
+        elif tr_row.get("system") is not None:
+            system = tr_row["system"]
+        else:
+            system = DEFAULT_SYSTEM
+        prompt_style = args.prompt_style or tr_row.get("prompt_style") or "zh_instr"
+        if prompt_style not in ("zh_instr", "tag"):
+            raise SystemExit("protocol row %s names prompt_style %r (known: zh_instr, tag)"
+                             % (pattern, prompt_style))
         if overrides is not None:
             sampling = dict(overrides)
         elif preset == "rwkv" or (preset == "auto" and is_rwkv_container(path)):
@@ -452,7 +467,7 @@ def main(argv=None):
             sampling = {"greedy": 1}
         print("%s== %s (%s)  protocol %s" %
               (NL, name, path, pattern or "none (battery defaults)"), flush=True)
-        print("sampling %s  seed %d" % (sampling, args.seed), flush=True)
+        print("sampling %s  seed %d  prompt_style %s" % (sampling, args.seed, prompt_style), flush=True)
         out_path = os.path.join(args.out, name + ".items.jsonl")
         prov = provenance(args.engine, path, env, {
             "battery": "translate",
@@ -461,6 +476,7 @@ def main(argv=None):
             "gen": args.gen,
             "seed": args.seed,
             "system": system,
+            "prompt_style": prompt_style,
             "reuse_worker": bool(args.reuse_worker),
             "data": os.path.basename(args.data),
             "protocol_row": pattern,
@@ -499,7 +515,7 @@ def main(argv=None):
                 for it in items:
                     if it["id"] in done:
                         continue
-                    hyp, err, ms = eng.chat(render(it), args.gen, args.seed)
+                    hyp, err, ms = eng.chat(render(it, prompt_style), args.gen, args.seed)
                     if hyp is None:
                         row = {"id": it["id"], "error": err}
                     else:

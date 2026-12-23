@@ -484,7 +484,12 @@ def main(argv=None):
                              "does not have (known: %s)"
                              % (pattern, preset, ", ".join(sorted(PRESETS))))
         seeds = args.seeds if args.seeds is not None else int(if_row.get("seeds", 3))
-        system = args.system or if_row.get("system") or DEFAULT_SYSTEM
+        if args.system is not None:
+            system = args.system
+        elif if_row.get("system") is not None:
+            system = if_row["system"]
+        else:
+            system = DEFAULT_SYSTEM
         sampling = dict(PRESETS[preset])
         sampling.update(overrides)
         print("%s== %s (%s)  protocol %s" %

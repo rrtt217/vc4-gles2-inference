@@ -933,7 +933,12 @@ def main(argv=None):
         env.update(cli_env)
         mc_row = row.get("mc") or {}
         completion = bool(args.completion) or bool(mc_row.get("completion"))
-        system = args.system or mc_row.get("system") or DEFAULT_SYSTEM
+        if args.system is not None:
+            system = args.system
+        elif mc_row.get("system") is not None:
+            system = mc_row["system"]
+        else:
+            system = DEFAULT_SYSTEM
         print("%s== %s (%s)  protocol %s" %
               (NL, name, path, pattern or "none (battery defaults)"), flush=True)
         suffix = (".shots%d" % args.shots) if args.shots else ""

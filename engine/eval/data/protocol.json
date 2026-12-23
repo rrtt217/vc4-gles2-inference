@@ -35,6 +35,22 @@
       "env": {"RMS_STORE": "f32"},
       "ifeval": {"preset": "greedy", "seeds": 3},
       "translate": {"preset": "greedy"}
+    },
+    {
+      "match": ["haidass-chat*.mmcf"],
+      "what": "Haidass-Chat-2.0-146M-zh: KV=bf16 default and empty system prompt",
+      "env": {"KV": "bf16"},
+      "mc": {"system": ""},
+      "ifeval": {"preset": "greedy", "seeds": 3, "system": ""},
+      "translate": {"preset": "greedy", "system": ""},
+      "ppl": {"env": {"SEQ": "512", "KV": "bf16"}}
+    },
+    {
+      "match": ["haidass-translate*.mmcf"],
+      "what": "Haidass-Translate2.0-143M: KV=bf16, empty system prompt, <2en>/<2zh> tags",
+      "env": {"KV": "bf16"},
+      "translate": {"preset": "greedy", "system": "", "prompt_style": "tag"},
+      "ppl": {"env": {"SEQ": "512", "KV": "bf16"}}
     }
   ]
 }
