@@ -122,6 +122,122 @@ Draw counts explain much of the difference between the two machines: SmolLM2
 is 515 draws/token on Xe against 454 on the board, and VC4 is draw-bound at
 about 0.6 ms a draw.
 
+## Residual format (RES) A/B
+
+`RES` changes only the residual stream's store (`res_fmt_`); `KV`, `ACT`
+(`i16` pair), `FFN_HID` (`i16`), and (where stated) `RMS_STORE` are held fixed.
+Compare PPL only within one machine and one model/window protocol.  `i16` is
+the default selector, so on a `res q24` container it still selects `i24`; the
+narrow q16 rail row on those containers uses `RES=i16_1` (unpacked q16, +-128
+rail), which runs serial prefill.
+
+### Xe quality (commit 0891399)
+
+Measured 2026-12-23 on Iris Xe, `KV=q16`, `PREFILL_2D=8` for all `i24`/`bf16`/`f32`
+rows (`PPL_DUMP` per-token NLLs verified byte-identical to `PREFILL_2D=0`).
+`RMS_STORE=f32` is fixed on SmolLM2 and Pocket.  Corpus is the first 4500 bytes
+of `engine/eval/data/ppl/en_prose.txt` at `SEQ=512`, default `PPL_STRIDE`.
+`mean abs dNLL vs f32` is the mean per-token absolute NLL difference against
+that model's `f32` row on the same positions.  The oracle column is the mean
+logits cosine over 4 separate prompts (all `<350` tokens, English/Chinese/code
+slices) against numpy float32 `ref_forward.py` on the identical token ids
+(`--eps` and `--theta` from the container; not run for Pocket, which has no
+local HF `model.safetensors`); for `i16_1` on SmolLM2 it is the mean of 4 prompts
+from the same pool.
+
+| model | `RES` (`XFormat`) | PPL | mean abs dNLL vs `f32` | mean oracle cos |
+|---|---|---:|---:|---:|
+| MiniMind3 q8 | `i16` (`I16_2`) | 20.9847 | 0.0426 | 0.99895 |
+| MiniMind3 q8 | `i24` (`I24_1`) | 20.9997 | 0.0421 | 0.99893 |
+| MiniMind3 q8 | `bf16` (`BF16`) | 21.0161 | 0.0297 | 0.99905 |
+| MiniMind3 q8 | `f32` (`F32`) | 20.9794 | 0 | 0.99902 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `i16_1` narrow | 780262.4866 | 10.2091 | -0.611 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `i24` (`I24_1`) | 29.4288 | 0.0535 | 0.99743 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `bf16` (`BF16`) | 29.3544 | 0.0540 | 0.99776 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `f32` (`F32`) | 29.5675 | 0 | 0.99737 |
+| Pocket q4q24 (`RMS_STORE=f32`) | `i16_1` narrow | 726.3646 | 1.7903 | — |
+| Pocket q4q24 (`RMS_STORE=f32`) | `i24` (`I24_1`) | 229.3650 | 0.5692 | — |
+| Pocket q4q24 (`RMS_STORE=f32`) | `bf16` (`BF16`) | 159.6728 | 0.2365 | — |
+| Pocket q4q24 (`RMS_STORE=f32`) | `f32` (`F32`) | 165.8191 | 0 | — |
+
+On Pocket the mean NLL shift relative to `f32` is `+0.3244` (`SE 0.0305`, paired
+per-token diff) for `i24` against `-0.0378` (`SE 0.0128`) for `bf16`.  Pocket's
+residual on a sample prompt (`STAGE_DUMP` `DUMP_F32=1`) has median `abs(x)` 0.224
+(`p25` 0.058, 68% of elements below 0.5, `RMS` 1.19) with rare outliers up to
+72.6 here (packer-calibrated higher peaks set its `q24` metadata): `i24`'s fixed
+`1/256` step acts as an absolute noise floor on the many small channels, while
+`bf16` keeps ~0.4% relative error per channel and still absorbs the outliers.
+
+### Xe warm prefill (commit 0891399)
+
+Measured 2026-12-23 on Iris Xe at `0891399`, `PRECOMPILE=1`, `PREFILL_2D` as
+stated, `PREFILL_REPEAT` in one process on a ~127-token (MiniMind3) or ~75-token
+(SmolLM2/Pocket) prompt, converted to ms/token from the `prefill_warm` seconds.
+2D medians pool 12 warm repeats per format (3 processes x 4 warm repeats);
+serial rows are the median of 3 warm repeats from 1 process (`PREFILL_REPEAT=4`).
+Desktop CPU load (`load` ~1.4-3.4) moved some Xe runs during the session, so Xe
+decode timings from that run are not pinned here; serial prefill samples carry
+larger variance than the 12-sample 2D medians.
+
+| model | `RES` | 2D warm prefill ms/token (`PREFILL_2D=8`) | serial warm prefill ms/token (`PREFILL_2D=0`) |
+|---|---|---:|---:|
+| MiniMind3 q8 | `i16` | 2.33 | 10.99 |
+| MiniMind3 q8 | `i24` | 2.55 | 8.51 |
+| MiniMind3 q8 | `bf16` | 2.95 | 18.55 |
+| MiniMind3 q8 | `f32` | 2.30 | 20.76 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `i24` | 4.60 | 23.45 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `bf16` | 4.94 | 34.80 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `f32` | 4.45 | 38.58 |
+| Pocket q4q24 (`RMS_STORE=f32`) | `i24` | 8.31 | 59.82 |
+| Pocket q4q24 (`RMS_STORE=f32`) | `bf16` | 7.89 | 54.18 |
+| Pocket q4q24 (`RMS_STORE=f32`) | `f32` | 8.61 | 61.63 |
+
+### Pi Zero clean decode and prefill (commit 0891399)
+
+Measured 2026-12-23 on Pi Zero (VC4) with the cross-built binary of `0891399`
+(`Tag_CPU_arch: v6`, `Tag_FP_arch: VFPv2`), `GPU_LAYER=1`, `KV=q16`, greedy,
+`SEQ=512`, `PRECOMPILE=1`, `drop_caches` before each process, run directly as
+user `david` (no cgroup swap cap).  **Only decode samples with that process's
+peak `VmSwap == 0 kB` (sampled from `/proc/<pid>/status` every 0.2 s) are
+tabulated**; `n` is the number of clean samples per cell, medians are reported.
+Decode kernels after prefill are identical under either prefill mode, so clean
+`PREFILL_2D=0` and `PREFILL_2D=8` decode samples are pooled.  MiniMind3 prompt
+prefill is 70 tokens.  SmolLM2 2D prefill had startup swap on several runs and
+is omitted rather than quoted as clean timing.
+
+| model | `RES` | clean decode ms/token (median, range) | n | 2D warm prefill s (`PREFILL_2D=8`) | serial warm prefill s (`PREFILL_2D=0`) |
+|---|---|---:|---:|---:|---:|
+| MiniMind3 q8 | `i16` | 160.7 (159.0-166.0) | 3 | 3.75 | 10.58 |
+| MiniMind3 q8 | `i24` | 176.7 (169.2-184.2) | 2 | 4.42 | 14.14 |
+| MiniMind3 q8 | `bf16` | 167.3 (167.2-167.4) | 3 | 4.03 | 11.06 |
+| MiniMind3 q8 | `f32` | 211.6 (208.7-220.8) | 3 | 4.63 | 13.93 |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `i24` | 433.2 (425.5-440.9) | 2 | — | — |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `bf16` | 416.5 (407.3-443.2) | 3 | — | — |
+| SmolLM2 q8 (`RMS_STORE=f32`) | `f32` | 514.1 (471.5-556.8) | 2 | — | — |
+
+MiniMind3 warm prefill medians are the medians of per-process medians (three
+warm `PREFILL_REPEAT` samples each for 2D, one or two for serial) from processes
+with peak `VmSwap == 0 kB` (`i24` 2D uses the clean `r2` run, 4.4195 s).
+
+### Pi Zero PPL (commit 0891399)
+
+Measured 2026-12-23 on Pi Zero (VC4), binary of `0891399`, `KV=q16`, cold windows
+(`PPL_STRIDE=0`) so every scored position runs serial `step()`, `SEQ=256`,
+deterministic 125-word English slice (85 scored tokens on SmolLM2, 149 on
+MiniMind3).  Swap during a process does not change PPL.  These PPLs use a
+different corpus/window from the Xe table above and are not comparable to it.
+
+| model (`RMS_STORE`) | `RES` | PPL | mean abs dNLL vs `f32` |
+|---|---|---:|---:|
+| SmolLM2 (`f32`) | `i24` | 22.6754 | 0.0530 |
+| SmolLM2 (`f32`) | `bf16` | 22.5167 | 0.0378 |
+| SmolLM2 (`f32`) | `f32` | 22.5502 | 0 |
+| SmolLM2 (`f32`) | `i16_1` narrow | 1365566.4263 | 11.0875 |
+| MiniMind3 (default `s24_1`) | `i16` | 9.0591 | 0.0379 |
+| MiniMind3 (default `s24_1`) | `i24` | 9.0049 | 0.0345 |
+| MiniMind3 (default `s24_1`) | `bf16` | 9.0275 | 0.0220 |
+| MiniMind3 (default `s24_1`) | `f32` | 9.0716 | 0 |
+
 ## What a draw's time is made of (VC4 counters)
 
 A probe's ms/draw is QPU work plus the submit/finish around it, and the second

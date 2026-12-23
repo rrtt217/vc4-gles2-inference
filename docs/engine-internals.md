@@ -173,6 +173,34 @@ the single-row add kernels (`x_residual_row_glsl`'s `Y1QR(...,ay)` + `YST1Q`),
 with `I16_1` residual falling back to serial prefill; `RES_H2` (`res_h2_`) covers
 `I16_2` and `I24_1`, not `BF16`/`F32`.
 
+### Which wide residual to use
+
+- If the residual never exceeds `+-128`, stay on default `RES=i16`: widening
+  buys no accuracy and `I16_2` pair adds plus `RES_H2` are the fastest path.
+- When the residual does exceed `+-128` (and `RMS_STORE` is checked separately:
+  if `sum(x^2)` saturates 2048, `RMS_STORE=f32` is required whichever `RES` is
+  chosen), **`bf16` is the general wide-residual candidate**: it lifts the rail
+  to float32's exponent range like `f32` while keeping 2-per-texel pair adds,
+  avoids `q24`'s fixed `1/256` noise floor on small channels next to large
+  outliers, and avoids `f32`'s single-row add cost.  Choose **`q24` (`i24`)**
+  when residual components are mostly large enough that a `1/256` absolute
+  step beats bf16's 8-bit significand, peaks are known with margin below
+  `32768` (not merely one calibration peak near the rail), and the packer's
+  `--res auto`/`--res q24` declaration or ESSL 1.00 codec compatibility is
+  wanted.  Use **`f32` as the lossless reference** to test whether residual
+  storage is the error source at all, not as a default speed choice.
+
+Evidence, 2026-12-23 (`0891399`): on Xe `en_prose` slice PPL (`KV=q16`), `i24` vs
+`bf16` vs `f32` is 20.9997 / 21.0161 / 20.9794 on MiniMind3 q8 (`i16` 20.9847), and
+with `RMS_STORE=f32` 29.4288 / 29.3544 / 29.5675 on SmolLM2 (`i16_1` rails to
+780262.4866) but 229.3650 / 159.6728 / 165.8191 on Pocket (`i16_1` 726.3646,
+Pocket mean NLL shift vs `f32` +0.3244 nats for `i24` vs -0.0378 for `bf16`); on
+Pi Zero (separate short cold slice, `SEQ=256`) SmolLM2 wide formats likewise tie
+(22.52-22.68 vs `i16_1` 1.37e6), and clean `VmSwap=0` decode on MiniMind3 is
+`bf16` 167.3 vs `f32` 211.6 ms/token with warm 2D prefill cutting `bf16` prefill
+11.06 s -> 4.03 s (protocol and tables in
+[`docs/benchmarks.md`](benchmarks.md#residual-format-res-ab)).
+
 The LayerNorm's *input* is this stream; its output is the activation.  In the
 dense chain every add reads and writes `res`.  In a v5 block the add's *base*
 is the activation -- the previous LayerNorm's output -- and only the sum is
