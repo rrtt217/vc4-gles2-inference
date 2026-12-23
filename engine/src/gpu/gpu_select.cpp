@@ -507,8 +507,13 @@ GLuint GPU::x_t3_add_pair(const Mat& m, XFormat xf, XFormat rf, bool wrow, bool 
 GLuint GPU::x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow, bool h2, bool x_h2){
         // `rf` is the base's format; the store is always the residual's.
         const int strip = mv_strip_k_for(needs_finish(), xf);
-        const bool lean = mv_lean() && xf == XFormat::I16_2 && rf == XFormat::I24_1 &&
-                          res_fmt_ == XFormat::I24_1;
+        // On VC4 (needs_finish()), single-row lean Q8Add fits in <=16 registers
+        // and Mesa compiles it two-threaded (thrsw), hitting the vc4_qpu_schedule.c
+        // mov tmu0_s -> thrsw -> load_tmu0 bug (docs/engine-internals.md) that
+        // non-deterministically corrupts 8-pixel wavefronts. Keep Q8Add non-lean
+        // on VC4 so it stays single-threaded.
+        const bool lean = mv_lean() && !needs_finish() && xf == XFormat::I16_2 &&
+                          rf == XFormat::I24_1 && res_fmt_ == XFormat::I24_1;
         uint64_t k = key64(0x5200001eull, (uint64_t)(uint32_t)rows);
         k = key64(k, (uint64_t)(uint32_t)cols);
         k = key64(k, (uint64_t)(uint32_t)xf);

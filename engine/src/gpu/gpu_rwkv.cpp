@@ -133,7 +133,10 @@ void GPU::init_rwkv(const Model& m, bool de_active){
         rwkv_x0_ = make_target(dim, 1);
         // upload_hidden's staging texture: init_persistent makes it on the
         // transformer fused path, which RWKV does not run.
-        hidden_in_ = make_texture(x_texels(dim, res_fmt_), 1, nullptr);
+        const int rw = x_texels(dim, res_fmt_);
+        hidden_in_ = make_texture(rw, 1, nullptr);
+        hidden_in_w_ = rw;
+        hidden_in_h_ = 1;
         clear_rwkv_state();
 
         // Per-layer constant vectors, packed as bit-cast F32.  The multi-row ones

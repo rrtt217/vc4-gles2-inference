@@ -226,6 +226,8 @@ void GPU::init_persistent(int dim, int layers, const vector<float>& rms_att,
         xf_ = make_target(aw, 1);
         rms_stats_ = make_target(1, 1);
         hidden_in_ = make_texture(rw, 1, nullptr);
+        hidden_in_w_ = rw;
+        hidden_in_h_ = 1;
         rms_att_tex_.clear(); rms_ffn_tex_.clear();
         for (int l = 0; l < layers; ++l) {
             vector<float> a(rms_att.begin() + (size_t)l * dim, rms_att.begin() + (size_t)(l + 1) * dim);
