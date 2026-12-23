@@ -662,9 +662,14 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
             att_finish();
             if (lora_qkv) lora_apply_qkv(layer, x);
             const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
-            GLuint pc = x_prog("att_canon_" + to_string(qkv_rows) + "_" + to_string(canon_w_) + "_" +
-                               to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
-                               att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_, canon_w_));
+            uint64_t ck = key64(0x52c4a01100000001ull, (uint64_t)(uint32_t)qkv_rows);
+            ck = key64(ck, (uint64_t)(uint32_t)canon_w_);
+            ck = key64(ck, (uint64_t)att_qkv_pair_);
+            ck = key64(ck, (uint64_t)(uint32_t)proj_fmt_);
+            GLuint pc = x_prog_cached(ck,
+                [&]{ return "att_canon_" + to_string(qkv_rows) + "_" + to_string(canon_w_) + "_" +
+                            to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_); },
+                [&]{ return att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_, canon_w_); });
             bind_fbo(qkv_target_.fbo);
             use_program(pc);
             bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
@@ -2039,9 +2044,14 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
                 const int cur = canon_cur_[layer];
                 const int prev = (cur + 2) % 3;
                 const int nxt = (cur + 1) % 3;
-                GLuint pc = x_prog("att_canon_2d_" + to_string(qkv_rows) + "_" + to_string(raw_w) + "_" +
-                                   to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
-                                   att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_, raw_w));
+                uint64_t ck = key64(0x52c4a01100000002ull, (uint64_t)(uint32_t)qkv_rows);
+                ck = key64(ck, (uint64_t)(uint32_t)raw_w);
+                ck = key64(ck, (uint64_t)att_qkv_pair_);
+                ck = key64(ck, (uint64_t)(uint32_t)proj_fmt_);
+                GLuint pc = x_prog_cached(ck,
+                    [&]{ return "att_canon_2d_" + to_string(qkv_rows) + "_" + to_string(raw_w) + "_" +
+                                to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_); },
+                    [&]{ return att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_, raw_w); });
                 bind_fbo(p2d_qkv_.fbo);
                 use_program(pc);
                 bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
@@ -2057,7 +2067,10 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
                         draw_tri();
                 }
                 att_finish();
-                GLuint prc = x_prog("copy_raw_row_" + to_string(raw_w), copy_raw_row_2d(raw_w));
+                uint64_t rk = key64(0x52c4a01100000003ull, (uint64_t)(uint32_t)raw_w);
+                GLuint prc = x_prog_cached(rk,
+                    [&]{ return "copy_raw_row_" + to_string(raw_w); },
+                    [&]{ return copy_raw_row_2d(raw_w); });
                 const int rstrip = std::min(kDrawCap, raw_w);
                 auto copy_row = [&](int row_idx, Target& dst) {
                         bind_fbo(dst.fbo);

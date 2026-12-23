@@ -989,13 +989,24 @@ GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4, bool h2){
 GLuint GPU::x_i4_pair_logits_2d(int rows, int cols, bool fmt4){
         const bool inl = q4_inline("w2");
         const bool shift = fmt4 ? false : gpu_q4_shift();
-        std::string key = string(fmt4 ? "xi4pl4_2d_" : "xi4pl_2d_") + to_string(rows) + "_" +
-                          to_string(cols) + "_" + x_format_name(act_fmt_) +
-                          (inl ? "" : "_gen");
-        KMatvec s = fmt4 ? kg_q4_pair_logits4(rows, cols, act_fmt_, inl)
-                         : kg_q4_pair_logits(rows, cols, act_fmt_, inl, shift);
-        s.batched_y = true;
-        return x_prog(key, mv_q4_gen(s, key));
+        uint64_t k = key64(0x52000080ull, (uint64_t)(uint32_t)rows);
+        k = key64(k, (uint64_t)(uint32_t)cols);
+        k = key64(k, (uint64_t)(uint32_t)act_fmt_);
+        k = key64(k, (uint64_t)fmt4);
+        k = key64(k, (uint64_t)inl);
+        k = key64(k, (uint64_t)shift);
+        auto make_key = [&]{
+                return string(fmt4 ? "xi4pl4_2d_" : "xi4pl_2d_") + to_string(rows) + "_" +
+                       to_string(cols) + "_" + x_format_name(act_fmt_) +
+                       (inl ? "" : "_gen");
+        };
+        return x_prog_cached(k, make_key, [&]{
+                const std::string key = make_key();
+                KMatvec s = fmt4 ? kg_q4_pair_logits4(rows, cols, act_fmt_, inl)
+                                 : kg_q4_pair_logits(rows, cols, act_fmt_, inl, shift);
+                s.batched_y = true;
+                return mv_q4_gen(s, key);
+        });
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow, bool h2){
