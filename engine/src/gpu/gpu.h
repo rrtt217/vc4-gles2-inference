@@ -754,6 +754,7 @@ private:
     GLuint x_top2(int rows, int chunk);
     GLuint x_q8_pair_logits(int rows, int cols, bool wrow = false, bool h2 = false);
     GLuint x_i4_pair_logits(int rows, int cols, bool fmt4 = false, bool h2 = false);
+    GLuint x_i4_pair_logits_2d(int rows, int cols, bool fmt4 = false);
     GLuint x_rwkv_q8_pair_h2(int rows, int cols, bool wrow = false);
     GLuint x_rwkv_q4_pair_h2(int rows, int cols, bool fmt4);
     GLuint x_rwkv_q8_batch_h2(int rows, int cols, bool wrow = false);
@@ -1151,6 +1152,8 @@ private:  // matvec input (qkv/wo/gate/logits)
     bool att_has_canon_ = false;
     bool att_value_residual_ = false;
     bool att_head_gate_ = false;
+    bool att_head_gate_fused_ = false;
+    vector<float> att_head_gate_scale_;
     vector<float> att_value_mix_;
     vector<GLuint> canon_w_tex_;
     vector<uint8_t> canon_cur_;

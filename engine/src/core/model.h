@@ -168,6 +168,9 @@ public:
     vector<vector<float>> canon_w;   // [layers][qkv_rows * canon_kernel]
     vector<float> value_mix;           // [layers * 2]
     vector<Mat> head_gate;             // [layers], [heads x dim]
+    bool head_gate_fused = false;      // head_gate rows appended to qkv[l]
+    vector<float> head_gate_scale;     // [layers] scale factor for fused head_gate
+    void fuse_head_gate();
     vector<float> ngram_proj;          // [dim * ngram_rank]
     vector<int8_t> ngram_q8;
     vector<int16_t> ngram_i16;

@@ -260,7 +260,7 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                 }
                 case ExecOpKind::Attention: {
                     gpu_.attention_block(m_.qkv[op.layer], slot_tex(op.in_slot), op.layer, pos,
-                                         0, true, m_.has_head_gate() ? &m_.head_gate[op.layer] : nullptr);
+                                         0, true, (m_.has_head_gate() && !m_.head_gate_fused) ? &m_.head_gate[op.layer] : nullptr);
                     if (d.stage_dump) {
                         Target& att_out = slot_target(op.dst_slot);
                         vector<uint8_t> db = gpu_.read_bytes(att_out, att_out.w, 1);

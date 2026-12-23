@@ -872,15 +872,31 @@ string att_v(const AttnConfig& c, XFormat out) {
     string hg_apply;
     if (c.head_gate) {
         const string hg_y = c.p2d ? "(float(bh)+0.5)/float(QB)" : "0.5";
-        hg_apply = "float hg=1.0/(1.0+" + exp_call(c) +
-                   "-dec24q(texture2D(HG,vec2((float(h)+0.5)/float(HEADS)," + hg_y + ")))));";
+        if (c.head_gate_fused) {
+            if (c.qkv_pair) {
+                const int hgtw = (c.dim + 2 * c.kv_dim + c.heads + 1) / 2;
+                hg_apply = "int hgi=QKVDIM+h;int hgt=hgi/2;"
+                           "vec4 hgc=texture2D(HG,vec2((float(hgt)+0.5)/" + to_string(hgtw) + ".0," + hg_y + "));"
+                           "float hgv=(((hgi-hgt*2)==0)?x_q16dec_at(hgc.rg,256.0):x_q16dec_at(hgc.ba,256.0))*hgs;"
+                           "float hg=1.0/(1.0+" + exp_call(c) + "-hgv));";
+            } else {
+                const int hgtw = c.dim + 2 * c.kv_dim + c.heads;
+                hg_apply = "float hgv=dec24q(texture2D(HG,vec2((float(QKVDIM+h)+0.5)/" +
+                           to_string(hgtw) + ".0," + hg_y + ")))*hgs;"
+                           "float hg=1.0/(1.0+" + exp_call(c) + "-hgv));";
+            }
+        } else {
+            hg_apply = "float hg=1.0/(1.0+" + exp_call(c) +
+                       "-dec24q(texture2D(HG,vec2((float(h)+0.5)/float(HEADS)," + hg_y + ")))));";
+        }
         for (int k = 0; k < N; ++k) hg_apply += "a" + to_string(k) + "*=hg;";
     }
     const string qpos = c.p2d ? "qpos" : "pos";
     string fs = frag_prec() + x_glsl(out) +
                 (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
                 att_defs(c) + att_helpers(c) +
-        (c.head_gate ? "uniform sampler2D HG;" : "") +
+        (c.head_gate ? (c.head_gate_fused ? "uniform sampler2D HG;uniform float hgs;"
+                                          : "uniform sampler2D HG;") : "") +
         (c.nseg > 1 ? seg_uniforms(c, "S") + seg_uniforms(c, "KV") + seg_uniforms(c, "VS") +
                           "uniform sampler2D ST;"
                     : "uniform sampler2D " + prob_bind) +

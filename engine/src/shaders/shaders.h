@@ -81,6 +81,7 @@ struct AttnConfig {
     float qk_eps = 1e-6f;   // QK-Norm epsilon (default literal 0.000001)
     bool value_mix = false; // Haidass value residual mix against layer-0 KV plane
     bool head_gate = false; // Haidass per-head sigmoid attention gate
+    bool head_gate_fused = false; // head_gate rows appended to raw qkv target
     bool qk_norm = false;
     bool qkv_pair = false;  // qkv matvec writes two q16 rows per texel
     // QKV_R3: the qkv matvec writes three q16 rows a fragment -- rows 3t and
@@ -259,8 +260,8 @@ std::string swiglu(int hidden, bool fused, XFormat out, int hs = 0, XFormat proj
 std::string mul_act(int dim, XFormat xf, XFormat af, XFormat bf);
 std::string conv3_act(int dim, XFormat xf);
 std::string copy_act(int dim, XFormat xf);
-std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt);
-std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt);
+std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw = 0);
+std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw = 0);
 std::string copy_raw_row_2d(int tex_w);
 std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y = false);
 // The same three passes over a `W x B` height-batched target (PREFILL_2D): the

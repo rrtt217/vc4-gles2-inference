@@ -107,8 +107,9 @@ constexpr WeightFormat kWeightFormats[] = {
     // column slice must stay on a group boundary; rows are independent.
     {WeightType::INT4, "q4", kWScaleGroupMinMax, 1, 32, false, kActAll8,
      wstage_bit(WStage::Serial) | wstage_bit(WStage::Add) |
-         wstage_bit(WStage::LogitsPair) | wstage_bit(WStage::FfnPair) |
-         wstage_bit(WStage::FfnFusedGate) | wstage_bit(WStage::Batch)},
+         wstage_bit(WStage::QkvPair) | wstage_bit(WStage::LogitsPair) |
+         wstage_bit(WStage::FfnPair) | wstage_bit(WStage::FfnFusedGate) |
+         wstage_bit(WStage::Batch)},
     // q6: two planes (4-bit low, 2-bit high), tied head only.  It is the one
     // format that refuses the 8-bit activation formats.
     {WeightType::INT6, "q6", kWScaleUniform | kWScalePerRow, 1, 8, true, kActQ6,

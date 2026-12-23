@@ -506,6 +506,8 @@ void GPU::reset_targets(){
         att_has_canon_ = false;
         att_value_residual_ = false;
         att_head_gate_ = false;
+        att_head_gate_fused_ = false;
+        att_head_gate_scale_.clear();
         att_value_mix_.clear();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model

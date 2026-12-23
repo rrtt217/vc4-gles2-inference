@@ -1253,9 +1253,10 @@ std::string act_sqrelu(int dim, XFormat xf) {
 // Haidass Canon causal depthwise conv (kernel size 3) over raw QKV:
 //   qkv_out[t] = qkv[t] + qkv[t]*w[:,0] + s1*w[:,1] + s2*w[:,2]
 // S0 = t-2, S1 = t-1, S2 = t (all raw qkv texels), W = qkv_rows x 3 (i24@65536).
-std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt) {
+std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw) {
     const string R = to_string(qkv_rows);
-    const string TW = to_string(qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows);
+    const int base_tw = qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows;
+    const string TW = to_string(src_tw > 0 ? src_tw : base_tw);
     if (qkv_pair) {
         return frag_prec() + x_scaled_glsl() +
             "uniform sampler2D S0,S1,S2,W;"
@@ -1284,9 +1285,10 @@ std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt) {
         "gl_FragColor=" + st + "o" + st_end + ";}";
 }
 
-std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt) {
+std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw) {
     const string R = to_string(qkv_rows);
-    const string TW = to_string(qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows);
+    const int base_tw = qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows;
+    const string TW = to_string(src_tw > 0 ? src_tw : base_tw);
     if (qkv_pair) {
         return frag_prec() + x_scaled_glsl() +
             "uniform sampler2D S0,S1,S2,W;uniform float xh;"

@@ -754,11 +754,11 @@ GLuint GPU::x_v(int segk, bool accumulate){
         k = key64(k, (uint64_t)c.stats_batched);
         k = key64(k, (uint64_t)(uint32_t)c.stats_rows);
         k = key64(k, (uint64_t)c.v_batch);
-        if (c.head_gate) k = key64(k, 1ull);
+        if (c.head_gate) k = key64(k, c.head_gate_fused ? (c.qkv_pair ? 3ull : 2ull) : 1ull);
         return x_prog_cached(k,
             [&]{ return "xv_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
                         seg_suffix(segk) + (accumulate ? "_add" : "") +
-                        (c.head_gate ? "_hg" : ""); },
+                        (c.head_gate ? (c.head_gate_fused ? (c.qkv_pair ? "_hgfp" : "_hgf") : "_hg") : ""); },
             [&]{ return ::att_v(c, act_fmt_); });
     }
 
@@ -984,6 +984,18 @@ GLuint GPU::x_i4_pair_logits(int rows, int cols, bool fmt4, bool h2){
                 s.h2 = h2;
                 return mv_q4_gen(s, key);
         });
+    }
+
+GLuint GPU::x_i4_pair_logits_2d(int rows, int cols, bool fmt4){
+        const bool inl = q4_inline("w2");
+        const bool shift = fmt4 ? false : gpu_q4_shift();
+        std::string key = string(fmt4 ? "xi4pl4_2d_" : "xi4pl_2d_") + to_string(rows) + "_" +
+                          to_string(cols) + "_" + x_format_name(act_fmt_) +
+                          (inl ? "" : "_gen");
+        KMatvec s = fmt4 ? kg_q4_pair_logits4(rows, cols, act_fmt_, inl)
+                         : kg_q4_pair_logits(rows, cols, act_fmt_, inl, shift);
+        s.batched_y = true;
+        return x_prog(key, mv_q4_gen(s, key));
     }
 
 GLuint GPU::x_q8_pair_logits(int rows, int cols, bool wrow, bool h2){
@@ -1498,11 +1510,12 @@ GLuint GPU::x_v_2d(int qb, int segk){
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
-        if (c.head_gate) k = key64(k, 1ull);
+        if (c.head_gate) k = key64(k, c.head_gate_fused ? (c.qkv_pair ? 3ull : 2ull) : 1ull);
         return x_prog_cached(k,
             [&]{ return "xv_2d_" + to_string(qb) + "_" + x_format_name(act_fmt_) +
                         (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : "") +
-                        seg_suffix(segk) + (c.head_gate ? "_hg" : ""); },
+                        seg_suffix(segk) +
+                        (c.head_gate ? (c.head_gate_fused ? (c.qkv_pair ? "_hgfp" : "_hgf") : "_hg") : ""); },
             [&]{ return ::att_v(c, act_fmt_); });
 }
 
@@ -1589,11 +1602,12 @@ void GPU::precompile_matvec_add(const Mat& m, XFormat xf, bool p2d){
 void GPU::precompile_qkv(const Mat& qkv, bool p2d){
         if (p2d) {
                 if (!wf_accepts(qkv.type, act_fmt_)) return;
-                const bool pair = att_qkv_pair_ &&
-                                  (qkv.type == WeightType::INT8 || qkv.type == WeightType::T3);
+                const bool pair = att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair);
                 if (pair) {
                         if (qkv.type == WeightType::T3)
                                 x_t3_pair_2d(qkv, qkv.has_row_scale());
+                        else if (qkv.type == WeightType::INT4)
+                                x_i4_pair_logits_2d(qkv.rows, qkv.cols, qkv.fmt4);
                         else
                                 x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, qkv.has_row_scale());
                 } else if (qkv.type == WeightType::INT4) {
@@ -1612,6 +1626,7 @@ void GPU::precompile_qkv(const Mat& qkv, bool p2d){
                                        (qkv.rows + 2) / 3 == qkv_target_.w;
                 const bool triple = att_qkv_triple_ && triple_ok;
                 if (qkv.type == WeightType::T3) x_t3_pair(qkv, wr);
+                else if (qkv.type == WeightType::INT4) x_i4_pair_logits(qkv.rows, qkv.cols, qkv.fmt4, false);
                 else if (triple) x_q8_triple_logits_k1(qkv.rows, qkv.cols);
                 else x_q8_pair_logits_k1(qkv.rows, qkv.cols, wr);
         } else {

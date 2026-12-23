@@ -425,6 +425,118 @@ void Model::release_map(){
     clear(rwkv_r); clear(rwkv_k); clear(rwkv_v);
 }
 
+void Model::fuse_head_gate(){
+    if (!has_head_gate() || !has_canon() || head_gate_fused) return;
+    if ((int)qkv.size() != layers || (int)head_gate.size() != layers) return;
+    const int base_rows = dim + 2 * kv_dim;
+    for (int l = 0; l < layers; ++l) {
+        const Mat& q = qkv[l];
+        const Mat& hg = head_gate[l];
+        if (q.rows != base_rows || q.cols != dim) return;
+        if (hg.rows != heads || hg.cols != dim) return;
+        if (q.rows + heads > 2048) return;
+        if (hg.type != WeightType::INT16 && hg.type != WeightType::INT8) return;
+        const bool ok_q8 = (q.type == WeightType::INT8 && !q.has_row_scale());
+        const bool ok_q4 = (q.type == WeightType::INT4 && q.group > 0 && q.groups > 0);
+        if (!ok_q8 && !ok_q4) return;
+    }
+    head_gate_scale.assign(layers, 1.0f);
+    vector<float> hgf((size_t)heads * dim);
+    for (int l = 0; l < layers; ++l) {
+        Mat& q = qkv[l];
+        const Mat& hg = head_gate[l];
+        const size_t hg_n = (size_t)heads * dim;
+        if (hg.type == WeightType::INT16) {
+            const int16_t* p = hg.w16();
+            for (size_t i = 0; i < hg_n; ++i) hgf[i] = (float)p[i] * hg.scale;
+        } else {
+            const int8_t* p = hg.w8();
+            for (size_t i = 0; i < hg_n; ++i) {
+                const int v = hg.prebiased ? ((int)(uint8_t)p[i] - 128) : (int)p[i];
+                hgf[i] = (float)v * hg.scale;
+            }
+        }
+        materialize(q);
+        if (q.type == WeightType::INT8) {
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < hg_n; ++i) max_abs = std::max(max_abs, fabsf(hgf[i]));
+            const float hg_ws = max_abs > 0.0f ? (max_abs / 127.0f) : 1.0f;
+            head_gate_scale[l] = (q.scale > 0.0f) ? (hg_ws / q.scale) : 1.0f;
+            const size_t old_n = (size_t)q.rows * dim;
+            q.q8.resize(old_n + hg_n);
+            for (size_t i = 0; i < hg_n; ++i) {
+                long v = lrintf(hgf[i] / hg_ws);
+                if (v < -127) v = -127;
+                if (v > 127) v = 127;
+                q.q8[old_n + i] = q.prebiased ? (int8_t)(uint8_t)(v + 128) : (int8_t)v;
+            }
+            q.rows += heads;
+        } else {
+            const int gs = q.group;
+            const int G = q.groups;
+            float max_param = 0.0f;
+            for (int r = 0; r < heads; ++r) {
+                for (int g = 0; g < G; ++g) {
+                    const float* gp = hgf.data() + (size_t)r * dim + (size_t)g * gs;
+                    float mn = gp[0], mx = gp[0];
+                    for (int j = 1; j < gs; ++j) {
+                        if (gp[j] < mn) mn = gp[j];
+                        if (gp[j] > mx) mx = gp[j];
+                    }
+                    const float sc = (mx - mn) / 15.0f;
+                    max_param = std::max(max_param, std::max(fabsf(mn), sc));
+                }
+            }
+            const float max_rep = 32767.0f * q.q4_param_scale;
+            const float hg_s = (max_param > max_rep && max_rep > 0.0f) ? (max_param / max_rep) : 1.0f;
+            head_gate_scale[l] = hg_s;
+            const size_t old_q4 = (size_t)q.rows * (size_t)(dim / 2);
+            const size_t old_gm = (size_t)q.rows * (size_t)G;
+            q.q4.resize(old_q4 + (size_t)heads * (size_t)(dim / 2));
+            q.q4_scale.resize(old_gm + (size_t)heads * (size_t)G);
+            q.q4_min.resize(old_gm + (size_t)heads * (size_t)G);
+            for (int r = 0; r < heads; ++r) {
+                for (int g = 0; g < G; ++g) {
+                    const float* gp = hgf.data() + (size_t)r * dim + (size_t)g * gs;
+                    float mn = gp[0] / hg_s, mx = mn;
+                    for (int j = 1; j < gs; ++j) {
+                        const float v = gp[j] / hg_s;
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
+                    const float sc = (mx - mn) / 15.0f;
+                    long sq = lrintf(sc / q.q4_param_scale);
+                    if (sq < 0) sq = 0;
+                    if (sq > 32767) sq = 32767;
+                    long mq = lrintf(mn / q.q4_param_scale);
+                    if (mq < -32767) mq = -32767;
+                    if (mq > 32767) mq = 32767;
+                    const size_t gi = old_gm + (size_t)r * G + (size_t)g;
+                    q.q4_scale[gi] = (int16_t)sq;
+                    q.q4_min[gi] = (int16_t)mq;
+                    const float sc_r = (float)sq * q.q4_param_scale;
+                    const float mn_r = (float)mq * q.q4_param_scale;
+                    uint8_t* dst = q.q4.data() + old_q4 + (size_t)r * (dim / 2) + (size_t)g * (gs / 2);
+                    for (int k = 0; k < gs / 2; ++k) {
+                        const float v0 = gp[2 * k] / hg_s;
+                        const float v1 = gp[2 * k + 1] / hg_s;
+                        long n0 = sc_r > 0.0f ? lrintf((v0 - mn_r) / sc_r) : 0;
+                        long n1 = sc_r > 0.0f ? lrintf((v1 - mn_r) / sc_r) : 0;
+                        if (n0 < 0) n0 = 0;
+                        if (n0 > 15) n0 = 15;
+                        if (n1 < 0) n1 = 0;
+                        if (n1 > 15) n1 = 15;
+                        dst[k] = (uint8_t)((n0 & 0xF) | ((n1 & 0xF) << 4));
+                    }
+                }
+            }
+            q.rows += heads;
+        }
+    }
+    head_gate.clear();
+    head_gate_fused = true;
+}
+
 void Model::materialize(Mat& m){
     if (m.ext8) { m.q8.assign(m.ext8, m.ext8 + (size_t)m.rows * m.cols); m.ext8 = nullptr; }
     if (m.ext16) { m.q16.assign(m.ext16, m.ext16 + (size_t)m.rows * m.cols); m.ext16 = nullptr; }

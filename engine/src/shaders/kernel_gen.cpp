@@ -1835,7 +1835,7 @@ struct Emit {
                        "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
             case KFamily::Q4PairLogits:
                 return q4_head() + x_pair2_glsl(XFormat::I16_2) +
-                       "uniform sampler2D W,P,X;uniform float ps;" +
+                       "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude() +
                        "float dot4(vec4 w0,vec4 xa,vec4 xb){" + q4_taps("w0") +
                        "return l0*xa.x+h0*xa.y+l1*xa.z+h1*xa.w+l2*xb.x+h2*xb.y+l3*xb.z+h3*xb.w;}";
             case KFamily::Q4Row:
@@ -1854,7 +1854,7 @@ struct Emit {
                        "uniform sampler2D W,P,X,R;uniform float ps;" + batched_y_prelude();
             case KFamily::Q4PairLogits4:
                 return q4_head() + x_pair2_glsl(XFormat::I16_2) +
-                       "uniform sampler2D W,P,X;uniform float ps;";
+                       "uniform sampler2D W,P,X;uniform float ps;" + batched_y_prelude();
             case KFamily::Q4PairSwiglu4:
                 return q4_head() + hid_scale_def(s.hs) +
                        "uniform sampler2D W1,W2,P1,P2,X;uniform float ps1,ps2;" +
@@ -1971,7 +1971,8 @@ struct Emit {
                            "int t=int(gl_FragCoord.x)*2+fy;"
                            "int r0=" + imin_glsl("2*t", to_string(s.rows - 1)) + ";"
                            "int r1=" + imin_glsl("r0+1", to_string(s.rows - 1)) + ";";
-                return "void main(){int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
+                return "void main(){" + batched_y_prologue() +
+                       "int t=int(gl_FragCoord.x);int r0=2*t;int r1=r0+1;";
             case KFamily::Q4PairSwiglu4:
                 return "void main(){" + batched_y_prologue() +
                        "int t=int(gl_FragCoord.x);int r0=2*t;"
@@ -2471,6 +2472,8 @@ bool kg_supported_impl(const KMatvec& s) {
             case KFamily::Q8SingleRow:
             case KFamily::Q8PairFused:
             case KFamily::Q4Row4:
+            case KFamily::Q4PairLogits:
+            case KFamily::Q4PairLogits4:
             case KFamily::Q4PairSwiglu4:
             case KFamily::Q8FfnMulgate:
             case KFamily::I16FfnMulgate:

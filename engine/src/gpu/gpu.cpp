@@ -162,6 +162,7 @@ AttnConfig GPU::att_cfg(int segk, bool accumulate) const{
         c.rope_dim = att_rope_dim_;
         c.qk_eps = att_qk_eps_;
         c.head_gate = att_head_gate_;
+        c.head_gate_fused = att_head_gate_fused_;
         c.causal = att_causal_;
         // Long context: the builders need the cut to emit the segment chain.
         c.nseg = att_nseg_;

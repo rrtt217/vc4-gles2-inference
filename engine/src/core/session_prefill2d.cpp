@@ -171,7 +171,7 @@ bool Session::prefill_2d_ok() const {
                         if (!ok_router(m_.bicross_q[l]) || !ok_router(m_.bicross_gate[l]))
                                 return false;
                 }
-                if (m_.has_head_gate()) {
+                if (m_.has_head_gate() && !m_.head_gate_fused) {
                         if ((size_t)l >= m_.head_gate.size() || !ok_router(m_.head_gate[l]))
                                 return false;
                 }
@@ -282,7 +282,7 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                         std::swap(cur, nxt);
                 } else {
                         GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H,
-                                                              m_.has_head_gate() ? &m_.head_gate[l] : nullptr);
+                                                              (m_.has_head_gate() && !m_.head_gate_fused) ? &m_.head_gate[l] : nullptr);
                         if (lora_active_ && gpu_.lora_has(l, 3)) {
                                 gpu_.lora_add_residual_2d(l, 3, attn, cur->tex, *nxt,
                                                           gpu_.act_fmt_, H, n);

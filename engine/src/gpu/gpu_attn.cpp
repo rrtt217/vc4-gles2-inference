@@ -324,10 +324,13 @@ void GPU::init_haidass(const Model& m){
         att_has_canon_ = m.has_canon();
         att_value_residual_ = m.has_value_residual();
         att_head_gate_ = m.has_head_gate();
+        att_head_gate_fused_ = m.head_gate_fused;
+        att_head_gate_scale_ = m.head_gate_scale;
         att_value_mix_ = m.value_mix;
         if (att_has_canon_) {
                 const int qkv_rows = m.dim + 2 * m.kv_dim;
-                canon_w_ = qkv_target_.w;
+                const int raw_rows = att_head_gate_fused_ ? (qkv_rows + m.heads) : qkv_rows;
+                canon_w_ = att_qkv_pair_ ? (raw_rows + 1) / 2 : raw_rows;
                 canon_state_.assign((size_t)m.layers * 3, Target());
                 canon_cur_.assign((size_t)m.layers, 0);
                 canon_w_tex_.assign((size_t)m.layers, 0);
@@ -402,6 +405,8 @@ bool GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
                 AttnKeyScope ks(this);
                 if (qkv.type == WeightType::T3) {
                     p = x_t3_pair(qkv, wr);
+                } else if (qkv.type == WeightType::INT4) {
+                    p = x_i4_pair_logits(qkv.rows, qkv.cols, qkv.fmt4, false);
                 } else if (triple) {
                     p = x_q8_triple_logits_k1(qkv.rows, qkv.cols);
                 } else {
@@ -428,9 +433,14 @@ bool GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool t
             use_program(p);
             bind_tex(0, qkv.tex); set_sampler(p, "W", 0);
             bind_tex(1, x); set_sampler(p, "X", 1);
-            uniform1f(uloc(p, "ws"), qkv.scale);
-            if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
-            if (fold_bias) { bind_tex(3, bias); set_sampler(p, "B", 3); }
+            if (qkv.type == WeightType::INT4) {
+                bind_tex(2, qkv.q4_param_tex); set_sampler(p, "P", 2);
+                uniform1f(uloc(p, "ps"), qkv.q4_param_scale);
+            } else {
+                uniform1f(uloc(p, "ws"), qkv.scale);
+                if (wr) { bind_tex(2, qkv.row_scale_tex); set_sampler(p, "WS", 2); }
+                if (fold_bias) { bind_tex(3, bias); set_sampler(p, "B", 3); }
+            }
             setup_attrib(p);
             draw_tri();
             // The state belongs to this draw alone: every other pass draws into
@@ -652,9 +662,9 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
             att_finish();
             if (lora_qkv) lora_apply_qkv(layer, x);
             const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
-            GLuint pc = x_prog("att_canon_" + to_string(qkv_rows) + "_" +
+            GLuint pc = x_prog("att_canon_" + to_string(qkv_rows) + "_" + to_string(canon_w_) + "_" +
                                to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
-                               att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_));
+                               att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_, canon_w_));
             bind_fbo(qkv_target_.fbo);
             use_program(pc);
             bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
@@ -707,7 +717,7 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // q16-packed scores/stats are decoded directly in att_v; the old
         // standalone probability pass is no longer compatible and is retired.
         lap("probs");
-        if (att_head_gate_ && head_gate) {
+        if (att_head_gate_ && !att_head_gate_fused_ && head_gate) {
             const int gw = x_texels(att_heads_, proj_fmt_);
             if (head_gate_target_.tex == 0 || head_gate_target_.w != gw || head_gate_target_.h != 1)
                 head_gate_target_ = make_target(gw, 1);
@@ -1040,8 +1050,11 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                         set_sampler(p0, "VS", 3);
                 }
                 if (att_head_gate_) {
-                        bind_tex(5, head_gate_target_.tex);
+                        bind_tex(5, att_head_gate_fused_ ? canon_slot(layer, canon_cur_[layer]).tex
+                                                         : head_gate_target_.tex);
                         set_sampler(p0, "HG", 5);
+                        if (att_head_gate_fused_)
+                                uniform1f(uloc(p0, "hgs"), att_head_gate_scale_[layer]);
                 }
                 uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
@@ -1074,8 +1087,11 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 set_sampler(p, "VS", 3);
             }
             if (att_head_gate_) {
-                bind_tex(5, head_gate_target_.tex);
+                bind_tex(5, att_head_gate_fused_ ? canon_slot(layer, canon_cur_[layer]).tex
+                                                 : head_gate_target_.tex);
                 set_sampler(p, "HG", 5);
+                if (att_head_gate_fused_)
+                        uniform1f(uloc(p, "hgs"), att_head_gate_scale_[layer]);
             }
             uniform1f(uloc(p, "pos"), (float)pos);
             setup_attrib(p);
@@ -1537,18 +1553,20 @@ void GPU::att_v_row(int layer, int pos, int b, int n, bool stats_batched){
 
 void GPU::att_qkv_draw_2d(const Mat& qkv, GLuint x, int H, int n){
         if (!wf_accepts(qkv.type, act_fmt_)) wf_no_activation("att_qkv_draw_2d", qkv.type, act_fmt_);
-        const bool pair = att_qkv_pair_ &&
-                          (qkv.type == WeightType::INT8 || qkv.type == WeightType::T3);
+        const bool pair = att_qkv_pair_ && wf_can(qkv.type, WStage::QkvPair);
         const int ow = pair ? (qkv.rows + 1) / 2 : qkv.rows;
         if (p2d_qkv_.tex == 0 || p2d_qkv_.w != ow || p2d_qkv_.h != H)
                 p2d_qkv_ = make_target(ow, H);
         const bool wr = !pair && wf(qkv.type).wrow && qkv.has_row_scale();
-        const bool wr_pair = pair && qkv.has_row_scale();
+        const bool wr_pair = pair && wf(qkv.type).wrow && qkv.has_row_scale();
         GLuint p = 0;
         if (pair) {
-                p = (qkv.type == WeightType::T3)
-                  ? x_t3_pair_2d(qkv, wr_pair)
-                  : x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
+                if (qkv.type == WeightType::T3)
+                        p = x_t3_pair_2d(qkv, wr_pair);
+                else if (qkv.type == WeightType::INT4)
+                        p = x_i4_pair_logits_2d(qkv.rows, qkv.cols, qkv.fmt4);
+                else
+                        p = x_q8_pair_logits_k1_2d(qkv.rows, qkv.cols, wr_pair);
         } else {
                 switch (qkv.type) {
                     case WeightType::INT4: p = x_i4_2d(qkv.rows, qkv.cols, qkv.fmt4); break;
@@ -1826,8 +1844,10 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                         set_sampler(p, "VS", 3);
                 }
                 if (att_head_gate_) {
-                        bind_tex(5, p2d_head_gate_.tex);
+                        bind_tex(5, att_head_gate_fused_ ? p2d_qkv_raw_.tex : p2d_head_gate_.tex);
                         set_sampler(p, "HG", 5);
+                        if (att_head_gate_fused_)
+                                uniform1f(uloc(p, "hgs"), att_head_gate_scale_[layer]);
                 }
                 uniform1f(uloc(p, "pos"), (float)pos0);
                 setup_attrib(p);
@@ -1864,8 +1884,10 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                         set_sampler(p, "VS", 3);
                 }
                 if (att_head_gate_) {
-                        bind_tex(5, p2d_head_gate_.tex);
+                        bind_tex(5, att_head_gate_fused_ ? p2d_qkv_raw_.tex : p2d_head_gate_.tex);
                         set_sampler(p, "HG", 5);
+                        if (att_head_gate_fused_)
+                                uniform1f(uloc(p, "hgs"), att_head_gate_scale_[layer]);
                 }
                 uniform1f(uloc(p, "pos"), (float)pos_in(k));
                 setup_attrib(p);
@@ -2008,17 +2030,18 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
         if (lora_active_ && (lora_has(layer, 0) || lora_has(layer, 1) || lora_has(layer, 2)))
                 lora_apply_qkv_2d(layer, x, H, n);
         if (att_has_canon_) {
-                const int ow = p2d_qkv_.w;
+                const int raw_w = p2d_qkv_.w;
+                const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
+                const int ow = att_qkv_pair_ ? (qkv_rows + 1) / 2 : qkv_rows;
                 std::swap(p2d_qkv_, p2d_qkv_raw_);
                 if (p2d_qkv_.tex == 0 || p2d_qkv_.w != ow || p2d_qkv_.h != H)
                         p2d_qkv_ = make_target(ow, H);
                 const int cur = canon_cur_[layer];
                 const int prev = (cur + 2) % 3;
                 const int nxt = (cur + 1) % 3;
-                const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
-                GLuint pc = x_prog("att_canon_2d_" + to_string(qkv_rows) + "_" +
+                GLuint pc = x_prog("att_canon_2d_" + to_string(qkv_rows) + "_" + to_string(raw_w) + "_" +
                                    to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
-                                   att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_));
+                                   att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_, raw_w));
                 bind_fbo(p2d_qkv_.fbo);
                 use_program(pc);
                 bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
@@ -2034,7 +2057,8 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
                         draw_tri();
                 }
                 att_finish();
-                GLuint prc = x_prog("copy_raw_row_" + to_string(ow), copy_raw_row_2d(ow));
+                GLuint prc = x_prog("copy_raw_row_" + to_string(raw_w), copy_raw_row_2d(raw_w));
+                const int rstrip = std::min(kDrawCap, raw_w);
                 auto copy_row = [&](int row_idx, Target& dst) {
                         bind_fbo(dst.fbo);
                         use_program(prc);
@@ -2042,8 +2066,8 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
                         set_sampler(prc, "A", 0);
                         uniform1f(uloc(prc, "yu"), ((float)row_idx + 0.5f) / (float)H);
                         setup_attrib(prc);
-                        for (int x0 = 0; x0 < ow; x0 += strip) {
-                                const int w = std::min(strip, ow - x0);
+                        for (int x0 = 0; x0 < raw_w; x0 += rstrip) {
+                                const int w = std::min(rstrip, raw_w - x0);
                                 viewport(x0, 0, w, 1);
                                 draw_tri();
                         }
@@ -2108,7 +2132,7 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
 
         att_scores_2d(layer, pos0, n, H);
         att_stats_2d(pos0, n, H);
-        if (att_head_gate_ && head_gate) {
+        if (att_head_gate_ && !att_head_gate_fused_ && head_gate) {
                 const int gw = x_texels(att_heads_, proj_fmt_);
                 if (p2d_head_gate_.tex == 0 || p2d_head_gate_.w != gw || p2d_head_gate_.h != H)
                         p2d_head_gate_ = make_target(gw, H);
