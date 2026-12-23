@@ -270,6 +270,18 @@ string rms_stats_split(int dim, XFormat residual, bool r_h2) {
             "float v=rh2(i);s+=v*v;}}"
             "gl_FragColor=S_ST(s);}";
     }
+    if (r_h2 && residual == XFormat::I24_1) {
+        const string RW2 = to_string(dim / 2);
+        return head(residual) + x_residual_glsl(residual) +
+            "uniform sampler2D X;" + encs_glsl() +
+            "float rh2(int i){int px=i/2;int py=i-px*2;"
+            "return x_q24(texture2D(X,vec2((float(px)+0.5)/" + RW2 + ".0,(float(py)+0.5)*0.5)));}"
+            "void main(){int pid=int(gl_FragCoord.x);int per=(" + D + "+31)/32;"
+            "int i0=pid*per;float s=0.0;"
+            "for(int k=0;k<per;k++){int i=i0+k;if(i<" + D + "){"
+            "float v=rh2(i);s+=v*v;}}"
+            "gl_FragColor=S_ST(s);}";
+    }
     return head(residual) + x_residual_glsl(residual) +
         "uniform sampler2D X;"
                + encs_glsl() +
@@ -559,6 +571,18 @@ string rms_norm(int dim, XFormat residual, XFormat out, bool fused_reduce,
                     "vec4 xc=texture2D(X,vec2((float(px)+0.5)/" + RW2 + ".0,(float(py)+0.5)*0.5));"
                     "float v0=x_i16(xc.rg)*inv*w0;"
                     "float v1=0.0;if(2*t+1<" + D + ")v1=x_i16(xc.ba)*inv*w1;"
+                    "gl_FragColor=x_st2(v0,v1);}";
+                break;
+            }
+            if (r_h2 && residual == XFormat::I24_1 && out == XFormat::I16_2) {
+                const string RW2 = to_string(dim / 2);
+                body =
+                    "void main(){int t=int(gl_FragCoord.x);"
+                    + ss_read +
+                    "float inv=inversesqrt(ss/float(" + D + ")+" + eps_src + ");" + wsplit +
+                    "float ux=(float(t)+0.5)/" + RW2 + ".0;"
+                    "float v0=x_q24(texture2D(X,vec2(ux,0.25)))*inv*w0;"
+                    "float v1=x_q24(texture2D(X,vec2(ux,0.75)))*inv*w1;"
                     "gl_FragColor=x_st2(v0,v1);}";
                 break;
             }
@@ -1328,12 +1352,20 @@ std::string copy_raw_row_2d(int tex_w) {
 }
 
 // Residual + i24@65536 host delta vector (used for Haidass N-gram injection).
-std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y) {
+std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y, bool r_h2) {
     const string D = to_string(dim);
     const string RW = to_string(x_texels(dim, res_fmt));
     const string yr = batched_y ? "(float(int(gl_FragCoord.y))+0.5)/xh" : "0.5";
     const string decl = "uniform sampler2D H,DLT;" + string(batched_y ? "uniform float xh;" : "");
     const string d_rd = "x_i24dec_at(texture2D(DLT,vec2((float(i)+0.5)/" + D + ".0," + yr + ")),65536.0)";
+    if (r_h2 && !batched_y && res_fmt == XFormat::I24_1) {
+        const string RW2 = to_string(dim / 2);
+        return head(res_fmt) + x_scaled_glsl() + decl +
+            "void main(){int fx=int(gl_FragCoord.x);int fy=int(gl_FragCoord.y);int i=fx*2+fy;"
+            "vec4 c=texture2D(H,vec2((float(fx)+0.5)/" + RW2 + ".0,(float(fy)+0.5)*0.5));"
+            "float v=x_q24(c)+" + d_rd + ";"
+            "gl_FragColor=XST1(v);}";
+    }
     if (x_per_texel(res_fmt) == 2) {
         const string dec_rg = (res_fmt == XFormat::BF16) ? "x_bf16(c.rg)" : "x_i16(c.rg)";
         const string dec_ba = (res_fmt == XFormat::BF16) ? "x_bf16(c.ba)" : "x_i16(c.ba)";

@@ -185,7 +185,71 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
             }
             return true;
         }();
-        gpu_.res_h2_ = t3_h2;
+        const bool dense_h2 = [&]() {
+            if (t3_h2 || env_zero("RES_H2")) return false;
+            if (!want_logits || d.stage_dump || d.hidden_dump || d.ffn_dump || gpu_.lora_active_)
+                return false;
+            if (gpu_.res_pack_ || gpu_.act_fmt_ != XFormat::I16_2 ||
+                gpu_.res_fmt_ != XFormat::I24_1 || gpu_.ffn_fmt_ != XFormat::I16_2)
+                return false;
+            if ((m_.dim % 2) != 0 || m_.is_moe() || m_.is_bicross()) return false;
+            for (const ExecOp& op : exec_plan_.ops) {
+                switch (op.kind) {
+                    case ExecOpKind::RmsNorm:
+                    case ExecOpKind::NgramAdd:
+                    case ExecOpKind::Attention:
+                        break;
+                    case ExecOpKind::MatvecAdd: {
+                        const Mat* mat = nullptr;
+                        if (op.mat_role == MatRole::Wo) {
+                            mat = &m_.wo[op.layer];
+                        } else {
+                            const FfnMats f = ffn_mats(m_, op.layer, -1);
+                            mat = (op.mat_role == MatRole::W2a) ? f.w2a
+                                : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
+                        }
+                        if (!mat) return false;
+                        if (!(mat->type == WeightType::INT8 ||
+                              (mat->type == WeightType::INT4 && mat->fmt4)))
+                            return false;
+                        break;
+                    }
+                    case ExecOpKind::FfnDense: {
+                        if (op.ffn_path != FfnPath::SplitFusedGateInt4 &&
+                            op.ffn_path != FfnPath::SplitFusedGateInt8)
+                            return false;
+                        if ((op.width % 4) != 0) return false;
+                        const FfnMats f = ffn_mats(m_, op.layer, -1);
+                        if (!f.w1 || !f.w3) return false;
+                        if (op.ffn_path == FfnPath::SplitFusedGateInt4 && (!f.w1->fmt4 || !f.w3->fmt4))
+                            return false;
+                        break;
+                    }
+                    case ExecOpKind::FfnSplitChunked: {
+                        if (op.ffn_path != FfnPath::ChunkedFusedGateInt4 &&
+                            op.ffn_path != FfnPath::ChunkedFusedGateInt8)
+                            return false;
+                        if ((op.n1 % 4) != 0 || (op.n2 % 4) != 0) return false;
+                        const FfnMats f = ffn_mats(m_, op.layer, -1);
+                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b) return false;
+                        if (op.ffn_path == FfnPath::ChunkedFusedGateInt4 &&
+                            (!f.w1a->fmt4 || !f.w3a->fmt4 || !f.w1b->fmt4 || !f.w3b->fmt4))
+                            return false;
+                        break;
+                    }
+                    case ExecOpKind::ConvSkipCopy:
+                    case ExecOpKind::ConvBlock:
+                    case ExecOpKind::PickExpert:
+                    case ExecOpKind::FfnMergedSwiglu:
+                    case ExecOpKind::MatvecAddMerged:
+                    case ExecOpKind::BicrossFfn:
+                        return false;
+                }
+            }
+            return true;
+        }();
+        const bool use_h2 = t3_h2 || dense_h2;
+        gpu_.res_h2_ = use_h2;
         struct ResetH2 { GPU& g; ~ResetH2() { g.res_h2_ = false; } } reset_h2{gpu_};
 
         if (pos == 0 && (m_.has_canon() || m_.has_ngram())) zero_conv_state();
@@ -288,7 +352,7 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         res_tex = gpu_.lora_res_target().tex;
                     }
                     Target& dst = slot_target(op.dst_slot);
-                    const bool x_h2 = t3_h2 && op.mat_role != MatRole::Wo;
+                    const bool x_h2 = use_h2 && op.mat_role != MatRole::Wo;
                     gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt, x_h2);
                     active_h = op.dst_slot;
                     if (op.mat_role == MatRole::Wo) {
@@ -301,7 +365,7 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         if (d.dup_w2) {
                             const char* label = (op.mat_role == MatRole::W2a) ? "w2a"
                                               : (op.mat_role == MatRole::W2b) ? "w2b" : "w2";
-                            replay(label, op.layer, [&]{ gpu_.matvec_add(*mat, in_tex, res_tex, w2_replay_, op.in_fmt); });
+                            replay(label, op.layer, [&]{ gpu_.matvec_add(*mat, in_tex, res_tex, w2_replay_, op.in_fmt, x_h2); });
                         }
                         if (op.mark_after) mark("w2", op.layer);
                         if (op.dump_hidden_after && d.hidden_dump)

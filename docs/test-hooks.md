@@ -59,7 +59,7 @@ The rows below are the registry, one per switch, grouped by the axis they move.
 diagnostic or a pricing arm; `retired` is gone (`--dump-switches` prints the
 same table with what *this* environment resolved to).
 
-208 switches: 34 permanent, 137 probe, 37 retired; 15 legacy spellings are translated.
+209 switches: 34 permanent, 138 probe, 37 retired; 15 legacy spellings are translated.
 
 ### The activation streams
 
@@ -111,6 +111,7 @@ same table with what *this* environment resolved to).
 | `HEAD_H2` | `=1` | H=2 interleaved logits tiles for INT8 and INT4 heads when act_fmt=x16_2 (default on); HEAD_H2=0 restores H=1 |
 | `LAYER_SAFE_FINISH` | value | restore the fully-finished GPU layer path |
 | `Q8AP_INLINE` | value | Q8AP_INLINE=0 restores the generic X4Q activation decode |
+| `RES_H2` | `=1` | H=2 interleaved target layout for dense Q4/Q8 ffn_gate/w2/wo and I24_1 residual (default on); RES_H2=0 restores H=1 |
 | `RMS_FUSED` | value | force the fused rmsnorm reduce |
 | `RMS_SPLIT` | value | force the split rmsnorm reduce |
 | `T3_DEC` | `xor\|sh24\|sb` | T3 2-bit decode form: xor (default, sign-bit flip + mag mul), sh24 (shift/mask signbit), or sb (shipped signbit) |

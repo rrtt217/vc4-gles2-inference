@@ -632,7 +632,7 @@ public:
     void precompile_conv(bool p2d);
     void precompile_conv_skip();
     void precompile_matvec_to(const Mat& m, bool p2d);
-    void precompile_matvec_add(const Mat& m, XFormat xf, bool p2d);
+    void precompile_matvec_add(const Mat& m, XFormat xf, bool p2d, bool x_h2 = false);
     void precompile_ffn_2d(const Mat& w1, const Mat& w3, int rows, int hs);
     void precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs);
     void precompile_ffn_fused_gate(const Mat& w1, const Mat& w3, int hidden, int hs);
@@ -705,14 +705,14 @@ private:
     GLuint x_v_2d(int qb, int segk = 0);
     GLuint x_q6(int rows, int cols, bool wrow = false);
     GLuint x_q8_pair(int rows, int cols, bool wrow = false);
-    GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0);
+    GLuint x_q8_pair_swiglu(int rows, int cols, bool wrow = false, int hs = 0, bool h2 = false);
     GLuint x_q8_ffn_mulgate(int rows, int cols, bool wrow = false, bool batched_y = false);
     GLuint x_i16_ffn_mulgate(int rows, int cols, bool batched_y = false);
     GLuint x_q4_ffn_mulgate(int rows, int cols, bool fmt4 = false, bool batched_y = false);
     GLuint x_q8_pair_fused(int rows, int cols, bool wrow = false);
     GLuint x_i4_pair(int rows, int cols);
-    GLuint x_i4_pair_swiglu(int rows, int cols, int hs = 0, bool fmt4 = false);
-    GLuint x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false);
+    GLuint x_i4_pair_swiglu(int rows, int cols, int hs = 0, bool fmt4 = false, bool h2 = false);
+    GLuint x_q8_add(int rows, int cols, XFormat xf, XFormat rf, bool wrow = false, bool h2 = false, bool x_h2 = false);
     GLuint x_q8_add_xrow(int rows, int cols, XFormat xf, bool wrow = false);
     GLuint x_q8_add_pair_xrow(int rows, int cols, XFormat xf, bool wrow = false);
     GLuint x_t3(const Mat& m, bool wrow = false);
@@ -726,7 +726,7 @@ private:
     GLuint x_i16(int rows, int cols);
     GLuint x_i16_add(int rows, int cols, XFormat xf, XFormat rf);
     GLuint x_i4(int rows, int cols, bool fmt4 = false);
-    GLuint x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false);
+    GLuint x_i4_add(int rows, int cols, XFormat xf, XFormat rf, bool fmt4 = false, bool h2 = false, bool x_h2 = false);
     GLuint x_swiglu_pair(int hidden, int hs = 0);
     GLuint x_swiglu_2row(int hidden, int hs = 0);
     GLuint x_swiglu(int hidden, bool fused, int hs = 0);

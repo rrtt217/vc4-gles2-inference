@@ -716,8 +716,10 @@ static void pack_i24_65536(const float* src, int n, uint8_t* dst) {
 GLuint GPU::res_add_vec(GLuint h_tex, const vector<float>& delta, Target& dst) {
         CpuScope cs(this, CPU_MATVEC);
         const int dim = att_dim_;
-        const int rw = x_texels(dim, res_fmt_);
-        if (dst.tex == 0 || dst.w != rw || dst.h != 1) dst = make_target(rw, 1);
+        const bool h2 = res_h2_ && res_fmt_ == XFormat::I24_1 && (dim % 2) == 0;
+        const int rw = h2 ? (dim / 2) : x_texels(dim, res_fmt_);
+        const int rh = h2 ? 2 : 1;
+        if (dst.tex == 0 || dst.w != rw || dst.h != rh) dst = make_target(rw, rh);
         if (ngram_delta_t_.tex == 0 || ngram_delta_t_.w != dim || ngram_delta_t_.h != 1)
                 ngram_delta_t_ = make_target(dim, 1);
         vector<uint8_t> px((size_t)dim * 4, 0);
@@ -726,8 +728,12 @@ GLuint GPU::res_add_vec(GLuint h_tex, const vector<float>& delta, Target& dst) {
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         gl_state_forget_bindings();
-        GLuint p = x_prog("res_add_d_" + to_string(dim) + "_" + x_format_name(res_fmt_),
-                          ::res_add_delta(dim, res_fmt_, false));
+        uint64_t k = key64(0x5200001full, (uint64_t)(uint32_t)dim);
+        k = key64(k, (uint64_t)(uint32_t)res_fmt_);
+        k = key64(k, (uint64_t)h2);
+        GLuint p = x_prog_cached(k,
+            [&]{ return "res_add_d_" + to_string(dim) + "_" + x_format_name(res_fmt_) + (h2 ? "_h2" : ""); },
+            [&]{ return ::res_add_delta(dim, res_fmt_, false, h2); });
         bind_fbo(dst.fbo);
         use_program(p);
         bind_tex(0, h_tex);
@@ -738,7 +744,7 @@ GLuint GPU::res_add_vec(GLuint h_tex, const vector<float>& delta, Target& dst) {
         const int strip = std::min(kDrawCap, rw);
         for (int x0 = 0; x0 < rw; x0 += strip) {
                 const int w = std::min(strip, rw - x0);
-                viewport(x0, 0, w, 1);
+                viewport(x0, 0, w, rh);
                 draw_tri();
         }
         layer_finish("NF_MAT");

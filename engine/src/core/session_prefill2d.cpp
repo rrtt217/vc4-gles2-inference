@@ -492,6 +492,70 @@ void Session::precompile_programs(bool need_decode) {
         if (need_decode && exec_plan_.valid) {
                 bool did_rms = false, did_attn = false, did_conv = false, did_skip = false;
                 int cur_layer = -1;
+                const bool pre_dense_h2 = [&]() {
+                        if (env_zero("RES_H2") || gpu_.lora_active_) return false;
+                        if (gpu_.res_pack_ || gpu_.act_fmt_ != XFormat::I16_2 ||
+                            gpu_.res_fmt_ != XFormat::I24_1 || gpu_.ffn_fmt_ != XFormat::I16_2)
+                                return false;
+                        if ((m_.dim % 2) != 0 || m_.is_moe() || m_.is_bicross()) return false;
+                        for (const ExecOp& op : exec_plan_.ops) {
+                                switch (op.kind) {
+                                    case ExecOpKind::RmsNorm:
+                                    case ExecOpKind::NgramAdd:
+                                    case ExecOpKind::Attention:
+                                        break;
+                                    case ExecOpKind::MatvecAdd: {
+                                        const Mat* mat = nullptr;
+                                        if (op.mat_role == MatRole::Wo) mat = &m_.wo[op.layer];
+                                        else {
+                                                const FfnMats f = ffn_mats(m_, op.layer, -1);
+                                                mat = (op.mat_role == MatRole::W2a) ? f.w2a
+                                                    : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
+                                        }
+                                        if (!mat) return false;
+                                        if (!(mat->type == WeightType::INT8 ||
+                                              (mat->type == WeightType::INT4 && mat->fmt4)))
+                                                return false;
+                                        break;
+                                    }
+                                    case ExecOpKind::FfnDense: {
+                                        if (op.ffn_path != FfnPath::SplitFusedGateInt4 &&
+                                            op.ffn_path != FfnPath::SplitFusedGateInt8)
+                                                return false;
+                                        if ((op.width % 4) != 0) return false;
+                                        const FfnMats f = ffn_mats(m_, op.layer, -1);
+                                        if (!f.w1 || !f.w3) return false;
+                                        if (op.ffn_path == FfnPath::SplitFusedGateInt4 &&
+                                            (!f.w1->fmt4 || !f.w3->fmt4))
+                                                return false;
+                                        break;
+                                    }
+                                    case ExecOpKind::FfnSplitChunked: {
+                                        if (op.ffn_path != FfnPath::ChunkedFusedGateInt4 &&
+                                            op.ffn_path != FfnPath::ChunkedFusedGateInt8)
+                                                return false;
+                                        if ((op.n1 % 4) != 0 || (op.n2 % 4) != 0) return false;
+                                        const FfnMats f = ffn_mats(m_, op.layer, -1);
+                                        if (!f.w1a || !f.w3a || !f.w1b || !f.w3b) return false;
+                                        if (op.ffn_path == FfnPath::ChunkedFusedGateInt4 &&
+                                            (!f.w1a->fmt4 || !f.w3a->fmt4 || !f.w1b->fmt4 || !f.w3b->fmt4))
+                                                return false;
+                                        break;
+                                    }
+                                    case ExecOpKind::ConvSkipCopy:
+                                    case ExecOpKind::ConvBlock:
+                                    case ExecOpKind::PickExpert:
+                                    case ExecOpKind::FfnMergedSwiglu:
+                                    case ExecOpKind::MatvecAddMerged:
+                                    case ExecOpKind::BicrossFfn:
+                                        return false;
+                                }
+                        }
+                        return true;
+                }();
+                const bool prev_h2 = gpu_.res_h2_;
+                if (pre_dense_h2) gpu_.res_h2_ = true;
+                struct RestorePreH2 { GPU& g; bool v; ~RestorePreH2() { g.res_h2_ = v; } } restore_pre_h2{gpu_, prev_h2};
                 int fixed_e = -1;
                 for (const ExecOp& op : exec_plan_.ops) {
                         if (op.layer != cur_layer) {
@@ -531,7 +595,7 @@ void Session::precompile_programs(bool need_decode) {
                                                 const FfnMats f = ffn_mats(m_, op.layer, e);
                                                 const Mat* mat = (op.mat_role == MatRole::W2a) ? f.w2a
                                                                : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
-                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false);
+                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false, pre_dense_h2);
                                         });
                                 }
                                 break;

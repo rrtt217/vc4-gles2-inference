@@ -365,10 +365,12 @@ GLuint GPU::swiglu_fused(Target& src, int hidden, int hs){
 
 GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
         CpuScope cs(this, CPU_FFN);   // PROFILE_CPU
-        const int aw = x_texels(rows, ffn_fmt_);
-        if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
+        const bool h2 = res_h2_ && ffn_fmt_ == XFormat::I16_2 && (rows % 4) == 0;
+        const int aw = h2 ? (rows / 4) : x_texels(rows, ffn_fmt_);
+        const int ah = h2 ? 2 : 1;
+        if (out.tex == 0 || out.w != aw || out.h != ah) out = make_target(aw, ah);
         const bool wr = w1.has_row_scale() && w3.has_row_scale();
-        GLuint p = x_q8_pair_swiglu(rows, w1.cols, wr, hs);
+        GLuint p = x_q8_pair_swiglu(rows, w1.cols, wr, hs, h2);
         // The dense FFN on MiniMind is this pair_swiglu chunk, not the
         // pair_fused + pointwise-swiglu pair: SHADER_TIME shows xq8ps_1216_768,
         // and both FFN draws are chunks of it.  Bracket the chunk's setup+draw
@@ -405,7 +407,7 @@ GLuint GPU::ffn_pair_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int ro
         };
         sub_begin();
         bind_fbo(out.fbo);
-        viewport(0, 0, aw, 1);
+        viewport(0, 0, aw, ah);
         use_program(p);
         bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
         bind_tex(1, w3.tex); set_sampler(p, "W2", 1);
@@ -638,11 +640,13 @@ void GPU::ffn_flush() {
     }
 
 GLuint GPU::ffn_pair_i4_swiglu_chunk(const Mat& w1, const Mat& w3, GLuint x, int rows, Target& out, int hs){
-        const int aw = x_texels(rows, ffn_fmt_);
-        if (out.tex == 0 || out.w != aw) out = make_target(aw, 1);
-        GLuint p = x_i4_pair_swiglu(rows, w1.cols, hs, w1.fmt4);
+        const bool h2 = res_h2_ && ffn_fmt_ == XFormat::I16_2 && w1.fmt4 && (rows % 4) == 0;
+        const int aw = h2 ? (rows / 4) : x_texels(rows, ffn_fmt_);
+        const int ah = h2 ? 2 : 1;
+        if (out.tex == 0 || out.w != aw || out.h != ah) out = make_target(aw, ah);
+        GLuint p = x_i4_pair_swiglu(rows, w1.cols, hs, w1.fmt4, h2);
         bind_fbo(out.fbo);
-        viewport(0, 0, aw, 1);
+        viewport(0, 0, aw, ah);
         use_program(p);
         bind_tex(0, w1.tex); set_sampler(p, "W1", 0);
         bind_tex(1, w3.tex); set_sampler(p, "W2", 1);

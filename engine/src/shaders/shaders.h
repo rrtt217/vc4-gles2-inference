@@ -263,7 +263,7 @@ std::string copy_act(int dim, XFormat xf);
 std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw = 0);
 std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt, int src_tw = 0);
 std::string copy_raw_row_2d(int tex_w);
-std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y = false);
+std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y = false, bool r_h2 = false);
 // The same three passes over a `W x B` height-batched target (PREFILL_2D): the
 // fragment's row is one position of the batch, so the gate and the second gate
 // read row `ay` of both operands, the convolution shifts along the batch axis

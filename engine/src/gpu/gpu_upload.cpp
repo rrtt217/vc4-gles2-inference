@@ -241,8 +241,12 @@ GLuint GPU::upload_hidden(const vector<float>& x){
     }
 
 GLuint GPU::upload_hidden_fmt(const vector<float>& x, XFormat f){
-        const bool h2 = res_h2_ && f == XFormat::I16_2 && (((int)x.size() % 4) == 0);
-        const int tw = h2 ? ((int)x.size() / 4) : x_texels((int)x.size(), f);
+        const bool h2_i16 = res_h2_ && f == XFormat::I16_2 && (((int)x.size() % 4) == 0);
+        const bool h2_i24 = res_h2_ && f == XFormat::I24_1 && (((int)x.size() % 2) == 0);
+        const bool h2 = h2_i16 || h2_i24;
+        const int tw = h2_i16 ? ((int)x.size() / 4)
+                     : h2_i24 ? ((int)x.size() / 2)
+                     : x_texels((int)x.size(), f);
         const int th = h2 ? 2 : 1;
         // Allocate on demand: the two slots used to be created by
         // init_persistent(), which a v5 container skips (it has no model-wide

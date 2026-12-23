@@ -91,10 +91,17 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
         const bool pair = res_pack_ && (m.type == WeightType::INT8 ||
                                         m.type == WeightType::T3);
         const bool pair4 = res_pack_ && m.type == WeightType::INT4;
-        const bool h2 = res_h2_ && pair && m.type == WeightType::T3 &&
-                        xf == XFormat::I16_2 && rf == XFormat::I16_2 &&
-                        res_fmt_ == XFormat::I16_2 && (m.rows % 4) == 0;
-        const int ow = h2 ? ((m.rows + 3) / 4) : ((pair || pair4) ? (m.rows + 1) / 2 : m.rows);
+        const bool h2_t3 = res_h2_ && pair && m.type == WeightType::T3 &&
+                           xf == XFormat::I16_2 && rf == XFormat::I16_2 &&
+                           res_fmt_ == XFormat::I16_2 && (m.rows % 4) == 0;
+        const bool h2_i24 = res_h2_ && !res_pack_ &&
+                            ((m.type == WeightType::INT4 && m.fmt4) || m.type == WeightType::INT8) &&
+                            xf == XFormat::I16_2 && rf == XFormat::I24_1 &&
+                            res_fmt_ == XFormat::I24_1 && (m.rows % 2) == 0;
+        const bool h2 = h2_t3 || h2_i24;
+        const int ow = h2_t3 ? ((m.rows + 3) / 4)
+                     : h2_i24 ? (m.rows / 2)
+                     : ((pair || pair4) ? (m.rows + 1) / 2 : m.rows);
         const int oh = h2 ? 2 : 1;
         if (out.tex == 0 || out.w != ow || out.h != oh) out = make_target(ow, oh);
         // The packed residual layout is a property of the model, not of the
@@ -117,19 +124,19 @@ void GPU::matvec_add_bias_rf(const Mat& m, GLuint x, GLuint residual, GLuint bia
         switch (m.type) {
             case WeightType::INT8:
                 p = res_pack_ ? x_q8_add_pair(m.rows, m.cols, xf, rf, wr, bias != 0)
-                              : x_q8_add(m.rows, m.cols, xf, rf, wr);
+                              : x_q8_add(m.rows, m.cols, xf, rf, wr, h2_i24, h2_i24 && x_h2);
                 break;
             case WeightType::INT16:
                 p = x_i16_add(m.rows, m.cols, xf, rf);
                 break;
             case WeightType::INT4:
                 p = res_pack_ ? x_i4_add_pair(m.rows, m.cols, xf, rf, m.fmt4)
-                              : x_i4_add(m.rows, m.cols, xf, rf, m.fmt4);
+                              : x_i4_add(m.rows, m.cols, xf, rf, m.fmt4, h2_i24, h2_i24 && x_h2);
                 break;
             case WeightType::INT6:
                 wf_no_kernel("matvec_add", m.type);
             case WeightType::T3:
-                p = res_pack_ ? x_t3_add_pair(m, xf, rf, wr, h2, h2 && x_h2)
+                p = res_pack_ ? x_t3_add_pair(m, xf, rf, wr, h2_t3, h2_t3 && x_h2)
                               : x_t3_add(m, xf, rf, wr);
                 break;
         }
