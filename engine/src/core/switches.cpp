@@ -231,7 +231,7 @@ static const SwitchDef kSwitches[] = {
     {"T3_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "H=2 interleaved target layout for T3 ffn_gate/w2/wo and rms read (default on); T3_H2=0 restores H=1"},
     {"RES_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
-     "H=2 interleaved target layout for dense Q4/Q8 ffn_gate/w2/wo and I24_1 residual (default on); RES_H2=0 restores H=1"},
+     "H=2 interleaved target layout for dense Q4/Q8 w2/wo and I24_1 residual (default on); RES_H2=0 restores H=1"},
     {"HEAD_H2", "", SwKind::Flag, "", SwStatus::Probe, SwAxis::Ffn,
      "H=2 interleaved logits tiles for INT8 and INT4 heads when act_fmt=x16_2 (default on); HEAD_H2=0 restores H=1"},
 

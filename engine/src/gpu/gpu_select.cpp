@@ -1829,11 +1829,10 @@ void GPU::precompile_ffn_t3_pair(const Mat& w1, int hidden, int hs){
 }
 
 void GPU::precompile_ffn_fused_gate(const Mat& w1, const Mat& w3, int hidden, int hs){
-        const bool h2 = res_h2_ && ffn_fmt_ == XFormat::I16_2 && (hidden % 4) == 0;
         if (w1.type == WeightType::INT8) {
-                x_q8_pair_swiglu(hidden, w1.cols, w1.has_row_scale() && w3.has_row_scale(), hs, h2);
+                x_q8_pair_swiglu(hidden, w1.cols, w1.has_row_scale() && w3.has_row_scale(), hs);
         } else if (w1.type == WeightType::INT4) {
-                x_i4_pair_swiglu(hidden, w1.cols, hs, w1.fmt4, h2 && w1.fmt4);
+                x_i4_pair_swiglu(hidden, w1.cols, hs, w1.fmt4);
         }
 }
 

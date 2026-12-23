@@ -595,7 +595,7 @@ void Session::precompile_programs(bool need_decode) {
                                                 const FfnMats f = ffn_mats(m_, op.layer, e);
                                                 const Mat* mat = (op.mat_role == MatRole::W2a) ? f.w2a
                                                                : (op.mat_role == MatRole::W2b) ? f.w2b : f.w2;
-                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false, pre_dense_h2);
+                                                if (mat) gpu_.precompile_matvec_add(*mat, op.in_fmt, false, false);
                                         });
                                 }
                                 break;

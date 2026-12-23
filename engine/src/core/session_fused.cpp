@@ -352,7 +352,7 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                         res_tex = gpu_.lora_res_target().tex;
                     }
                     Target& dst = slot_target(op.dst_slot);
-                    const bool x_h2 = use_h2 && op.mat_role != MatRole::Wo;
+                    const bool x_h2 = t3_h2 && op.mat_role != MatRole::Wo;
                     gpu_.matvec_add(*mat, in_tex, res_tex, dst, op.in_fmt, x_h2);
                     active_h = op.dst_slot;
                     if (op.mat_role == MatRole::Wo) {
