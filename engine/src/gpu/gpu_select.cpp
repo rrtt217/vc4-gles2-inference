@@ -1655,11 +1655,27 @@ void GPU::precompile_attention(int p2d_H){
                 if (kv_.vstep) x_vscale_2d();
                 if (att_qk_norm_ && !qn_inline) x_qnorm_2d();
                 for (int sg = 0; sg < att_nseg_; ++sg) {
-                        x_kv_rope_2d(sg);
+                        x_kv_rope_2d(sg, false);
+                        if (att_value_residual_) x_kv_rope_2d(sg, true);
                         x_qrot_2d(sg);
                         x_score_2d(p2d_H, false, sg);
                         x_stats_2d(p2d_H, sg);
                         x_v_2d(p2d_H, sg);
+                }
+                if (att_has_canon_) {
+                        const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
+                        uint64_t ck = key64(0x52c4a01100000002ull, (uint64_t)(uint32_t)qkv_rows);
+                        ck = key64(ck, (uint64_t)(uint32_t)canon_w_);
+                        ck = key64(ck, (uint64_t)att_qkv_pair_);
+                        ck = key64(ck, (uint64_t)(uint32_t)proj_fmt_);
+                        x_prog_cached(ck,
+                            [&]{ return "att_canon_2d_" + to_string(qkv_rows) + "_" + to_string(canon_w_) + "_" +
+                                        to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_); },
+                            [&]{ return att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_, canon_w_); });
+                        uint64_t rk = key64(0x52c4a01100000003ull, (uint64_t)(uint32_t)canon_w_);
+                        x_prog_cached(rk,
+                            [&]{ return "copy_raw_row_" + to_string(canon_w_); },
+                            [&]{ return copy_raw_row_2d(canon_w_); });
                 }
                 if (att_nseg_ > 1) {
                         const int units = std::min(8, max_texture_units());
@@ -1673,7 +1689,21 @@ void GPU::precompile_attention(int p2d_H){
                 return;
         }
         if (kv_.vstep) x_vscale();
-        for (int sg = 0; sg < att_nseg_; ++sg) x_kv_rope(sg);
+        for (int sg = 0; sg < att_nseg_; ++sg) {
+                x_kv_rope(sg, false);
+                if (att_value_residual_) x_kv_rope(sg, true);
+        }
+        if (att_has_canon_) {
+                const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
+                uint64_t ck = key64(0x52c4a01100000001ull, (uint64_t)(uint32_t)qkv_rows);
+                ck = key64(ck, (uint64_t)(uint32_t)canon_w_);
+                ck = key64(ck, (uint64_t)att_qkv_pair_);
+                ck = key64(ck, (uint64_t)(uint32_t)proj_fmt_);
+                x_prog_cached(ck,
+                    [&]{ return "att_canon_" + to_string(qkv_rows) + "_" + to_string(canon_w_) + "_" +
+                                to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_); },
+                    [&]{ return att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_, canon_w_); });
+        }
         if (att_qk_norm_ && !qn_inline) x_qnorm();
         const bool q_direct = att_rope_none_ && !att_qk_norm_ && !env_flag("QROT_COPY");
         if (!q_direct) {
