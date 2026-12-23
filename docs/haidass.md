@@ -30,10 +30,10 @@ official ChatML Jinja template (which omits empty system messages).
 
 | model | container | size | tensors | notes |
 |---|---|---:|---:|---|
-| Translate-143M q8 | `haidass-translate-2.0-143m.q8.mmcf` | 144.1 MiB | 233 | `qkv_pair 1`, `KV=bf16` default |
-| Translate-143M q4 | `haidass-translate-2.0-143m.q4.mmcf` | 104.2 MiB | 543 | `qkv_pair 0`, `KV=bf16` default |
-| Chat-146M-zh q8 | `haidass-chat-2.0-146m-zh.q8.mmcf` | 144.1 MiB | 233 | `qkv_pair 1`, `KV=bf16` default |
-| Chat-146M-zh q4 | `haidass-chat-2.0-146m-zh.q4.mmcf` | 104.2 MiB | 543 | `qkv_pair 0`, `KV=bf16` default |
+| Translate-143M q8 | `haidass-translate-2.0-143m.q8.mmcf` | 144.1 MiB | 233 | `qkv_pair 1`, `KV=bf16` default, `head_gate` fused into `qkv` |
+| Translate-143M q4 | `haidass-translate-2.0-143m.q4.mmcf` | 104.2 MiB | 543 | `qkv_pair 1`, `KV=bf16` default, `head_gate` fused into `qkv` |
+| Chat-146M-zh q8 | `haidass-chat-2.0-146m-zh.q8.mmcf` | 144.1 MiB | 233 | `qkv_pair 1`, `KV=bf16` default, `head_gate` fused into `qkv` |
+| Chat-146M-zh q4 | `haidass-chat-2.0-146m-zh.q4.mmcf` | 104.2 MiB | 543 | `qkv_pair 1`, `KV=bf16` default, `head_gate` fused into `qkv` |
 
 Pack command (Translate; for Chat swap the directory, output name, and pass `--chat-template` with the shipped template):
 
@@ -78,21 +78,30 @@ selects exact 32-bit KV cache, `QKV_PAIR=0` selects unpaired `I24_1` QKV (whose
 Canon zero state clears to `g=128/255`), and `TOK_NO_PREFIX=1` disables the
 dummy space prefix for raw non-chat `--prompt` oracle checks.
 
-## Quality
+## Quality & Performance
 
-Measured on Intel Iris Xe (2026-12-23, `SEQ=512`, `KV=bf16` default,
-`PREFILL_2D=8`):
+Measured on Intel Iris Xe (2026-12-23, `ec9a68b`, `SEQ=512`, `KV=bf16` default,
+`PREFILL_2D=8`, `RES_H2=1` bit-exact with `RES_H2=0`):
 
-| model | container | FP32 oracle cos | decode (ms/tok) | 1 KiB slice PPL |
+| model | container | FP32 oracle cos | Xe decode (ms/tok) | Xe 1 KiB slice PPL |
 |---|---|---:|---:|---:|
-| Translate-143M | q8 | `0.999722` (top-1 match) | `23.6`–`23.9` | `94.1868` (`en_prose.txt`, 192 tok) |
-| Translate-143M | q4 | — | `24.7`–`24.8` | `92.3776` (`en_prose.txt`, 192 tok) |
-| Chat-146M-zh | q8 | `0.999987` (top-1 match) | `23.4` | `11.2395` (`zh_prose.txt`, 327 tok) |
-| Chat-146M-zh | q4 | — | `24.5` | `12.0407` (`zh_prose.txt`, 327 tok) |
+| Translate-143M | q8 | `0.999722` (top-1 match) | `23.6`–`23.9` | `93.6522` (`en_prose.txt`, 192 tok) |
+| Translate-143M | q4 | — | `24.7`–`24.8` | `91.5102` (`en_prose.txt`, 192 tok) |
+| Chat-146M-zh | q8 | `0.999987` (top-1 match) | `23.4` | `11.2576` (`zh_prose.txt`, 327 tok) |
+| Chat-146M-zh | q4 | — | `24.5` | `12.1463` (`zh_prose.txt`, 327 tok) |
+
+Measured on Raspberry Pi Zero (VC4, 2026-12-23, `ec9a68b`, `SEQ=512`, `KV=bf16`
+default, `--gen 16 --greedy`, `461` draws/tok):
+
+| model | container | Pi decode (`RES_H2=1`) | Pi decode (`RES_H2=0`) | Pi 1 KiB slice PPL |
+|---|---|---:|---:|---:|
+| Chat-146M-zh | q8 | **`439.7` ms/tok** (`2.27 tok/s`) | `504.4` ms/tok | `11.2613` (`zh_prose.txt`, 327 tok) |
+| Chat-146M-zh | q4 | **`484.8` ms/tok** (`2.06 tok/s`) | `546.5` ms/tok | `12.1473` (`zh_prose.txt`, 327 tok) |
 
 `PREFILL_2D=0` and `PREFILL_2D=8` agree at `cos=1.000000` (identical top-1 and
 logits). `KV=bf16` and `KV=f32` agree at `0.999722` vs `0.999709` (Translate)
-and `0.999987` vs `0.999987` (Chat).
+and `0.999987` vs `0.999987` (Chat). On VC4, `KV=bf16` costs only ~`0.17 ms/L`
+over `KV=q16` while preserving ~7% better Chat PPL (`11.26` vs `12.02`).
 
 ## Known gaps
 
@@ -100,7 +109,6 @@ and `0.999987` vs `0.999987` (Chat).
 |---|---|
 | MMKV disk prefix cache save | refused (`prefix_cache.cpp`) — Canon and N-gram rolling states are not serialized in MMKV yet |
 | LoRA adapters | refused (`session.cpp`, `session_prefill2d.cpp`) |
-| Pi Zero (VC4) measurement | not measured yet; defaults fall back to `KV=i24` without ES3 |
 | `/model` swap from a model with non-empty system prompt | `app.cpp` preserves the previous `system_prompt` when the target container stores `""`; run `/system ""` if swapping from MiniMind3 into Haidass |
 
 ## Measuring it
