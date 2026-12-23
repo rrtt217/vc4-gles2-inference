@@ -10,7 +10,7 @@
 // the layer -- norm, qkv, attention, wo, FFN -- reads height-batched rows, so
 // each layer pays one draw per pass instead of one per position (while
 // preserving byte-identical numerics on eligible dense, unchunked/chunked
-// split FFN, T3, BiCrossGate, and I24_1 residual models).
+// split FFN, T3, BiCrossGate, and I16_2/I24_1/BF16/F32 residual models).
 // A hybrid model (LFM2.5) takes it too: the conv block has a 2D form of its own
 // (gpu_conv.cpp) in which the batch's height axis is the convolution's time
 // axis, and the two rows the block needs from before the batch come from the
@@ -49,10 +49,13 @@ bool Session::prefill_2d_ok() const {
             env_flag("DUP_PROFILE"))
                 return false;
         // All 2D matvec/norm/attention kernels require the q16 pair activation
-        // layout (`batched_y` only emits ACT=i16) and either the q16 pair
-        // (`I16_2`) or 24-bit unpacked (`I24_1`) residual layout.
+        // layout (`batched_y` only emits ACT=i16).  Residuals cover the q16 pair
+        // (`I16_2`), 24-bit unpacked (`I24_1`), and the two wide float formats
+        // (`BF16`, `F32`): pair residuals use the pair add kernels and 1-per-
+        // texel residuals use the single-row add kernels with `Y1QR(...,ay)`.
         if (gpu_.act_fmt_ != XFormat::I16_2 ||
-            (gpu_.res_fmt_ != XFormat::I16_2 && gpu_.res_fmt_ != XFormat::I24_1))
+            (gpu_.res_fmt_ != XFormat::I16_2 && gpu_.res_fmt_ != XFormat::I24_1 &&
+             gpu_.res_fmt_ != XFormat::BF16 && gpu_.res_fmt_ != XFormat::F32))
                 return false;
         // MoE: the serial layer loop routes with one top-1 argmax over a
         // normalized gate, and MOE_FIXED is a debug override of that decision.
@@ -99,8 +102,8 @@ bool Session::prefill_2d_ok() const {
                        (mat.type == WeightType::T3 && mat.cols % 8 == 0);
         };
         // A 2D residual add (wo, conv out_proj, FFN w2 chunks): carries both
-        // q4 views, int8, and t3; I16_2 residual uses pair kernels while I24_1
-        // uses single-row unpacked residual kernels.
+        // q4 views, int8, and t3; 2-per-texel residuals (I16_2, BF16) use pair
+        // kernels while 1-per-texel residuals (I24_1, F32) use single-row ones.
         auto ok_add = [&](const Mat& mat) {
                 return (mat.type == WeightType::INT8 && q8_inl_ap) ||
                        (mat.type == WeightType::INT4 && q4_inl_w2) ||

@@ -135,6 +135,26 @@ void test_empty() {
     CHECK(x_pack(std::vector<float>{}, XFormat::I8_4).empty());
 }
 
+void test_residual_row_glsl() {
+    // Y1QR is Y1Q with the texture row passed as Y (never a baked 0.5 row).
+    for (XFormat f : {XFormat::I16_2, XFormat::I24_1, XFormat::BF16, XFormat::F32}) {
+        const std::string s = x_residual_row_glsl(f);
+        CHECK(!s.empty());
+        CHECK(s.find("#define Y1QR(T,I,TW,Y) ") != std::string::npos);
+        CHECK(s.find(",0.5)") == std::string::npos);
+        CHECK(s.find(",(Y))") != std::string::npos);
+        CHECK(s.find("x_i16(") == std::string::npos);  // Y1Q is q16 units (raw), not scaled
+    }
+    CHECK(x_residual_row_glsl(XFormat::BF16).find("x_bf16(") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::BF16).find("*256.0") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::F32).find("x_f32(") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::F32).find("*256.0") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::I24_1).find("x_q24raw(") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::I16_2).find("x_i16raw(") != std::string::npos);
+    CHECK(x_residual_row_glsl(XFormat::I8_4).empty());
+    CHECK(x_residual_row_glsl(XFormat::I16_1).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -147,6 +167,7 @@ int main() {
     test_bf16();
     test_unpack();
     test_empty();
+    test_residual_row_glsl();
     if (checks::g_fail) {
         std::fprintf(stderr, "test_xformat: %d check(s) failed\n", checks::g_fail);
         return 1;

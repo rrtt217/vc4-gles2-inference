@@ -1359,6 +1359,48 @@ int main() {
             KMatvec q4a4 = kg_q4_add4(384, 384, XFormat::I16_2, XFormat::I24_1, XFormat::I24_1);
             check_batched("q4_add4/i24", q4a4);
         }
+        // Wide residuals: BF16 takes the pair adds (2 values a texel) and F32
+        // takes the single-row adds (1 value a texel), each with its own codec.
+        for (XFormat rf : {XFormat::BF16, XFormat::F32}) {
+            const char* tag = rf == XFormat::BF16 ? "bf16" : "f32";
+            for (bool wr : {false, true}) {
+                const std::string wtag = wr ? "/wr" : "";
+                if (rf == XFormat::BF16) {
+                    KMatvec q8p = kg_q8_add_pair(768, 1216, wr, false);
+                    q8p.res = q8p.out = rf;
+                    q8p.strip = 2;
+                    check_batched(("q8_add_pair/" + std::string(tag) + wtag).c_str(), q8p);
+
+                    KMatvec q4p = kg_q4_add_pair(768, 1216, XFormat::I16_2, rf, rf, true, false);
+                    q4p.res = q4p.out = rf;
+                    check_batched(("q4_add_pair/" + std::string(tag) + wtag).c_str(), q4p);
+
+                    for (bool ql : {false, true}) {
+                        KMatvec q4p4 = kg_q4_add_pair4(768, 1216, XFormat::I16_2, rf, rf, true);
+                        q4p4.q4_lean = ql;
+                        check_batched(("q4_add_pair4/" + std::string(tag) + wtag).c_str(), q4p4);
+                    }
+
+                    KMatvec t3p = kg_t3_add_pair(1024, 4096, XFormat::I16_2, rf, rf, wr, 512, 1);
+                    t3p.strip = 1;
+                    check_batched(("t3_add_pair/" + std::string(tag) + wtag).c_str(), t3p);
+                } else {
+                    for (int K : {1, 2}) {
+                        KMatvec q8a = kg_q8_add(384, 384, wr);
+                        q8a.res = q8a.out = rf; q8a.strip = K;
+                        check_batched(("q8_add/" + std::string(tag) + wtag).c_str(), q8a);
+                    }
+                    KMatvec q4a = kg_q4_add(384, 384, XFormat::I16_2, rf, rf, false);
+                    q4a.strip = 2;
+                    check_batched(("q4_add/" + std::string(tag) + wtag).c_str(), q4a);
+                    KMatvec q4a4 = kg_q4_add4(384, 384, XFormat::I16_2, rf, rf);
+                    check_batched(("q4_add4/" + std::string(tag) + wtag).c_str(), q4a4);
+                    KMatvec t3a = kg_t3_add(1024, 1024, XFormat::I16_2, rf, rf, wr, 1024, 1);
+                    t3a.strip = 1;
+                    check_batched(("t3_add/" + std::string(tag) + wtag).c_str(), t3a);
+                }
+            }
+        }
         // Refused families / formats under batched_y
         {
             KMatvec s = kg_q8_add(384, 384, false);
@@ -1404,6 +1446,20 @@ int main() {
             s.res = XFormat::I16_1;
             s.batched_y = true;
             check_unsupported("batched_y/add_pair res=i16_1", s);
+        }
+        {
+            // Pair adds take 2-per-texel residuals (I16_2, BF16); F32 is 1-per-texel.
+            KMatvec s = kg_q8_add_pair(768, 768, false, false);
+            s.res = s.out = XFormat::F32;
+            s.batched_y = true;
+            check_unsupported("batched_y/add_pair res=f32", s);
+        }
+        {
+            // Single-row adds take 1-per-texel residuals (I24_1, F32); BF16 is paired.
+            KMatvec s = kg_q8_add(384, 384, false);
+            s.res = s.out = XFormat::BF16;
+            s.batched_y = true;
+            check_unsupported("batched_y/q8_add res=bf16", s);
         }
         // Merged FFN wrow support + odd-chunk refusal
         {

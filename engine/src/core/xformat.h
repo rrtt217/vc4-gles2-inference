@@ -134,6 +134,14 @@ std::string x_row_glsl(XFormat f);
 // Residual-stream variants use distinct R1/R2 names so a shader can read an
 // int8 activation and a q16 residual with different layouts in one pass.
 std::string x_residual_glsl(XFormat f);
+// Row-parameterised `Y1Q` for PREFILL_2D residual adds: `#define Y1QR(T,I,TW,Y)`
+// returns q16 units read from texture `T` at texel column `I` and normalised
+// row `Y` (for BF16/F32 `Y1Q` is `Y1*256`, for I24_1 `x_q24raw`).  Kept in its
+// own entry point so `x_residual_glsl` text -- and every digest that hashes it
+// -- does not move.  The caller emits `x_residual_glsl(f)` alongside it for
+// the codec functions; no codec math is repeated here.  Supported formats are
+// I16_2, I24_1, BF16 and F32; others return empty.
+std::string x_residual_row_glsl(XFormat f);
 // One format's value codecs, without its texture macros.  A pass names its own
 // formats; another format's two functions travel as text (the rms sum's store is
 // S24_1 and the residual of the same shader is not).  Never the macros: a

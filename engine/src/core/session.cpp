@@ -292,9 +292,9 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // perplexity unchanged), `i16_1` the one-a-texel q16 stream (what
         // RES_PACK=0 used to force), `i24` and `f32` the wide ones.
         // A container that declares a 24-bit residual gets one value per
-        // texel: packing two values into a texel is a q16-only idea, and
-        // the residual-consuming kernels store q16, so a container's own
-        // declaration wins over the default but not over an explicit RES.
+        // texel (I24_1); an explicit RES overrides that with any residual
+        // format (`bf16` packs two values per texel via `res_pack_`, `f32` is
+        // one bit-cast float per texel).
         const char* res = sw_enum("RES");
         // bf16: f32's exponent range at q16's two bytes a value -- the rung
         // between "q16 rails at +-128" and "f32 costs 21% more decode"
@@ -742,6 +742,8 @@ vector<float> decode_act_row(const vector<uint8_t>& b, int texels, XFormat f){
                         float v = 0.0f;
                         memcpy(&v, &u, 4);
                         out[i] = v;
+                } else if (f == XFormat::BF16) {
+                        out[i] = x_unpack(&b[0], (int)i, f);
                 } else {
                         out[i] = ((float)b[o + (i % 4)] - 128.0f) / 16.0f;
                 }

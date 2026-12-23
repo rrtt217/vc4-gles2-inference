@@ -198,8 +198,9 @@ string lora_res_shader(int rows, int rank, XFormat rf, XFormat wfmt, bool batche
                 x_format_name(rf));
         abort();
     }
-    if (batched_y && rf != XFormat::I24_1 && rf != XFormat::I16_2) {
-        fprintf(stderr, "lora_res_shader: batched_y requires I24_1 or I16_2 residual, got %s\n",
+    if (batched_y && rf != XFormat::I24_1 && rf != XFormat::I16_2 &&
+        rf != XFormat::BF16 && rf != XFormat::F32) {
+        fprintf(stderr, "lora_res_shader: batched_y unsupported residual %s\n",
                 x_format_name(rf));
         abort();
     }
@@ -239,6 +240,15 @@ string lora_res_shader(int rows, int rank, XFormat rf, XFormat wfmt, bool batche
     } else if (rf == XFormat::I24_1) {
         s += "void main(){int i=int(gl_FragCoord.x);float vy=(floor(gl_FragCoord.y)+0.5)/xh;"
              "float y=x_q24(texture2D(R,vec2((float(i)+0.5)/" + RW + ",vy)))+dv(i);"
+             "gl_FragColor=XST1(y);}\n";
+    } else if (rf == XFormat::BF16) {
+        s += "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"
+             "float vy=(floor(gl_FragCoord.y)+0.5)/xh;"
+             "vec2 rp=x_bf16pair(texture2D(R,vec2((float(t)+0.5)/" + RW + ",vy)));"
+             "gl_FragColor=XST2(rp.x+dv(i0),rp.y+dv(i1));}\n";
+    } else if (rf == XFormat::F32) {
+        s += "void main(){int i=int(gl_FragCoord.x);float vy=(floor(gl_FragCoord.y)+0.5)/xh;"
+             "float y=x_f32(texture2D(R,vec2((float(i)+0.5)/" + RW + ",vy)))+dv(i);"
              "gl_FragColor=XST1(y);}\n";
     } else {
         s += "void main(){int t=int(gl_FragCoord.x);int i0=2*t;int i1=i0+1;"

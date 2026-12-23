@@ -21,7 +21,7 @@ Five rules before using this list:
   document.
 - **A switch names an axis, not a module.**  `ACT=i16|i8|f32` is the activation
   streams' precision whichever file reads it; `KV=i24|q8|q16|bf16|f32` is the
-  KV cache's encoding; `RES=i16|i16_1|i24|f32` is the residual's.  The old
+  KV cache's encoding; `RES=i16|i16_1|i24|bf16|f32` is the residual's.  The old
   spellings keep working — the registry rewrites them onto the axis value and
   says so on stderr once: `ACT8=1` -> `ACT=i8` + `FFN_HID=i8`, `ACT8=2` ->
   `FFN_HID=i8`, `ACT_FMT` -> `ACT`, `RES_FMT` -> `RES`,
@@ -595,13 +595,16 @@ reference does not reproduce the engine's quantised GPU matvecs.
   ms/token).  Both spellings are the same arithmetic up to the reconstruction
   error; see `docs/vc4-glsl-costs.md` for why the fast one is cheaper.
 
-- `RES=i16|i16_1|i24|f32` — the residual stream's format.  `i16` (default) is
+- `RES=i16|i16_1|i24|bf16|f32` — the residual stream's format.  `i16` (default) is
   the two-q16-per-texel packed stream (q8 and q4 pack by default; an i16
   container does not, because its add kernels write one q16 a texel); `i16_1`
   is that stream unpacked (was `RES_PACK=0`); `i24` the 24-bit once-a-texel
-  form; `f32` the bit-cast one, same memory as `i24`, needs ESSL 3.00.
-  `RES` overrides a container's own q24 declaration (which is what
-  `RES_FMT=i24_1` used to do, in the other direction).
+  form (1/256 step, +-32768 rail); `bf16` packs two bfloat16 values a texel (no
+  rail, pair add kernels); `f32` is the bit-cast one value a texel, same texel
+  count as `i24`.  `bf16` and `f32` need ESSL 3.00.  `PREFILL_2D` runs the
+  packed `i16` pair, `i24`, `bf16`, and `f32` residuals, and falls back to
+  serial prefill on `i16_1`.  `RES` overrides a container's own q24 declaration
+  (which is what `RES_FMT=i24_1` used to do, in the other direction).
 
 - `FFN_FLUSH=0`, `FFN_SYNC=1`, `LAYER_SAFE_FINISH=1`, `FORCE_GLFINISH=1` —
   finish/flush policy.  `LAYER_SAFE_FINISH=1` restores the fully-finished GPU
@@ -802,7 +805,7 @@ reference does not reproduce the engine's quantised GPU matvecs.
 
 - `IGNORE_EOS=1` — keep generating after the stop tokens, for 64-token math
   tests.
-- `RES=i16|i16_1|i24|f32` — see the residual row above.  `f32` stores the
+- `RES=i16|i16_1|i24|bf16|f32` — see the residual row above.  `f32` stores the
   residual as a bit-cast IEEE float, one value per RGBA8 texel — the 24-bit
   layout, so the same memory — and needs the ESSL 3.00 compiler `init_egl()`
   asks for when this is set.  A residual that exceeds the q16 rail (±128) is

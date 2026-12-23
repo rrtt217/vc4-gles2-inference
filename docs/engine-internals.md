@@ -142,10 +142,36 @@ weight format that cannot read the chosen axis.
 `res_fmt_` is one of five: I16_1 (1/256, +-128), I16_2 (two a texel, same
 grid), I24_1 (1/256, +-32768), BF16 (two a texel, f32's exponent) and F32.
 The step and the rail are the format's contract (`xformat.h`); the switch is
-`RES` (`docs/test-hooks.md`).  A value past the rail is clamped silently, so
+`RES` (`docs/test-hooks.md`).  `I16` clamps a value past +-128 silently; `I24_1`'s
+GLSL store has no explicit clamp past +-32768 (bytes past the 24-bit field), so
 the packer measures each model's peaks and refuses (dense) or warns (v5) --
 `mmcf_pack.py`, and `models/README.md` for the models that trip it (SmolLM2's
-residual reaches 26884, supra2's 2300).
+residual reaches 26884, supra2's 2300).  `RES=i16` is the default selector, not
+a forced narrow override: on a container that declares `res q24` it still
+selects `I24_1` (`session.cpp`); `RES=i16_1` selects unpacked narrow q16.
+
+| `RES` value (`XFormat`) | values / texel | step or significand | rail / range | residual add family (`res_pack_`) | needs ESSL 3.00 |
+|---|---|---|---|---|---|
+| `i16` packed (`I16_2`) | 2 q16 | 1/256 absolute | +-128 | pair (`AddPair`, `res_pack_=1`) | no |
+| `i16_1` (`I16_1`) | 1 q16 | 1/256 absolute | +-128 | single-row (`I16Add`/single add) | no |
+| `i24` (`I24_1`) | 1 int24 | 1/256 absolute | +-32768 | single-row (`Q8Add`/`Q4Add`/`Q4Add4`/`T3Add`, `res_pack_=0`) | no |
+| `bf16` (`BF16`) | 2 bf16 | 8 significand bits (max rel. round <=0.39%) | f32 exponent | pair (`AddPair` + `x_pair2_glsl(BF16)`, `res_pack_=1`) | yes |
+| `f32` (`F32`) | 1 float32 | 24 significand bits (lossless vs shader float) | f32 range | single-row (`Q8Add`/`Q4Add`/`Q4Add4`/`T3Add`, `res_pack_=0`) | yes |
+
+The store-precision ordering follows from those numbers rather than from a
+"float vs fixed" label.  Within +-32768, `F32`'s ULP (`2^(e-23)` in binade `e`)
+is never coarser than `I24_1`'s `2^-8` (`e < 15` iff `|x| < 32768`), and is `2^16`
+times finer than `BF16`'s `2^(e-7)`.  Between `I24_1` and `BF16`, `BF16` is finer
+below `|x| = 0.5` and `I24_1` is finer above it (the two ULPs both equal `1/256`
+on `[0.5, 1)`).  So `I24_1` buys a 256x wider rail while keeping a uniform
+`1/256` noise floor (good on large components, poor on small components next to
+large ones); `BF16` keeps every channel at ~0.4% relative error regardless of
+channel dynamic range and never rails, but at large baselines its absolute ULP
+grows with the baseline and can swallow small residual increments.  `PREFILL_2D`
+runs `I16_2` and `BF16` through the pair add kernels and `I24_1` and `F32` through
+the single-row add kernels (`x_residual_row_glsl`'s `Y1QR(...,ay)` + `YST1Q`),
+with `I16_1` residual falling back to serial prefill; `RES_H2` (`res_h2_`) covers
+`I16_2` and `I24_1`, not `BF16`/`F32`.
 
 The LayerNorm's *input* is this stream; its output is the activation.  In the
 dense chain every add reads and writes `res`.  In a v5 block the add's *base*

@@ -1367,7 +1367,7 @@ GLuint GPU::x_q8_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool wrow){
 
 GLuint GPU::x_i4_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
         const bool inl = q4_inline("w2");
-        const string key = string(fmt4 ? "xi4a4_2d_" : "xi4a_2d_") + to_string(rows) + "_" +
+        string key = string(fmt4 ? "xi4a4_2d_" : "xi4a_2d_") + to_string(rows) + "_" +
                            to_string(cols) + "_" + x_format_name(xf) + "_" +
                            x_format_name(rf) + "_" + x_format_name(res_fmt_) +
                            (inl ? "" : "_gen");
@@ -1375,6 +1375,14 @@ GLuint GPU::x_i4_add_2d(int rows, int cols, XFormat xf, XFormat rf, bool fmt4){
                          : kg_q4_add(rows, cols, xf, rf, res_fmt_, gpu_q4_shift());
         s.inline_decode = inl;
         s.batched_y = true;
+        if (!fmt4 && res_fmt_ == XFormat::F32) {
+                // Serial x_i4_add's packed-q4 F32 add uses mv_gen_hard with
+                // mv_strip_k_for's strip (mv_q4_gen would force K=1 and change
+                // the accumulator fold against serial prefill).
+                s.strip = mv_strip_k_for(needs_finish(), xf);
+                const string gen = mv_gen_hard(s, key);
+                return x_prog(key, gen);
+        }
         return x_prog(key, mv_q4_gen(s, key));
 }
 

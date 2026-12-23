@@ -603,6 +603,41 @@ std::string x_residual_glsl(XFormat f) {
     return {};
 }
 
+std::string x_residual_row_glsl(XFormat f) {
+    // `uv` and `t` are assembled by concatenation so every call is balanced by
+    // construction and `(Y)` is the only row coordinate in the fetch.
+    const string uv = "vec2((float(I)+0.5)/(TW),(Y))";
+    const string t = "texture2D(T," + uv + ")";
+    string body;
+    switch (f) {
+        case XFormat::I16_2: {
+            const string puv = "vec2((float((I)/2)+0.5)/(TW),(Y))";
+            const string pt = "texture2D(T," + puv + ")";
+            body = "((((I)/2)*2)==(I) ? x_i16raw(" + pt + ".rg) : x_i16raw(" + pt + ".ba))";
+            break;
+        }
+        case XFormat::I24_1:
+            body = "x_q24raw(" + t + ")";
+            break;
+        case XFormat::BF16: {
+            const string puv = "vec2((float((I)/2)+0.5)/(TW),(Y))";
+            const string pt = "texture2D(T," + puv + ")";
+            const string y1 = "((((I)/2)*2)==(I) ? x_bf16(" + pt + ".rg) : x_bf16(" + pt + ".ba))";
+            body = "(" + y1 + "*256.0)";
+            break;
+        }
+        case XFormat::F32:
+            body = "(x_f32(" + t + ")*256.0)";
+            break;
+        case XFormat::I16_1:
+        case XFormat::S24_1:
+        case XFormat::I8_4:
+            return {};
+    }
+    return "\n#ifndef X_Y1QR_GLSL\n#define X_Y1QR_GLSL\n"
+           "#define Y1QR(T,I,TW,Y) " + body + "\n#endif\n";
+}
+
 bool x_can_residual(XFormat f) { return !x_residual_glsl(f).empty(); }
 
 int x_pair2_texels(int count) { return count; }
