@@ -237,6 +237,7 @@ void App::upload_weights() {
     // group can be uploaded but forgotten, which is exactly what happened.
     add(model.bicross_q);
     add(model.bicross_gate);
+    add(model.head_gate);
     // RWKV chunked (VC4) draws the cm halves, not the full 3072-row key/value;
     // uploading the full w1/w2 too would exceed the 2048-row texture limit.
     if (!model.is_rwkv() || !model.ffn_chunked) { add(model.w1); add(model.w2); }

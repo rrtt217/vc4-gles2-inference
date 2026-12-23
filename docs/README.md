@@ -48,6 +48,7 @@ Deep dives live here; the component READMEs carry quick starts.
 | [smollm2-135m.md](smollm2-135m.md) | **SmolLM2-135M, the model that needs `RMS_STORE=f32`**: why the rmsnorm accumulator was the limit, the per-switch isolation, the open Pi-vs-Xe divergence |
 | [miniyuanyuan.md](miniyuanyuan.md) | **MiniYuanYuan, the BiCrossGate FFN**: a block the dense path does not have, metadata key 23 and kinds 0x3D/0x3E, its three kernels, the flat longest-match tokenizer, and the two releases it does not run |
 | [rwkv7.md](rwkv7.md) | **RWKV-7 (Goose), the recurrent one**: no KV cache and no attention, the v4 container's key 16/17, the third layer loop, the per-machine numbers, the chat-marker traps, and why the speed work stopped |
+| [haidass.md](haidass.md) | **Haidass 2.0 (Translate-143M & Chat-146M-zh)**: Canon causal QKV conv, partial RoPE, value residual, per-head attention gate, and CPU-borrowed N-gram lookup table (key 25, kinds `0x3F`–`0x48`) |
 
 ## Building for the Pi, and VC4 hardware
 

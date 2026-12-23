@@ -242,8 +242,20 @@ string att_defs(const AttnConfig& c) {
            "#define HALF " + to_string(c.head_dim / 2) + "\n" +
            "#define SEQ " + to_string(c.seq) + "\n" +
            "#define ROPEHALF " + string(c.rope_half ? "1" : "0") + "\n" +
+           ((c.rope_dim > 0 && c.rope_dim < c.head_dim)
+                ? "#define ROPEDIM " + to_string(c.rope_dim) + "\n" +
+                  "#define RHALF " + to_string(c.rope_dim / 2) + "\n"
+                : string()) +
            "#define QKNORM " + string(c.qk_norm ? "1" : "0") + "\n" +
-           "#define QKEPS 0.000001\n" +
+           [&]() {
+               if (c.qk_eps == 1e-6f) return string("#define QKEPS 0.000001\n");
+               char buf[64];
+               snprintf(buf, sizeof(buf), "%.8g", c.qk_eps);
+               string s(buf);
+               if (s.find('.') == string::npos && s.find('e') == string::npos && s.find('E') == string::npos)
+                   s += ".0";
+               return string("#define QKEPS ") + s + "\n";
+           }() +
            "#define KVSCALE " + to_string(c.kv.scale) + "\n" +
            "#define SCS " + to_string(c.score_scale) + "\n" +
            "#define SCSI " + to_string(256.0f / c.score_scale) + "\n" +
@@ -345,10 +357,39 @@ string att_kv_rope(const AttnConfig& c) {
     // position) and writes row y of the cache; nothing else moves.
     const string qkv_row = c.p2d ? "((float(int(gl_FragCoord.y))-pos+0.5)/xh)"
                           : c.qkv_batch ? "float(gl_FragCoord.y)/float(SEQ)" : "0.5";
+    const bool partial = (c.rope_dim > 0 && c.rope_dim < c.head_dim);
+    const string vmix_decl = c.value_mix ? "uniform sampler2D VF;uniform float vmix0,vmix1;" : "";
+    auto rot_k = [&](const string& idx_var, const string& out_var, const string& v_var) {
+        if (partial) {
+            return "float " + out_var + "=" + v_var + ";"
+                   "if(" + idx_var + "<ROPEDIM){"
+                   "int j=(" + idx_var + "<RHALF)?(" + idx_var + "+RHALF):(" + idx_var + "-RHALF);"
+                   "int ti=(" + idx_var + "<RHALF)?" + idx_var + ":(" + idx_var + "-RHALF);"
+                   "int pc=DIM+h*HEADDIM+j;"
+                   "float bb=QKVQ(pc);"
+                   "if(QKNORM==1)bb=bb*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
+                   "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+                   "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+                   "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+                   + out_var + "=(" + idx_var + "<RHALF)?" + v_var + "*co-bb*sn:bb*sn+" + v_var + "*co;}";
+        }
+        return "if(ROPEHALF==1){if(" + idx_var + "<HALF){j=" + idx_var + "+HALF;ti=" + idx_var + ";}else{j=" + idx_var + "-HALF;ti=" + idx_var + "-HALF;}}"
+               "else{j=(even==0)?" + idx_var + "+1:" + idx_var + "-1;ti=" + idx_var + "/2;}"
+               "int pc=DIM+h*HEADDIM+j;"
+               "float bb=QKVQ(pc);"
+               "if(QKNORM==1)bb=bb*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
+               "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+               "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+               "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+               "bool first=(ROPEHALF==1)?(" + idx_var + "<HALF):(even==0);"
+               + string(c.rope_none ? "float " + out_var + "=" + v_var + ";"
+                                    : "float " + out_var + "=first?" + v_var + "*co-bb*sn:bb*sn+" + v_var + "*co;");
+    };
     return frag_prec() + att_defs(c) + att_helpers(c) +
         (c.nseg > 1 ? seg_uniforms(c, "RT") + seg_uniforms(c, "VS") +
                           "uniform sampler2D QKV,KN;"
                     : string("uniform sampler2D QKV,RT,KN,VS;")) +
+        vmix_decl +
         (c.p2d ? "uniform float pos,xh;" : "uniform float pos;") +
         qkv_read(c, "QKV", "QKVQ", qkv_row.c_str()) +
         "void main(){int x=int(gl_FragCoord.x);"
@@ -360,19 +401,11 @@ string att_kv_rope(const AttnConfig& c) {
         "float zk=QKVQ(DIM+h*HEADDIM+z);ss+=zk*zk;}"
         "rk=inversesqrt(ss/float(HEADDIM)+QKEPS);}"
         "float o0=0.0,o1=0.0,o2=0.0,o3=0.0;"
-        "for(int k=0;k<4;k++){int ii=base+k;int li=li0+k;int j,ti;int even=li-(li/2)*2;"
+        "for(int k=0;k<4;k++){int ii=base+k;int li=li0+k;"
+        + string(partial ? "" : "int j,ti;int even=li-(li/2)*2;") +
         "float vv=QKVQ(DIM+ii);"
         "if(QKNORM==1)vv=vv*rk*dec16(texture2D(KN,vec2((float(li)+0.5)/float(HEADDIM),0.5)).rg);"
-        "if(ROPEHALF==1){if(li<HALF){j=li+HALF;ti=li;}else{j=li-HALF;ti=li-HALF;}}"
-        "else{j=(even==0)?li+1:li-1;ti=li/2;}"
-        "int pc=DIM+h*HEADDIM+j;"
-        "float bb=QKVQ(pc);"
-        "if(QKNORM==1)bb=bb*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
-        "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
-        "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
-        "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
-        "bool first=(ROPEHALF==1)?(li<HALF):(even==0);"
-         + string(c.rope_none ? "float oo=vv;" : "float oo=first?vv*co-bb*sn:bb*sn+vv*co;") +
+        + rot_k("li", "oo", "vv") +
         "if(k==0)o0=oo;else if(k==1)o1=oo;else if(k==2)o2=oo;else o3=oo;}"
         "gl_FragColor=encKV8(o0,o1,o2,o3);return;}"
         "int vb=4*(x-KVDIM/4);"
@@ -381,6 +414,9 @@ string att_kv_rope(const AttnConfig& c) {
         "float v1=QKVQ(DIM+KVDIM+vb+1);"
         "float v2=QKVQ(DIM+KVDIM+vb+2);"
         "float v3=QKVQ(DIM+KVDIM+vb+3);"
+        + string(c.value_mix ? "vec4 vfc=texture2D(VF,vec2((float(x)+0.5)/float(KVWIDTH)," + rty + "));"
+                               "v0=vmix0*v0+vmix1*decKV(vfc,0);v1=vmix0*v1+vmix1*decKV(vfc,1);"
+                               "v2=vmix0*v2+vmix1*decKV(vfc,2);v3=vmix0*v3+vmix1*decKV(vfc,3);" : "") +
         "if(KVSTEP==1){float vd=dec24s(texture2D(" + vs + ",vec2((float(vh)+0.5)/float(KVHEADS)," + rty + ")),16777216.0);"
         "gl_FragColor=encKV8s(v0,v1,v2,v3,vd);return;}"
         "gl_FragColor=encKV8(v0,v1,v2,v3);return;}"
@@ -392,44 +428,52 @@ string att_kv_rope(const AttnConfig& c) {
         "float zk=QKVQ(DIM+h*HEADDIM+z);ss+=zk*zk;}"
         "rk=inversesqrt(ss/float(HEADDIM)+QKEPS);}"
         "float o0=0.0,o1=0.0;"
-        "for(int k=0;k<2;k++){int ii=i0+k;int li=li0+k;int j,ti;int even=li-(li/2)*2;"
+        "for(int k=0;k<2;k++){int ii=i0+k;int li=li0+k;"
+        + string(partial ? "" : "int j,ti;int even=li-(li/2)*2;") +
         "float vv=QKVQ(DIM+ii);"
         "if(QKNORM==1)vv=vv*rk*dec16(texture2D(KN,vec2((float(li)+0.5)/float(HEADDIM),0.5)).rg);"
-        "if(ROPEHALF==1){if(li<HALF){j=li+HALF;ti=li;}else{j=li-HALF;ti=li-HALF;}}"
-        "else{j=(even==0)?li+1:li-1;ti=li/2;}"
-        "int pc=DIM+h*HEADDIM+j;"
-        "float bb=QKVQ(pc);"
-        "if(QKNORM==1)bb=bb*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
-        "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
-        "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
-        "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
-        "bool first=(ROPEHALF==1)?(li<HALF):(even==0);"
-         + string(c.rope_none ? "float oo=vv;" : "float oo=first?vv*co-bb*sn:bb*sn+vv*co;") +
+        + rot_k("li", "oo", "vv") +
         "if(k==0)o0=oo;else o1=oo;}"
         "gl_FragColor=encKV(o0,o1);return;}"
         "int vb=2*(x-KVDIM/2);"
         "float v0=QKVQ(DIM+KVDIM+vb);"
         "float v1=QKVQ(DIM+KVDIM+vb+1);"
+        + string(c.value_mix ? "vec4 vfc=texture2D(VF,vec2((float(x)+0.5)/float(KVWIDTH)," + rty + "));"
+                               "v0=vmix0*v0+vmix1*decKV(vfc,0);v1=vmix0*v1+vmix1*decKV(vfc,1);" : "") +
         "gl_FragColor=encKV(v0,v1);return;}"
         "float v=QKVQ(DIM+x);"
-        "if(x>=KVDIM){gl_FragColor=encKV1(v);return;}"
-        "int h=x/HEADDIM;int i=x-h*HEADDIM;int j,ti;int even=i-(i/2)*2;"
+        "if(x>=KVDIM){"
+        + string(c.value_mix ? "vec4 vfc=texture2D(VF,vec2((float(x)+0.5)/float(KVWIDTH)," + rty + "));"
+                               "v=vmix0*v+vmix1*decKV1(vfc);" : "") +
+        "gl_FragColor=encKV1(v);return;}"
+        "int h=x/HEADDIM;int i=x-h*HEADDIM;"
+        + string(partial ? "" : "int j,ti;int even=i-(i/2)*2;") +
         "float rk=1.0;"
         "if(QKNORM==1){float ss=0.0;for(int z=0;z<HEADDIM;z++){"
         "float zk=QKVQ(DIM+h*HEADDIM+z);ss+=zk*zk;}"
         "rk=inversesqrt(ss/float(HEADDIM)+QKEPS);}"
         "float vn=v;if(QKNORM==1)vn=v*rk*dec16(texture2D(KN,vec2((float(i)+0.5)/float(HEADDIM),0.5)).rg);"
-        "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
-        "else{j=(even==0)?i+1:i-1;ti=i/2;}"
-        "int pc=DIM+h*HEADDIM+j;"
-        "float b=QKVQ(pc);"
-        "float bn=b;if(QKNORM==1)bn=b*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
-        "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
-        "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
-        "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
-        "bool first=(ROPEHALF==1)?(i<HALF):(even==0);"
-        + string(c.rope_none ? "gl_FragColor=encKV1(vn);}"
-                             : "float o=first?vn*co-bn*sn:bn*sn+vn*co;gl_FragColor=encKV1(o);}");
+        + (partial
+               ? "if(i>=ROPEDIM){gl_FragColor=encKV1(vn);return;}"
+                 "int j=(i<RHALF)?(i+RHALF):(i-RHALF);int ti=(i<RHALF)?i:(i-RHALF);"
+                 "int pc=DIM+h*HEADDIM+j;"
+                 "float b=QKVQ(pc);"
+                 "float bn=b;if(QKNORM==1)bn=b*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
+                 "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+                 "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+                 "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+                 "float o=(i<RHALF)?vn*co-bn*sn:bn*sn+vn*co;gl_FragColor=encKV1(o);}"
+               : "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
+                 "else{j=(even==0)?i+1:i-1;ti=i/2;}"
+                 "int pc=DIM+h*HEADDIM+j;"
+                 "float b=QKVQ(pc);"
+                 "float bn=b;if(QKNORM==1)bn=b*rk*dec16(texture2D(KN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
+                 "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+                 "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+                 "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+                 "bool first=(ROPEHALF==1)?(i<HALF):(even==0);"
+                 + string(c.rope_none ? "gl_FragColor=encKV1(vn);}"
+                                      : "float o=first?vn*co-bn*sn:bn*sn+vn*co;gl_FragColor=encKV1(o);}"));
 }
 
 string att_vscale(const AttnConfig& c) {
@@ -502,24 +546,35 @@ string att_qrot(const AttnConfig& c) {
         : string();
     const string call0 = qn_inline ? "qval(h,i0,rq)" : "qval(h,i0)";
     const string call1 = qn_inline ? "qval(h,i0+1,rq)" : "qval(h,i0+1)";
+    const bool partial = (c.rope_dim > 0 && c.rope_dim < c.head_dim);
     return frag_prec() + att_defs(c) + att_helpers(c) + decl +
         (c.p2d ? "uniform float pos,xh;" : "uniform float pos;") +
         qkv_read(c, "R", "RQKVQ", c.p2d ? "((float(int(gl_FragCoord.y))+0.5)/xh)" : "0.5") +
         sig + rq_src +
         "float qv=RQKVQ(h*HEADDIM+i);"
-        "int j,ti;int even=i-(i/2)*2;"
-        "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
-        "else{j=(even==0)?i+1:i-1;ti=i/2;}"
-        "float b=RQKVQ(h*HEADDIM+j);"
-        "if(QKNORM==1){"
-        "qv=qv*rq*dec16(texture2D(QN,vec2((float(i)+0.5)/float(HEADDIM),0.5)).rg);"
-        "b=b*rq*dec16(texture2D(QN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);}"
-        "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
-        "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
-        + string(c.rope_none ? "return qv;}"
-                : "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
-                  "bool first=(ROPEHALF==1)?(i<HALF):(even==0);"
-                  "return first?qv*co-b*sn:b*sn+qv*co;}") +
+        + (partial
+               ? "if(QKNORM==1)qv=qv*rq*dec16(texture2D(QN,vec2((float(i)+0.5)/float(HEADDIM),0.5)).rg);"
+                 "if(i>=ROPEDIM)return qv;"
+                 "int j=(i<RHALF)?(i+RHALF):(i-RHALF);int ti=(i<RHALF)?i:(i-RHALF);"
+                 "float b=RQKVQ(h*HEADDIM+j);"
+                 "if(QKNORM==1)b=b*rq*dec16(texture2D(QN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);"
+                 "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+                 "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+                 "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+                 "return (i<RHALF)?qv*co-b*sn:b*sn+qv*co;}"
+               : "int j,ti;int even=i-(i/2)*2;"
+                 "if(ROPEHALF==1){if(i<HALF){j=i+HALF;ti=i;}else{j=i-HALF;ti=i-HALF;}}"
+                 "else{j=(even==0)?i+1:i-1;ti=i/2;}"
+                 "float b=RQKVQ(h*HEADDIM+j);"
+                 "if(QKNORM==1){"
+                 "qv=qv*rq*dec16(texture2D(QN,vec2((float(i)+0.5)/float(HEADDIM),0.5)).rg);"
+                 "b=b*rq*dec16(texture2D(QN,vec2((float(j)+0.5)/float(HEADDIM),0.5)).rg);}"
+                 "vec4 rc=texture2D(" + rt + ",vec2((float(2*ti)+0.5)/float(2*HALF)," + rty + "));"
+                 "vec4 rs=texture2D(" + rt + ",vec2((float(2*ti+1)+0.5)/float(2*HALF)," + rty + "));"
+                 + string(c.rope_none ? "return qv;}"
+                         : "float co=dec24s(rc,4096.0),sn=dec24s(rs,4096.0);"
+                           "bool first=(ROPEHALF==1)?(i<HALF):(even==0);"
+                           "return first?qv*co-b*sn:b*sn+qv*co;}")) +
         "void main(){int x=int(gl_FragCoord.x);int h=x/(HEADDIM/2);int i0=(x-h*(HEADDIM/2))*2;" + main_rq +
         "vec4 p0=q16(" + call0 + "),p1=q16(" + call1 + ");"
         "gl_FragColor=vec4(p0.r,p0.g,p1.r,p1.g);}";
@@ -814,10 +869,18 @@ string att_v(const AttnConfig& c, XFormat out) {
                           : (out == XFormat::BF16) ? "gl_FragColor=x_bf16enc2(" + accs + ");}"
                           : "gl_FragColor=x_st2(" + accs + ");}";
 
+    string hg_apply;
+    if (c.head_gate) {
+        const string hg_y = c.p2d ? "(float(bh)+0.5)/float(QB)" : "0.5";
+        hg_apply = "float hg=1.0/(1.0+" + exp_call(c) +
+                   "-dec24q(texture2D(HG,vec2((float(h)+0.5)/float(HEADS)," + hg_y + ")))));";
+        for (int k = 0; k < N; ++k) hg_apply += "a" + to_string(k) + "*=hg;";
+    }
     const string qpos = c.p2d ? "qpos" : "pos";
     string fs = frag_prec() + x_glsl(out) +
                 (out == XFormat::BF16 ? string() : x_codec_glsl(XFormat::BF16)) +
                 att_defs(c) + att_helpers(c) +
+        (c.head_gate ? "uniform sampler2D HG;" : "") +
         (c.nseg > 1 ? seg_uniforms(c, "S") + seg_uniforms(c, "KV") + seg_uniforms(c, "VS") +
                           "uniform sampler2D ST;"
                     : "uniform sampler2D " + prob_bind) +
@@ -836,7 +899,7 @@ string att_v(const AttnConfig& c, XFormat out) {
         loads0 + bodies +
         "if(float(t1)<=" + qpos + "){float p1=" + exp_call(c) + "dec16(sp.ba)*SCSI-mx)*invs;" + (vstep ? step1 : string("")) + loads1 +
         "a0+=p1*v1_0;" + (N > 1 ? "a1+=p1*v1_1;" : "") + (N > 2 ? "a2+=p1*v1_2;a3+=p1*v1_3;" : "") + "}}"
-        + acc_read + enc;
+        + hg_apply + acc_read + enc;
     return fs;
 }
 

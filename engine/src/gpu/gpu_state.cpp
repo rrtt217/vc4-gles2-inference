@@ -492,6 +492,21 @@ void GPU::reset_targets(){
         p2d_bic_g_ = Target();
         p2d_bic_m_ = Target();
         p2d_bic_up_ = Target();
+        canon_state_.clear();
+        head_gate_target_ = Target();
+        p2d_head_gate_ = Target();
+        p2d_qkv_raw_ = Target();
+        ngram_delta_t_ = Target();
+        p2d_ngram_delta_t_ = Target();
+        canon_w_tex_.clear();
+        canon_cur_.clear();
+        canon_w_ = 0;
+        att_rope_dim_ = 0;
+        att_qk_eps_ = 1e-6f;
+        att_has_canon_ = false;
+        att_value_residual_ = false;
+        att_head_gate_ = false;
+        att_value_mix_.clear();
         // Model-scoped *singletons* that are not Targets.  The ledger above
         // deletes their textures, but a name left behind is a name the next model
         // will bind: `init_persistent()` is skipped for a v5 container (it has no

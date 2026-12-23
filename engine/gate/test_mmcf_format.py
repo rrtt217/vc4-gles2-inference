@@ -63,6 +63,14 @@ def cpp_constants():
     for name, kind in (("K_DE_S1", fmt.K_DE_S1), ("K_DE_S2", fmt.K_DE_S2),
                        ("K_DE_S0", fmt.K_DE_S0)):
         out[name] = kind if re.search(r"case 0x%02X:" % kind, src) else None
+    out["haidass_key"] = (fmt.KEY_HAIDASS
+                          if re.search(r"key == %d\b" % fmt.KEY_HAIDASS, src) else None)
+    for name, kind in (("K_CANON_W", fmt.K_CANON_W), ("K_VALUE_MIX", fmt.K_VALUE_MIX),
+                       ("K_HEAD_GATE", fmt.K_HEAD_GATE), ("K_NGRAM_PROJ", fmt.K_NGRAM_PROJ),
+                       ("K_NGRAM_TABLE", fmt.K_NGRAM_TABLE), ("K_NGRAM_SCALE", fmt.K_NGRAM_SCALE),
+                       ("K_NGRAM_BI_KEYS", fmt.K_NGRAM_BI_KEYS), ("K_NGRAM_BI_ROWS", fmt.K_NGRAM_BI_ROWS),
+                       ("K_NGRAM_TRI_KEYS", fmt.K_NGRAM_TRI_KEYS), ("K_NGRAM_TRI_ROWS", fmt.K_NGRAM_TRI_ROWS)):
+        out[name] = kind if re.search(r"case 0x%02X:" % kind, src) else None
     return out
 
 
@@ -327,6 +335,63 @@ def check_deepembed(path):
             path.name, size, h.file_size, need)
     return True, "  deepembed %-46s key24, %s, rank %d, %d layers, tail @%d" % (
         path.name, fmt.DE_DTYPE_NAMES[de["dtype"]], de["rank"], layers, tail_off)
+
+
+def check_haidass(path):
+    """(ok, message) for a Haidass 2.0 container (metadata key 25)."""
+    with path.open("rb") as f:
+        head = f.read(fmt.HEADER_SIZE)
+        h = fmt.parse_header(head)
+        f.seek(h.meta_off)
+        md = f.read(h.meta_size)
+        f.seek(h.data_off - h.n_tensors * h.rec_size)
+        table = f.read(h.n_tensors * h.rec_size)
+    key25 = None
+    layers = 0
+    p = 0
+    while p + 8 <= len(md):
+        k, _t, ln = struct.unpack_from("<HHI", md, p)
+        if k == fmt.KEY_HAIDASS:
+            key25 = md[p + 8:p + 8 + ln]
+        elif k == 1 and ln >= 28:
+            layers = struct.unpack_from("<7i", md, p + 8)[2]
+        p += 8 + ln
+    recs = {}
+    for i in range(h.n_tensors):
+        tid = fmt.rec_unpack(table[i * h.rec_size:][:h.rec_size])[0]
+        if (tid >> 14) == 0 and (tid & 0xFF) in fmt.HAIDASS_KINDS:
+            recs.setdefault(tid & 0xFF, set()).add((tid >> 8) & 0x3F)
+    if key25 is None:
+        if recs:
+            return False, "%s: haidass tensor kind(s) %s without metadata key 25" % (
+                path.name, ", ".join("0x%02X" % k for k in sorted(recs)))
+        return True, ""
+    try:
+        hd = fmt.parse_haidass_meta(key25)
+    except ValueError as e:
+        return False, "%s: %s" % (path.name, e)
+    if hd["version"] != fmt.HAIDASS_VERSION:
+        return False, "%s: haidass version %d is unknown" % (path.name, hd["version"])
+    if hd["canon"] and len(recs.get(fmt.K_CANON_W, ())) != layers:
+        return False, "%s: key 25 declares canon but found %d/%d records" % (
+            path.name, len(recs.get(fmt.K_CANON_W, ())), layers)
+    if hd["value_residual"] and fmt.K_VALUE_MIX not in recs:
+        return False, "%s: key 25 declares value_residual without 0x40" % path.name
+    if hd["head_gate"] and len(recs.get(fmt.K_HEAD_GATE, ())) != layers:
+        return False, "%s: key 25 declares head_gate but found %d/%d records" % (
+            path.name, len(recs.get(fmt.K_HEAD_GATE, ())), layers)
+    if hd["ngram"]:
+        need = [fmt.K_NGRAM_PROJ, fmt.K_NGRAM_TABLE,
+                fmt.K_NGRAM_BI_KEYS, fmt.K_NGRAM_BI_ROWS,
+                fmt.K_NGRAM_TRI_KEYS, fmt.K_NGRAM_TRI_ROWS]
+        if hd["ngram_table_dtype"] in (fmt.HAIDASS_NG_I16, fmt.HAIDASS_NG_Q8):
+            need.append(fmt.K_NGRAM_SCALE)
+        missing = [k for k in need if k not in recs]
+        if missing:
+            return False, "%s: key 25 declares ngram but missing %s" % (
+                path.name, ", ".join("0x%02X" % k for k in missing))
+    return True, "  haidass %-48s key25, rope_dim %d, %d layers" % (
+        path.name, hd["rope_dim"], layers)
 
 
 def check_deepembed_refusals():
@@ -639,6 +704,13 @@ def main() -> int:
                 print(msg)
         if ok:
             ok, msg = check_deepembed(path)
+            if not ok:
+                print("FAIL  " + msg)
+                bad += 1
+            elif msg:
+                print(msg)
+        if ok:
+            ok, msg = check_haidass(path)
             if not ok:
                 print("FAIL  " + msg)
                 bad += 1

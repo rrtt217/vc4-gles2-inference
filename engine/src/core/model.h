@@ -142,6 +142,57 @@ public:
     const float* bias_dim_row(int r) const { return bias_dim.data() + (size_t)r * dim; }
     const float* bias_ffn_row(int r) const { return bias_ffn.data() + (size_t)r * enc_ffn; }
 
+    // Haidass 2.0 (metadata key 25): Canon depthwise causal QKV conv, partial
+    // RoPE, first-layer value residual, per-head attention sigmoid gate, and
+    // exact sorted-key N-gram lookup table inserted before layer
+    // `ngram_insert_after`.
+    struct Haidass {
+        int version = 0;
+        uint8_t flags = 0;
+        int rope_dim = 0;
+        int canon_kernel = 0;
+        int ngram_insert_after = -1;
+        int ngram_rank = 0;
+        int ngram_table_dtype = 0; // 0=f32, 1=i16-row, 2=q8-row
+        uint32_t ngram_rows = 0, ngram_oov_row = 0;
+        uint32_t ngram_bi_n = 0, ngram_tri_n = 0;
+    };
+    Haidass haidass;
+    bool is_haidass() const { return haidass.version != 0; }
+    bool has_canon() const { return is_haidass() && (haidass.flags & 1) != 0; }
+    bool has_value_residual() const { return is_haidass() && (haidass.flags & 2) != 0; }
+    bool has_head_gate() const { return is_haidass() && (haidass.flags & 4) != 0; }
+    bool has_ngram() const { return is_haidass() && (haidass.flags & 8) != 0; }
+    bool haidass_eos_resets() const { return is_haidass() && (haidass.flags & 16) != 0; }
+    bool has_conv_state() const { return hybrid || has_canon() || has_ngram(); }
+    vector<vector<float>> canon_w;   // [layers][qkv_rows * canon_kernel]
+    vector<float> value_mix;           // [layers * 2]
+    vector<Mat> head_gate;             // [layers], [heads x dim]
+    vector<float> ngram_proj;          // [dim * ngram_rank]
+    vector<int8_t> ngram_q8;
+    vector<int16_t> ngram_i16;
+    vector<float> ngram_f32, ngram_scale;
+    vector<int64_t> ngram_bi_keys, ngram_tri_keys;
+    vector<uint32_t> ngram_bi_rows, ngram_tri_rows;
+    const int8_t* ngram_q8_ext = nullptr;
+    const int16_t* ngram_i16_ext = nullptr;
+    const float* ngram_f32_ext = nullptr;
+    const float* ngram_scale_ext = nullptr;
+    const int64_t* ngram_bi_keys_ext = nullptr;
+    const uint32_t* ngram_bi_rows_ext = nullptr;
+    const int64_t* ngram_tri_keys_ext = nullptr;
+    const uint32_t* ngram_tri_rows_ext = nullptr;
+    const uint8_t* ngram_ext = nullptr;
+    size_t ngram_ext_bytes = 0;
+    const int8_t* ngram_q8_ptr() const { return ngram_q8_ext ? ngram_q8_ext : ngram_q8.data(); }
+    const int16_t* ngram_i16_ptr() const { return ngram_i16_ext ? ngram_i16_ext : ngram_i16.data(); }
+    const float* ngram_f32_ptr() const { return ngram_f32_ext ? ngram_f32_ext : ngram_f32.data(); }
+    const float* ngram_scale_ptr() const { return ngram_scale_ext ? ngram_scale_ext : ngram_scale.data(); }
+    const int64_t* ngram_bi_keys_ptr() const { return ngram_bi_keys_ext ? ngram_bi_keys_ext : ngram_bi_keys.data(); }
+    const uint32_t* ngram_bi_rows_ptr() const { return ngram_bi_rows_ext ? ngram_bi_rows_ext : ngram_bi_rows.data(); }
+    const int64_t* ngram_tri_keys_ptr() const { return ngram_tri_keys_ext ? ngram_tri_keys_ext : ngram_tri_keys.data(); }
+    const uint32_t* ngram_tri_rows_ptr() const { return ngram_tri_rows_ext ? ngram_tri_rows_ext : ngram_tri_rows.data(); }
+
     Rwkv rwkv;
     bool is_encdec() const { return version_ == 5; }
     bool is_rwkv() const { return rwkv.arch != 0; }
@@ -429,8 +480,7 @@ private:
     size_t fsize_ = 0, fpos_ = 0;
     void* map_ = nullptr;
     size_t map_size_ = 0;
-    void* de_map_ = nullptr;
-    size_t de_map_size_ = 0;
+    vector<pair<void*, size_t>> extra_maps_;
     bool borrow_ = true;
     // Kept open for the upload only, so drop_pages() can ask the kernel to
     // invalidate the pages it has already consumed (POSIX_FADV_DONTNEED needs

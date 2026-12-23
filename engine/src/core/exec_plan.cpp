@@ -306,6 +306,7 @@ const char* exec_op_name(ExecOpKind k) {
         case ExecOpKind::FfnSplitChunked: return "FfnSplitChunked";
         case ExecOpKind::BicrossFfn: return "BicrossFfn";
         case ExecOpKind::FfnDense: return "FfnDense";
+        case ExecOpKind::NgramAdd: return "NgramAdd";
     }
     return "?";
 }
@@ -375,6 +376,10 @@ bool validate_exec_plan(const ExecPlan& plan, std::string* err) {
             }
             continue;
         }
+        if (op.kind == ExecOpKind::NgramAdd &&
+            (!is_hidden_slot(op.in_slot) || !is_hidden_slot(op.dst_slot))) {
+            return fail("op " + std::to_string(i) + " (NgramAdd) must read/write hidden slots");
+        }
         if (op.dst_slot == Slot::None) {
             return fail("op " + std::to_string(i) + " (" + exec_op_name(op.kind) +
                         ") has dst_slot=None");
@@ -406,6 +411,20 @@ ExecPlan build_exec_plan(const Model& m, const ExecCaps& caps, const PlanDiag& d
     std::string view_err;
 
     for (int l = 0; l < m.layers; ++l) {
+        // 0. Optional Haidass N-gram residual injection before layer `ngram_insert_after`
+        if (m.has_ngram() && l == m.haidass.ngram_insert_after) {
+            Slot dst = next_hidden(cur_h);
+            ExecOp op;
+            op.kind = ExecOpKind::NgramAdd;
+            op.layer = l;
+            op.in_slot = cur_h;
+            op.dst_slot = dst;
+            op.tier = ExecTier::Tier1;
+            op.mark_after = false;
+            plan.ops.push_back(op);
+            cur_h = dst;
+        }
+
         // 1. Attention / conv input RMSNorm
         {
             ExecOp op;

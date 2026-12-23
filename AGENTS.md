@@ -76,6 +76,7 @@ Read the `README.md` map in `engine/{gate,scripts,eval,tests}/` before adding an
 | MiniYuanYuan | BiCrossGate FFN (`key 23`, `0x3D`/`0x3E`), flat tok (`--tok-greedy`); Pi q8 needs `QKV_PAIR=0` (`BICROSS_FUSE=0` restores 2-pass) | [`docs/miniyuanyuan.md`](docs/miniyuanyuan.md) |
 | RWKV-7 | Recurrent v4 (`key 16`/`17`), no KV cache/RoPE/`pair_ok`, separate CPU vs `RWKV_GPU=1` PPL pins | [`docs/rwkv7.md`](docs/rwkv7.md) |
 | RWKV-7a DeepEmbed | Per-token channel-mix table: `key 24` + kinds `0x2C`–`0x2E` + the embedded non-mmap tail at `tail_off`, and **all three or the file is refused** (never run as a plain channel mix); `RWKV_DE=0` ablates the table, `DE_CACHE_MB` sizes its LRU | [`docs/rwkv7.md`](docs/rwkv7.md) |
+| Haidass 2.0 | Canon QKV conv, partial RoPE (32/64), value residual, per-head gate, CPU-borrowed N-gram (`key 25`, `0x3F`–`0x48`); `K_NGRAM_TABLE` stays signed `q8i8` (never XOR-biased), `clear_canon_state()` zeroes `I24_1` to `g=128/255`, defaults to `KV=bf16` on ES3 + `ATT_SCORE_GRID=256`, requires `--res q24` & `RMS_STORE=f32`; MMKV save refused | [`docs/haidass.md`](docs/haidass.md) |
 
 ## Session handoff
 

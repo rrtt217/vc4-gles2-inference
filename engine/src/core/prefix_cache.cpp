@@ -103,6 +103,10 @@ bool Session::save_prefix_cache(const string& path, const vector<int>& toks,
             if (sm) sm << meta.dump_safe() << "\n";
             return true;
         }
+        if (m_.has_canon() || m_.has_ngram()) {
+            fprintf(stderr, "prefix cache: Haidass Canon/N-gram state is not supported in MMKV yet\n");
+            return false;
+        }
         // A hybrid model's cache carries the conv history too (version 4, flag
         // bit 32); without it a reload would resume from a state that never
         // existed.  That needs the GPU conv path, which owns the state textures.

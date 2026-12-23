@@ -59,7 +59,8 @@ from mmcf_format import (MAGIC, REC_SIZE_V2, REC_SIZE_V3, HEADER_SIZE, TEMPLATE_
                          KEY_DEEPEMBED, DE_DTYPE_NAMES, DE_HEADER_SIZE,
                          DE_META_SIZE, DE_RECORD_ALIGN, DE_DTYPES,
                          de_tail_layout, pack_de_meta, parse_de_meta,
-                         parse_de_header)
+                         parse_de_header,
+                         KEY_HAIDASS, K_NGRAM_TABLE, pack_haidass_meta)
 from mmcf_hf import T_EMB, T_EMB_I16, T_LOGITS  # noqa: E402
 from mmcf_quant import VALID_PRESETS, parse_quant_rules  # noqa: E402
 
@@ -492,6 +493,18 @@ def build(meta, tensors, tok_blob, args):
     # head width by the engine as well as by the packer.
     if meta.get("rope_factors"):
         md += tlv(KEY_ROPE_FACTORS, 1, pack_rope_factors(meta["rope_factors"]))
+    if meta.get("haidass"):
+        h = meta["haidass"]
+        md += tlv(KEY_HAIDASS, 1, pack_haidass_meta(
+            version=h["version"], flags=h["flags"], rope_dim=h["rope_dim"],
+            canon_kernel=h["canon_kernel"],
+            ngram_insert_after=h["ngram_insert_after"],
+            ngram_rank=h["ngram_rank"],
+            ngram_table_dtype=h["ngram_table_dtype"],
+            ngram_rows=h["ngram_rows"],
+            ngram_oov_row=h["ngram_oov_row"],
+            ngram_bi_n=h["ngram_bi_n"],
+            ngram_tri_n=h["ngram_tri_n"]))
     specials = (-1, -1, -1, -1, -1, -1)
     if tok_blob is not None:
         vocab = vocab_of(tok_blob, len(tok_blob) and 200000 or 0)
@@ -544,7 +557,7 @@ def build(meta, tensors, tok_blob, args):
         # +128 is a bit flip.  Texture tensors (the per-layer matrices and the
         # logits tiles) are stored biased so the upload is a copy; the embedding
         # stays signed because the CPU reads it.
-        if dt == DT_Q8I8 and (tid & 0xFF) != T_EMB:
+        if dt == DT_Q8I8 and (tid & 0xFF) not in (T_EMB, K_NGRAM_TABLE):
             payload = bytes((b ^ 0x80) for b in payload)
             dt = DT_Q8U8
         # The key covers the record shape and the encoding as well as the bytes,
@@ -646,7 +659,7 @@ def verify(path, tensors, tok=None):
     for rec in tensors:
         tid, dt, rows, cols, group, payload, scale = rec[:7]
         aux = rec[7] if len(rec) > 7 else 0
-        if dt == DT_Q8I8 and (tid & 0xFF) != T_EMB:
+        if dt == DT_Q8I8 and (tid & 0xFF) not in (T_EMB, K_NGRAM_TABLE):
             dt = DT_Q8U8
         want.append((tid, dt, int(rows), int(cols), int(group), float(scale), int(aux)))
     if tok is not None:
@@ -1297,7 +1310,7 @@ def main():
             blob = f.read(prefix_end)
         for rec in tensors:
             tid, dt, payload = rec[0], rec[1], rec[5]
-            if dt == DT_Q8I8 and (tid & 0xFF) != T_EMB:
+            if dt == DT_Q8I8 and (tid & 0xFF) not in (T_EMB, K_NGRAM_TABLE):
                 payload = bytes((b ^ 0x80) for b in payload)
             if payload not in blob:
                 raise SystemExit("verify: tensor 0x%x not found verbatim" % tid)

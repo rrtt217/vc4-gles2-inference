@@ -126,11 +126,18 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         // (and startup time) for buffers no RWKV kernel ever reads.
         if (!m_.is_rwkv()) {
             const int half = m_.head_dim / 2;
+            const int rdim = (m_.is_haidass() && m_.haidass.rope_dim > 0) ? m_.haidass.rope_dim : m_.head_dim;
+            const int rhalf = rdim / 2;
             rope_cos_.resize((size_t)m_.seq * half);
             rope_sin_.resize((size_t)m_.seq * half);
             for (int p = 0; p < m_.seq; ++p) {
                 for (int i = 0; i < half; ++i) {
-                    float freq = 1.0f / powf(m_.rope_theta, (2.0f * i) / m_.head_dim);
+                    if (i >= rhalf) {
+                        rope_cos_[(size_t)p * half + i] = 1.0f;
+                        rope_sin_[(size_t)p * half + i] = 0.0f;
+                        continue;
+                    }
+                    float freq = 1.0f / powf(m_.rope_theta, (2.0f * i) / rdim);
                     // A `longrope` model scales pair i's angle by 1/factor_i
                     // (metadata key 18): 32 different bases on a 64-wide head.
                     // Empty for every plain-theta container.
@@ -163,6 +170,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                 qkv_triple = false;
         }
         if (env_zero("QKV_PAIR")) qkv_pair = false;
+        if (m_.has_canon()) qkv_triple = false;
         if (!qkv_pair) qkv_triple = false;
         // A stream's format is checked against the weight-format table, not
         // a hand-written "model family" list: `act_mask` owns which kernels
@@ -214,6 +222,7 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
         refusev(act_want, "ACT", "u_cross_k", m_.u_cross_k);
         refusev(act_want, "ACT", "u_cross_v", m_.u_cross_v);
         refusev(act_want, "ACT", "u_cross_o", m_.u_cross_o);
+        refusev(act_want, "ACT", "head_gate", m_.head_gate);
         if (m_.is_encdec()) {
             refusev(act_want, "ACT", "w2", m_.w2);
             refusev(act_want, "ACT", "w2a", m_.w2a);
@@ -351,7 +360,9 @@ Session::Session(Model& model, GPU& gpu) : m_(model), gpu_(gpu){
                             m_.seq, m_.rope_half, m_.qk_norm, m_.layers,
                             m_.q_norm, m_.k_norm, rope_cos_, rope_sin_, qkv_pair,
                             m_.hybrid, m_.hybrid ? &m_.layer_type : nullptr,
-                            /*rope_none=*/m_.is_encdec(), qkv_triple);
+                            /*rope_none=*/m_.is_encdec(), qkv_triple,
+                            /*haidass=*/m_.is_haidass());
+        if (m_.is_haidass()) gpu_.init_haidass(m_);
         // What this run actually asked the kernels for.  One line, because every
         // investigation here starts with "which stream is this texture in".
         {
@@ -419,7 +430,7 @@ bool Session::set_adapter(const Adapter* a, std::string* err) {
                 if (!a->matches(m_, err)) return fail_unmounted();
                 rwkv_adapter_ = a;
             } else if (a->is_lora()) {
-                if (m_.is_rwkv() || m_.is_encdec() || m_.is_moe() || m_.is_bicross()) {
+                if (m_.is_rwkv() || m_.is_encdec() || m_.is_moe() || m_.is_bicross() || m_.is_haidass()) {
                     if (err) *err = "LoRA runtime supports dense transformer bases only";
                     return fail_unmounted();
                 }
@@ -517,8 +528,65 @@ void Session::zero_rwkv_state(){
 }
 
 void Session::zero_conv_state(){
-        if (!m_.hybrid) return;
-        gpu_.clear_conv_state();
+        if (m_.hybrid) gpu_.clear_conv_state();
+        if (m_.has_canon()) gpu_.clear_canon_state();
+        if (m_.has_ngram()) { ngram_prev1_ = -1; ngram_prev2_ = -1; }
+}
+
+vector<float> Session::ngram_delta(int token){
+        vector<float> out((size_t)m_.dim, 0.0f);
+        if (!m_.has_ngram()) return out;
+        const int64_t V = m_.vocab;
+        const uint32_t oov = m_.haidass.ngram_oov_row;
+        uint32_t bi = oov, tri = oov;
+        if (ngram_prev1_ >= 0 && m_.haidass.ngram_bi_n > 0) {
+                const int64_t key = (int64_t)ngram_prev1_ * V + (int64_t)token;
+                const int64_t* ks = m_.ngram_bi_keys_ptr();
+                const int64_t* end = ks + m_.haidass.ngram_bi_n;
+                const int64_t* it = std::lower_bound(ks, end, key);
+                if (it != end && *it == key)
+                        bi = m_.ngram_bi_rows_ptr()[it - ks];
+        }
+        if (ngram_prev2_ >= 0 && ngram_prev1_ >= 0 && m_.haidass.ngram_tri_n > 0) {
+                const int64_t key = ((int64_t)ngram_prev2_ * V + (int64_t)ngram_prev1_) * V + (int64_t)token;
+                const int64_t* ks = m_.ngram_tri_keys_ptr();
+                const int64_t* end = ks + m_.haidass.ngram_tri_n;
+                const int64_t* it = std::lower_bound(ks, end, key);
+                if (it != end && *it == key)
+                        tri = m_.ngram_tri_rows_ptr()[it - ks];
+        }
+        const uint32_t row = (tri != oov) ? tri : bi;
+        const int rank = m_.haidass.ngram_rank;
+        vector<float> vec((size_t)rank, 0.0f);
+        const size_t base = (size_t)row * (size_t)rank;
+        if (m_.haidass.ngram_table_dtype == 2) {
+                const int8_t* tab = m_.ngram_q8_ptr();
+                const float s = m_.ngram_scale_ptr()[row];
+                for (int r = 0; r < rank; ++r) vec[(size_t)r] = (float)tab[base + r] * s;
+        } else if (m_.haidass.ngram_table_dtype == 1) {
+                const int16_t* tab = m_.ngram_i16_ptr();
+                const float s = m_.ngram_scale_ptr()[row];
+                for (int r = 0; r < rank; ++r) vec[(size_t)r] = (float)tab[base + r] * s;
+        } else {
+                const float* tab = m_.ngram_f32_ptr();
+                for (int r = 0; r < rank; ++r) vec[(size_t)r] = tab[base + r];
+        }
+        const int dim = m_.dim;
+        const float* proj = m_.ngram_proj.data();
+        for (int d = 0; d < dim; ++d) {
+                const float* pr = proj + (size_t)d * (size_t)rank;
+                float acc = 0.0f;
+                for (int r = 0; r < rank; ++r) acc += pr[r] * vec[(size_t)r];
+                out[(size_t)d] = acc;
+        }
+        if (m_.haidass_eos_resets() && token == m_.id_eos) {
+                ngram_prev2_ = -1;
+                ngram_prev1_ = -1;
+        } else {
+                ngram_prev2_ = ngram_prev1_;
+                ngram_prev1_ = token;
+        }
+        return out;
 }
 
 

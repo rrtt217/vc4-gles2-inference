@@ -36,7 +36,13 @@ from mmcf_format import (  # noqa: E402
     K_RWKV_W1, K_RWKV_W2,
     K_DE_S0, K_DE_S1, K_DE_S2, DE_DTYPE_NAMES, DE_DTYPES, DE_FLAG_MERGED,
     DE_FLAG_TAIL, DE_RECORD_ALIGN, DE_VERSION, de_payload_bytes,
-    de_tail_layout, pack_de_header)
+    de_tail_layout, pack_de_header,
+    HAIDASS_FLAG_CANON, HAIDASS_FLAG_VALUE_RESIDUAL, HAIDASS_FLAG_HEAD_GATE,
+    HAIDASS_FLAG_NGRAM, HAIDASS_FLAG_EOS_RESETS,
+    HAIDASS_NG_F32, HAIDASS_NG_I16, HAIDASS_NG_Q8, HAIDASS_VERSION,
+    K_CANON_W, K_VALUE_MIX, K_HEAD_GATE, K_NGRAM_PROJ, K_NGRAM_TABLE,
+    K_NGRAM_SCALE, K_NGRAM_BI_KEYS, K_NGRAM_BI_ROWS, K_NGRAM_TRI_KEYS,
+    K_NGRAM_TRI_ROWS, DT_BLOB)
 from mmcf_quant import (  # noqa: E402
     QuantPolicy, allocate_auto_budget, format_auto_rules,
     parse_quant_rules, preset_rules, q4_to_q8r_delta_bytes)
@@ -378,6 +384,8 @@ def check_source(cfg, hdr):
     # a v4 container: docs/checkpoint-container.md.
     if kind == 'rwkv7' or 'rwkv7' in arch.lower():
         return check_source_rwkv7(cfg, hdr)
+    if kind == 'haidass' or 'haidass' in arch.lower():
+        return check_source_haidass(cfg, hdr)
     # Name the block before the tensor-level checks: a GPT-2 checkpoint has
     # biases *and* a different block, and "it has biases" would send the reader
     # looking for a bias kernel when the real answer is that the whole block is
@@ -1370,6 +1378,388 @@ def write_de_tail(m, f, tail_off, group=None, chunk=4096, verbose=True):
               "crc %08x)" % (tail_off, V * record_bytes, sc_desc, bpt, crc))
     return tail_size
 
+def check_source_haidass(cfg, hdr):
+    """Validate a Haidass 2.0 HF checkpoint before loading."""
+    arch = (cfg.get('architectures') or [cfg.get('model_type', 'haidass')])[0]
+    unsupported = [k for k in ('depth_ema', 'attention_delta', 'dual_tap', 'xsa')
+                   if cfg.get(k)]
+    if int(cfg.get('attention_residual_groups') or 0) != 0:
+        unsupported.append('attention_residual_groups')
+    if int(cfg.get('repeat_blocks') or 1) != 1:
+        unsupported.append('repeat_blocks=%r' % cfg.get('repeat_blocks'))
+    if unsupported:
+        raise SystemExit("%s: unsupported Haidass config flag(s): %s"
+                         % (arch, ', '.join(unsupported)))
+    use_canon = bool(cfg.get('use_canon', True))
+    canon_k = int(cfg.get('canon_kernel') or 3)
+    if use_canon and canon_k != 3:
+        raise SystemExit("%s: canon_kernel=%d is unsupported (only 3)" % (arch, canon_k))
+    need = ['model.embed_tokens.weight', 'model.norm.weight',
+            'model.layers.0.input_layernorm.weight',
+            'model.layers.0.post_attention_layernorm.weight',
+            'model.layers.0.self_attn.qkv_proj.weight',
+            'model.layers.0.self_attn.o_proj.weight',
+            'model.layers.0.mlp.gate_up_proj.weight',
+            'model.layers.0.mlp.down_proj.weight']
+    if cfg.get('qk_norm'):
+        need += ['model.layers.0.self_attn.q_norm.weight',
+                 'model.layers.0.self_attn.k_norm.weight']
+    if use_canon:
+        need.append('model.layers.0.self_attn.canon')
+    if cfg.get('head_gate'):
+        need.append('model.layers.0.self_attn.w_gate.weight')
+    if cfg.get('value_residual') and int(cfg.get('num_hidden_layers') or 0) > 1:
+        need.append('model.layers.1.self_attn.value_mix')
+    if cfg.get('use_ngram', True):
+        need += ['model.ngram.proj', 'model.ngram.table',
+                 'model.ngram.bigram_keys', 'model.ngram.bigram_rows',
+                 'model.ngram.trigram_keys', 'model.ngram.trigram_rows']
+    missing = [k for k in need if k not in hdr]
+    if missing:
+        raise SystemExit("%s: missing Haidass tensor(s): %s" % (arch, ', '.join(missing[:4])))
+
+
+def load_haidass(model_dir, seq=512):
+    """Read a Haidass 2.0 HF safetensors directory (F32 or BF16 weights)."""
+    with open(os.path.join(model_dir, 'config.json')) as f:
+        cfg = json.load(f)
+    with open(os.path.join(model_dir, 'model.safetensors'), 'rb') as f:
+        n = struct.unpack('<Q', f.read(8))[0]
+        hdr = json.loads(f.read(n))
+        data = f.read()
+    check_source(cfg, hdr)
+
+    def get(name):
+        if name not in hdr:
+            raise SystemExit("%s: missing tensor %s" % (model_dir, name))
+        e = hdr[name]
+        a, b = e['data_offsets']
+        if e.get('dtype') == 'BF16':
+            bits = np.frombuffer(data[a:b], dtype='<u2').astype(np.uint32) << 16
+            return bits.view(np.float32).reshape(e['shape']).copy()
+        dt = st_dtype(e)
+        if dt is None:
+            raise SystemExit("%s: unsupported safetensors dtype %s" % (name, e.get('dtype')))
+        return np.frombuffer(data[a:b], dtype=dt).astype(np.float32).reshape(e['shape']).copy()
+
+    def get_i64(name):
+        if name not in hdr:
+            raise SystemExit("%s: missing tensor %s" % (model_dir, name))
+        e = hdr[name]
+        if e.get('dtype') != 'I64':
+            raise SystemExit("%s: expected I64 for %s, got %s" % (model_dir, name, e.get('dtype')))
+        a, b = e['data_offsets']
+        return np.frombuffer(data[a:b], dtype='<i8').reshape(e['shape']).copy()
+
+    emb = get('model.embed_tokens.weight')
+    vocab, dim = emb.shape
+    layers = int(cfg['num_hidden_layers'])
+    heads = int(cfg['num_attention_heads'])
+    kv = int(cfg['num_key_value_heads'])
+    hidden = int(cfg['intermediate_size'])
+    head_dim = dim // heads
+    partial_frac = float(cfg.get('partial_rope_frac', 1.0))
+    rope_dim = int(head_dim * partial_frac)
+    if rope_dim <= 0 or rope_dim > head_dim or (rope_dim % 2) != 0:
+        raise SystemExit("%s: unsupported rope_dim %d (head_dim %d)" % (model_dir, rope_dim, head_dim))
+    qk = 1 if cfg.get('qk_norm') else 0
+    use_canon = bool(cfg.get('use_canon', True))
+    canon_k = int(cfg.get('canon_kernel') or 3) if use_canon else 0
+    use_vres = bool(cfg.get('value_residual', False))
+    use_hgate = bool(cfg.get('head_gate', False))
+    use_ngram = bool(cfg.get('use_ngram', True))
+    eos_resets = bool(cfg.get('eos_resets_context', True))
+    eps = float(cfg.get('rms_norm_eps') or 1e-5)
+    theta = float(cfg.get('rope_theta') or 10000.0)
+    qd, kd = heads * head_dim, kv * head_dim
+
+    rms_att = np.stack([get('model.layers.%d.input_layernorm.weight' % l) for l in range(layers)])
+    rms_ffn = np.stack([get('model.layers.%d.post_attention_layernorm.weight' % l) for l in range(layers)])
+    rms_final = get('model.norm.weight')
+    wq, wk, wv, wo, w1, w3, w2 = [], [], [], [], [], [], []
+    q_norm, k_norm, canon_w, head_gate_w = [], [], [], []
+    value_mix = np.zeros((layers, 2), dtype=np.float32)
+    value_mix[0] = (1.0, 0.0)
+    for l in range(layers):
+        qkv = get('model.layers.%d.self_attn.qkv_proj.weight' % l)
+        wq.append(qkv[:qd].copy())
+        wk.append(qkv[qd:qd + kd].copy())
+        wv.append(qkv[qd + kd:].copy())
+        wo.append(get('model.layers.%d.self_attn.o_proj.weight' % l))
+        gu = get('model.layers.%d.mlp.gate_up_proj.weight' % l)
+        w1.append(gu[:hidden].copy())
+        w3.append(gu[hidden:].copy())
+        w2.append(get('model.layers.%d.mlp.down_proj.weight' % l))
+        if qk:
+            q_norm.append(get('model.layers.%d.self_attn.q_norm.weight' % l))
+            k_norm.append(get('model.layers.%d.self_attn.k_norm.weight' % l))
+        if use_canon:
+            cw = get('model.layers.%d.self_attn.canon' % l)
+            if cw.shape != (qd + 2 * kd, canon_k):
+                raise SystemExit("layer %d canon shape %s != (%d, %d)"
+                                 % (l, list(cw.shape), qd + 2 * kd, canon_k))
+            canon_w.append(cw)
+        if use_vres and l > 0:
+            vm = get('model.layers.%d.self_attn.value_mix' % l)
+            if vm.shape != (2,):
+                raise SystemExit("layer %d value_mix shape %s != (2,)" % (l, list(vm.shape)))
+            value_mix[l] = vm
+        if use_hgate:
+            hg = get('model.layers.%d.self_attn.w_gate.weight' % l)
+            if hg.shape != (heads, dim):
+                raise SystemExit("layer %d w_gate shape %s != (%d, %d)"
+                                 % (l, list(hg.shape), heads, dim))
+            head_gate_w.append(hg)
+
+    flags = ((HAIDASS_FLAG_CANON if use_canon else 0) |
+             (HAIDASS_FLAG_VALUE_RESIDUAL if use_vres else 0) |
+             (HAIDASS_FLAG_HEAD_GATE if use_hgate else 0) |
+             (HAIDASS_FLAG_NGRAM if use_ngram else 0) |
+             (HAIDASS_FLAG_EOS_RESETS if eos_resets else 0))
+
+    haidass = dict(
+        version=HAIDASS_VERSION,
+        flags=flags,
+        rope_dim=rope_dim,
+        canon_kernel=canon_k,
+        ngram_insert_after=int(cfg.get('ngram_insert_after', 2)) if use_ngram else 0,
+        ngram_rank=int(cfg.get('ngram_rank', 64)) if use_ngram else 0,
+        ngram_table_dtype=HAIDASS_NG_Q8,
+        ngram_rows=int(cfg.get('ngram_rows', 0)) if use_ngram else 0,
+        ngram_oov_row=int(cfg.get('ngram_oov_row', 0)) if use_ngram else 0,
+        ngram_bi_n=0,
+        ngram_tri_n=0,
+        canon_w=canon_w,
+        value_mix=value_mix if use_vres else None,
+        head_gate=head_gate_w,
+        eos_id=int(cfg.get('eos_token_id') if cfg.get('eos_token_id') is not None else 0),
+        eos_resets=eos_resets,
+    )
+    if use_ngram:
+        ng_proj = get('model.ngram.proj')
+        ng_table = get('model.ngram.table')
+        bi_keys = get_i64('model.ngram.bigram_keys')
+        bi_rows = get_i64('model.ngram.bigram_rows')
+        tri_keys = get_i64('model.ngram.trigram_keys')
+        tri_rows = get_i64('model.ngram.trigram_rows')
+        nr, nk = ng_table.shape
+        if ng_proj.shape != (dim, nk):
+            raise SystemExit("ngram.proj shape %s != (%d, %d)" % (list(ng_proj.shape), dim, nk))
+        if bi_keys.shape != bi_rows.shape or tri_keys.shape != tri_rows.shape:
+            raise SystemExit("ngram keys/rows length mismatch")
+        if len(bi_keys) > 1 and not bool(np.all(bi_keys[:-1] < bi_keys[1:])):
+            raise SystemExit("ngram bigram_keys are not strictly sorted ascending")
+        if len(tri_keys) > 1 and not bool(np.all(tri_keys[:-1] < tri_keys[1:])):
+            raise SystemExit("ngram trigram_keys are not strictly sorted ascending")
+        if (bi_rows.size and (bi_rows.min() < 0 or bi_rows.max() >= nr)) or \
+           (tri_rows.size and (tri_rows.min() < 0 or tri_rows.max() >= nr)):
+            raise SystemExit("ngram row index out of range [0, %d)" % nr)
+        haidass.update(
+            ngram_rows=int(nr),
+            ngram_rank=int(nk),
+            ngram_bi_n=int(len(bi_keys)),
+            ngram_tri_n=int(len(tri_keys)),
+            ngram_proj=ng_proj,
+            ngram_table=ng_table,
+            ngram_bi_keys=bi_keys,
+            ngram_bi_rows=bi_rows.astype(np.uint32),
+            ngram_tri_keys=tri_keys,
+            ngram_tri_rows=tri_rows.astype(np.uint32),
+        )
+
+    added_ids = []
+    tp = os.path.join(model_dir, 'tokenizer.json')
+    if os.path.isfile(tp):
+        tj = json.load(open(tp))
+        added_ids = [int(t['id']) for t in tj.get('added_tokens', [])
+                     if isinstance(t.get('id'), int) and 0 <= int(t['id']) < vocab]
+
+    return dict(dim=dim, hidden=hidden, layers=layers, heads=heads, kv=kv,
+                vocab=vocab, seq=seq, emb=emb,
+                rms_att=rms_att, rms_ffn=rms_ffn, rms_final=rms_final,
+                wq=wq, wk=wk, wv=wv, wo=wo, w1=w1, w2=w2, w3=w3, wcls=emb,
+                theta=theta, half=True, qk_norm=qk,
+                q_norm=(np.stack(q_norm) if qk else None),
+                k_norm=(np.stack(k_norm) if qk else None),
+                rms_eps=eps, untied=False, moe=None, added_ids=added_ids,
+                haidass=haidass)
+
+
+def rail_peaks_haidass(m, seq=8, collect_act=False):
+    """FP32 Haidass calibration forward for residual/rms-lane/FFN-hidden rails."""
+    hd_cfg = m['haidass']
+    dim, hidden, layers = m['dim'], m['hidden'], m['layers']
+    heads, kv, vocab = m['heads'], m['kv'], m['vocab']
+    hd = dim // heads
+    rd = int(hd_cfg['rope_dim'])
+    theta = float(m['theta'])
+    eps = float(m.get('rms_eps') or 1e-5)
+    qk = bool(m.get('qk_norm'))
+    emb = m['emb']
+    use_canon = bool(hd_cfg['flags'] & HAIDASS_FLAG_CANON)
+    use_vres = bool(hd_cfg['flags'] & HAIDASS_FLAG_VALUE_RESIDUAL)
+    use_hgate = bool(hd_cfg['flags'] & HAIDASS_FLAG_HEAD_GATE)
+    use_ngram = bool(hd_cfg['flags'] & HAIDASS_FLAG_NGRAM)
+    eos_resets = bool(hd_cfg.get('eos_resets', True))
+    eos_id = int(hd_cfg.get('eos_id', 0))
+    ng_insert = int(hd_cfg['ngram_insert_after']) if use_ngram else -1
+    rep = heads // kv
+    peaks = [0.0] * layers
+    hpeaks = [0.0] * layers
+    qkv_peak = 0.0
+    v_raw_peak = 0.0
+    v_mix_peak = 0.0
+    qk_peak = 0.0
+    score_peak = 0.0
+    act_sq, act_n = {}, {}
+
+    def _rec_act(tid, layer, arr):
+        if not collect_act:
+            return
+        a = np.asarray(arr, np.float32).reshape(-1, arr.shape[-1])
+        k = (tid, layer)
+        sq = (a * a).sum(axis=0)
+        act_sq[k] = sq if k not in act_sq else (act_sq[k] + sq)
+        act_n[k] = act_n.get(k, 0) + a.shape[0]
+
+    def _rms(x, w):
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+
+    inv_freq = 1.0 / (theta ** (np.arange(0, rd, 2, dtype=np.float32) / rd))
+
+    def _rope(a, pos_arr):
+        ang = pos_arr[:, None] * inv_freq[None, :]
+        c = np.cos(ang)[:, None, :]
+        s = np.sin(ang)[:, None, :]
+        p1, p2 = a[..., :rd // 2], a[..., rd // 2:rd]
+        rot = np.concatenate([p1 * c - p2 * s, p1 * s + p2 * c], axis=-1)
+        return np.concatenate([rot, a[..., rd:]], axis=-1) if rd < hd else rot
+
+    seq = max(1, min(seq, vocab))
+    starts = [0, max(0, vocab // 2 - seq // 2), max(0, vocab - seq)]
+    samples = [list(range(st, st + seq)) for st in starts]
+    for aid in (m.get('added_ids') or [])[:8]:
+        samples.append([aid] + list(range(1, seq)))
+    for ids in samples:
+        T = len(ids)
+        x = emb[ids].astype(np.float32).copy()
+        boundary = np.zeros(T, dtype=bool)
+        boundary[0] = True
+        if eos_resets:
+            for t in range(1, T):
+                if ids[t - 1] == eos_id:
+                    boundary[t] = True
+        pos = np.zeros(T, dtype=np.float32)
+        for t in range(1, T):
+            pos[t] = 0.0 if boundary[t] else (pos[t - 1] + 1.0)
+        m1 = (~boundary).astype(np.float32)[:, None]
+        m2 = np.zeros((T, 1), dtype=np.float32)
+        for t in range(T):
+            m2[t, 0] = 1.0 if (t >= 2 and not boundary[t] and not boundary[t - 1]) else 0.0
+        ng_delta = None
+        if use_ngram:
+            bk = hd_cfg['ngram_bi_keys']
+            br = hd_cfg['ngram_bi_rows']
+            tk = hd_cfg['ngram_tri_keys']
+            tr = hd_cfg['ngram_tri_rows']
+            oov = int(hd_cfg['ngram_oov_row'])
+            rows = []
+            for t in range(T):
+                bi = oov
+                tri = oov
+                if m1[t, 0] > 0.5:
+                    q = int(ids[t - 1]) * vocab + int(ids[t])
+                    idx = int(np.searchsorted(bk, q))
+                    if idx < len(bk) and bk[idx] == q:
+                        bi = int(br[idx])
+                if m2[t, 0] > 0.5:
+                    q = (int(ids[t - 2]) * vocab + int(ids[t - 1])) * vocab + int(ids[t])
+                    idx = int(np.searchsorted(tk, q))
+                    if idx < len(tk) and tk[idx] == q:
+                        tri = int(tr[idx])
+                rows.append(tri if tri != oov else bi)
+            ng_delta = hd_cfg['ngram_table'][rows] @ hd_cfg['ngram_proj'].T
+
+        v_first = None
+        for l in range(layers):
+            if l == ng_insert and ng_delta is not None:
+                x = x + ng_delta
+            h = _rms(x, m['rms_att'][l])
+            if collect_act:
+                _rec_act(T_QKV, l, h)
+            qkv = np.concatenate([h @ m['wq'][l].T, h @ m['wk'][l].T, h @ m['wv'][l].T], axis=-1)
+            if use_canon:
+                cw = hd_cfg['canon_w'][l]
+                s1 = np.zeros_like(qkv)
+                s1[1:] = qkv[:-1]
+                s1 *= m1
+                s2 = np.zeros_like(qkv)
+                s2[2:] = qkv[:-2]
+                s2 *= m2
+                qkv = qkv + qkv * cw[:, 0] + s1 * cw[:, 1] + s2 * cw[:, 2]
+            qkv_peak = max(qkv_peak, float(np.abs(qkv).max()))
+            qd = heads * hd
+            kd = kv * hd
+            q = qkv[:, :qd].reshape(T, heads, hd)
+            k = qkv[:, qd:qd + kd].reshape(T, kv, hd)
+            v = qkv[:, qd + kd:].reshape(T, kv, hd)
+            if qk:
+                q = _rms(q, m['q_norm'][l])
+                k = _rms(k, m['k_norm'][l])
+            q = _rope(q, pos)
+            k = _rope(k, pos)
+            qk_peak = max(qk_peak, float(np.abs(q).max()), float(np.abs(k).max()))
+            v_raw_peak = max(v_raw_peak, float(np.abs(v).max()))
+            if use_vres:
+                if l == 0:
+                    v_first = v.copy()
+                else:
+                    vm = hd_cfg['value_mix'][l]
+                    v = vm[0] * v + vm[1] * v_first
+            v_mix_peak = max(v_mix_peak, float(np.abs(v).max()))
+            out = np.zeros((T, heads, hd), np.float32)
+            for t in range(T):
+                t0 = t
+                while t0 > 0 and not boundary[t0]:
+                    t0 -= 1
+                for hh in range(heads):
+                    kh = hh // rep
+                    sc = (q[t, hh] @ k[t0:t + 1, kh].T) / np.sqrt(hd)
+                    score_peak = max(score_peak, float(np.abs(sc).max()))
+                    pr = np.exp(sc - sc.max())
+                    pr /= pr.sum()
+                    out[t, hh] = pr @ v[t0:t + 1, kh]
+            if use_hgate:
+                gl = h @ hd_cfg['head_gate'][l].T
+                g = 1.0 / (1.0 + np.exp(-gl))
+                out = out * g[:, :, None]
+            out_flat = out.reshape(T, dim)
+            if collect_act:
+                _rec_act(T_WO, l, out_flat)
+            x1 = x + out_flat @ m['wo'][l].T
+            h2 = _rms(x1, m['rms_ffn'][l])
+            if collect_act:
+                _rec_act(T_W1, l, h2)
+                _rec_act(T_W3, l, h2)
+            g = h2 @ m['w1'][l].T
+            u = h2 @ m['w3'][l].T
+            hh = (g / (1.0 + np.exp(-g))) * u
+            hpeaks[l] = max(hpeaks[l], float(np.abs(hh).max()))
+            if collect_act:
+                _rec_act(T_W2, l, hh)
+            x = x1 + hh @ m['w2'][l].T
+            mx = float(np.abs(x).max())
+            if not np.isfinite(mx):
+                raise SystemExit("haidass rail calibration produced %s at layer %d" % (mx, l))
+            peaks[l] = max(peaks[l], mx)
+    print("haidass peaks: qkv_canon %.1f  qk_norm %.1f  v_raw %.1f  v_mix %.1f  score %.1f"
+          % (qkv_peak, qk_peak, v_raw_peak, v_mix_peak, score_peak))
+    if collect_act:
+        m['act_rms'] = {k: np.sqrt(sq / max(act_n[k], 1)).astype(np.float32)
+                        for k, sq in act_sq.items()}
+    return peaks, hpeaks
+
+
 def load_minimind(model_dir, seq=512):
     """Read a HF Llama/Qwen-shaped directory into float arrays."""
     with open(model_dir + '/config.json') as f:
@@ -2016,6 +2406,8 @@ def rail_peaks(m, seq=8, collect_act=False):
     """
     if m.get('arch') == 'rwkv7':
         return rail_peaks_rwkv7(m, seq, collect_act=collect_act)
+    if m.get('haidass'):
+        return rail_peaks_haidass(m, seq, collect_act=collect_act)
     if m.get('layer_types'):
         return residual_peaks_lfm2(m, seq), None
     dim, hidden, layers = m['dim'], m['hidden'], m['layers']
@@ -2673,6 +3065,8 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
             _cfg = json.load(_f)
         if _cfg.get('model_type') == 'rwkv7':
             m = load_rwkv7(model_dir, seq)
+        elif _cfg.get('model_type') == 'haidass':
+            m = load_haidass(model_dir, seq)
         elif _cfg.get('model_type') == 'lfm2':
             m = load_lfm2(model_dir, seq)
         elif _cfg.get('model_type') == 'marian':
@@ -2736,6 +3130,8 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
     # the reader refuses the kinds without it.
     if m.get('bicross'):
         meta['bicross'] = dict(m['bicross'])
+    if m.get('haidass'):
+        meta['haidass'] = dict(m['haidass'])
     # A loader that knows its own eps states it: the engine's compiled default is
     # 1e-5 and this family is 1e-6, which is a real numeric difference (key 11
     # switches the norm shader from a literal to a uniform, so it is not free --
@@ -3290,6 +3686,52 @@ def tensors_from_hf(model_dir, scheme, seq, m=None, rail_check=True, vocab_limit
         for i, rec in enumerate(T):
             if (rec[0] & 0xFF) == T_LOGITS and (rec[0] >> 14) == 0:
                 T[i] = rec[:6] + (float(rec[6]) * mult,) + rec[7:]
+    if m.get('haidass'):
+        hd_cfg = m['haidass']
+        if hd_cfg['flags'] & HAIDASS_FLAG_CANON:
+            for l in range(layers):
+                cw = np.asarray(hd_cfg['canon_w'][l], np.float32)
+                T.append((K_CANON_W | (l << 8), DT_F32, int(cw.shape[0]), int(cw.shape[1]),
+                          0, cw.tobytes(), 0.0))
+        if hd_cfg['flags'] & HAIDASS_FLAG_VALUE_RESIDUAL:
+            vm = np.asarray(hd_cfg['value_mix'], np.float32)
+            T.append((K_VALUE_MIX, DT_F32, int(vm.shape[0]), int(vm.shape[1]),
+                      0, vm.tobytes(), 0.0))
+        if hd_cfg['flags'] & HAIDASS_FLAG_HEAD_GATE:
+            for l in range(layers):
+                q, s = i16_pair(hd_cfg['head_gate'][l])
+                T.append((K_HEAD_GATE | (l << 8), DT_I16, int(q.shape[0]), int(q.shape[1]),
+                          0, q.astype('<i2').tobytes(), float(s)))
+        if hd_cfg['flags'] & HAIDASS_FLAG_NGRAM:
+            np_ = np.asarray(hd_cfg['ngram_proj'], np.float32)
+            T.append((K_NGRAM_PROJ, DT_F32, int(np_.shape[0]), int(np_.shape[1]),
+                      0, np_.tobytes(), 0.0))
+            # Pack the 6 CPU-only borrowed N-gram lookup tensors consecutively
+            # at the end so Model::release_map() keeps them in one KeepRange.
+            nt = np.asarray(hd_cfg['ngram_table'], np.float32)
+            nr, nk = int(nt.shape[0]), int(nt.shape[1])
+            if eff_scheme == 'i16':
+                sc = np.abs(nt).max(axis=1, keepdims=True) / 32767.0
+                sc[sc == 0] = 1.0
+                qt = np.clip(np.rint(nt / sc), -32767, 32767).astype('<i2')
+                meta['haidass']['ngram_table_dtype'] = HAIDASS_NG_I16
+                T.append((K_NGRAM_TABLE, DT_I16, nr, nk, 0, qt.tobytes(), 0.0))
+                T.append((K_NGRAM_SCALE, DT_F32, nr, 1, 0, sc[:, 0].astype('<f4').tobytes(), 0.0))
+            else:
+                sc = np.abs(nt).max(axis=1, keepdims=True) / 127.0
+                sc[sc == 0] = 1.0
+                qt = np.clip(np.rint(nt / sc), -127, 127).astype(np.int8)
+                meta['haidass']['ngram_table_dtype'] = HAIDASS_NG_Q8
+                T.append((K_NGRAM_TABLE, DT_Q8I8, nr, nk, 0, qt.tobytes(), 0.0))
+                T.append((K_NGRAM_SCALE, DT_F32, nr, 1, 0, sc[:, 0].astype('<f4').tobytes(), 0.0))
+            bk = np.asarray(hd_cfg['ngram_bi_keys'], dtype='<i8')
+            br = np.asarray(hd_cfg['ngram_bi_rows'], dtype='<u4')
+            tk = np.asarray(hd_cfg['ngram_tri_keys'], dtype='<i8')
+            tr = np.asarray(hd_cfg['ngram_tri_rows'], dtype='<u4')
+            T.append((K_NGRAM_BI_KEYS, DT_BLOB, int(len(bk)), 8, 0, bk.tobytes(), 0.0))
+            T.append((K_NGRAM_BI_ROWS, DT_BLOB, int(len(br)), 4, 0, br.tobytes(), 0.0))
+            T.append((K_NGRAM_TRI_KEYS, DT_BLOB, int(len(tk)), 8, 0, tk.tobytes(), 0.0))
+            T.append((K_NGRAM_TRI_ROWS, DT_BLOB, int(len(tr)), 4, 0, tr.tobytes(), 0.0))
     meta['group'] = 32 if any(rec[1] == DT_Q4 for rec in T) else 0
     if policy.is_active or auto_upgraded or len(mix_stats) > 1:
         parts = ["%s=%d (%.2f MiB)" % (p, c, b / (1024.0 * 1024.0))

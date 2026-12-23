@@ -697,33 +697,41 @@ GLuint GPU::x_swiglu(int hidden, bool fused, int hs){
 
 GLuint GPU::x_rms_split(){
         const bool rh2 = res_h2_ && res_fmt_ == XFormat::I16_2;
+        const bool rf32 = rms_store_format() == XFormat::F32;
         uint64_t k = key64(0x5200000cull, (uint64_t)(uint32_t)att_dim_);
         k = key64(k, (uint64_t)(uint32_t)res_fmt_);
         k = key64(k, (uint64_t)rh2);
+        if (rf32) k = key64(k, 1ull);
         return x_prog_cached(k,
-            [&]{ return "xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + (rh2 ? "_h2" : ""); },
+            [&]{ return "xrmss_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
+                        (rh2 ? "_h2" : "") + (rf32 ? "_rf32" : ""); },
             [&]{ return rms_stats_split(att_dim_, res_fmt_, rh2); });
     }
 
 GLuint GPU::x_rms_reduce(){
-        return x_prog_cached(0x5200000dull,
-            []{ return std::string("xrmsr"); },
+        const bool rf32 = rms_store_format() == XFormat::F32;
+        const uint64_t k = rf32 ? key64(0x5200000dull, 1ull) : 0x5200000dull;
+        return x_prog_cached(k,
+            [&]{ return std::string(rf32 ? "xrmsr_rf32" : "xrmsr"); },
             []{ return rms_stats_reduce(); });
 }
 
 GLuint GPU::x_rms_norm(bool use_eps_uniform){
         const bool fused = rms_fused() && act_fmt_ != XFormat::I8_4;
         const bool rh2 = res_h2_ && res_fmt_ == XFormat::I16_2 && act_fmt_ == XFormat::I16_2;
+        const bool rf32 = rms_store_format() == XFormat::F32;
         uint64_t k = key64(0x5200000eull, (uint64_t)(uint32_t)att_dim_);
         k = key64(k, (uint64_t)(uint32_t)res_fmt_);
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)fused);
         k = key64(k, (uint64_t)use_eps_uniform);
         k = key64(k, (uint64_t)rh2);
+        if (rf32) k = key64(k, 1ull);
         return x_prog_cached(k,
             [&]{ return "xrmsn_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
                         x_format_name(act_fmt_) + (fused ? "_f" : "") +
-                        (use_eps_uniform ? "_e" : "") + (rh2 ? "_h2" : ""); },
+                        (use_eps_uniform ? "_e" : "") + (rh2 ? "_h2" : "") +
+                        (rf32 ? "_rf32" : ""); },
             [&]{ return rms_norm(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform, rh2); });
     }
 
@@ -746,9 +754,11 @@ GLuint GPU::x_v(int segk, bool accumulate){
         k = key64(k, (uint64_t)c.stats_batched);
         k = key64(k, (uint64_t)(uint32_t)c.stats_rows);
         k = key64(k, (uint64_t)c.v_batch);
+        if (c.head_gate) k = key64(k, 1ull);
         return x_prog_cached(k,
             [&]{ return "xv_" + to_string(att_dim_) + "_" + x_format_name(act_fmt_) +
-                        seg_suffix(segk) + (accumulate ? "_add" : ""); },
+                        seg_suffix(segk) + (accumulate ? "_add" : "") +
+                        (c.head_gate ? "_hg" : ""); },
             [&]{ return ::att_v(c, act_fmt_); });
     }
 
@@ -779,8 +789,9 @@ GLuint GPU::x_v_fold(int n, bool accumulate, bool p2d){
 // plane, the v5 bias front, the unpaired store) leaves the height at 1 and
 // keeps the shipped text.
 
-GLuint GPU::x_kv_rope(int segk){
+GLuint GPU::x_kv_rope(int segk, bool vmix){
         AttnConfig c = att_cfg(segk);
+        c.value_mix = vmix;
         uint64_t k = key64(0x9e3779b97f4a7c15ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)c.causal);
@@ -790,8 +801,9 @@ GLuint GPU::x_kv_rope(int segk){
         k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
         k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
         k = key64(k, (uint64_t)c.kv.vstep);
+        if (vmix) k = key64(k, 1ull);
         return x_prog_cached(k,
-            [&]{ return "xkv" + seg_suffix(segk) + ""; },
+            [&]{ return "xkv" + seg_suffix(segk) + (vmix ? "_vm" : ""); },
             [&]{ return att_kv_rope(c); });
     }
 
@@ -1361,19 +1373,23 @@ GLuint GPU::x_perm_row_2d(int tw, int H){
 }
 
 GLuint GPU::x_rms_split_2d(){
-        return x_prog("xrmss_2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_),
+        const bool rf32 = rms_store_format() == XFormat::F32;
+        return x_prog("xrmss_2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) +
+                          (rf32 ? "_rf32" : ""),
                       rms_stats_split_2d(att_dim_, res_fmt_));
 }
 
 GLuint GPU::x_rms_reduce_2d(){
-        return x_prog("xrmsr_2d", rms_stats_reduce_2d());
+        const bool rf32 = rms_store_format() == XFormat::F32;
+        return x_prog(rf32 ? "xrmsr_2d_rf32" : "xrmsr_2d", rms_stats_reduce_2d());
 }
 
 GLuint GPU::x_rms_norm_2d(bool use_eps_uniform){
         const bool fused = rms_fused() && act_fmt_ != XFormat::I8_4;
+        const bool rf32 = rms_store_format() == XFormat::F32;
         return x_prog("xrmsn_2d_" + to_string(att_dim_) + "_" + x_format_name(res_fmt_) + "_" +
                           x_format_name(act_fmt_) + (fused ? "_f" : "") +
-                          (use_eps_uniform ? "_e" : ""),
+                          (use_eps_uniform ? "_e" : "") + (rf32 ? "_rf32" : ""),
                       rms_norm_2d(att_dim_, res_fmt_, act_fmt_, fused, use_eps_uniform));
 }
 
@@ -1382,8 +1398,9 @@ GLuint GPU::x_rms_norm_2d(bool use_eps_uniform){
 // long) and so is SEGK, and a program that owns one slice binds one texture.
 // `segk == 0` keeps every shipped key and name, so a one-slice session's cache
 // behaviour and digests do not move.
-GLuint GPU::x_kv_rope_2d(int segk){
+GLuint GPU::x_kv_rope_2d(int segk, bool vmix){
         AttnConfig c = att_cfg(segk); c.p2d = true; c.qkv_triple = false;
+        c.value_mix = vmix;
         uint64_t k = key64(0x517cc1b727220a95ull, att_cfg_epoch_);
         k = key64(k, (uint64_t)(uint32_t)segk);
         k = key64(k, (uint64_t)c.causal);
@@ -1394,8 +1411,9 @@ GLuint GPU::x_kv_rope_2d(int segk){
         k = key64(k, (uint64_t)(uint32_t)c.kv.bits);
         k = key64(k, (uint64_t)(uint32_t)c.kv.codec);
         k = key64(k, (uint64_t)c.kv.vstep);
+        if (vmix) k = key64(k, 1ull);
         return x_prog_cached(k,
-            [&]{ return std::string("xkv_2d") + seg_suffix(segk); },
+            [&]{ return std::string("xkv_2d") + seg_suffix(segk) + (vmix ? "_vm" : ""); },
             [&]{ return att_kv_rope(c); });
 }
 
@@ -1480,10 +1498,11 @@ GLuint GPU::x_v_2d(int qb, int segk){
         k = key64(k, (uint64_t)(uint32_t)act_fmt_);
         k = key64(k, (uint64_t)c.causal);
         k = key64(k, (uint64_t)c.rope_none);
+        if (c.head_gate) k = key64(k, 1ull);
         return x_prog_cached(k,
             [&]{ return "xv_2d_" + to_string(qb) + "_" + x_format_name(act_fmt_) +
                         (c.causal ? "_c" : "_bi") + (c.rope_none ? "_nr" : "") +
-                        seg_suffix(segk); },
+                        seg_suffix(segk) + (c.head_gate ? "_hg" : ""); },
             [&]{ return ::att_v(c, act_fmt_); });
 }
 

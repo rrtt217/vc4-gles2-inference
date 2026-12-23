@@ -159,6 +159,9 @@ AttnConfig GPU::att_cfg(int segk, bool accumulate) const{
         // qkv_read's triple form (a third row fetched from the depth lane).
         c.qkv_triple = att_qkv_triple_;
         c.rope_none = att_rope_none_;
+        c.rope_dim = att_rope_dim_;
+        c.qk_eps = att_qk_eps_;
+        c.head_gate = att_head_gate_;
         c.causal = att_causal_;
         // Long context: the builders need the cut to emit the segment chain.
         c.nseg = att_nseg_;

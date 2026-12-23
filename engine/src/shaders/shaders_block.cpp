@@ -1249,3 +1249,106 @@ std::string act_sqrelu(int dim, XFormat xf) {
         "void main(){int i=int(gl_FragCoord.x);float r=max(X1(X,i," + D + ".0),0.0);"
         "gl_FragColor=XST1(r*r);}";
 }
+
+// Haidass Canon causal depthwise conv (kernel size 3) over raw QKV:
+//   qkv_out[t] = qkv[t] + qkv[t]*w[:,0] + s1*w[:,1] + s2*w[:,2]
+// S0 = t-2, S1 = t-1, S2 = t (all raw qkv texels), W = qkv_rows x 3 (i24@65536).
+std::string att_canon_act(int qkv_rows, bool qkv_pair, XFormat proj_fmt) {
+    const string R = to_string(qkv_rows);
+    const string TW = to_string(qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows);
+    if (qkv_pair) {
+        return frag_prec() + x_scaled_glsl() +
+            "uniform sampler2D S0,S1,S2,W;"
+            "float cw(int r,int k){return x_i24dec_at(texture2D(W,vec2((float(r)+0.5)/" + R + ".0,(float(k)+0.5)/3.0)),65536.0);}"
+            "void main(){int x=int(gl_FragCoord.x);float u=(float(x)+0.5)/" + TW + ".0;"
+            "vec4 c0=texture2D(S0,vec2(u,0.5));vec4 c1=texture2D(S1,vec2(u,0.5));vec4 c2=texture2D(S2,vec2(u,0.5));"
+            "int r0=2*x,r1=r0+1;"
+            "float a0=x_q16dec_at(c0.rg,256.0),b0=x_q16dec_at(c1.rg,256.0),d0=x_q16dec_at(c2.rg,256.0);"
+            "float o0=d0+d0*cw(r0,0)+b0*cw(r0,1)+a0*cw(r0,2);"
+            "float o1=0.0;"
+            "if(r1<" + R + "){float a1=x_q16dec_at(c0.ba,256.0),b1=x_q16dec_at(c1.ba,256.0),d1=x_q16dec_at(c2.ba,256.0);"
+            "o1=d1+d1*cw(r1,0)+b1*cw(r1,1)+a1*cw(r1,2);}"
+            "gl_FragColor=vec4(x_q16enc_at(o0,256.0),x_q16enc_at(o1,256.0));}";
+    }
+    const string st = (proj_fmt == XFormat::F32) ? "x_f32enc(" : "x_i24enc_at(";
+    const string st_end = (proj_fmt == XFormat::F32) ? ")" : ",256.0)";
+    return frag_prec() + x_scaled_glsl() + x_proj_glsl(proj_fmt) +
+        (proj_fmt == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
+        "uniform sampler2D S0,S1,S2,W;"
+        "float cw(int r,int k){return x_i24dec_at(texture2D(W,vec2((float(r)+0.5)/" + R + ".0,(float(k)+0.5)/3.0)),65536.0);}"
+        "void main(){int r=int(gl_FragCoord.x);float u=(float(r)+0.5)/" + TW + ".0;"
+        "float a=x_projdec(texture2D(S0,vec2(u,0.5)));"
+        "float b=x_projdec(texture2D(S1,vec2(u,0.5)));"
+        "float d=x_projdec(texture2D(S2,vec2(u,0.5)));"
+        "float o=d+d*cw(r,0)+b*cw(r,1)+a*cw(r,2);"
+        "gl_FragColor=" + st + "o" + st_end + ";}";
+}
+
+std::string att_canon_act_2d(int qkv_rows, bool qkv_pair, XFormat proj_fmt) {
+    const string R = to_string(qkv_rows);
+    const string TW = to_string(qkv_pair ? (qkv_rows + 1) / 2 : qkv_rows);
+    if (qkv_pair) {
+        return frag_prec() + x_scaled_glsl() +
+            "uniform sampler2D S0,S1,S2,W;uniform float xh;"
+            "float cw(int r,int k){return x_i24dec_at(texture2D(W,vec2((float(r)+0.5)/" + R + ".0,(float(k)+0.5)/3.0)),65536.0);}"
+            "void main(){int x=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);float u=(float(x)+0.5)/" + TW + ".0;"
+            "vec4 c2=texture2D(S2,vec2(u,(float(y)+0.5)/xh));"
+            "vec4 c1=(y>=1)?texture2D(S2,vec2(u,(float(y-1)+0.5)/xh)):texture2D(S1,vec2(u,0.5));"
+            "vec4 c0=(y>=2)?texture2D(S2,vec2(u,(float(y-2)+0.5)/xh)):((y==1)?texture2D(S1,vec2(u,0.5)):texture2D(S0,vec2(u,0.5)));"
+            "int r0=2*x,r1=r0+1;"
+            "float a0=x_q16dec_at(c0.rg,256.0),b0=x_q16dec_at(c1.rg,256.0),d0=x_q16dec_at(c2.rg,256.0);"
+            "float o0=d0+d0*cw(r0,0)+b0*cw(r0,1)+a0*cw(r0,2);"
+            "float o1=0.0;"
+            "if(r1<" + R + "){float a1=x_q16dec_at(c0.ba,256.0),b1=x_q16dec_at(c1.ba,256.0),d1=x_q16dec_at(c2.ba,256.0);"
+            "o1=d1+d1*cw(r1,0)+b1*cw(r1,1)+a1*cw(r1,2);}"
+            "gl_FragColor=vec4(x_q16enc_at(o0,256.0),x_q16enc_at(o1,256.0));}";
+    }
+    const string st = (proj_fmt == XFormat::F32) ? "x_f32enc(" : "x_i24enc_at(";
+    const string st_end = (proj_fmt == XFormat::F32) ? ")" : ",256.0)";
+    return frag_prec() + x_scaled_glsl() + x_proj_glsl(proj_fmt) +
+        (proj_fmt == XFormat::F32 ? x_codec_glsl(XFormat::F32) : string()) +
+        "uniform sampler2D S0,S1,S2,W;uniform float xh;"
+        "float cw(int r,int k){return x_i24dec_at(texture2D(W,vec2((float(r)+0.5)/" + R + ".0,(float(k)+0.5)/3.0)),65536.0);}"
+        "void main(){int r=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);float u=(float(r)+0.5)/" + TW + ".0;"
+        "float d=x_projdec(texture2D(S2,vec2(u,(float(y)+0.5)/xh)));"
+        "float b=(y>=1)?x_projdec(texture2D(S2,vec2(u,(float(y-1)+0.5)/xh))):x_projdec(texture2D(S1,vec2(u,0.5)));"
+        "float a=(y>=2)?x_projdec(texture2D(S2,vec2(u,(float(y-2)+0.5)/xh))):((y==1)?x_projdec(texture2D(S1,vec2(u,0.5))):x_projdec(texture2D(S0,vec2(u,0.5))));"
+        "float o=d+d*cw(r,0)+b*cw(r,1)+a*cw(r,2);"
+        "gl_FragColor=" + st + "o" + st_end + ";}";
+}
+
+// Raw RGBA row copy out of a 2D target (preserves exact bytes for Canon state).
+std::string copy_raw_row_2d(int tex_w) {
+    return frag_prec() +
+        "uniform sampler2D A;uniform float yu;"
+        "void main(){int x=int(gl_FragCoord.x);"
+        "gl_FragColor=texture2D(A,vec2((float(x)+0.5)/" + to_string(tex_w) + ".0,yu));}";
+}
+
+// Residual + i24@65536 host delta vector (used for Haidass N-gram injection).
+std::string res_add_delta(int dim, XFormat res_fmt, bool batched_y) {
+    const string D = to_string(dim);
+    const string RW = to_string(x_texels(dim, res_fmt));
+    const string yr = batched_y ? "(float(int(gl_FragCoord.y))+0.5)/xh" : "0.5";
+    const string decl = "uniform sampler2D H,DLT;" + string(batched_y ? "uniform float xh;" : "");
+    const string d_rd = "x_i24dec_at(texture2D(DLT,vec2((float(i)+0.5)/" + D + ".0," + yr + ")),65536.0)";
+    if (x_per_texel(res_fmt) == 2) {
+        const string dec_rg = (res_fmt == XFormat::BF16) ? "x_bf16(c.rg)" : "x_i16(c.rg)";
+        const string dec_ba = (res_fmt == XFormat::BF16) ? "x_bf16(c.ba)" : "x_i16(c.ba)";
+        return head(res_fmt) + x_scaled_glsl() + decl +
+            "float dl(int i){return " + d_rd + ";}"
+            "void main(){int x=int(gl_FragCoord.x);int i0=2*x;"
+            "vec4 c=texture2D(H,vec2((float(x)+0.5)/" + RW + ".0," + yr + "));"
+            "float v0=" + dec_rg + "+dl(i0);"
+            "float v1=" + dec_ba + "+((i0+1<" + D + ")?dl(i0+1):0.0);"
+            "gl_FragColor=XST2(v0,v1);}";
+    }
+    const string dec1 = (res_fmt == XFormat::F32) ? "x_f32(c)"
+                      : (res_fmt == XFormat::I24_1) ? "x_q24(c)"
+                      : "x_i16(c.rg)";
+    return head(res_fmt) + x_scaled_glsl() + decl +
+        "void main(){int i=int(gl_FragCoord.x);"
+        "vec4 c=texture2D(H,vec2((float(i)+0.5)/" + RW + ".0," + yr + "));"
+        "float v=" + dec1 + "+" + d_rd + ";"
+        "gl_FragColor=XST1(v);}";
+}

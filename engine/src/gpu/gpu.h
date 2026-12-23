@@ -295,7 +295,11 @@ public:
                         // plane).  init_attention ANDs it with what the
                         // configuration needs -- I16_2 activations, no bias
                         // front, rope present -- and stores the answer.
-                        bool qkv_triple = false);
+                        bool qkv_triple = false, bool haidass = false);
+    void init_haidass(const Model& m);
+    void clear_canon_state();
+    GLuint res_add_vec(GLuint h_tex, const vector<float>& delta, Target& dst);
+    GLuint res_add_vec_2d(GLuint h_tex, const vector<vector<float>>& deltas, int H, int n, Target& dst);
 
     // One block, two callers.  `kv` overrides the K/V plane the three passes
     // read (0 = this layer's cache); `stage_kv` false skips `kv_rope_write`,
@@ -303,7 +307,8 @@ public:
     // layer's cache belongs to the self-attention.  A second hand-rolled
     // sequence for the cross is what drifted, and it cost a day.
     GLuint attention_block(const Mat& qkv, GLuint x, int layer, int pos,
-                           GLuint kv = 0, bool stage_kv = true);
+                           GLuint kv = 0, bool stage_kv = true,
+                           const Mat* head_gate = nullptr);
 
     // Batched-query attention helpers shared with the v5 encoder: att_stage
     // stages rotated Q into qrot_batch_ and K/V into the cache when the v5
@@ -402,7 +407,8 @@ public:
 
     GLuint upload_hidden_2d(const vector<vector<float>>& xs, int H);
     GLuint rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_row = -1);
-    GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H);
+    GLuint attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H,
+                              const Mat* head_gate = nullptr);
     void matvec_add_2d(const Mat& m, GLuint x, GLuint residual, Target& out, XFormat xf,
                        int H, int n, int row0 = 0, GLuint bias = 0);
     // The projection-only draw of the 2D matvec family (no residual add): the
@@ -690,7 +696,7 @@ private:
     GLuint x_rms_split_2d();
     GLuint x_rms_reduce_2d();
     GLuint x_rms_norm_2d(bool use_eps_uniform);
-    GLuint x_kv_rope_2d(int segk = 0);
+    GLuint x_kv_rope_2d(int segk = 0, bool vmix = false);
     GLuint x_vscale_2d();
     GLuint x_qnorm_2d();
     GLuint x_qrot_2d(int segk = 0);
@@ -730,7 +736,7 @@ private:
     GLuint x_v(int segk = 0, bool accumulate = false);
     GLuint x_v_fold(int n, bool accumulate = false, bool p2d = false);
     GLuint x_vscale();
-    GLuint x_kv_rope(int segk = 0);
+    GLuint x_kv_rope(int segk = 0, bool vmix = false);
     GLuint x_qnorm();
     GLuint x_qrot(int segk = 0);
     GLuint x_score(int segk = 0, bool q_from_qkv = false);
@@ -1028,6 +1034,12 @@ private:
     // convolution's result, and the second gate C*cv.
     Target p2d_conv_b_, p2d_conv_c_, p2d_conv_x_, p2d_conv_g_, p2d_conv_cv_, p2d_conv_y_;
     Target p2d_bic_q_, p2d_bic_ac_, p2d_bic_g_, p2d_bic_m_, p2d_bic_up_;
+    // Haidass 2.0: Canon depthwise QKV conv state, per-head attention gate, and
+    // host N-gram delta upload targets.
+    vector<Target> canon_state_;            // [layer*3 + slot]
+    Target head_gate_target_, p2d_head_gate_, p2d_qkv_raw_;
+    Target ngram_delta_t_, p2d_ngram_delta_t_;
+    Target& canon_slot(int layer, int slot) { return canon_state_[(size_t)layer * 3 + slot]; }
     // 8-bit KV: one per-head V step texel per position, one plane per layer.
     vector<Target> vs_targets_;
     vector<Target> kv_cache_;
@@ -1134,6 +1146,15 @@ private:  // matvec input (qkv/wo/gate/logits)
     // v5: the block has no rotation; its positions are a table added to the
     // embedding (AttnConfig::rope_none, which emits #define NOROPE).
     bool att_rope_none_ = false;
+    int att_rope_dim_ = 0;
+    float att_qk_eps_ = 1e-6f;
+    bool att_has_canon_ = false;
+    bool att_value_residual_ = false;
+    bool att_head_gate_ = false;
+    vector<float> att_value_mix_;
+    vector<GLuint> canon_w_tex_;
+    vector<uint8_t> canon_cur_;
+    int canon_w_ = 0;
     GLuint att_qkv_bias_ = 0;   // v5: q/k/v bias for the next qkv draw
     bool att_causal_ = true;    // v5: false for the encoder's bidirectional pass
     float att_score_scale_ = 1024.0f;   // ATT_SCALE: score/(max) grid

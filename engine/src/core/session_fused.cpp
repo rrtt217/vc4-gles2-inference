@@ -188,6 +188,7 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
         gpu_.res_h2_ = t3_h2;
         struct ResetH2 { GPU& g; ~ResetH2() { g.res_h2_ = false; } } reset_h2{gpu_};
 
+        if (pos == 0 && (m_.has_canon() || m_.has_ngram())) zero_conv_state();
         vector<float> emb = embedding(token);
         GLuint h = gpu_.upload_hidden(emb);
         if (d.dup_embed) replay("embed", -1, [&]{ emb = embedding(token); h = gpu_.upload_hidden(emb); });
@@ -251,8 +252,15 @@ GLuint Session::forward_gpu_hidden(int token, int pos, bool want_logits){
                     if (op.mark_after && !prof) mark("conv", op.layer);
                     break;
                 }
+                case ExecOpKind::NgramAdd: {
+                    gpu_.res_add_vec(slot_tex(op.in_slot), ngram_delta(token), slot_target(op.dst_slot));
+                    active_h = op.dst_slot;
+                    if (op.mark_after) mark("ngram", op.layer);
+                    break;
+                }
                 case ExecOpKind::Attention: {
-                    gpu_.attention_block(m_.qkv[op.layer], slot_tex(op.in_slot), op.layer, pos);
+                    gpu_.attention_block(m_.qkv[op.layer], slot_tex(op.in_slot), op.layer, pos,
+                                         0, true, m_.has_head_gate() ? &m_.head_gate[op.layer] : nullptr);
                     if (d.stage_dump) {
                         Target& att_out = slot_target(op.dst_slot);
                         vector<uint8_t> db = gpu_.read_bytes(att_out, att_out.w, 1);

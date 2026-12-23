@@ -11,6 +11,7 @@
 #include "core/switches.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -697,4 +698,84 @@ GLuint GPU::rmsnorm_2d(GLuint x, GLuint w, int H, int n, Target& out, int final_
         }
         layer_finish("NF_RMS");
         return out.tex;
+}
+
+static void pack_i24_65536(const float* src, int n, uint8_t* dst) {
+        for (int i = 0; i < n; ++i) {
+                long q = lrintf(src[i] * 65536.0f);
+                if (q < -8388608L) q = -8388608L;
+                if (q > 8388607L) q = 8388607L;
+                const long u = q + 8388608L;
+                dst[(size_t)i * 4 + 0] = 0;
+                dst[(size_t)i * 4 + 1] = (uint8_t)((u >> 16) & 0xFF);
+                dst[(size_t)i * 4 + 2] = (uint8_t)((u >> 8) & 0xFF);
+                dst[(size_t)i * 4 + 3] = (uint8_t)(u & 0xFF);
+        }
+}
+
+GLuint GPU::res_add_vec(GLuint h_tex, const vector<float>& delta, Target& dst) {
+        CpuScope cs(this, CPU_MATVEC);
+        const int dim = att_dim_;
+        const int rw = x_texels(dim, res_fmt_);
+        if (dst.tex == 0 || dst.w != rw || dst.h != 1) dst = make_target(rw, 1);
+        if (ngram_delta_t_.tex == 0 || ngram_delta_t_.w != dim || ngram_delta_t_.h != 1)
+                ngram_delta_t_ = make_target(dim, 1);
+        vector<uint8_t> px((size_t)dim * 4, 0);
+        pack_i24_65536(delta.data(), std::min(dim, (int)delta.size()), px.data());
+        glBindTexture(GL_TEXTURE_2D, ngram_delta_t_.tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        gl_state_forget_bindings();
+        GLuint p = x_prog("res_add_d_" + to_string(dim) + "_" + x_format_name(res_fmt_),
+                          ::res_add_delta(dim, res_fmt_, false));
+        bind_fbo(dst.fbo);
+        use_program(p);
+        bind_tex(0, h_tex);
+        set_sampler(p, "H", 0);
+        bind_tex(1, ngram_delta_t_.tex);
+        set_sampler(p, "DLT", 1);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, rw);
+        for (int x0 = 0; x0 < rw; x0 += strip) {
+                const int w = std::min(strip, rw - x0);
+                viewport(x0, 0, w, 1);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+        return dst.tex;
+}
+
+GLuint GPU::res_add_vec_2d(GLuint h_tex, const vector<vector<float>>& deltas, int H, int n, Target& dst) {
+        CpuScope cs(this, CPU_MATVEC);
+        const int dim = att_dim_;
+        const int rw = x_texels(dim, res_fmt_);
+        if (dst.tex == 0 || dst.w != rw || dst.h != H) dst = make_target(rw, H);
+        if (p2d_ngram_delta_t_.tex == 0 || p2d_ngram_delta_t_.w != dim || p2d_ngram_delta_t_.h != H)
+                p2d_ngram_delta_t_ = make_target(dim, H);
+        vector<uint8_t> px((size_t)dim * n * 4, 0);
+        for (int r = 0; r < n; ++r)
+                pack_i24_65536(deltas[r].data(), std::min(dim, (int)deltas[r].size()),
+                               px.data() + (size_t)r * dim * 4);
+        glBindTexture(GL_TEXTURE_2D, p2d_ngram_delta_t_.tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dim, n, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        gl_state_forget_bindings();
+        GLuint p = x_prog("res_add_d_2d_" + to_string(dim) + "_" + x_format_name(res_fmt_),
+                          ::res_add_delta(dim, res_fmt_, true));
+        bind_fbo(dst.fbo);
+        use_program(p);
+        bind_tex(0, h_tex);
+        set_sampler(p, "H", 0);
+        bind_tex(1, p2d_ngram_delta_t_.tex);
+        set_sampler(p, "DLT", 1);
+        uniform1f(uloc(p, "xh"), (float)H);
+        setup_attrib(p);
+        const int strip = std::min(kDrawCap, rw);
+        for (int x0 = 0; x0 < rw; x0 += strip) {
+                const int w = std::min(strip, rw - x0);
+                viewport(x0, 0, w, n);
+                draw_tri();
+        }
+        layer_finish("NF_MAT");
+        return dst.tex;
 }

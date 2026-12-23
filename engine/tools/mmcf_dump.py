@@ -29,6 +29,7 @@ from mmcf_format import (KINDS, DTYPES, SCHEMES, CAPS,  # noqa: E402
                          unpack_rope_factors, DE_DTYPE_NAMES, DE_HEADER_SIZE,
                          DE_META_SIZE, K_DE_S0, K_DE_S1, K_DE_S2,
                          parse_de_meta, parse_de_header,
+                         KEY_HAIDASS, HAIDASS_NG_NAMES, parse_haidass_meta,
                          TEMPLATE_KIND_NAMES as TEMPLATE_KINDS)
 
 
@@ -227,6 +228,16 @@ def main():
                       f"  rank {d['rank']}  dim {d['de_dim']}  group {d['group']}"
                       f"  vocab {d['vocab']}  merged {d['merged']}"
                       f"  tail {d['tail']} @{tail_off} ({tail_bytes} B, {hdr_note})")
+        elif key == KEY_HAIDASS and ln >= 24:
+            hd = parse_haidass_meta(bytes(payload[:24]))
+            ng_dt = HAIDASS_NG_NAMES.get(hd["ngram_table_dtype"], str(hd["ngram_table_dtype"]))
+            print(f"haidass     v{hd['version']} rope_dim={hd['rope_dim']}"
+                  f" canon={hd['canon_kernel'] if hd['canon'] else 0}"
+                  f" vres={int(hd['value_residual'])} hgate={int(hd['head_gate'])}"
+                  f" eos_reset={int(hd['eos_resets'])}"
+                  + (f" ngram={hd['ngram_rows']}x{hd['ngram_rank']}@L{hd['ngram_insert_after']}"
+                     f" ({ng_dt}, oov={hd['ngram_oov_row']}, bi={hd['ngram_bi_n']}, tri={hd['ngram_tri_n']})"
+                     if hd["ngram"] else " ngram=0"))
         elif key == 10 and ln >= 2:
             ab, ae = payload[0], payload[1]
             fmt = lambda v: "unset" if v == 255 else str(v)

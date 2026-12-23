@@ -81,6 +81,7 @@ enum class ExecOpKind : uint8_t {
     FfnSplitChunked,
     BicrossFfn,
     FfnDense,
+    NgramAdd,
 };
 
 struct ExecCaps {

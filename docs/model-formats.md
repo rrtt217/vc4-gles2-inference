@@ -30,6 +30,7 @@ container and the packer.
 | SmolLM2-135M | Llama-shaped, tied embedding, 30 layers | `RMS_STORE=f32` required (lane sums 26884); `docs/model-formats.md`'s rail section and [`smollm2-135m.md`](smollm2-135m.md) |
 | LFM2.5-230M | hybrid: 8 conv + 6 attention layers | key 14, conv tensors `0x17`-`0x19`; `docs/lfm2.5-230m.md` |
 | BitCPM-CANN-0.5B | MiniCPM4-0.5B, **per-row ternary** weights | the only container with a rope table (key 18) and a tokenizer prefix byte (key 10); the source is a torch zip, not safetensors; `docs/bitcpm.md` |
+| Haidass 2.0 (Translate-143M, Chat-146M-zh) | dense 31L `HaidassForCausalLM`, tied embedding | key 25, kinds `0x3F`–`0x48`: Canon causal QKV conv, partial RoPE (32/64), value residual, per-head attention sigmoid gate, CPU-borrowed N-gram lookup table; defaults to `KV=bf16` on ES3 (`i24` fallback), `ATT_SCORE_GRID=256`, `res q24`, `RMS_STORE=f32`; `docs/haidass.md` |
 
 Every one of them is converted to `.mmcf` before use; `models/` keeps the
 legacy source next to the container so a re-pack is possible.

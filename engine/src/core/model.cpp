@@ -249,8 +249,9 @@ bool Model::probe(const string& path){
 Model::~Model(){
     if (map_) munmap(map_, map_size_);
     map_ = nullptr; map_size_ = 0;
-    if (de_map_) munmap(de_map_, de_map_size_);
-    de_map_ = nullptr; de_map_size_ = 0;
+    for (auto& em : extra_maps_)
+        if (em.first) munmap(em.first, em.second);
+    extra_maps_.clear();
     if (fd_ >= 0) { close(fd_); fd_ = -1; }
 }
 // After the upload the whole checkpoint is on the GPU.  Unmapping it drops the
@@ -293,6 +294,11 @@ void Model::drop_pages(const void* p, size_t bytes){
                 const char* d0 = (const char*)de_ext;
                 const char* d1 = d0 + de_ext_bytes;
                 if (q < d1 && q + bytes > d0) return;
+        }
+        if (ngram_ext) {
+                const char* n0 = (const char*)ngram_ext;
+                const char* n1 = n0 + ngram_ext_bytes;
+                if (q < n1 && q + bytes > n0) return;
         }
         const uint64_t page = 4096;
         uint64_t off = (uint64_t)(q - base) & ~(page - 1);
@@ -368,34 +374,36 @@ void Model::release_map(){
         };
         KeepRange r0 = make_keep(emb_ext, emb_ext_bytes);
         KeepRange r1 = make_keep(de_ext, de_ext_bytes);
-        if (!r0.valid && !r1.valid) {
-            munmap(map_, map_size_);
-            map_ = nullptr; map_size_ = 0;
-        } else if (r0.valid != r1.valid) {
-            // Keep the single borrowed range (embedding or DeepEmbed projections).
-            KeepRange k = r0.valid ? r0 : r1;
-            if (k.off > 0) munmap(map_, (size_t)k.off);
-            if (k.end < (uint64_t)map_size_) munmap((void*)(base + k.end), (size_t)(map_size_ - k.end));
-            map_ = (void*)(base + k.off);
-            map_size_ = (size_t)(k.end - k.off);
+        KeepRange r2 = make_keep(ngram_ext, ngram_ext_bytes);
+        vector<KeepRange> keeps;
+        for (const KeepRange& r : {r0, r1, r2})
+                if (r.valid) keeps.push_back(r);
+        std::sort(keeps.begin(), keeps.end(),
+                  [](const KeepRange& a, const KeepRange& b) { return a.off < b.off; });
+        vector<KeepRange> merged;
+        for (const KeepRange& r : keeps) {
+                if (!merged.empty() && r.off <= merged.back().end)
+                        merged.back().end = std::max(merged.back().end, r.end);
+                else
+                        merged.push_back(r);
+        }
+        extra_maps_.clear();
+        if (merged.empty()) {
+                munmap(map_, map_size_);
+                map_ = nullptr; map_size_ = 0;
         } else {
-            if (r1.off < r0.off) std::swap(r0, r1);
-            if (r1.off <= r0.end) {
-                const uint64_t end = std::max(r0.end, r1.end);
-                if (r0.off > 0) munmap(map_, (size_t)r0.off);
-                if (end < (uint64_t)map_size_) munmap((void*)(base + end), (size_t)(map_size_ - end));
-                map_ = (void*)(base + r0.off);
-                map_size_ = (size_t)(end - r0.off);
-                de_map_ = nullptr; de_map_size_ = 0;
-            } else {
-                if (r0.off > 0) munmap(map_, (size_t)r0.off);
-                if (r1.off > r0.end) munmap((void*)(base + r0.end), (size_t)(r1.off - r0.end));
-                if (r1.end < (uint64_t)map_size_) munmap((void*)(base + r1.end), (size_t)(map_size_ - r1.end));
-                map_ = (void*)(base + r0.off);
-                map_size_ = (size_t)(r0.end - r0.off);
-                de_map_ = (void*)(base + r1.off);
-                de_map_size_ = (size_t)(r1.end - r1.off);
-            }
+                uint64_t pos = 0;
+                for (const KeepRange& r : merged) {
+                        if (r.off > pos) munmap((void*)(base + pos), (size_t)(r.off - pos));
+                        pos = r.end;
+                }
+                if (pos < (uint64_t)map_size_)
+                        munmap((void*)(base + pos), (size_t)(map_size_ - pos));
+                map_ = (void*)(base + merged[0].off);
+                map_size_ = (size_t)(merged[0].end - merged[0].off);
+                for (size_t i = 1; i < merged.size(); ++i)
+                        extra_maps_.emplace_back((void*)(base + merged[i].off),
+                                                 (size_t)(merged[i].end - merged[i].off));
         }
     }
     if (fd_ >= 0) { close(fd_); fd_ = -1; }
@@ -408,6 +416,7 @@ void Model::release_map(){
     };
     clear(qkv); clear(wo); clear(w13); clear(w1); clear(w3); clear(w2); clear(logits_tiles);
     clear(w1a); clear(w1b); clear(w3a); clear(w3b); clear(w2a); clear(w2b);
+    clear(head_gate);
     // The RWKV-7 low-rank pairs are the only other Mats that point into the
     // mapping; a swap that left them behind would keep a stale ext8/ext4.
     clear(rwkv_w1); clear(rwkv_w2); clear(rwkv_v1); clear(rwkv_v2);
@@ -1121,6 +1130,23 @@ bool Model::parse_metadata() {
                         de.de_dim = (int)rd32(payload + 8);
                         de.vocab = (int)rd32(payload + 12);
                         de.tail_off = rd64(payload + 16);
+                } else if (key == 25 && type == 1) {
+                        if (len < 24) {
+                                cerr << "mmcf: metadata key 25 (Haidass) is " << len
+                                     << " B, expected 24 B\n";
+                                return false;
+                        }
+                        haidass.version = (int)payload[0];
+                        haidass.flags = payload[1];
+                        haidass.rope_dim = (int)rd16(payload + 2);
+                        haidass.canon_kernel = (int)payload[4];
+                        haidass.ngram_insert_after = (int)payload[5];
+                        haidass.ngram_rank = (int)payload[6];
+                        haidass.ngram_table_dtype = (int)payload[7];
+                        haidass.ngram_rows = rd32(payload + 8);
+                        haidass.ngram_oov_row = rd32(payload + 12);
+                        haidass.ngram_bi_n = rd32(payload + 16);
+                        haidass.ngram_tri_n = rd32(payload + 20);
                 }
                 p += 8 + len;
         }
@@ -1139,6 +1165,39 @@ bool Model::parse_metadata() {
                 cerr << "mmcf: " << rope_factors.size() << " rope factors but a "
                      << head_dim << "-wide head needs " << head_dim / 2 << "\n";
                 return false;
+        }
+        if (is_haidass()) {
+                if (haidass.version != 1) {
+                        cerr << "mmcf: haidass version " << haidass.version << " is unknown\n";
+                        return false;
+                }
+                if (haidass.rope_dim <= 0 || haidass.rope_dim > head_dim || (haidass.rope_dim % 2) != 0) {
+                        cerr << "mmcf: haidass rope_dim " << haidass.rope_dim
+                             << " is invalid for head_dim " << head_dim << "\n";
+                        return false;
+                }
+                if (has_canon() && haidass.canon_kernel != 3) {
+                        cerr << "mmcf: haidass canon_kernel " << haidass.canon_kernel
+                             << " is unsupported (only 3)\n";
+                        return false;
+                }
+                if (has_ngram()) {
+                        if (haidass.ngram_insert_after < 0 || haidass.ngram_insert_after >= layers) {
+                                cerr << "mmcf: haidass ngram_insert_after " << haidass.ngram_insert_after
+                                     << " is outside [0, " << layers << ")\n";
+                                return false;
+                        }
+                        if (haidass.ngram_rank <= 0 || haidass.ngram_rows == 0 ||
+                            haidass.ngram_oov_row >= haidass.ngram_rows) {
+                                cerr << "mmcf: haidass ngram geometry invalid\n";
+                                return false;
+                        }
+                        if (haidass.ngram_table_dtype < 0 || haidass.ngram_table_dtype > 2) {
+                                cerr << "mmcf: haidass ngram_table_dtype " << haidass.ngram_table_dtype
+                                     << " is unknown (0 f32, 1 i16, 2 q8)\n";
+                                return false;
+                        }
+                }
         }
         // Key 24's modulation exists only in the RWKV-7a channel mix.  In a
         // dense container the three projections would load into the DeepEmbed
@@ -1513,6 +1572,16 @@ bool Model::read_tables() {
         // says it has one: an empty vector is "this model does not use the
         // block", which the session tests before drawing its kernels.
         if (is_bicross()) { bicross_q.resize(layers); bicross_gate.resize(layers); }
+        if (has_canon()) canon_w.resize(layers);
+        if (has_head_gate()) head_gate.resize(layers);
+        uint64_t ng_min_off = UINT64_MAX, ng_max_end = 0;
+        auto track_ng = [&](const MmcfRec& r) {
+                if (!borrow_) return;
+                ng_min_off = std::min<uint64_t>(ng_min_off, data_off_ + r.off);
+                ng_max_end = std::max<uint64_t>(ng_max_end, data_off_ + r.off + r.bytes);
+        };
+        bool ng_got_proj = false, ng_got_table = false, ng_got_scale = false;
+        bool ng_got_bik = false, ng_got_bir = false, ng_got_trk = false, ng_got_trr = false;
         vector<Mat> layers_router;
         vector<vector<MoeExpert>> layers_moe;
         if (experts > 0) {
@@ -1804,6 +1873,176 @@ bool Model::read_tables() {
                         as_mat(r, dst);
                         break;
                 }
+                case 0x3F: {
+                        if (!has_canon()) {
+                                cerr << "mmcf: canon_w tensor 0x3F without haidass canon flag (key 25)\n";
+                                return false;
+                        }
+                        const int qkv_rows = dim + 2 * kv_dim;
+                        if (layer >= layers || r.dtype != 0 || (int)r.rows != qkv_rows ||
+                            (int)r.cols != haidass.canon_kernel ||
+                            r.bytes != (uint64_t)qkv_rows * haidass.canon_kernel * 4) {
+                                cerr << "mmcf: canon_w layer " << layer << " shape/dtype mismatch\n";
+                                return false;
+                        }
+                        as_f32(r, canon_w[layer]);
+                        break;
+                }
+                case 0x40: {
+                        if (!has_value_residual()) {
+                                cerr << "mmcf: value_mix tensor 0x40 without haidass value_residual flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 0 || (int)r.rows != layers || (int)r.cols != 2 ||
+                            r.bytes != (uint64_t)layers * 8) {
+                                cerr << "mmcf: value_mix shape/dtype mismatch\n";
+                                return false;
+                        }
+                        as_f32(r, value_mix);
+                        break;
+                }
+                case 0x41: {
+                        if (!has_head_gate()) {
+                                cerr << "mmcf: head_gate tensor 0x41 without haidass head_gate flag (key 25)\n";
+                                return false;
+                        }
+                        if (layer >= layers || (int)r.rows != heads || (int)r.cols != dim) {
+                                cerr << "mmcf: head_gate layer " << layer << " shape mismatch\n";
+                                return false;
+                        }
+                        as_mat(r, head_gate[layer]);
+                        break;
+                }
+                case 0x42: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_proj tensor 0x42 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 0 || (int)r.rows != dim || (int)r.cols != haidass.ngram_rank ||
+                            r.bytes != (uint64_t)dim * haidass.ngram_rank * 4) {
+                                cerr << "mmcf: ngram_proj shape/dtype mismatch\n";
+                                return false;
+                        }
+                        as_f32(r, ngram_proj);
+                        ng_got_proj = true;
+                        break;
+                }
+                case 0x43: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_table tensor 0x43 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        const uint64_t n = (uint64_t)haidass.ngram_rows * haidass.ngram_rank;
+                        if (r.rows != haidass.ngram_rows || (int)r.cols != haidass.ngram_rank) {
+                                cerr << "mmcf: ngram_table shape mismatch\n";
+                                return false;
+                        }
+                        const uint8_t* ptr = fbase_ + data_off_ + r.off;
+                        if (haidass.ngram_table_dtype == 2) {
+                                if (r.dtype != 3 || r.bytes != n) {
+                                        cerr << "mmcf: ngram_table q8 dtype/bytes mismatch\n";
+                                        return false;
+                                }
+                                if (borrow_) { ngram_q8_ext = (const int8_t*)ptr; track_ng(r); }
+                                else ngram_q8.assign((const int8_t*)ptr, (const int8_t*)ptr + n);
+                        } else if (haidass.ngram_table_dtype == 1) {
+                                if (r.dtype != 1 || r.bytes != n * 2) {
+                                        cerr << "mmcf: ngram_table i16 dtype/bytes mismatch\n";
+                                        return false;
+                                }
+                                if (borrow_) { ngram_i16_ext = (const int16_t*)ptr; track_ng(r); }
+                                else ngram_i16.assign((const int16_t*)ptr, (const int16_t*)ptr + n);
+                        } else {
+                                if (r.dtype != 0 || r.bytes != n * 4) {
+                                        cerr << "mmcf: ngram_table f32 dtype/bytes mismatch\n";
+                                        return false;
+                                }
+                                if (borrow_) { ngram_f32_ext = (const float*)ptr; track_ng(r); }
+                                else ngram_f32.assign((const float*)ptr, (const float*)ptr + n);
+                        }
+                        ng_got_table = true;
+                        break;
+                }
+                case 0x44: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_scale tensor 0x44 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 0 || r.rows != haidass.ngram_rows || r.cols != 1 ||
+                            r.bytes != (uint64_t)haidass.ngram_rows * 4) {
+                                cerr << "mmcf: ngram_scale shape/dtype mismatch\n";
+                                return false;
+                        }
+                        const float* ptr = (const float*)(fbase_ + data_off_ + r.off);
+                        if (borrow_) { ngram_scale_ext = ptr; track_ng(r); }
+                        else ngram_scale.assign(ptr, ptr + haidass.ngram_rows);
+                        ng_got_scale = true;
+                        break;
+                }
+                case 0x45: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_bi_keys 0x45 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 5 || r.rows != haidass.ngram_bi_n || r.cols != 8 ||
+                            r.bytes != (uint64_t)haidass.ngram_bi_n * 8) {
+                                cerr << "mmcf: ngram_bi_keys shape/dtype mismatch\n";
+                                return false;
+                        }
+                        const int64_t* ptr = (const int64_t*)(fbase_ + data_off_ + r.off);
+                        if (borrow_) { ngram_bi_keys_ext = ptr; track_ng(r); }
+                        else ngram_bi_keys.assign(ptr, ptr + haidass.ngram_bi_n);
+                        ng_got_bik = true;
+                        break;
+                }
+                case 0x46: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_bi_rows 0x46 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 5 || r.rows != haidass.ngram_bi_n || r.cols != 4 ||
+                            r.bytes != (uint64_t)haidass.ngram_bi_n * 4) {
+                                cerr << "mmcf: ngram_bi_rows shape/dtype mismatch\n";
+                                return false;
+                        }
+                        const uint32_t* ptr = (const uint32_t*)(fbase_ + data_off_ + r.off);
+                        if (borrow_) { ngram_bi_rows_ext = ptr; track_ng(r); }
+                        else ngram_bi_rows.assign(ptr, ptr + haidass.ngram_bi_n);
+                        ng_got_bir = true;
+                        break;
+                }
+                case 0x47: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_tri_keys 0x47 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 5 || r.rows != haidass.ngram_tri_n || r.cols != 8 ||
+                            r.bytes != (uint64_t)haidass.ngram_tri_n * 8) {
+                                cerr << "mmcf: ngram_tri_keys shape/dtype mismatch\n";
+                                return false;
+                        }
+                        const int64_t* ptr = (const int64_t*)(fbase_ + data_off_ + r.off);
+                        if (borrow_) { ngram_tri_keys_ext = ptr; track_ng(r); }
+                        else ngram_tri_keys.assign(ptr, ptr + haidass.ngram_tri_n);
+                        ng_got_trk = true;
+                        break;
+                }
+                case 0x48: {
+                        if (!has_ngram()) {
+                                cerr << "mmcf: ngram_tri_rows 0x48 without haidass ngram flag (key 25)\n";
+                                return false;
+                        }
+                        if (r.dtype != 5 || r.rows != haidass.ngram_tri_n || r.cols != 4 ||
+                            r.bytes != (uint64_t)haidass.ngram_tri_n * 4) {
+                                cerr << "mmcf: ngram_tri_rows shape/dtype mismatch\n";
+                                return false;
+                        }
+                        const uint32_t* ptr = (const uint32_t*)(fbase_ + data_off_ + r.off);
+                        if (borrow_) { ngram_tri_rows_ext = ptr; track_ng(r); }
+                        else ngram_tri_rows.assign(ptr, ptr + haidass.ngram_tri_n);
+                        ng_got_trr = true;
+                        break;
+                }
                 // RWKV-7: nine f32 vector groups and eight low-rank pairs.  The
                 // two model-wide norms (0x22/0x23) carry layer bits 0 because
                 // there is one of each for the whole model.
@@ -1957,6 +2196,7 @@ bool Model::read_tables() {
                 // i16 -- the block then drew a 0-wide target.
                 else if (kind == 0x3D && layer < (int)bicross_q.size()) bicross_q[layer] = m;
                 else if (kind == 0x3E && layer < (int)bicross_gate.size()) bicross_gate[layer] = m;
+                else if (kind == 0x41 && layer < (int)head_gate.size()) head_gate[layer] = m;
                 else if (kind >= 0x24 && kind <= 0x2B) {
                         Mat* dst = rwkv_mat(kind, layer);
                         if (dst) *dst = m;
@@ -1974,6 +2214,40 @@ bool Model::read_tables() {
                         conv_in_b[l] = slice_rows(conv_in[l], 0, dim);
                         conv_in_c[l] = slice_rows(conv_in[l], dim, 2 * dim);
                         conv_in_x[l] = slice_rows(conv_in[l], 2 * dim, 3 * dim);
+                }
+        }
+        if (is_haidass()) {
+                if (has_canon()) {
+                        for (int l = 0; l < layers; ++l) {
+                                if (canon_w[l].empty()) {
+                                        cerr << "mmcf: haidass canon_w missing for layer " << l << "\n";
+                                        return false;
+                                }
+                        }
+                }
+                if (has_value_residual() && (int)value_mix.size() != layers * 2) {
+                        cerr << "mmcf: haidass value_mix missing\n";
+                        return false;
+                }
+                if (has_head_gate()) {
+                        for (int l = 0; l < layers; ++l) {
+                                if (head_gate[l].rows != heads || head_gate[l].cols != dim) {
+                                        cerr << "mmcf: haidass head_gate missing for layer " << l << "\n";
+                                        return false;
+                                }
+                        }
+                }
+                if (has_ngram()) {
+                        const bool need_scale = haidass.ngram_table_dtype != 0;
+                        if (!ng_got_proj || !ng_got_table || (need_scale && !ng_got_scale) ||
+                            !ng_got_bik || !ng_got_bir || !ng_got_trk || !ng_got_trr) {
+                                cerr << "mmcf: haidass ngram table/lookup tensors incomplete\n";
+                                return false;
+                        }
+                        if (borrow_ && ng_max_end > ng_min_off) {
+                                ngram_ext = fbase_ + ng_min_off;
+                                ngram_ext_bytes = (size_t)(ng_max_end - ng_min_off);
+                        }
                 }
         }
         if (experts > 0) {

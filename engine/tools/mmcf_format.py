@@ -138,13 +138,19 @@ KINDS = {
     # it is 816M parameters, so it lives in a non-mmap tail section inside the
     # same container (see DE_MAGIC below).
     0x2C: "de_s1", 0x2D: "de_s2", 0x2E: "de_s0",
+    # Haidass 2.0 (metadata key 25): Canon depthwise QKV conv, value residual
+    # mix, per-head attention sigmoid gate, and exact N-gram lookup table.
+    0x3F: "canon_w", 0x40: "value_mix", 0x41: "head_gate",
+    0x42: "ngram_proj", 0x43: "ngram_table", 0x44: "ngram_scale",
+    0x45: "ngram_bi_keys", 0x46: "ngram_bi_rows",
+    0x47: "ngram_tri_keys", 0x48: "ngram_tri_rows",
 }
 
 # Kinds a per-layer record uses (the layer bits are 0 for the model-wide
 # vector records and for the two global norms).
 PER_LAYER_KINDS = frozenset([0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
                               0x17, 0x18, 0x19,
-                              0x3D, 0x3E,
+                              0x3D, 0x3E, 0x3F, 0x41,
                               0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B])
 
 # The RWKV-7 ids as named constants, so the packer, the dump tool and the
@@ -160,6 +166,20 @@ K_RWKV_G1, K_RWKV_G2 = 0x2A, 0x2B
 # The DeepEmbed projections (metadata key 24), as named constants so the packer,
 # the dump tool and the reader name the same number.
 K_DE_S1, K_DE_S2, K_DE_S0 = 0x2C, 0x2D, 0x2E
+# Haidass 2.0 (metadata key 25) tensor kinds.
+K_CANON_W = 0x3F
+K_VALUE_MIX = 0x40
+K_HEAD_GATE = 0x41
+K_NGRAM_PROJ = 0x42
+K_NGRAM_TABLE = 0x43
+K_NGRAM_SCALE = 0x44
+K_NGRAM_BI_KEYS = 0x45
+K_NGRAM_BI_ROWS = 0x46
+K_NGRAM_TRI_KEYS = 0x47
+K_NGRAM_TRI_ROWS = 0x48
+HAIDASS_KINDS = (K_CANON_W, K_VALUE_MIX, K_HEAD_GATE, K_NGRAM_PROJ,
+                 K_NGRAM_TABLE, K_NGRAM_SCALE, K_NGRAM_BI_KEYS, K_NGRAM_BI_ROWS,
+                 K_NGRAM_TRI_KEYS, K_NGRAM_TRI_ROWS)
 # kind -> (branch, 0 = down projection rank x dim, 1 = up projection dim x rank)
 RWKV_MATS = {
     K_RWKV_W1: ("decay", 0), K_RWKV_W2: ("decay", 1),
@@ -438,6 +458,53 @@ def parse_de_header(raw):
                 record_bytes=record_bytes, payload_off=payload_off,
                 scale_off=scale_off, scale_bytes=scale_bytes,
                 payload_crc=payload_crc)
+
+
+# --- Haidass 2.0 (metadata key 25) --------------------------------------
+KEY_HAIDASS = 25
+HAIDASS_META_FMT = "<BBHBBBBIIII"
+HAIDASS_META_SIZE = struct.calcsize(HAIDASS_META_FMT)
+HAIDASS_VERSION = 1
+HAIDASS_FLAG_CANON = 1
+HAIDASS_FLAG_VALUE_RESIDUAL = 2
+HAIDASS_FLAG_HEAD_GATE = 4
+HAIDASS_FLAG_NGRAM = 8
+HAIDASS_FLAG_EOS_RESETS = 16
+HAIDASS_NG_F32, HAIDASS_NG_I16, HAIDASS_NG_Q8 = 0, 1, 2
+HAIDASS_NG_NAMES = {HAIDASS_NG_F32: "f32", HAIDASS_NG_I16: "i16", HAIDASS_NG_Q8: "q8"}
+
+
+def pack_haidass_meta(version=HAIDASS_VERSION, flags=0, rope_dim=0,
+                      canon_kernel=0, ngram_insert_after=0, ngram_rank=0,
+                      ngram_table_dtype=HAIDASS_NG_Q8, ngram_rows=0,
+                      ngram_oov_row=0, ngram_bi_n=0, ngram_tri_n=0):
+    """Metadata key 25's payload (24 bytes; see HAIDASS_META_FMT)."""
+    return struct.pack(HAIDASS_META_FMT, int(version), int(flags),
+                       int(rope_dim), int(canon_kernel),
+                       int(ngram_insert_after), int(ngram_rank),
+                       int(ngram_table_dtype), int(ngram_rows),
+                       int(ngram_oov_row), int(ngram_bi_n), int(ngram_tri_n))
+
+
+def parse_haidass_meta(payload):
+    """The inverse of pack_haidass_meta."""
+    if len(payload) < HAIDASS_META_SIZE:
+        raise ValueError("haidass metadata is %d B, the record is %d"
+                         % (len(payload), HAIDASS_META_SIZE))
+    (version, flags, rope_dim, canon_kernel, ng_insert, ng_rank, ng_dtype,
+     ng_rows, ng_oov, ng_bi, ng_tri) = struct.unpack(HAIDASS_META_FMT, payload[:HAIDASS_META_SIZE])
+    return dict(
+        version=version, flags=flags, rope_dim=rope_dim,
+        canon_kernel=canon_kernel, ngram_insert_after=ng_insert,
+        ngram_rank=ng_rank, ngram_table_dtype=ng_dtype,
+        ngram_rows=ng_rows, ngram_oov_row=ng_oov,
+        ngram_bi_n=ng_bi, ngram_tri_n=ng_tri,
+        canon=bool(flags & HAIDASS_FLAG_CANON),
+        value_residual=bool(flags & HAIDASS_FLAG_VALUE_RESIDUAL),
+        head_gate=bool(flags & HAIDASS_FLAG_HEAD_GATE),
+        ngram=bool(flags & HAIDASS_FLAG_NGRAM),
+        eos_resets=bool(flags & HAIDASS_FLAG_EOS_RESETS),
+    )
 
 
 SCHEMES = {0: "i16", 1: "q8", 2: "q4", 3: "t3"}

@@ -9,8 +9,11 @@
 #include "gpu/gpu.h"
 #include "gpu_internal.h"
 #include "shaders/shaders.h"
+#include "core/model.h"
 #include "core/switches.h"
 #include "core/xformat.h"
+
+#include <cmath>
 
 #include <cstdint>
 #include <cstdio>
@@ -127,7 +130,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
                         const vector<float>& qn, const vector<float>& kn,
                         const vector<float>& rcos, const vector<float>& rsin, bool qkv_pair,
                         bool hybrid, const vector<uint8_t>* layer_type, bool rope_none,
-                        bool qkv_triple){
+                        bool qkv_triple, bool haidass){
         // A new model/config invalidates every attention integer key below.
         ++att_cfg_epoch_;
         // v5: no rotation at all.  The causal/rope flags are AttnConfig, so the
@@ -146,7 +149,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         // A hybrid model defaults to the packed 16-bit KV: the canonical
         // Pi/Xe setting, and the one LFM2.5's shape was validated on.
         const char* kv = sw_enum("KV");
-        if (!kv) kv = (hybrid || rope_none) ? "q16" : "i24";
+        if (!kv) kv = (hybrid || rope_none) ? "q16" : (haidass ? (gpu_es3_ok() ? "bf16" : "i24") : "i24");
         KvLayout L;
         if (!strcmp(kv, "bf16")) { L.codec = KvCodec::Bf16; L.bits = 16; }
         else if (!strcmp(kv, "f32")) { L.codec = KvCodec::F32; L.bits = 0; }
@@ -154,7 +157,7 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         else if (!strcmp(kv, "q8")) { L.bits = 8; }
         L.vpt = L.bits == 16 ? 2 : L.bits == 8 ? 4 : 1;
         L.texels = L.bits == 16 ? kv_dim : L.bits == 8 ? kv_dim / 2 : 2 * kv_dim;
-        att_score_scale_ = (float) env_double("ATT_SCORE_GRID", kAttnScoreScale);
+        att_score_scale_ = (float) env_double("ATT_SCORE_GRID", haidass ? 256.0 : kAttnScoreScale);
         if (att_score_scale_ < 1.0f) att_score_scale_ = 1.0f;
         att_sum_scale_ = (float) env_double("ATT_SUM_GRID", kAttnSumScale);
         if (att_sum_scale_ < 1.0f) att_sum_scale_ = 1.0f;
@@ -313,6 +316,60 @@ void GPU::init_attention(int dim, int kv_dim, int heads, int kv_heads, int head_
         rope_tex_ = rope_parts_[0];
 
     }
+
+void GPU::init_haidass(const Model& m){
+        ++att_cfg_epoch_;
+        att_rope_dim_ = m.haidass.rope_dim;
+        att_qk_eps_ = m.rms_eps > 0.0f ? m.rms_eps : 1e-5f;
+        att_has_canon_ = m.has_canon();
+        att_value_residual_ = m.has_value_residual();
+        att_head_gate_ = m.has_head_gate();
+        att_value_mix_ = m.value_mix;
+        if (att_has_canon_) {
+                const int qkv_rows = m.dim + 2 * m.kv_dim;
+                canon_w_ = qkv_target_.w;
+                canon_state_.assign((size_t)m.layers * 3, Target());
+                canon_cur_.assign((size_t)m.layers, 0);
+                canon_w_tex_.assign((size_t)m.layers, 0);
+                for (int l = 0; l < m.layers; ++l) {
+                        for (int s = 0; s < 3; ++s)
+                                canon_slot(l, s) = make_target(canon_w_, 1);
+                        vector<uint8_t> px((size_t)qkv_rows * 3 * 4, 0);
+                        for (int r = 0; r < qkv_rows; ++r) {
+                                for (int k = 0; k < 3; ++k) {
+                                        const float v = m.canon_w[l][(size_t)r * 3 + k];
+                                        long q = lrintf(v * 65536.0f);
+                                        if (q < -8388608L) q = -8388608L;
+                                        if (q > 8388607L) q = 8388607L;
+                                        const long u = q + 8388608L;
+                                        const size_t o = ((size_t)k * qkv_rows + (size_t)r) * 4;
+                                        px[o + 0] = 0;
+                                        px[o + 1] = (uint8_t)((u >> 16) & 0xFF);
+                                        px[o + 2] = (uint8_t)((u >> 8) & 0xFF);
+                                        px[o + 3] = (uint8_t)(u & 0xFF);
+                                }
+                        }
+                        canon_w_tex_[l] = make_texture(qkv_rows, 3, px.data());
+                }
+                clear_canon_state();
+        }
+}
+
+void GPU::clear_canon_state(){
+        // I24_1 is offset-binary in .gba (0.0 encodes as g=128/255, b=a=0);
+        // clearing it to (0,0,0,0) decoded as -32768.0 on unpaired qkv (q4 /
+        // QKV_PAIR=0).  I16_2 pairs and F32 bit-casts encode 0.0 as all zeros.
+        const bool i24_zero = !att_qkv_pair_ && proj_fmt_ == XFormat::I24_1;
+        const float g0 = i24_zero ? (128.0f / 255.0f) : 0.0f;
+        for (auto& v : canon_state_) {
+                if (!v.tex) continue;
+                bind_fbo(v.fbo);
+                glClearColor(0.0f, g0, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+        }
+        for (auto& c : canon_cur_) c = 0;
+        gl_state_forget_bindings();
+}
 
 bool GPU::att_qkv_draw_to(const Mat& qkv, GLuint x, Target& dst, int row, bool triple, GLuint bias){
         CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
@@ -493,7 +550,7 @@ void GPU::kv_write_batch(int layer, int n){
 }
 
 GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
-                            GLuint kv, bool stage_kv){
+                            GLuint kv, bool stage_kv, const Mat* head_gate){
         CpuScope cs(this, CPU_ATTN);   // PROFILE_CPU
         if (qkv_target_.tex == 0 || kv_cache_.empty()) return 0;
         // Per-pass attribution: the block is five dependent draws and the whole
@@ -586,10 +643,39 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
                 cross_q_target_ = make_target(cw, 1);
             q_dst = &cross_q_target_;
         }
-        att_qkv_draw(qkv, x, q_dst);
-        if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, q_dst); });
-        att_finish();
-        if (lora_qkv) lora_apply_qkv(layer, x);
+        if (att_has_canon_ && stage_kv) {
+            const int cur = canon_cur_[layer];
+            const int prev = (cur + 2) % 3;
+            const int nxt = (cur + 1) % 3;
+            att_qkv_draw(qkv, x, &canon_slot(layer, nxt));
+            if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, &canon_slot(layer, nxt)); });
+            att_finish();
+            if (lora_qkv) lora_apply_qkv(layer, x);
+            const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
+            GLuint pc = x_prog("att_canon_" + to_string(qkv_rows) + "_" +
+                               to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
+                               att_canon_act(qkv_rows, att_qkv_pair_, proj_fmt_));
+            bind_fbo(qkv_target_.fbo);
+            use_program(pc);
+            bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
+            bind_tex(1, canon_slot(layer, cur).tex);  set_sampler(pc, "S1", 1);
+            bind_tex(2, canon_slot(layer, nxt).tex);  set_sampler(pc, "S2", 2);
+            bind_tex(3, canon_w_tex_[layer]);         set_sampler(pc, "W", 3);
+            setup_attrib(pc);
+            const int strip = std::min(kDrawCap, qkv_target_.w);
+            for (int x0 = 0; x0 < qkv_target_.w; x0 += strip) {
+                const int w = std::min(strip, qkv_target_.w - x0);
+                viewport(x0, 0, w, 1);
+                draw_tri();
+            }
+            canon_cur_[layer] = (uint8_t)nxt;
+            att_finish();
+        } else {
+            att_qkv_draw(qkv, x, q_dst);
+            if (attn_dup("qkv")) dup_price("qkv", [&]{ att_qkv_draw(qkv, x, q_dst); });
+            att_finish();
+            if (lora_qkv) lora_apply_qkv(layer, x);
+        }
         lap("qkv");
         // QKV_DUMP: exact per-row q16 values of the matvec output, layout-agnostic
         // (QKV_DUMP=1 hashes every layer/position, 2 also prints the first two
@@ -621,6 +707,13 @@ GLuint GPU::attention_block(const Mat& qkv, GLuint x, int layer, int pos,
         // q16-packed scores/stats are decoded directly in att_v; the old
         // standalone probability pass is no longer compatible and is retired.
         lap("probs");
+        if (att_head_gate_ && head_gate) {
+            const int gw = x_texels(att_heads_, proj_fmt_);
+            if (head_gate_target_.tex == 0 || head_gate_target_.w != gw || head_gate_target_.h != 1)
+                head_gate_target_ = make_target(gw, 1);
+            matvec_to(*head_gate, x, head_gate_target_);
+            att_finish();
+        }
         att_v(layer, pos, kv);
         if (attn_dup("v")) dup_price("v", [&]{ att_v(layer, pos, kv); });
         static const char* att_dump = getenv("ATT_DUMP");
@@ -935,6 +1028,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 bind_fbo(att_out_.fbo);
                 viewport(0, 0, att_out_.w, 1);
                 use_program(p0);
+                if (att_head_gate_) forget_state();
                 bind_tex(0, att_scores_.tex);
                 set_sampler(p0, "S", 0);
                 bind_tex(2, att_stats_.tex);
@@ -944,6 +1038,10 @@ void GPU::att_v(int layer, int pos, GLuint kv){
                 if (kv_.vstep) {
                         bind_tex(3, vs_targets_[layer].tex);
                         set_sampler(p0, "VS", 3);
+                }
+                if (att_head_gate_) {
+                        bind_tex(5, head_gate_target_.tex);
+                        set_sampler(p0, "HG", 5);
                 }
                 uniform1f(uloc(p0, "pos"), (float)pos);
                 setup_attrib(p0);
@@ -964,6 +1062,7 @@ void GPU::att_v(int layer, int pos, GLuint kv){
             bind_fbo(v_parts_[k].fbo);
             viewport(0, 0, att_out_.w, 1);
             use_program(p);
+            if (att_head_gate_) forget_state();
             bind_tex(0, score_parts_[k].tex);
             set_sampler(p, "S", 0);
             bind_tex(2, att_stats_.tex);
@@ -973,6 +1072,10 @@ void GPU::att_v(int layer, int pos, GLuint kv){
             if (kv_.vstep) {
                 bind_tex(3, vs_part(layer, k).tex);
                 set_sampler(p, "VS", 3);
+            }
+            if (att_head_gate_) {
+                bind_tex(5, head_gate_target_.tex);
+                set_sampler(p, "HG", 5);
             }
             uniform1f(uloc(p, "pos"), (float)pos);
             setup_attrib(p);
@@ -1057,8 +1160,9 @@ void GPU::kv_rope_write(int layer, int pos){
         // are both `pos - SEGK*SEG`.  Asking for segment 0's program while
         // writing segment k's row is how every position past the first segment
         // read the wrong rope pair (a silent, plausible-looking wrong number).
+        const bool vmix = att_value_residual_ && layer > 0;
         GLuint p;
-        { AttnKeyScope ks(this); p = x_kv_rope(sg); }
+        { AttnKeyScope ks(this); p = x_kv_rope(sg, vmix); }
         bind_fbo(kv_part(layer, sg).fbo);
         // The viewport's y is where the row goes, and the kernel's rope/V-step
         // fetch must read the *same* row of its segment-sized plane.  A
@@ -1078,30 +1182,51 @@ void GPU::kv_rope_write(int layer, int pos){
         // "not found" line for a name the compiler dropped, and KN/VS are
         // inside `if(QKNORM==1)` / `if(KVSTEP==1)` in the kernel, so a q16
         // container legitimately has no VS at all.
-        const int u_qkv = uloc(p, "QKV");
-        // With NOROPE the rotation is dead code to the compiler, so RT (and the
-        // write kernel's pos) are pruned out of the program: asking for them
-        // prints "uniform not found", which for a *deliberately* removed fetch
-        // reads like a typo.  The host knows, so it does not ask.
-        const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
-        // QKV_R3 adds one sampler (the third row's depth plane) on unit 4,
-        // which is past the four this kernel already declares.
-        const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
-        if (u_qkv != 0 || u_rt != 1 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
-        bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
-        if (!att_rope_none_) {
-                bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
-                set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
-        }
-        if (att_qk_norm_) {
-            const int u_kn = uloc(p, "KN");
-            bind_tex(u_kn < 0 ? 2 : u_kn, k_norm_tex_[layer]);
-            set_sampler(p, "KN", u_kn < 0 ? 2 : u_kn);
-        }
-        if (kv_.vstep) {
-            const int u_vs = uloc(p, "VS");
-            bind_tex(u_vs < 0 ? 3 : u_vs, vs_part(layer, sg).tex);
-            set_sampler(p, "VS", u_vs < 0 ? 3 : u_vs);
+        if (vmix) {
+                forget_state();
+                bind_qkv_plane(p, "QKV", 0, 4);
+                if (!att_rope_none_) {
+                        bind_tex(1, rope_parts_[sg]);
+                        set_sampler(p, "RT", 1);
+                }
+                if (att_qk_norm_) {
+                        bind_tex(2, k_norm_tex_[layer]);
+                        set_sampler(p, "KN", 2);
+                }
+                if (kv_.vstep) {
+                        bind_tex(3, vs_part(layer, sg).tex);
+                        set_sampler(p, "VS", 3);
+                }
+                bind_tex(5, kv_part(0, sg).tex);
+                set_sampler(p, "VF", 5);
+                uniform1f(uloc(p, "vmix0"), att_value_mix_[(size_t)layer * 2 + 0]);
+                uniform1f(uloc(p, "vmix1"), att_value_mix_[(size_t)layer * 2 + 1]);
+        } else {
+                const int u_qkv = uloc(p, "QKV");
+                // With NOROPE the rotation is dead code to the compiler, so RT (and the
+                // write kernel's pos) are pruned out of the program: asking for them
+                // prints "uniform not found", which for a *deliberately* removed fetch
+                // reads like a typo.  The host knows, so it does not ask.
+                const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
+                // QKV_R3 adds one sampler (the third row's depth plane) on unit 4,
+                // which is past the four this kernel already declares.
+                const int u_qkvd = att_qkv_triple_ ? uloc(p, "QKVD") : 4;
+                if (u_qkv != 0 || u_rt != 1 || (att_qkv_triple_ && u_qkvd != 4)) forget_state();
+                bind_qkv_plane(p, "QKV", u_qkv < 0 ? 0 : u_qkv, u_qkvd < 0 ? 4 : u_qkvd);
+                if (!att_rope_none_) {
+                        bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
+                        set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
+                }
+                if (att_qk_norm_) {
+                        const int u_kn = uloc(p, "KN");
+                        bind_tex(u_kn < 0 ? 2 : u_kn, k_norm_tex_[layer]);
+                        set_sampler(p, "KN", u_kn < 0 ? 2 : u_kn);
+                }
+                if (kv_.vstep) {
+                        const int u_vs = uloc(p, "VS");
+                        bind_tex(u_vs < 0 ? 3 : u_vs, vs_part(layer, sg).tex);
+                        set_sampler(p, "VS", u_vs < 0 ? 3 : u_vs);
+                }
         }
         // The write kernel's `pos` is the row inside its own segment: the
         // viewport already put the draw there, and the rope table and V step
@@ -1517,31 +1642,54 @@ void GPU::kv_vscale_2d(int layer, int pos0, int n, int H){
 
 void GPU::kv_rope_write_2d(int layer, int pos0, int n, int H){
         const int sg = seg_of(pos0), off = seg_off(pos0);
+        const bool vmix = att_value_residual_ && layer > 0;
         GLuint p;
-        { AttnKeyScope ks(this); p = x_kv_rope_2d(sg); }
+        { AttnKeyScope ks(this); p = x_kv_rope_2d(sg, vmix); }
         bind_fbo(kv_part(layer, sg).fbo);
         use_program(p);
         // A segmented program declares its planes first (RT, VS, then QKV, KN),
         // so the units are not the shipped ones and the bind cache has to be
         // forgotten -- the serial driver's contract, same reason.
-        const int u_qkv = uloc(p, "QKV");
-        const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
-        if (u_qkv != 0 || (!att_rope_none_ && u_rt != 1) || seg_split()) forget_state();
-        bind_tex(u_qkv < 0 ? 0 : u_qkv, p2d_qkv_.tex);
-        set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
-        if (!att_rope_none_) {
-                bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
-                set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
-        }
-        if (att_qk_norm_) {
-                const int u_kn = uloc(p, "KN");
-                bind_tex(u_kn < 0 ? 2 : u_kn, k_norm_tex_[layer]);
-                set_sampler(p, "KN", u_kn < 0 ? 2 : u_kn);
-        }
-        if (kv_.vstep) {
-                const int u_vs = uloc(p, "VS");
-                bind_tex(u_vs < 0 ? 3 : u_vs, vs_part(layer, sg).tex);
-                set_sampler(p, "VS", u_vs < 0 ? 3 : u_vs);
+        if (vmix) {
+                forget_state();
+                bind_tex(0, p2d_qkv_.tex);
+                set_sampler(p, "QKV", 0);
+                if (!att_rope_none_) {
+                        bind_tex(1, rope_parts_[sg]);
+                        set_sampler(p, "RT", 1);
+                }
+                if (att_qk_norm_) {
+                        bind_tex(2, k_norm_tex_[layer]);
+                        set_sampler(p, "KN", 2);
+                }
+                if (kv_.vstep) {
+                        bind_tex(3, vs_part(layer, sg).tex);
+                        set_sampler(p, "VS", 3);
+                }
+                bind_tex(5, kv_part(0, sg).tex);
+                set_sampler(p, "VF", 5);
+                uniform1f(uloc(p, "vmix0"), att_value_mix_[(size_t)layer * 2 + 0]);
+                uniform1f(uloc(p, "vmix1"), att_value_mix_[(size_t)layer * 2 + 1]);
+        } else {
+                const int u_qkv = uloc(p, "QKV");
+                const int u_rt = att_rope_none_ ? -1 : uloc(p, "RT");
+                if (u_qkv != 0 || (!att_rope_none_ && u_rt != 1) || seg_split()) forget_state();
+                bind_tex(u_qkv < 0 ? 0 : u_qkv, p2d_qkv_.tex);
+                set_sampler(p, "QKV", u_qkv < 0 ? 0 : u_qkv);
+                if (!att_rope_none_) {
+                        bind_tex(u_rt < 0 ? 1 : u_rt, rope_parts_[sg]);
+                        set_sampler(p, "RT", u_rt < 0 ? 1 : u_rt);
+                }
+                if (att_qk_norm_) {
+                        const int u_kn = uloc(p, "KN");
+                        bind_tex(u_kn < 0 ? 2 : u_kn, k_norm_tex_[layer]);
+                        set_sampler(p, "KN", u_kn < 0 ? 2 : u_kn);
+                }
+                if (kv_.vstep) {
+                        const int u_vs = uloc(p, "VS");
+                        bind_tex(u_vs < 0 ? 3 : u_vs, vs_part(layer, sg).tex);
+                        set_sampler(p, "VS", u_vs < 0 ? 3 : u_vs);
+                }
         }
         uniform1f(uloc(p, "pos"), (float)off);
         uniform1f(uloc(p, "xh"), (float)H);
@@ -1666,6 +1814,7 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                 { AttnKeyScope ks(this); p = x_v_2d(H); }
                 bind_fbo(p2d_att_out_.fbo);
                 use_program(p);
+                if (att_head_gate_) forget_state();
                 bind_tex(0, p2d_scores_.tex);
                 set_sampler(p, "S", 0);
                 bind_tex(1, p2d_stats_.tex);
@@ -1675,6 +1824,10 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                 if (kv_.vstep) {
                         bind_tex(3, vs_part(layer, 0).tex);
                         set_sampler(p, "VS", 3);
+                }
+                if (att_head_gate_) {
+                        bind_tex(5, p2d_head_gate_.tex);
+                        set_sampler(p, "HG", 5);
                 }
                 uniform1f(uloc(p, "pos"), (float)pos0);
                 setup_attrib(p);
@@ -1699,6 +1852,7 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                 bind_fbo(dst.fbo);
                 viewport(0, 0, ow, n);
                 use_program(p);
+                if (att_head_gate_) forget_state();
                 bind_tex(0, p2d_score_part(k, H).tex);
                 set_sampler(p, "S", 0);
                 bind_tex(1, p2d_stats_.tex);
@@ -1708,6 +1862,10 @@ void GPU::att_v_2d(int layer, int pos0, int n, int H){
                 if (kv_.vstep) {
                         bind_tex(3, vs_part(layer, k).tex);
                         set_sampler(p, "VS", 3);
+                }
+                if (att_head_gate_) {
+                        bind_tex(5, p2d_head_gate_.tex);
+                        set_sampler(p, "HG", 5);
                 }
                 uniform1f(uloc(p, "pos"), (float)pos_in(k));
                 setup_attrib(p);
@@ -1842,12 +2000,59 @@ void GPU::att_stats_fold_2d(int used, int rows, bool final){
         forget_state();
 }
 
-GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H){
+GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, int n, int H,
+                               const Mat* head_gate){
         CpuScope cs(this, CPU_ATTN);
         const int sg = seg_of(pos0), off = seg_off(pos0);
         att_qkv_draw_2d(qkv, x, H, n);
         if (lora_active_ && (lora_has(layer, 0) || lora_has(layer, 1) || lora_has(layer, 2)))
                 lora_apply_qkv_2d(layer, x, H, n);
+        if (att_has_canon_) {
+                const int ow = p2d_qkv_.w;
+                std::swap(p2d_qkv_, p2d_qkv_raw_);
+                if (p2d_qkv_.tex == 0 || p2d_qkv_.w != ow || p2d_qkv_.h != H)
+                        p2d_qkv_ = make_target(ow, H);
+                const int cur = canon_cur_[layer];
+                const int prev = (cur + 2) % 3;
+                const int nxt = (cur + 1) % 3;
+                const int qkv_rows = att_dim_ + 2 * att_kv_dim_;
+                GLuint pc = x_prog("att_canon_2d_" + to_string(qkv_rows) + "_" +
+                                   to_string((int)att_qkv_pair_) + "_" + x_format_name(proj_fmt_),
+                                   att_canon_act_2d(qkv_rows, att_qkv_pair_, proj_fmt_));
+                bind_fbo(p2d_qkv_.fbo);
+                use_program(pc);
+                bind_tex(0, canon_slot(layer, prev).tex); set_sampler(pc, "S0", 0);
+                bind_tex(1, canon_slot(layer, cur).tex);  set_sampler(pc, "S1", 1);
+                bind_tex(2, p2d_qkv_raw_.tex);            set_sampler(pc, "S2", 2);
+                bind_tex(3, canon_w_tex_[layer]);         set_sampler(pc, "W", 3);
+                uniform1f(uloc(pc, "xh"), (float)H);
+                setup_attrib(pc);
+                const int strip = std::min(kDrawCap, ow);
+                for (int x0 = 0; x0 < ow; x0 += strip) {
+                        const int w = std::min(strip, ow - x0);
+                        viewport(x0, 0, w, n);
+                        draw_tri();
+                }
+                att_finish();
+                GLuint prc = x_prog("copy_raw_row_" + to_string(ow), copy_raw_row_2d(ow));
+                auto copy_row = [&](int row_idx, Target& dst) {
+                        bind_fbo(dst.fbo);
+                        use_program(prc);
+                        bind_tex(0, p2d_qkv_raw_.tex);
+                        set_sampler(prc, "A", 0);
+                        uniform1f(uloc(prc, "yu"), ((float)row_idx + 0.5f) / (float)H);
+                        setup_attrib(prc);
+                        for (int x0 = 0; x0 < ow; x0 += strip) {
+                                const int w = std::min(strip, ow - x0);
+                                viewport(x0, 0, w, 1);
+                                draw_tri();
+                        }
+                };
+                if (n >= 2) copy_row(n - 2, canon_slot(layer, cur));
+                copy_row(n - 1, canon_slot(layer, nxt));
+                canon_cur_[layer] = (uint8_t)nxt;
+                att_finish();
+        }
         if (kv_.vstep) kv_vscale_2d(layer, pos0, n, H);
         kv_rope_write_2d(layer, pos0, n, H);
 
@@ -1903,6 +2108,13 @@ GLuint GPU::attention_block_2d(const Mat& qkv, GLuint x, int layer, int pos0, in
 
         att_scores_2d(layer, pos0, n, H);
         att_stats_2d(pos0, n, H);
+        if (att_head_gate_ && head_gate) {
+                const int gw = x_texels(att_heads_, proj_fmt_);
+                if (p2d_head_gate_.tex == 0 || p2d_head_gate_.w != gw || p2d_head_gate_.h != H)
+                        p2d_head_gate_ = make_target(gw, H);
+                matvec_to_2d(*head_gate, x, H, n, p2d_head_gate_);
+                att_finish();
+        }
         att_v_2d(layer, pos0, n, H);
         return p2d_att_out_.tex;
 }

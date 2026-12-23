@@ -35,7 +35,7 @@ int Session::prefill_2d_size() const {
 bool Session::prefill_2d_ok() const {
         if (prefill_2d_size() < 2) return false;
         // 2D LoRA prefill covers dense, non-chunked Transformer layers.
-        if (lora_active_ && (m_.hybrid || m_.is_moe() || m_.is_bicross() || m_.ffn_chunked))
+        if (lora_active_ && (m_.hybrid || m_.is_moe() || m_.is_bicross() || m_.ffn_chunked || m_.is_haidass()))
                 return false;
         if (m_.is_rwkv() || m_.is_encdec())
                 return false;
@@ -67,6 +67,7 @@ bool Session::prefill_2d_ok() const {
         // covers channel pair 2q at one position), so a container with any other
         // kernel width has no 2D path -- and no serial GPU conv either.
         if (m_.hybrid && m_.conv_k != 3) return false;
+        if (m_.has_canon() && m_.haidass.canon_kernel != 3) return false;
         if (m_.bias_dim_rows > 0 || m_.bias_ffn_rows > 0) return false;
         if (gpu_.ffn_fmt_ != XFormat::I16_2)
                 return false;
@@ -170,6 +171,10 @@ bool Session::prefill_2d_ok() const {
                         if (!ok_router(m_.bicross_q[l]) || !ok_router(m_.bicross_gate[l]))
                                 return false;
                 }
+                if (m_.has_head_gate()) {
+                        if ((size_t)l >= m_.head_gate.size() || !ok_router(m_.head_gate[l]))
+                                return false;
+                }
         }
         return true;
 }
@@ -250,6 +255,7 @@ void Session::ffn_moe_2d(int l, GLuint xbf, Target* cur, int H, int n){
 }
 
 GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_final) {
+        if (pos0 == 0 && (m_.has_canon() || m_.has_ngram())) zero_conv_state();
         const int n = (int)toks.size();
         const int H = prefill_2d_size();
         vector<vector<float>> xs(n);
@@ -259,6 +265,12 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
         Target* nxt = &gpu_.p2d_h_b();
         for (int l = 0; l < m_.layers; ++l) {
                 if (g_stop) return 0;
+                if (m_.has_ngram() && l == m_.haidass.ngram_insert_after) {
+                        vector<vector<float>> deltas((size_t)n);
+                        for (int b = 0; b < n; ++b) deltas[(size_t)b] = ngram_delta(toks[(size_t)b]);
+                        gpu_.res_add_vec_2d(cur->tex, deltas, H, n, *nxt);
+                        std::swap(cur, nxt);
+                }
                 GLuint xb = gpu_.rmsnorm_2d(cur->tex, gpu_.rms_att_tex_[l], H, n, gpu_.p2d_xb_);
                 if (m_.is_conv(l)) {
                         // The hybrid's conv block replaces attention: in_proj,
@@ -269,7 +281,8 @@ GLuint Session::step_2d_final_xf(const vector<int>& toks, int pos0, bool want_fi
                                            xb, cur->tex, l, H, n, *nxt);
                         std::swap(cur, nxt);
                 } else {
-                        GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H);
+                        GLuint attn = gpu_.attention_block_2d(m_.qkv[l], xb, l, pos0, n, H,
+                                                              m_.has_head_gate() ? &m_.head_gate[l] : nullptr);
                         if (lora_active_ && gpu_.lora_has(l, 3)) {
                                 gpu_.lora_add_residual_2d(l, 3, attn, cur->tex, *nxt,
                                                           gpu_.act_fmt_, H, n);
@@ -493,6 +506,8 @@ void Session::precompile_programs(bool need_decode) {
                         switch (op.kind) {
                             case ExecOpKind::RmsNorm:
                                 if (!did_rms) { gpu_.precompile_rmsnorm(false); did_rms = true; }
+                                break;
+                            case ExecOpKind::NgramAdd:
                                 break;
                             case ExecOpKind::ConvSkipCopy:
                                 if (!did_skip) { gpu_.precompile_conv_skip(); did_skip = true; }

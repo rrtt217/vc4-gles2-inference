@@ -139,6 +139,9 @@ private:
     GPU& gpu_;
     vector<float> rope_cos_, rope_sin_;
     ExecPlan exec_plan_;
+    // Haidass 2.0 exact N-gram lookup history (reset with zero_conv_state()).
+    int ngram_prev1_ = -1, ngram_prev2_ = -1;
+    vector<float> ngram_delta(int token);
 
     // ---- RWKV-7 (docs/rwkv7.md) ----------------------------
     // An RWKV layer has no KV cache: its whole history is one head_size x

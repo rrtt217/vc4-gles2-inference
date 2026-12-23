@@ -559,6 +559,40 @@ void test_mixed_precision_plans_and_q4_fmt() {
     }
 }
 
+void test_haidass_ngram_insert() {
+    Model m = make_base_model(4, 512, 1664);
+    m.haidass.version = 1;
+    m.haidass.flags = 1 | 2 | 4 | 8 | 16;
+    m.haidass.rope_dim = 32;
+    m.haidass.canon_kernel = 3;
+    m.haidass.ngram_insert_after = 2;
+    m.haidass.ngram_rank = 64;
+    m.haidass.ngram_rows = 16;
+    for (int l = 0; l < m.layers; ++l) {
+        m.qkv.push_back(make_mat(1536, 512, WeightType::INT8));
+        m.wo.push_back(make_mat(512, 512, WeightType::INT8));
+        m.w1.push_back(make_mat(1664, 512, WeightType::INT8));
+        m.w3.push_back(make_mat(1664, 512, WeightType::INT8));
+        m.w2.push_back(make_mat(512, 1664, WeightType::INT8));
+    }
+    ExecCaps caps;
+    caps.res_fmt = XFormat::I24_1;
+    ExecPlan plan = build_exec_plan(m, caps);
+    CHECK(plan.valid);
+    int ngram_hits = 0;
+    for (size_t i = 0; i < plan.ops.size(); ++i) {
+        if (plan.ops[i].kind == ExecOpKind::NgramAdd) {
+            ++ngram_hits;
+            CHECK(plan.ops[i].layer == 2);
+            CHECK(plan.ops[i].dst_slot != plan.ops[i].in_slot);
+            CHECK(i > 0 && plan.ops[i - 1].layer == 1);
+            CHECK(i + 1 < plan.ops.size() && plan.ops[i + 1].kind == ExecOpKind::RmsNorm &&
+                  plan.ops[i + 1].layer == 2 && plan.ops[i + 1].in_slot == plan.ops[i].dst_slot);
+        }
+    }
+    CHECK(ngram_hits == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +606,7 @@ int main() {
     test_unchunked_split_and_fused_w13();
     test_validate_catches_slot_hazard_and_format_plan();
     test_mixed_precision_plans_and_q4_fmt();
+    test_haidass_ngram_insert();
     if (checks::g_fail) return 1;
     std::printf("test_exec_plan: all checks passed\n");
     return 0;

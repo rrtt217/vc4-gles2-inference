@@ -113,6 +113,8 @@ has it.  Current rows, each with the conditions that produced it:
 | BitCPM-CANN-0.5B t3 | `bitcpm-0.5b.t3.mmcf` | **42.0** ms/token | `RMS_STORE=f32`, `SEQ=512`, `b1c30b3` (`T3_H2=1`, down from `49.80` on `07f742a`; PPL `35.6726` unchanged; earlier `37.8` predates `b1c30b3` on another prompt) |
 | OPUS-MT en-zh q8 | `opus.q8.mmcf` | **18.5** ms/token | `SEQ=512`, `IGNORE_EOS`, `--gen 16`, 29-token encode `0.081 s` (`526014b`), `translate.jsonl` `en->zh` (`n=15`) `chrF=0.4002` |
 | RWKV-7 0.1B q8r | `rwkv7-g1d-0.1b.q8r.chat.mmcf` | **34.0** ms/token (fused GPU loop, the default) / **68.5** (RWKV CPU loop, `RWKV_GPU=0`) | `--gen 48`, medians of 6 interleaved runs on `5686c8b`; main `89641dc` `RWKV_GPU=1` reads 32.5, so Xe decode is a wash against main and 2.0x against the CPU loop.  Prefill of the 34-token prompt is where the branch lands: **1.021 s -> 0.387 s** (2.64x), ttft 1048 -> 401 ms; two of the six runs read 63-64 ms/token, so quote the median |
+| Haidass-Translate-2.0-143M q8 / q4 | `haidass-translate-2.0-143m.{q8,q4}.mmcf` | **23.7** / **24.7** ms/token | 2026-12-23, `SEQ=512`, `KV=bf16`, `ATT_SCORE_GRID=256`, `res q24`, `RMS_STORE=f32`, `PREFILL_2D=8`; FP32 oracle `cos=0.999722` (q8); 1 KiB `en_prose.txt` (192 tok) PPL `94.1868` / `92.3776` |
+| Haidass-Chat-2.0-146M-zh q8 / q4 | `haidass-chat-2.0-146m-zh.{q8,q4}.mmcf` | **23.4** / **24.5** ms/token | 2026-12-23, `SEQ=512`, `KV=bf16`, `ATT_SCORE_GRID=256`, `res q24`, `RMS_STORE=f32`, `PREFILL_2D=8`; FP32 oracle `cos=0.999987` (q8); 1 KiB `zh_prose.txt` (327 tok) PPL `11.2395` / `12.0407` |
 
 Draw counts explain much of the difference between the two machines: SmolLM2
 is 515 draws/token on Xe against 454 on the board, and VC4 is draw-bound at

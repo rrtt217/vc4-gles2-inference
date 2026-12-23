@@ -139,6 +139,7 @@ Each record is `<HHI>` (key, type, length) followed by the payload; `type` is 1
 | 21 | `<HH` v5 bias tensor row counts: `bias_dim_rows`, `bias_ffn_rows` (see "v5" below) |
 | 23 | `<BB` BiCrossGate FFN activations (`act1`, `act2`: `1` = silu, `2` = gelu); uses tensor kinds `0x3D`/`0x3E` and reuses `w1`/`w2` (see `docs/miniyuanyuan.md`; key 22 is unused) |
 | 24 | `<BBBBHHIIQ` RWKV-7a DeepEmbed: `version`, `dtype` (1 bf16, 2 q8-row, 3 q8-g32, 4 q4-g32), `rank`, `flags` (bit 0 `merged`, bit 1 `tail`), `group`, pad, `de_dim`, `vocab`, `tail_off`.  v4 only, and the table it names is not a mapped tensor record: it lives in the container's embedded non-mmap tail at `tail_off` (see "DeepEmbed" under "v4") |
+| 25 | `<BBHBBBBIIII` Haidass 2.0 metadata (24 B): `version` (1), `flags` (bit 0 `canon`, bit 1 `value_residual`, bit 2 `head_gate`, bit 3 `ngram`, bit 4 `eos_resets`), `rope_dim`, `canon_kernel`, `ngram_insert_after`, `ngram_table_dtype` (0 f32, 1 i16-row, 2 q8-row), `ngram_rank`, `ngram_rows`, `ngram_oov_row`, `ngram_bi_n`, `ngram_tri_n`; uses tensor kinds `0x3F`–`0x48` (see `docs/haidass.md`) |
 
 ### Metadata keys 10 (third byte) and 18: the tokenizer's marker, the rope table
 
@@ -320,7 +321,10 @@ wo, `0x12` w1, `0x13` w3, `0x14` w13, `0x15` w2, `0x16` router (MoE),
 out_proj (the LFM2 hybrid block; see "Hybrid layers"), `0x20` `logits_tile`,
 `0x30` `tokenizer_blob`, the v5 encoder-decoder kinds
 (`0x31`–`0x3C`, see "v5"), BiCrossGate (`0x3D` `bicross_q`, `0x3E`
-`bicross_gate`), and DeepEmbed's three projections (`0x2C` `de_s1`, `0x2D`
+`bicross_gate`), Haidass 2.0 (`0x3F` `canon_w`, `0x40` `value_mix`, `0x41`
+`head_gate`, `0x42` `ngram_proj`, `0x43` `ngram_table`, `0x44` `ngram_scale`,
+`0x45` `ngram_bi_keys`, `0x46` `ngram_bi_rows`, `0x47` `ngram_tri_keys`,
+`0x48` `ngram_tri_rows`; see `docs/haidass.md`), and DeepEmbed's three projections (`0x2C` `de_s1`, `0x2D`
 `de_s2`, `0x2E` `de_s0`; one f32 record each with rows = layers, see
 "DeepEmbed").  Per-layer tensors carry the layer in the
 high byte (`id | layer << 8`).  q4 needs three tensors per matrix (nibbles,
